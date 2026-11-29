@@ -66,6 +66,7 @@ class _FakeArtifactManager:
         self.deleted = []
         self.created = []
         self.edited = []
+        self.reparented = []
 
     async def read(self, artifact_id):
         if self._existing is None:
@@ -74,6 +75,18 @@ class _FakeArtifactManager:
 
     async def delete(self, artifact_id=None, **kw):
         self.deleted.append(artifact_id)
+
+    async def set_parent(self, *args, **kw):
+        # The migration is now a true move, not a delete-and-recreate. Positional only,
+        # which is how the live server takes it -- `parent_id=` raises TypeError there.
+        if kw:
+            raise TypeError(
+                f"set_parent() takes positional arguments, got {sorted(kw)}"
+            )
+        artifact_id, parent_id = args[0], args[1]
+        self.reparented.append((artifact_id, parent_id))
+        if self._existing is not None:
+            self._existing.parent_id = parent_id
 
     async def create(self, **kw):
         self.created.append(kw)
@@ -109,10 +122,19 @@ def test_a_non_application_artifact_is_REFUSED(artifact_type):
             collection_id=COLLECTION,
         )
     msg = str(excinfo.value)
-    # The message has to be actionable: name the id, say it would be destroyed, and say
-    # what to do. A bare "refused" would satisfy pytest.raises and help nobody.
+    # The message has to be actionable: name the id, name what it found, say what the
+    # upload would otherwise do to it, and say what to do instead. A bare "refused"
+    # would satisfy pytest.raises and help nobody.
+    #
+    # This used to assert the literal "DELETE". That word was the old CONSEQUENCE: the
+    # upload deleted and recreated a wrongly placed artifact. A strayed
+    # APPLICATION is moved with `set_parent` instead, so what this refusal now prevents
+    # is an unwanted MOVE of someone else's dataset into this worker's applications
+    # collection. Asserting the consequence by name is what coupled this arm to the old
+    # mechanism, so it now asserts the id, the type and the remedy -- the parts that are
+    # about the caller's situation rather than about our implementation.
     assert ARTIFACT_ID in msg
-    assert "DELETE" in msg
+    assert "not a BioEngine application" in msg
     assert "manifest.yaml" in msg
     assert repr(artifact_type) in msg
 
@@ -166,9 +188,23 @@ def test_the_validate_note_describes_the_REFUSAL_not_a_deletion():
 
     assert "refuses outright" in out, out
     assert "WHOLE workspace" in out, out
-    # the retired claims
-    assert "DELETES that artifact" not in out, out
     assert "has to be free in" not in out, out
+
+    # POLICY REFINED after this arm was written: the note may now say an OLD WORKER deletes,
+    # because stating the refusal unconditionally misled a reader whose worker still deletes.
+    # So a blanket `"DELETES that artifact" not in out` is no longer the right assertion -- it
+    # was this arm's original form and it failed the moment the caveat gained the worker
+    # boundary. What must hold is that any deletion claim is VERSION-QUALIFIED: it is a
+    # statement about a specific worker range, never about the command's own behaviour.
+    if "DELETES that artifact" in out:
+        assert "0.16.141" in out, (
+            "the note says an upload DELETES the artifact without naming the worker range "
+            "that does it, which is the unconditional claim this arm exists to prevent"
+        )
+        assert "bioengine_version" in out, (
+            "the note describes a destructive worker without telling the reader how to check "
+            "which worker they have"
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -260,12 +296,22 @@ async def test_a_wrong_collection_APPLICATION_is_still_migrated():
         manifest=_manifest(),
     )
 
-    assert am.deleted == [ARTIFACT_ID], (
-        "the strayed application was not deleted and recreated; the migration path "
-        f"regressed (deleted={am.deleted})"
+    # This arm used to assert `am.deleted == [ARTIFACT_ID]`, i.e. it
+    # pinned delete-and-recreate as the migration mechanism. That mechanism destroyed the
+    # application's committed version history, which is the defect now fixed, so the
+    # assertion had to change with it. The arm's PURPOSE is unchanged and is still worth
+    # having: it stops "refuse everything" being an accepted answer to the refusal rule.
+    assert am.deleted == [], (
+        "the strayed application was DELETED; the migration must move it with set_parent "
+        f"and preserve its version history (deleted={am.deleted})"
     )
-    assert am.created, "it was not recreated in the applications collection"
-    assert am.created[0]["parent_id"] == COLLECTION
+    assert am.reparented == [(ARTIFACT_ID, COLLECTION)], (
+        f"the strayed application was not moved into the collection "
+        f"(reparented={am.reparented})"
+    )
+    assert (
+        not am.created
+    ), f"the application was recreated rather than moved (created={am.created})"
 
 
 @pytest.mark.asyncio
