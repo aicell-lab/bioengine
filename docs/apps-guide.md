@@ -898,8 +898,13 @@ version: the artifact is left alone and the error names it and tells you to chan
 `id`. A worker at or below 0.16.141 instead DELETES that artifact and recreates it as an
 app, so read the worker's `bioengine_version` (`bioengine call <worker-service-id>
 get_status`) before relying on the refusal. Only an artifact that is itself an app, but
-sits outside the app collection, is moved into it (deleted and recreated there), which is a
-migration rather than a loss. An absent or unrecognised artifact type is refused too — this
+sits outside the app collection, is moved into it. A worker at **0.16.145 or later** moves it
+in place: its committed versions and their files survive, and the version rule then applies to
+the moved artifact exactly as to one already in the collection, so an upload whose `version` is
+not strictly higher is refused **before** the move and leaves the stray where it was. A worker
+at or below 0.16.144 instead deletes and recreates it there, which does lose the version
+history — the same `bioengine_version` read above tells you which behaviour you have.
+An absent or unrecognised artifact type is refused too — this
 fails closed on purpose, because refusing a migration costs a message while allowing one
 wrongly costs data.
 
