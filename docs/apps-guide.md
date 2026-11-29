@@ -902,8 +902,10 @@ sits outside the app collection, is moved into it. A worker at **0.16.145 or lat
 in place: its committed versions and their files survive, and the version rule then applies to
 the moved artifact exactly as to one already in the collection, so an upload whose `version` is
 not strictly higher is refused **before** the move and leaves the stray where it was. A worker
-at or below 0.16.144 instead deletes and recreates it there, which does lose the version
-history — the same `bioengine_version` read above tells you which behaviour you have.
+at or below 0.16.144 instead deletes and recreates it there, which loses the version history
+**and skips the version check entirely** — so on those workers an upload could replace a
+newer app with older code and report success. The same `bioengine_version` read above tells
+you which behaviour you have.
 An absent or unrecognised artifact type is refused too — this
 fails closed on purpose, because refusing a migration costs a message while allowing one
 wrongly costs data.
