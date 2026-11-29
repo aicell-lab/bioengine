@@ -97,6 +97,22 @@ def _read_pip(name: str) -> List[str]:
     ]
 
 
+# How long the pre-queue RDF read may take before it is abandoned.
+#
+# Round-1 review of #1074 and #1103 independently raised the same cost: this read
+# goes through ``model_cache._get_url_with_retry`` on EVERY submit, so a slow
+# Hypha adds its whole retry budget to every call — including the hot path for a
+# model already warm, and including ``cache='reuse'``, which promises no
+# freshness round-trip.
+#
+# Bounded rather than cached DELIBERATELY. A per-model cache would have to decide
+# when a newly published version invalidates it, and getting that wrong makes the
+# pre-check answer about the wrong model. A bound cannot be wrong: the check is
+# an optimisation over failing later, so abandoning it costs only the early
+# refusal, and the run proceeds exactly as it did before.
+_PREFLIGHT_RDF_TIMEOUT_S = 5.0
+
+
 def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
     """Normalise ONE RDF input entry into a per-axis size description.
 
@@ -3782,7 +3798,10 @@ class EntryDeployment:
         # before: a pre-check that refuses on a guess would reject work the model
         # would have accepted, which is worse than the slow failure it replaces.
         try:
-            model_rdf = await self.get_model_rdf(model_id=model_id)
+            model_rdf = await asyncio.wait_for(
+                self.get_model_rdf(model_id=model_id),
+                timeout=_PREFLIGHT_RDF_TIMEOUT_S,
+            )
         except Exception as rdf_error:
             logger.warning(
                 f"⚠️ Could not read the RDF for '{model_id}' before queueing, so "

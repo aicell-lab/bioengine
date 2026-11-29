@@ -350,3 +350,20 @@ def test_a_blocked_run_is_not_pre_checked_at_all() -> None:
     head = src[: src.index("self._new_infer_job(")]
     assert "default_blocksize_parameter is not None" in head, head[-400:]
     assert "_rdf_is_cellpose(" in head, head[-400:]
+
+
+def test_the_preflight_rdf_read_is_bounded() -> None:
+    """Round-1 review, both rows: this read goes through _get_url_with_retry on
+    EVERY submit, so a slow Hypha adds its whole retry budget to every call —
+    including cache='reuse', which promises no freshness round-trip.
+
+    Bounded rather than cached on purpose: a cache would have to decide when a
+    newly published version invalidates it, and getting that wrong makes the
+    check answer about the wrong model. The bound cannot be wrong, because the
+    check is an optimisation over failing later — abandoning it costs only the
+    early refusal.
+    """
+    head = _infer_source().split("self._new_infer_job(")[0]
+    assert "asyncio.wait_for(" in head, "the pre-check RDF read is unbounded"
+    assert "_PREFLIGHT_RDF_TIMEOUT_S" in head, head[-300:]
+    assert entry._PREFLIGHT_RDF_TIMEOUT_S <= 10, "a submit must not wait this long"

@@ -803,7 +803,9 @@ class ModelCache:
                 try:
                     await asyncio.to_thread(access_file.write_text, str(time.time()))
                 except (OSError, IOError) as e:
-                    logger.warning(f"⚠️ Failed to update access time after waiting: {e}")
+                    logger.warning(
+                        f"⚠️ Failed to update access time after waiting: {e}"
+                    )
                 return
             else:
                 # Download failed or timed out, try to claim it ourselves
