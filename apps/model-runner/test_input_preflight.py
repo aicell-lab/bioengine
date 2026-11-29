@@ -68,6 +68,18 @@ def _rdf_04(axes: str, shape: Any, name: str = "input0") -> Dict[str, Any]:
     return {"inputs": [{"name": name, "axes": axes, "shape": shape}]}
 
 
+# A 4-axis 0.5 model with FIXED 256 space axes and a fixed 3-channel axis —
+# Cellpose-SAM's shape, which is what the round-1 regression would have broken.
+_FOUR_AXIS_05_FIXED = _rdf_05(
+    [
+        {"type": "batch", "id": "b"},
+        {"type": "channel", "id": "c", "size": 3},
+        {"type": "space", "id": "y", "size": 256},
+        {"type": "space", "id": "x", "size": 256},
+    ]
+)
+
+
 # A 4-axis 0.5 model: batch, channel, then y/x on a 64 + n*16 grid.
 _FOUR_AXIS_05 = _rdf_05(
     [
@@ -243,7 +255,9 @@ def test_a_named_multi_input_model_is_checked_per_key() -> None:
     }
     fn = _preflight()
     assert fn(rdf, {"raw": np.zeros((64,)), "mask": np.zeros((32,))}) is None
-    err = fn(rdf, {"raw": np.zeros((64,)), "mask": np.zeros((64,))})
+    # TOO SMALL for mask's fixed 32. A LARGER one is not an error any more --
+    # core tiles it -- so the per-key check is shown with the small case.
+    err = fn(rdf, {"raw": np.zeros((64,)), "mask": np.zeros((16,))})
     assert err is not None and "'mask'" in err, err
 
 
@@ -274,3 +288,65 @@ def test_an_unreachable_rdf_does_not_fail_the_submit() -> None:
     assert (
         "model_rdf = None" in head
     ), "a failed fetch must disable the check, not raise"
+
+
+# --------------------------------------------------------------------------
+# Round-1 review, blocking. The first version refused ANY extent != fixed,
+# which refuses every Cellpose-SAM image over 256 px — a regression that
+# test_halo_skip_path.py already has an arm named after. A fixed SPACE axis is
+# only a problem when the input is too SMALL.
+# --------------------------------------------------------------------------
+
+
+def test_an_input_LARGER_than_a_fixed_space_axis_is_NOT_refused() -> None:
+    """runtime.py refuses only `too_small` on the fixed-extent branch; a larger
+    input goes to blocking and core carves 256-px tiles out of it."""
+    err = _preflight()(
+        _FOUR_AXIS_05_FIXED, {entry.SINGLE_INPUT_KEY: np.zeros((1, 3, 1024, 1024))}
+    )
+    assert err is None, f"a larger input to a fixed-256 model tiles; got: {err}"
+
+
+def test_a_0_4_input_larger_than_a_fixed_shape_is_NOT_refused() -> None:
+    rdf = _rdf_04("bcyx", [1, 1, 512, 512])
+    assert (
+        _preflight()(rdf, {entry.SINGLE_INPUT_KEY: np.zeros((1, 1, 1024, 1024))})
+        is None
+    )
+
+
+def test_a_fixed_input_that_is_too_SMALL_is_still_refused() -> None:
+    """The direction that cannot be tiled up is still an error."""
+    err = _preflight()(
+        _FOUR_AXIS_05_FIXED, {entry.SINGLE_INPUT_KEY: np.zeros((1, 3, 128, 128))}
+    )
+    assert err is not None and "256" in err, err
+
+
+def test_a_fixed_NON_space_axis_still_needs_an_exact_match() -> None:
+    """Channel is not tiled. A 1-channel array to a 3-channel model is still
+    wrong, and this is the most common real input failure."""
+    err = _preflight()(
+        _FOUR_AXIS_05_FIXED, {entry.SINGLE_INPUT_KEY: np.zeros((1, 1, 256, 256))}
+    )
+    assert err is not None and "'c'" in err, err
+
+
+def test_the_cellpose_predicate_matches_the_runtime_s() -> None:
+    cp = getattr(entry, "_rdf_is_cellpose", None)
+    assert cp is not None, "entry._rdf_is_cellpose is absent"
+    assert (
+        cp({"outputs": [{"postprocessing": [{"id": "cellpose_postprocess"}]}]}) is True
+    )
+    assert cp({"outputs": [{"postprocessing": [{"id": "sigmoid"}]}]}) is False
+    assert cp({}) is False
+
+
+def test_a_blocked_run_is_not_pre_checked_at_all() -> None:
+    """Both a caller-supplied blocksize and a Cellpose model route the run
+    through blocking, where core builds on-grid blocks and pads. An off-grid
+    whole-image size is not a model error there."""
+    src = _infer_source()
+    head = src[: src.index("self._new_infer_job(")]
+    assert "default_blocksize_parameter is not None" in head, head[-400:]
+    assert "_rdf_is_cellpose(" in head, head[-400:]

@@ -131,22 +131,28 @@ def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, 
             if not isinstance(axis, dict):
                 return None
             aid = str(axis.get("id") or axis.get("type") or "?")
+            aspace = axis.get("type") == "space"
             size = axis.get("size")
             if isinstance(size, bool):
                 return None
             if isinstance(size, int):
-                out.append({"id": aid, "fixed": int(size)})
+                out.append({"id": aid, "fixed": int(size), "space": aspace})
             elif isinstance(size, dict) and "min" in size and "step" in size:
                 try:
                     out.append(
-                        {"id": aid, "min": int(size["min"]), "step": int(size["step"])}
+                        {
+                            "id": aid,
+                            "min": int(size["min"]),
+                            "step": int(size["step"]),
+                            "space": aspace,
+                        }
                     )
                 except (TypeError, ValueError):
                     return None
             else:
                 # Absent, or a reference to another tensor's axis: unconstrained
                 # as far as this check is concerned.
-                out.append({"id": aid, "any": True})
+                out.append({"id": aid, "any": True, "space": aspace})
         return out
 
     # ---- 0.4: string axes + a separate shape ----
@@ -157,7 +163,10 @@ def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, 
             if len(shape) != len(ids):
                 return None
             try:
-                return [{"id": i, "fixed": int(s)} for i, s in zip(ids, shape)]
+                return [
+                    {"id": i, "fixed": int(sz), "space": i not in ("b", "c", "i")}
+                    for i, sz in zip(ids, shape)
+                ]
             except (TypeError, ValueError):
                 return None
         if isinstance(shape, dict) and "min" in shape:
@@ -175,16 +184,17 @@ def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, 
                     lo = int(mins[idx])
                     st = int(steps[idx]) if steps is not None else 0
                     # step 0 is how 0.4 spells "this axis is fixed at min".
+                    sp = aid not in ("b", "c", "i")
                     out.append(
-                        {"id": aid, "fixed": lo}
+                        {"id": aid, "fixed": lo, "space": sp}
                         if st == 0
-                        else {"id": aid, "min": lo, "step": st}
+                        else {"id": aid, "min": lo, "step": st, "space": sp}
                     )
             except (TypeError, ValueError):
                 return None
             return out
         # Axes are known but no shape is declared: axis COUNT is still checkable.
-        return [{"id": i, "any": True} for i in ids]
+        return [{"id": i, "any": True, "space": i not in ("b", "c", "i")} for i in ids]
 
     return None
 
@@ -196,6 +206,27 @@ def _nearest_valid_sizes(lo: int, step: int, n: int) -> List[int]:
     k = (n - lo) // step
     below = lo + k * step
     return [below] if below == n else [below, below + step]
+
+
+def _rdf_is_cellpose(model_rdf):
+    """Mirror of runtime.py's ``_is_cellpose`` against the RAW RDF dict.
+
+    runtime.py reads a LOADED descriptor (`descr.outputs[*].postprocessing`);
+    `infer` only has the parsed YAML, so the same question is asked of the dict.
+    Used to FAIL OPEN, so a false negative merely restores the old behaviour for
+    one model while a false positive would refuse nothing — the safe direction.
+    """
+    for output in model_rdf.get("outputs") or []:
+        if not isinstance(output, dict):
+            continue
+        for op in output.get("postprocessing") or []:
+            if isinstance(op, dict):
+                ident = str(op.get("id") or op.get("name") or "")
+            else:
+                ident = str(op)
+            if "cellpose" in ident.lower():
+                return True
+    return False
 
 
 def _input_fit_error(
@@ -260,6 +291,16 @@ def _input_fit_error(
             if axis.get("any"):
                 continue
             if "fixed" in axis:
+                # A fixed SPACE axis is only a problem when the input is too
+                # SMALL: core tiles a LARGER one correctly, which is why
+                # runtime.py's fixed-extent branch refuses only `too_small`.
+                # Round-1 review: refusing any mismatch here would reject every
+                # Cellpose-SAM image over 256 px — a regression that already has
+                # an arm named after it in test_halo_skip_path.py. Whether a
+                # larger input is nonetheless unreturnable is the OUTPUT's
+                # question, and belongs to #1074, not here.
+                if axis.get("space") and int(extent) > int(axis["fixed"]):
+                    continue
                 if int(extent) != int(axis["fixed"]):
                     return (
                         f"Input {label!r} axis {axis['id']!r} is {int(extent)}, but "
@@ -3748,7 +3789,14 @@ class EntryDeployment:
                 f"the input fit was not pre-checked: {rdf_error}"
             )
             model_rdf = None
-        if isinstance(model_rdf, dict):
+        if isinstance(model_rdf, dict) and not (
+            default_blocksize_parameter is not None or _rdf_is_cellpose(model_rdf)
+        ):
+            # Both of these route the run through BLOCKED prediction, where core
+            # builds on-grid blocks and pads, so an off-grid whole-image size is
+            # not a model error and must not be refused here. Round-1 review:
+            # without this, a Cellpose-DINO image of 1000x1000 — tiled at 384
+            # today — was refused with "Nearest valid size: 496 or 512".
             fit_error = _input_fit_error(model_rdf, inputs)
             if fit_error:
                 logger.info(
