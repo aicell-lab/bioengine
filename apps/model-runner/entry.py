@@ -3805,7 +3805,7 @@ class EntryDeployment:
         except Exception as rdf_error:
             logger.warning(
                 f"⚠️ Could not read the RDF for '{model_id}' before queueing, so "
-                f"the input fit was not pre-checked: {rdf_error}"
+                f"the input fit was not pre-checked: {type(rdf_error).__name__}: {rdf_error}"
             )
             model_rdf = None
         if isinstance(model_rdf, dict) and not (
