@@ -4974,9 +4974,9 @@ class AppsManager:
                 app = status["app1"]
 
             Five top-level fields describe versions, and they answer different questions.
-            Three carry a version string — ``version``, ``running_version`` and
-            ``pinned_version`` — and two are verdicts about one, ``version_verified`` and
-            ``code_verified``. The one that misleads is ``running_version``, whose ``None``
+            Three carry a version string (``version``, ``running_version``,
+            ``pinned_version``) and two report whether one matched (``version_verified``,
+            ``code_verified``). The one that misleads is ``running_version``, whose ``None``
             does not mean what it looks like:
 
             ``version`` is the version this worker was asked to deploy. **This is the answer

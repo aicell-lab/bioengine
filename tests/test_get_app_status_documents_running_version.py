@@ -248,10 +248,64 @@ def test_the_docstrings_own_field_count_matches_the_fields_it_describes():
         "versions' sentence, so this arm cannot check the count it states"
     )
     claimed = words[m.group(1).lower()]
-    documented = [
+    # Named `published`, not `documented`: this IS the allowlist selection, and calling it
+    # "documented" would say the count came from reading the docstring when it did not. The
+    # coverage arm above is what ties the two together. A variable name that overstates what
+    # it holds is the same defect this file exists to fix, one layer down.
+    published = [
         f for f in PUBLIC_APP_STATUS_FIELDS if "version" in f or "verified" in f
     ]
-    assert claimed == len(documented), (
+    assert claimed == len(published), (
         f"the docstring claims {claimed} version fields but PUBLIC_APP_STATUS_FIELDS "
-        f"publishes {len(documented)}: {documented}"
+        f"publishes {len(published)}: {published}"
+    )
+
+
+def test_the_docstrings_SPLIT_of_those_fields_is_true():
+    """The prose also splits them 3-and-2 and NAMES both groups, so the split must be true.
+
+    The count arm above polices the total. It does not police the sentence right after it,
+    which asserts that three fields carry a version string and two report whether one matched,
+    and names all five. Changing "Three" to "Four" there passed every arm -- so the sentence
+    was prose nothing checked, which is this file's whole subject.
+
+    The split is derivable: a field whose name contains "verified" reports a comparison, the
+    rest carry a version string. So the prose can be checked against the allowlist rather than
+    against a hand-written expectation.
+    """
+    doc = _doc()
+    words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+    m = re.search(
+        r"\b(" + "|".join(words) + r") carry a version string \(([^)]*)\)"
+        r"\s+and\s+(" + "|".join(words) + r") report whether one matched \(([^)]*)\)",
+        doc,
+        re.I,
+    )
+    assert m, (
+        "the docstring no longer carries the '<N> carry a version string (...) and <M> report "
+        "whether one matched (...)' sentence in a form this arm can read, so the split it "
+        "states is unchecked"
+    )
+    named = lambda s: set(re.findall(r"``([a-z_]+)``", s))  # noqa: E731
+    published = [
+        f for f in PUBLIC_APP_STATUS_FIELDS if "version" in f or "verified" in f
+    ]
+    want_strings = {f for f in published if "verified" not in f}
+    want_checks = {f for f in published if "verified" in f}
+
+    assert words[m.group(1).lower()] == len(want_strings), (
+        f"the docstring says {m.group(1)} fields carry a version string, but "
+        f"{len(want_strings)} do: {sorted(want_strings)}"
+    )
+    assert named(m.group(2)) == want_strings, (
+        f"the docstring names {sorted(named(m.group(2)))} as the version-string fields; the "
+        f"published set is {sorted(want_strings)}"
+    )
+    assert words[m.group(3).lower()] == len(want_checks), (
+        f"the docstring says {m.group(3)} fields report whether a version matched, but "
+        f"{len(want_checks)} do: {sorted(want_checks)}"
+    )
+    assert named(m.group(4)) == want_checks, (
+        f"the docstring names {sorted(named(m.group(4)))} as the comparison fields; the "
+        f"published set is {sorted(want_checks)}"
     )
