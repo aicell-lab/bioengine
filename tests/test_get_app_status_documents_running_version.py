@@ -265,7 +265,7 @@ def test_the_docstrings_SPLIT_of_those_fields_is_true():
     """The prose also splits them 3-and-2 and NAMES both groups, so the split must be true.
 
     The count arm above polices the total. It does not police the sentence right after it,
-    which asserts that three fields carry a version string and two report whether one matched,
+    which asserts that three fields carry a version string and two report whether what is running matches what was expected,
     and names all five. Changing "Three" to "Four" there passed every arm -- so the sentence
     was prose nothing checked, which is this file's whole subject.
 
@@ -277,7 +277,9 @@ def test_the_docstrings_SPLIT_of_those_fields_is_true():
     words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
     m = re.search(
         r"\b(" + "|".join(words) + r") carry a version string \(([^)]*)\)"
-        r"\s+and\s+(" + "|".join(words) + r") report whether one matched \(([^)]*)\)",
+        r"\s+and\s+("
+        + "|".join(words)
+        + r") report whether what is running matches what was expected \(([^)]*)\)",
         doc,
         re.I,
     )

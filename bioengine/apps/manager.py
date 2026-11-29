@@ -4975,9 +4975,10 @@ class AppsManager:
 
             Five top-level fields describe versions, and they answer different questions.
             Three carry a version string (``version``, ``running_version``,
-            ``pinned_version``) and two report whether one matched (``version_verified``,
-            ``code_verified``). The one that misleads is ``running_version``, whose ``None``
-            does not mean what it looks like:
+            ``pinned_version``) and two report whether what is running matches what
+            was expected (``version_verified``, ``code_verified``). The one that
+            misleads is ``running_version``, whose ``None`` does not mean what it
+            looks like:
 
             ``version`` is the version this worker was asked to deploy. **This is the answer
             to "which version is deployed".**
