@@ -1938,16 +1938,45 @@ class ProxyDeployment:
             async with self._registration_lock:
                 try:
                     await self._register_services(reuse_connection=True)
-                    # Cleared HERE and only here. ``_reset_server_connection``
-                    # is what clears ``_connection_lost``, and this path
-                    # deliberately does not call it — so without this line the
-                    # flag would stay set and every later tick would
-                    # re-register for the life of the replica.
+                    # A REGISTER THAT DID NOT RAISE IS NOT A REGISTER THAT
+                    # WORKED, and treating it as one cost a 10-minute KTH
+                    # outage of the public model runner. When Hypha has reaped this
+                    # client's server-side record while leaving the socket
+                    # open, ``register_service`` still returns normally: it
+                    # writes this client's own ``_services`` dict and notifies
+                    # a connection the server no longer has a record for.
+                    # Serve stays HEALTHY and cached handles keep working, so
+                    # nothing else notices either.
+                    #
+                    # The loop that follows was self-sustaining BECAUSE THE
+                    # THING THAT WOULD BREAK IT WAS RESET BY THE THING THAT
+                    # SHOULD TRIP IT: the success path zeroed
+                    # ``_inplace_failures``, so the escalation below — which
+                    # only ever counted exceptions — could never reach
+                    # _INPLACE_FAILURES_BEFORE_REBUILD. Production showed nine
+                    # cycles under a three-cycle threshold, which is only
+                    # arithmetically possible if the counter resets each cycle.
+                    #
+                    # So ASK THE SERVER before believing ourselves. This is the
+                    # same question the probe asks, and a definitive absence
+                    # here means the re-assert did not take.
+                    await asyncio.wait_for(
+                        self.server.get_service_info(self.websocket_service_id),
+                        timeout=_PROBE_TIMEOUT_S,
+                    )
+                    # Cleared HERE and only here, and only now that the server
+                    # has confirmed it. ``_reset_server_connection`` is what
+                    # clears ``_connection_lost``, and this path deliberately
+                    # does not call it — so without this line the flag would
+                    # stay set and every later tick would re-register for the
+                    # life of the replica.
                     self._registration_absent = False
                     self._inplace_failures = 0
                     self._probe_due_at = time.time() + _REACHABILITY_PROBE_INTERVAL_S
                     self._next_register_at = 0.0
                     self._report_service_registration(True)
+                    # Logged only on the confirmed path, so the success line
+                    # can no longer outrun the fact.
                     logger.info(
                         f"✅ Re-asserted Hypha services for '{self.application_id}' "
                         f"in place, without dropping the connection"
@@ -1961,13 +1990,25 @@ class ProxyDeployment:
                     # rebuild. After _INPLACE_FAILURES_BEFORE_REBUILD attempts
                     # we stop insisting the connection is fine and let the
                     # rebuild branch have it.
+                    #
+                    # This now counts TWO different failures, and the message
+                    # says which, because they call for different reading:
+                    # the register itself raising, and the register returning
+                    # while the server goes on reporting the service absent.
+                    # The second is the one that caused the outage, and
+                    # counting it as a success is what let the loop sustain
+                    # itself. The exception type is named because
+                    # ``str(TimeoutError())`` is the empty string, which would
+                    # otherwise log a bare colon.
                     self._inplace_failures += 1
+                    detail = f"{type(e).__name__}: {e}"
                     if self._inplace_failures >= _INPLACE_FAILURES_BEFORE_REBUILD:
                         logger.warning(
                             f"⚠️ In-place re-registration for "
                             f"'{self.application_id}' failed "
-                            f"{self._inplace_failures} times; escalating to a "
-                            f"full client rebuild: {e}"
+                            f"{self._inplace_failures} times (the server did "
+                            f"not confirm the service); escalating to a "
+                            f"full client rebuild: {detail}"
                         )
                         self._registration_absent = False
                         self._inplace_failures = 0
@@ -1978,7 +2019,7 @@ class ProxyDeployment:
                             f"'{self.application_id}' failed "
                             f"({self._inplace_failures}/"
                             f"{_INPLACE_FAILURES_BEFORE_REBUILD}); retrying in "
-                            f"{_REREGISTER_BACKOFF_S}s: {e}"
+                            f"{_REREGISTER_BACKOFF_S}s: {detail}"
                         )
             return
 

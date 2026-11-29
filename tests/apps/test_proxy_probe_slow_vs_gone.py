@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 
 import pytest
 
@@ -62,14 +63,32 @@ def _bare_proxy(**attrs):
 
 
 class _RecordingServer:
-    """A live connection that answers the probe however the test wants."""
+    """A live connection that answers the probe however the test wants.
 
-    def __init__(self, exc: BaseException | None = None):
+    ``raise_times`` bounds how many calls raise, which is what lets a test
+    model the server CHANGING ITS ANSWER — the thing this whole fix turns
+    on. A re-assert that actually worked looks like: absent on the probe, then
+    PRESENT when the re-assert asks again. ``None`` (the default) raises for
+    ever, which is the reaped-connection case where the register returns
+    normally and the server never honours it.
+
+    ``calls`` is counted because "the server was asked a second time" is itself
+    part of the fix: before it, the proxy cleared its flags without asking.
+    """
+
+    def __init__(
+        self, exc: BaseException | None = None, raise_times: int | None = None
+    ):
         self._exc = exc
+        self._raise_times = raise_times
+        self.calls = 0
         self.disconnects = 0
 
     async def get_service_info(self, _sid):
-        if self._exc is not None:
+        self.calls += 1
+        if self._exc is not None and (
+            self._raise_times is None or self.calls <= self._raise_times
+        ):
             raise self._exc
         return {"id": "ws"}
 
@@ -156,7 +175,11 @@ async def test_a_successful_probe_resets_the_consecutive_counter() -> None:
 
 @pytest.mark.asyncio
 async def test_a_definitive_absence_reregisters_in_place() -> None:
-    server = _RecordingServer(KeyError("Service not found: ws@*"))
+    # raise_times=1: absent on the PROBE, then present when the re-assert asks
+    # again. That is what a re-assert which actually took looks like, and since
+    # that outage it is the only thing that counts as success — a register that
+    # merely returns is not enough.
+    server = _RecordingServer(KeyError("Service not found: ws@*"), raise_times=1)
     register = _RecordingRegister()
     inst = _bare_proxy(server=server, websocket_service_id="ws")
     inst._register_services = register
@@ -169,6 +192,11 @@ async def test_a_definitive_absence_reregisters_in_place() -> None:
     assert register.calls == [True], "must re-assert on the EXISTING connection"
     assert server.disconnects == 0, "constraint 3: no unregistered window at all"
     assert inst._registration_absent is False, "cleared on success"
+    assert server.calls == 2, (
+        "the server must be ASKED AGAIN after the re-assert (probe + verify). "
+        f"Got {server.calls} call(s) — one means the proxy cleared its flags on "
+        "its own say-so, which is the outage this arm exists for"
+    )
 
 
 @pytest.mark.asyncio
@@ -366,4 +394,106 @@ def test_the_in_place_path_clears_the_rtc_registration_first() -> None:
     assert "notify=False" in clear_call, (
         "the -rtc entry must be dropped CLIENT-LOCALLY (notify=False); the "
         "server has already forgotten it on this path"
+    )
+
+
+# --------------------------------------------------------------------------
+# The in-place re-assert must not believe its own report.
+#
+# The arm above drives a register that RAISES, which is the case the escape
+# hatch already counts. This one drives the case that caused the KTH outage of
+# 2026-11-29 20:34:51Z: the register SUCCEEDS -- client-locally, on a
+# connection whose server-side record Hypha has reaped -- while the server goes
+# on answering "Service not found". Nothing raises, so _inplace_failures is
+# reset every cycle and the rebuild fallback is never reached.
+#
+# Nine cycles were observed in production under a three-cycle fallback, which
+# is only possible if the counter resets each cycle.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_reassert_the_server_does_not_honour_escalates_to_a_rebuild() -> None:
+    """A re-assert that does not raise is not a re-assert that WORKED.
+
+    The server keeps answering a definitive absence while ``_register_services``
+    reports success. That is a connection Hypha has reaped: re-asserting on it
+    can never succeed, so the proxy must stop insisting and let the rebuild
+    branch have it -- exactly as it does when the register raises.
+    """
+    absent = KeyError("Service not found: ws@*")
+    server = _RecordingServer(absent)  # ALWAYS reports us gone
+    register = _RecordingRegister()  # ALWAYS succeeds
+    inst = _bare_proxy(server=server, websocket_service_id="ws")
+    inst._register_services = register
+
+    # EXACTLY the threshold, not more. Driving further would let the rebuild
+    # branch run on a later tick and clear ``_connection_lost`` again, so the
+    # arm would read False at the end and blame the fix for the fixture. (That
+    # is not hypothetical: an earlier draft of this arm looped twice the
+    # threshold and failed for precisely that reason.)
+    for _ in range(pd_module._INPLACE_FAILURES_BEFORE_REBUILD):
+        inst._probe_due_at = 0.0  # probe is due
+        await inst._maintenance_tick()  # -> definitive absence
+        inst._next_register_at = 0.0  # re-assert is due
+        await inst._maintenance_tick()  # -> in-place re-assert
+
+    assert len(register.calls) == pd_module._INPLACE_FAILURES_BEFORE_REBUILD, (
+        "the in-place path must run once per cycle; "
+        f"got {len(register.calls)} call(s)"
+    )
+    assert inst._connection_lost is True, (
+        "a re-assert the server never honoured must escalate to the rebuild. "
+        f"After {len(register.calls)} successful-looking re-asserts the server "
+        "still reports the service absent, so the connection cannot be trusted"
+    )
+    assert (
+        server.disconnects == 0
+    ), "escalation sets the flag; the rebuild branch owns the disconnect"
+
+
+@pytest.mark.asyncio
+async def test_the_success_line_is_never_logged_without_the_server_confirming(
+    caplog,
+) -> None:
+    """The proxy must not be its own witness.
+
+    The outage was readable only as a contradiction between two log lines —
+    "is not registered" immediately followed by "Re-asserted … in place", nine
+    times over. Whoever reads that log next must be able to trust the second
+    line, so it may only appear once the SERVER has confirmed the service.
+
+    Both directions are asserted. Without the positive half this arm would
+    pass on a build that never logs the line at all, which is not the fix.
+    """
+    absent = KeyError("Service not found: ws@*")
+
+    # NEGATIVE: the server never honours the re-assert -> no success line.
+    never = _bare_proxy(server=_RecordingServer(absent), websocket_service_id="ws")
+    never._register_services = _RecordingRegister()
+    with caplog.at_level(logging.INFO):
+        await never._maintenance_tick()
+        never._next_register_at = 0.0
+        await never._maintenance_tick()
+    unconfirmed = caplog.text
+    assert "Re-asserted" not in unconfirmed, (
+        "the success line was logged while the server still reported the "
+        "service absent — that is exactly the outage log, and it is what made "
+        "a 10-minute outage look like a working repair"
+    )
+
+    caplog.clear()
+
+    # POSITIVE: the server confirms on the second ask -> the line IS logged.
+    healed = _bare_proxy(
+        server=_RecordingServer(absent, raise_times=1), websocket_service_id="ws"
+    )
+    healed._register_services = _RecordingRegister()
+    with caplog.at_level(logging.INFO):
+        await healed._maintenance_tick()
+        healed._next_register_at = 0.0
+        await healed._maintenance_tick()
+    assert "Re-asserted" in caplog.text, (
+        "a re-assert the server DID confirm must still say so, or the guard "
+        "has simply removed the line"
     )
