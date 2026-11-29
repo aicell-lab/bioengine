@@ -36,6 +36,43 @@ from .package import BioimageioPackage
 logger = logging.getLogger("ray.serve")
 
 
+def is_artifact_absent(response) -> bool:
+    """Say whether a 404 means "no such model" rather than "no such file".
+
+    Defined here rather than on the entry deployment because BOTH paths into a
+    model need it and they do not share a class: ``get_model_rdf`` asks for a
+    file inside the artifact, while ``_check_model_published_status`` asks for
+    the artifact itself, and ``infer``/``test`` take the second one. Fixing only
+    the first left a mistyped model id still reported as a download failure on
+    the path callers actually use.
+
+    The artifact endpoint answers both faults with 404 and separates them only
+    in the body: a missing artifact yields ``{"detail": "Artifact not found"}``,
+    while a missing file inside a real artifact yields ``File not found`` plus
+    the storage backend's NoSuchKey detail. The distinction matters because an
+    existing model legitimately 404s on the first RDF name tried —
+    ``affable-shark`` is served from ``rdf.yaml`` and has no
+    ``bioimageio.yaml`` — so "any 404" must not be read as "unknown model".
+    """
+    if response is None or getattr(response, "status_code", None) != 404:
+        return False
+    try:
+        body = response.text or ""
+    except Exception:  # pragma: no cover - a body we cannot read tells us nothing
+        return False
+    return "artifact not found" in body.lower()
+
+
+def unknown_model_error(model_id: str) -> ValueError:
+    """One wording for an unknown model id, wherever it is detected."""
+    return ValueError(
+        f"Unknown model '{model_id}': the bioimage.io collection has no such "
+        "entry. Give the model's bare alias ('affable-shark') or its fully "
+        "qualified id ('bioimage-io/affable-shark'), and use search_models() to "
+        "find one. Nothing failed to download."
+    )
+
+
 class ModelCache:
     def __init__(
         self,
@@ -209,6 +246,13 @@ class ModelCache:
             response = await self._get_url_with_retry(
                 url=artifact_url, params={"stage": "false"}
             )
+
+        if is_artifact_absent(response):
+            # This is the path infer() and test() take, so it is the one a
+            # caller with a mistyped model id actually hits. Reporting it as a
+            # failed manifest download sent them to look at the network
+            # instead of at their own string.
+            raise unknown_model_error(model_id)
 
         try:
             response.raise_for_status()

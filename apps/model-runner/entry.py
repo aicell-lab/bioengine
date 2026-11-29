@@ -42,6 +42,7 @@ from pydantic import Field
 from bioengine import __version__
 
 from model_cache import BioimageioPackage, ModelCache
+from model_cache.cache import is_artifact_absent, unknown_model_error
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     SINGLE_INPUT_KEY,
@@ -2259,12 +2260,7 @@ class EntryDeployment:
             # The docstring has always promised ValueError for a model that is
             # not found; reporting it as a download failure sent readers to
             # look at the network instead of at their own model id.
-            raise ValueError(
-                f"Unknown model '{model_id}': the bioimage.io collection has no "
-                "such entry. Give the model's bare alias ('affable-shark') or "
-                "its fully qualified id ('bioimage-io/affable-shark'), and use "
-                "search_models() to find one. Nothing failed to download."
-            )
+            raise unknown_model_error(model_id)
 
         try:
             response.raise_for_status()
@@ -2411,22 +2407,13 @@ class EntryDeployment:
     def _is_artifact_absent(response: Optional[httpx.Response]) -> bool:
         """Say whether a 404 means "no such model" rather than "no such file".
 
-        The artifact endpoint answers both faults with 404 and separates them
-        only in the body: a missing artifact yields ``{"detail": "Artifact not
-        found"}``, while a missing file inside a real artifact yields ``File
-        not found`` plus the storage backend's NoSuchKey detail. The
-        distinction matters because an existing model legitimately 404s on the
-        first RDF name tried — ``affable-shark`` is served from ``rdf.yaml``
-        and has no ``bioimageio.yaml`` — so "any 404" must not be read as
-        "unknown model".
+        Delegates to ``model_cache.cache`` so this deployment and the cache
+        agree by construction. The cache needs the same question because
+        ``infer`` and ``test`` reach a model through
+        ``_check_model_published_status``, not through ``get_model_rdf`` — and
+        a second copy of the predicate here is how the two paths would drift.
         """
-        if response is None or response.status_code != 404:
-            return False
-        try:
-            body = response.text or ""
-        except Exception:  # pragma: no cover - a body we cannot read tells us nothing
-            return False
-        return "artifact not found" in body.lower()
+        return is_artifact_absent(response)
 
     @bioengine.method(context=True)
     async def test(

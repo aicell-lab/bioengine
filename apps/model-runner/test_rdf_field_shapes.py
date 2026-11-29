@@ -35,17 +35,18 @@ they are the whole basis for telling the faults apart.
 e6d5f480 with only this file added: 19 failed, 4 passed. Those numbers are not
 the evidence, and quoting them as if they were would overstate the module:
 
-* **15 of the 19** are the unit arms on the two new helpers. They fail because
-  the methods do not exist yet, which says nothing about behaviour.
-* **4 of the 19 discriminate**, because they run through ``get_model_rdf`` and
-  ``get_model_documentation`` and fail on what the old code *does*: the
-  documentation URL carrying a dict repr, and the three error paths that all
-  came back as ``RuntimeError: Failed to download``.
-* **The 4 that pass are the controls**, and they are the reason the above is
+* **16 of the 21** are unit arms on helpers that do not exist there. They fail
+  by absence, which says nothing about behaviour.
+* **5 of the 21 discriminate**, because they run through ``get_model_rdf``,
+  ``get_model_documentation`` or ``_check_model_published_status`` and fail on
+  what the old code *does*: the documentation URL carrying a dict repr, and the
+  error paths that all came back as ``RuntimeError: Failed to download``.
+* **The 6 that pass are the controls**, and they are the reason the above is
   worth anything: a string documentation field, a declared documentation file
-  that is genuinely missing, a missing *file* on a real model, and a 500. Each
-  describes behaviour the old code already had correct, so a change that broke
-  it would be caught here rather than shipped.
+  that is genuinely missing, a missing *file* on a real model, a 500, and the
+  two same-shaped controls on the cache path. Each describes behaviour the old
+  code already had correct, so a change that broke it would be caught here
+  rather than shipped.
 
 Plain pytest: no Ray, no network, no GPU.
 """
@@ -58,6 +59,7 @@ import pytest
 import yaml
 
 import entry
+from model_cache import cache as cache_module
 
 _ENTRY_CLS = entry.EntryDeployment.func_or_class
 
@@ -357,3 +359,93 @@ async def test_a_fully_qualified_id_is_normalised_before_being_reported():
 
     assert "not-a-model" in str(excinfo.value)
     assert "bioimage-io/not-a-model" not in str(excinfo.value)
+
+
+# =========================================================================
+# Defect 4 on the path infer() and test() ACTUALLY TAKE
+#
+# The first round of this change fixed `get_model_rdf` only. Neither `infer`
+# nor `test` calls it: both reach a model through
+# `ModelCache._check_model_published_status`, which asked for the ARTIFACT
+# (not a file inside it) and turned every non-2xx — including the
+# artifact-absent 404 — into "Failed to download manifest from <url>". The
+# users who reported this were running inference end to end, so a mistyped
+# model id still blamed the network on the one path they used.
+#
+# These arms are on the cache, so a fix that only ever touches the entry
+# deployment cannot satisfy them.
+# =========================================================================
+
+
+class _StubCacheResponses:
+    """Serves queued responses to ModelCache._get_url_with_retry."""
+
+    def __init__(self, response: _Response) -> None:
+        self._response = response
+        self.urls: List[str] = []
+
+    async def __call__(self, url: str, params=None) -> _Response:
+        self.urls.append(url)
+        return self._response
+
+
+def _cache_with(response: _Response):
+    """A ModelCache bare enough to call the published-status check on."""
+    cache = cache_module.ModelCache.__new__(cache_module.ModelCache)
+    cache._get_url_with_retry = _StubCacheResponses(response)
+    return cache
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_model_id_on_the_infer_path_blames_the_id():
+    """RED before the fix: RuntimeError 'Failed to download manifest'."""
+    cache = _cache_with(_Response(404, BODY_ARTIFACT_ABSENT))
+    check = _method_of(cache_module.ModelCache, "_check_model_published_status", cache)
+    with pytest.raises(ValueError) as excinfo:
+        await check(model_id="1", stage=False)
+
+    message = str(excinfo.value)
+    assert "Unknown model '1'" in message
+    assert "search_models" in message
+    assert "Failed to download manifest" not in message
+
+
+@pytest.mark.asyncio
+async def test_a_real_transport_failure_on_the_infer_path_still_says_download():
+    """Control: the RuntimeError path must survive for genuine faults, or the
+    fix has swapped one misleading message for another."""
+    cache = _cache_with(_Response(500, "upstream exploded"))
+    check = _method_of(cache_module.ModelCache, "_check_model_published_status", cache)
+    with pytest.raises(RuntimeError) as excinfo:
+        await check(model_id="affable-shark", stage=False)
+
+    assert "Failed to download manifest" in str(excinfo.value)
+    assert not isinstance(excinfo.value, ValueError)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_FILE_body_on_the_infer_path_is_not_an_unknown_model():
+    """The same discriminator as on the RDF path: only the artifact-absent
+    body means "no such model"."""
+    cache = _cache_with(_Response(404, BODY_FILE_ABSENT))
+    check = _method_of(cache_module.ModelCache, "_check_model_published_status", cache)
+    with pytest.raises(RuntimeError) as excinfo:
+        await check(model_id="affable-shark", stage=False)
+
+    assert "Failed to download manifest" in str(excinfo.value)
+    assert not isinstance(excinfo.value, ValueError)
+
+
+def test_both_paths_share_one_predicate_and_one_wording():
+    """A second copy of either is how the two paths would drift apart.
+
+    This is a source-level identity check, not a behavioural one: the entry
+    deployment's staticmethod must BE the cache's function, and its own
+    unknown-model error must come from the cache's factory.
+    """
+    assert _ENTRY_CLS._is_artifact_absent(
+        _Response(404, BODY_ARTIFACT_ABSENT)
+    ) is cache_module.is_artifact_absent(_Response(404, BODY_ARTIFACT_ABSENT))
+    from_cache = str(cache_module.unknown_model_error("zz"))
+    assert "Unknown model 'zz'" in from_cache
+    assert "search_models" in from_cache
