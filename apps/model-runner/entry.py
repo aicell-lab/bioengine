@@ -50,7 +50,6 @@ from runtime import (
     resolve_conda_binary,
 )
 
-
 logger = logging.getLogger("ray.serve")
 logger.setLevel("INFO")
 
@@ -96,6 +95,176 @@ def _read_pip(name: str) -> List[str]:
         for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
+
+
+# How long the pre-queue RDF read may take before it is abandoned.
+#
+# Round-1 review of #1074 and #1103 independently raised the same cost: this read
+# goes through ``model_cache._get_url_with_retry`` on EVERY submit, so a slow
+# Hypha adds its whole retry budget to every call — including the hot path for a
+# model already warm, and including ``cache='reuse'``, which promises no
+# freshness round-trip.
+#
+# Bounded rather than cached DELIBERATELY. A per-model cache would have to decide
+# when a newly published version invalidates it, and getting that wrong makes the
+# pre-check answer about the wrong model. A bound cannot be wrong: the check is
+# an optimisation over failing later, so abandoning it costs only the early
+# refusal, and the run proceeds exactly as it did before.
+_PREFLIGHT_RDF_TIMEOUT_S = 5.0
+
+
+def _fixed_output_extents(output_spec):
+    """Spatial axes of ONE RDF output entry that are declared at a FIXED size.
+
+    Returns ``{axis_id: extent}`` for axes whose size cannot grow with the input,
+    or ``None`` when the entry cannot be read.
+
+    A DERIVED output is not fixed and must not appear here. In 0.4 that is
+    ``shape: {reference_tensor, scale, offset}`` — the output tracks the input,
+    so a larger input simply yields a larger output. In 0.5 it is a size that is
+    a ParameterizedSize or a reference to another tensor's axis. Reporting
+    either as fixed would refuse work that works.
+    """
+    axes = output_spec.get("axes")
+
+    if isinstance(axes, list):  # 0.5
+        fixed = {}
+        for axis in axes:
+            if not isinstance(axis, dict):
+                return None
+            if axis.get("type") != "space":
+                continue
+            size = axis.get("size")
+            if isinstance(size, bool):
+                return None
+            if isinstance(size, int):
+                fixed[str(axis.get("id") or "?")] = int(size)
+            # dicts are {min,step} or a tensor reference: NOT fixed, skip.
+        return fixed
+
+    if isinstance(axes, str):  # 0.4
+        shape = output_spec.get("shape")
+        if isinstance(shape, dict):
+            # reference_tensor/scale/offset: derived from the input, not fixed.
+            return {}
+        if isinstance(shape, list):
+            ids = list(axes)
+            if len(shape) != len(ids):
+                return None
+            out = {}
+            for aid, extent in zip(ids, shape):
+                if aid in ("b", "c", "i"):  # batch/channel/index are not spatial
+                    continue
+                try:
+                    out[aid] = int(extent)
+                except (TypeError, ValueError):
+                    return None
+            return out
+        return {}
+
+    return None
+
+
+def _unrepresentable_output_error(model_rdf, arrays):
+    """Why this model cannot RETURN a result for these inputs, or ``None``.
+
+    #1074. A model whose OUTPUT spatial extent is fixed cannot return more than
+    that extent, however large the input is. bioimageio.core still tiles the
+    input and predicts every block — measured 12/12 blocks for a 768x1024 input
+    to a fixed-256 model — and then writes all of them into an output canvas
+    sized from the declared output, so all but one block is discarded and the
+    call reports success. The caller gets a correct-looking measurement of 8% of
+    their image.
+
+    Refusing here spends none of that GPU. This is a DIFFERENT question from
+    "does the input fit the model's input grid": a 768x1024 input to a 256 model
+    is perfectly on-grid, and only the OUTPUT makes it unreturnable.
+
+    FAILS OPEN on anything it cannot read, for the same reason as every other
+    pre-check here: refusing work the model would have handled is worse than the
+    silent crop it replaces.
+    """
+    outputs = model_rdf.get("outputs")
+    inputs = model_rdf.get("inputs")
+    if not isinstance(outputs, list) or not outputs:
+        return None
+    if not isinstance(inputs, list) or not inputs:
+        return None
+
+    # Which spatial extents did the caller actually supply? Positional against
+    # the single-input case only; anything ambiguous is left alone.
+    if len(inputs) != 1 or len(arrays) != 1:
+        return None
+    input_spec = inputs[0]
+    if not isinstance(input_spec, dict):
+        return None
+    in_axes = input_spec.get("axes")
+    array = next(iter(arrays.values()))
+    shape = getattr(array, "shape", None)
+    if shape is None:
+        return None
+
+    # Map the supplied extents onto the input's declared spatial axis ids.
+    if isinstance(in_axes, list):
+        ids = [str(a.get("id") or "?") for a in in_axes if isinstance(a, dict)]
+        kinds = [a.get("type") for a in in_axes if isinstance(a, dict)]
+    elif isinstance(in_axes, str):
+        ids = list(in_axes)
+        kinds = ["space" if c not in ("b", "c", "i") else c for c in in_axes]
+    else:
+        return None
+    if len(ids) != len(shape):
+        return None
+    supplied = {
+        aid: int(extent)
+        for aid, kind, extent in zip(ids, kinds, shape)
+        if kind == "space"
+    }
+    if not supplied:
+        return None
+
+    # The INPUT's own declared extents decide whether tiling happens at all, and
+    # that is the difference between a crop and a model simply answering in its
+    # declared output shape. Round-1 review fed every single-input model on
+    # bioimage.io its own declared minimum and found 8 that this refused while
+    # the runtime handles them fine -- ambitious-sloth (fixed 1235x1425 in,
+    # fixed 244x284 out), six micro-sam models (parameterized input beside a
+    # fixed 64x64 embeddings output) and witty-whale (fixed 800x1067 in, 28x28
+    # mask out). Each FITS WHOLE, takes the unblocked path, and returns exactly
+    # the shape it declares. Nothing is discarded.
+    declared_in = _fixed_output_extents(input_spec)
+    if declared_in is None:
+        return None
+
+    for spec in outputs:
+        if not isinstance(spec, dict):
+            continue
+        fixed = _fixed_output_extents(spec)
+        if not fixed:
+            continue
+        label = spec.get("id") or spec.get("name") or "output"
+        for aid, cap in fixed.items():
+            got = supplied.get(aid)
+            if got is None or got <= cap:
+                continue
+            # ONLY the blocked path discards tiles. runtime.py routes there when
+            # every space axis is FIXED and the input does not fit whole
+            # (_all_space_axes_fixed -> predict_sample_with_blocking). If this
+            # axis is parameterized, or the input is within its declared extent,
+            # core never blocks it and the fixed output beside it is legitimate.
+            in_fixed = declared_in.get(aid)
+            if in_fixed is None or got <= in_fixed:
+                continue
+            return (
+                f"This model's output {label!r} is declared at a fixed "
+                f"{aid}={cap}, so it cannot return more than {cap} along that "
+                f"axis — but the input supplies {got}. The server would predict "
+                f"the whole image in tiles and then return only one {cap}-wide "
+                f"piece of it, reporting success. Submit tiles of "
+                f"{in_fixed} — the model's own declared input size — and "
+                f"assemble the results yourself, so they cover what you sent."
+            )
+    return None
 
 
 @bioengine.app(
@@ -3548,6 +3717,34 @@ class EntryDeployment:
                     f"Input {key!r} did not resolve to a numpy array (got "
                     f"{type(value).__name__})."
                 )
+
+        # #1074: refuse an input this model cannot RETURN, before the GPU is
+        # spent on it. A fixed-output model still tiles and predicts the whole
+        # image — measured 12/12 blocks for 768x1024 against a fixed-256 model —
+        # and then discards all but one tile, reporting success.
+        #
+        # Fails OPEN on both halves, like every other pre-check here: an RDF we
+        # cannot fetch, or one whose layout we cannot read, queues the job
+        # exactly as before.
+        try:
+            model_rdf = await asyncio.wait_for(
+                self.get_model_rdf(model_id=model_id),
+                timeout=_PREFLIGHT_RDF_TIMEOUT_S,
+            )
+        except Exception as rdf_error:
+            logger.warning(
+                f"⚠️ Could not read the RDF for '{model_id}' before queueing, so "
+                f"the output extent was not pre-checked: {type(rdf_error).__name__}: {rdf_error}"
+            )
+            model_rdf = None
+        if isinstance(model_rdf, dict):
+            output_error = _unrepresentable_output_error(model_rdf, inputs)
+            if output_error:
+                logger.info(
+                    f"⛔ Refusing inference for '{model_id}' before queueing: "
+                    f"{output_error}"
+                )
+                raise ValueError(output_error)
 
         job = self._new_infer_job(
             model_id=model_id, return_download_url=bool(return_download_url)
