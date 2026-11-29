@@ -1,10 +1,13 @@
 """``get_app_status`` must say on its PUBLIC surface what ``running_version: None`` means.
 
 ``running_version`` is published: it is in ``PUBLIC_APP_STATUS_FIELDS``, so an unauthenticated
-caller receives it. It is ``None`` whenever no replica of the ENTRY deployment is in state
-RUNNING, which is the normal state for an app whose entry deployment has scaled to zero while
-idle. A caller reading ``None`` without that explanation concludes "nothing is running", which is
-wrong twice over -- the app is healthy, and ``version`` holds the deployed version.
+caller receives it. It is ``None`` on four separate paths, which the ``get_app_status`` docstring
+enumerates and which that docstring is the authority on -- do not re-state them here, because a
+second copy is a second thing to go stale. Only one of the four is routine: no replica of the
+ENTRY deployment is in state RUNNING, the normal condition for an app whose entry has scaled to
+zero while idle. A caller reading ``None`` without that explanation concludes "nothing is
+running", which in the routine case is wrong twice over -- the app is healthy, and ``version``
+holds the deployed version.
 
 The worker's internals already explain this, in a comment at the site that builds the status
 dict. That comment is not reachable by anyone calling the service, which is the gap these arms
@@ -22,9 +25,29 @@ from bioengine.apps.manager import PUBLIC_APP_STATUS_FIELDS, AppsManager
 
 
 def _doc() -> str:
+    """The docstring with ALL whitespace collapsed -- for PHRASE assertions.
+
+    Collapsing is what makes a phrase assertion robust: the sentences wrap, so "NOT the same
+    as ``False``" is split across two lines in the source and would never match the raw text.
+    """
     doc = inspect.getdoc(AppsManager.get_app_status)
     assert doc, "get_app_status has no docstring at all"
     return re.sub(r"\s+", " ", doc)
+
+
+def _doc_raw() -> str:
+    """The docstring with its LINE STRUCTURE intact -- for STRUCTURAL assertions.
+
+    ``_doc()`` cannot be used for anything about paragraphs: collapsing every run of
+    whitespace to one space destroys the blank lines that separate them, so a check for "this
+    field opens its own paragraph" matches nothing at all against it. Measured -- the
+    paragraph arm below failed on all five fields when it read ``_doc()``, which is the arm
+    failing honestly rather than passing vacuously, but the two helpers are not
+    interchangeable and the next reader should not have to find that out the same way.
+    """
+    doc = inspect.getdoc(AppsManager.get_app_status)
+    assert doc, "get_app_status has no docstring at all"
+    return doc
 
 
 def test_running_version_is_actually_published():
@@ -115,6 +138,34 @@ def test_the_docstring_names_ALL_FOUR_paths_that_yield_a_null_running_version():
         assert claim in doc, f"the docstring does not name the None path: {claim!r}"
 
 
+def test_the_docstring_does_not_overclaim_version_verifieds_SCOPE():
+    """``version_verified`` covers replicas that reported an identity, not every live one.
+
+    ``_verify_running_identities`` skips a RUNNING replica whose identity is absent --
+    ``continue`` fires BEFORE ``checked += 1`` -- so the replica is neither verified nor held
+    against the verdict, and ``True`` can sit beside it. An earlier revision of this docstring
+    said "whether EVERY live replica", which promises a guarantee the loop does not give; it is
+    the same path the fourth ``running_version`` null cause names.
+
+    Pinned by phrase, in both directions, because the unqualified wording is what a later
+    editor would naturally write back.
+    """
+    # Case-INSENSITIVE on purpose: the docstring shouts some phrases for emphasis
+    # ("EVERY", "BAKED INTO"), so a case-sensitive pin tests the capitalisation rather than
+    # the claim. Measured -- the first revision of this arm searched for lowercase
+    # "reported an identity" against a docstring that writes it in caps, and failed on
+    # correct text.
+    doc = _doc()
+    assert re.search(r"reported an identity", doc, re.I), (
+        "the docstring no longer qualifies version_verified's scope, so it claims a guarantee "
+        "over replicas the verification loop skips"
+    )
+    assert not re.search(r"whether every live replica,", doc, re.I), (
+        "the docstring is back to the unqualified 'whether EVERY live replica' claim, which a "
+        "replica with no identity entry falsifies"
+    )
+
+
 def test_the_docstring_separates_None_from_False_on_the_verified_fields():
     """``None`` is "could not check", ``False`` is "checked and wrong".
 
@@ -138,20 +189,69 @@ def test_every_version_field_in_the_public_allowlist_is_described():
     which is the one thing this arm is for: it would pass by omission on exactly the change it
     exists to catch, while its own docstring promised otherwise. That is the defect this PR
     fixes, so it must not live in the test that fixes it.
+
+    WHAT "DESCRIBED" MEANS HERE, EXACTLY -- because an earlier revision of this arm claimed
+    more than it enforced, which is the same defect twice over. The field must OPEN ITS OWN
+    PARAGRAPH, as ``field`` followed by "is" or "means". A passing mention elsewhere does not
+    satisfy it: deleting a field's paragraph and leaving "See also ``field``" in another one
+    used to pass, and now fails.
+
+    WHAT IT DOES NOT ENFORCE, stated so the name cannot be read as promising it: whether the
+    paragraph's prose is any good, or long enough, or true. A dedicated paragraph is a
+    structural claim and that is all this can check. Truth is what the other arms pin, each
+    against the source.
     """
-    doc = _doc()
+    # The RAW docstring: this arm is about paragraph structure, which _doc() flattens away.
+    doc = _doc_raw()
     version_fields = [
         f for f in PUBLIC_APP_STATUS_FIELDS if "version" in f or "verified" in f
     ]
-    # Lower bound only. An exact count would re-introduce the hand-written list by the back
-    # door: adding a field would fail on the count rather than on the missing description,
-    # and removing one would fail even though nothing was left undocumented.
+    # A premise check, not a count of what must be documented: it asserts the allowlist still
+    # publishes the surface this arm is about. It names no number, because the previous
+    # revision's "the four version fields" went stale the moment a fifth was documented.
     assert len(version_fields) >= 4, (
-        "the allowlist no longer publishes the four version fields this arm was written for: "
-        f"{version_fields}"
+        "the allowlist no longer publishes the version/verified fields this arm selects, so "
+        f"there is nothing left for it to check: {version_fields}"
     )
-    missing = [f for f in version_fields if f"``{f}``" not in doc]
+    # A DEDICATED PARAGRAPH, not a mention. Paragraph = start of docstring, or a blank line.
+    missing = [
+        f
+        for f in version_fields
+        if not re.search(
+            r"(?:\A|\n[ \t]*\n)[ \t]*``" + re.escape(f) + r"``\s+(?:is|means)\b", doc
+        )
+    ]
     assert not missing, (
-        "these version fields are PUBLISHED through PUBLIC_APP_STATUS_FIELDS but have no "
-        f"description in get_app_status's docstring: {missing}"
+        "these version fields are PUBLISHED through PUBLIC_APP_STATUS_FIELDS but do not open "
+        f"a paragraph of their own in get_app_status's docstring: {missing}"
+    )
+
+
+def test_the_docstrings_own_field_count_matches_the_fields_it_describes():
+    """The prose says how many version fields there are, so the number must be true.
+
+    This exists because it was NOT true: the docstring opened "Four top-level fields carry
+    versions" while describing five. A stale numeral is the cheapest kind of wrong prose and
+    the hardest to notice, since nothing reads it. Now something does.
+
+    Policing the sentence rather than deleting it is deliberate. Dropping the count would also
+    remove the failure mode, but the count is useful to a reader, and a number a test keeps
+    honest is better than no number at all.
+    """
+    doc = _doc()
+    words = {"three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+    m = re.search(
+        r"\b(" + "|".join(words) + r") top-level fields describe versions", doc, re.I
+    )
+    assert m, (
+        "get_app_status's docstring no longer opens with a '<N> top-level fields describe "
+        "versions' sentence, so this arm cannot check the count it states"
+    )
+    claimed = words[m.group(1).lower()]
+    documented = [
+        f for f in PUBLIC_APP_STATUS_FIELDS if "version" in f or "verified" in f
+    ]
+    assert claimed == len(documented), (
+        f"the docstring claims {claimed} version fields but PUBLIC_APP_STATUS_FIELDS "
+        f"publishes {len(documented)}: {documented}"
     )

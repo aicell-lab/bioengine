@@ -2303,8 +2303,10 @@ class AppsManager:
         # Report what the replicas actually loaded, not just the requested
         # version — a stale reused replica reads as "healthy" otherwise.
         # ``running_version`` shows the entry replica's baked version;
-        # ``version_verified`` reflects EVERY live replica (a reused replica of
-        # any deployment, not just the entry, counts as unverified), and
+        # ``version_verified`` reflects every live replica that reported an
+        # identity (a reused replica of any deployment, not just the entry,
+        # counts as unverified; a RUNNING replica whose identity could not be
+        # read is skipped rather than held against it), and
         # ``code_verified`` does the same for the source content, catching a
         # re-staged version the version string alone cannot. All are None when
         # they can't be determined.
@@ -4971,9 +4973,11 @@ class AppsManager:
                 status = await get_app_status(application_ids=["app1"])
                 app = status["app1"]
 
-            Four top-level fields carry versions, and they answer different questions. The
-            one that misleads is ``running_version``, whose ``None`` does not mean what it
-            looks like:
+            Five top-level fields describe versions, and they answer different questions.
+            Three carry a version string — ``version``, ``running_version`` and
+            ``pinned_version`` — and two are verdicts about one, ``version_verified`` and
+            ``code_verified``. The one that misleads is ``running_version``, whose ``None``
+            does not mean what it looks like:
 
             ``version`` is the version this worker was asked to deploy. **This is the answer
             to "which version is deployed".**
@@ -4993,8 +4997,11 @@ class AppsManager:
               * reading the replica identities failed;
               * a RUNNING entry replica reported no identity entry.
 
-            ``version_verified`` is whether EVERY live replica, across all deployments and
-            not only the entry one, booted the expected version. Because it is accumulated
+            ``version_verified`` is whether every live replica THAT REPORTED AN IDENTITY,
+            across all deployments and not only the entry one, booted the expected version.
+            A RUNNING replica whose identity could not be read is skipped rather than held
+            against it, so ``True`` can sit beside such a replica — the same path the
+            fourth ``running_version`` null cause names. Because it is accumulated
             over all deployments, **it can be ``True`` while ``running_version`` is
             ``None``** — a healthy app with a scaled-down entry deployment reads exactly
             that way, and the pair is not contradictory. It is ``None`` when no replica
