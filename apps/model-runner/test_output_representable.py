@@ -250,3 +250,96 @@ def test_an_unreachable_rdf_does_not_fail_the_submit() -> None:
     assert (
         "model_rdf = None" in head
     ), "a failed fetch must disable the check, not raise"
+
+
+# --------------------------------------------------------------------------
+# Round-1 review: the predicate refused models fed EXACTLY what they declare.
+# The reviewer fed all 182 single-input models on bioimage.io their own declared
+# minimum; 8 were refused. These are those shapes. Each must be ACCEPTED: the
+# input fits whole, core never blocks it, and the model answers in its declared
+# output shape with nothing discarded.
+# --------------------------------------------------------------------------
+
+
+def test_ambitious_sloth_fed_its_own_declared_input_is_accepted() -> None:
+    """HyLFM-Net-stat: fixed 1235x1425 in, fixed 244x284 out. Fits whole."""
+    rdf = _rdf_05(
+        [{"type": "batch", "id": "b"}, _space("y", 1235), _space("x", 1425)],
+        [{"type": "batch", "id": "b"}, _space("y", 244), _space("x", 284)],
+    )
+    assert _check()(rdf, {"input0": np.zeros((1, 1235, 1425))}) is None
+
+
+def test_witty_whale_fed_its_own_declared_input_is_accepted() -> None:
+    """detectron2 leaf segmentation: fixed 800x1067 in, 28x28 mask out."""
+    rdf = _rdf_05(
+        [{"type": "batch", "id": "b"}, _space("y", 800), _space("x", 1067)],
+        [{"type": "batch", "id": "b"}, _space("y", 28), _space("x", 28)],
+    )
+    assert _check()(rdf, {"input0": np.zeros((1, 800, 1067))}) is None
+
+
+def test_a_micro_sam_shape_is_accepted() -> None:
+    """A PARAMETERIZED input beside a fixed 64x64 'embeddings' output. Core does
+    not block a parameterized input on this path, so the small fixed output is
+    legitimate and must not be read as a crop."""
+    rdf = {
+        "inputs": [
+            {
+                "id": "input0",
+                "axes": [
+                    {"type": "batch", "id": "b"},
+                    _space("y", {"min": 520, "step": 1}),
+                    _space("x", {"min": 704, "step": 1}),
+                ],
+            }
+        ],
+        "outputs": [
+            {
+                "id": "embeddings",
+                "axes": [
+                    {"type": "batch", "id": "b"},
+                    _space("y", 64),
+                    _space("x", 64),
+                ],
+            }
+        ],
+    }
+    assert _check()(rdf, {"input0": np.zeros((1, 520, 704))}) is None
+
+
+def test_a_valid_convolution_unet_is_accepted() -> None:
+    """Fixed 572 in, fixed 388 out — the classic valid-padding U-Net. Fed its own
+    input it returns 388 by design, and that is not a crop."""
+    rdf = _rdf_05(
+        [{"type": "batch", "id": "b"}, _space("y", 572), _space("x", 572)],
+        [{"type": "batch", "id": "b"}, _space("y", 388), _space("x", 388)],
+    )
+    assert _check()(rdf, {"input0": np.zeros((1, 572, 572))}) is None
+
+
+def test_a_0_4_valid_convolution_unet_is_accepted() -> None:
+    rdf = {
+        "inputs": [{"name": "input0", "axes": "bcyx", "shape": [1, 1, 572, 572]}],
+        "outputs": [{"name": "output0", "axes": "bcyx", "shape": [1, 1, 388, 388]}],
+    }
+    assert _check()(rdf, {"input0": np.zeros((1, 1, 572, 572))}) is None
+
+
+def test_a_downscaling_output_is_accepted() -> None:
+    """A 0.5 output at half the input's resolution: 512 in, 256 out, fed 512."""
+    rdf = _rdf_05(
+        [{"type": "batch", "id": "b"}, _space("y", 512), _space("x", 512)],
+        [{"type": "batch", "id": "b"}, _space("y", 256), _space("x", 256)],
+    )
+    assert _check()(rdf, {"input0": np.zeros((1, 512, 512))}) is None
+
+
+def test_the_remedy_names_the_models_own_input_size_not_the_output_size() -> None:
+    """Round-1 review: the old message said 'submit tiles of at most <output>'.
+    A fixed-input model then REJECTS that size through _fixed_extent_too_small,
+    so following the advice made such models unreachable by every input."""
+    err = _check()(_FIXED_256, {"input0": np.zeros((1, 1, 768, 1024))})
+    assert err is not None
+    assert "at most" not in err, err
+    assert "256" in err, err

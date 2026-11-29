@@ -207,6 +207,19 @@ def _unrepresentable_output_error(model_rdf, arrays):
     if not supplied:
         return None
 
+    # The INPUT's own declared extents decide whether tiling happens at all, and
+    # that is the difference between a crop and a model simply answering in its
+    # declared output shape. Round-1 review fed every single-input model on
+    # bioimage.io its own declared minimum and found 8 that this refused while
+    # the runtime handles them fine -- ambitious-sloth (fixed 1235x1425 in,
+    # fixed 244x284 out), six micro-sam models (parameterized input beside a
+    # fixed 64x64 embeddings output) and witty-whale (fixed 800x1067 in, 28x28
+    # mask out). Each FITS WHOLE, takes the unblocked path, and returns exactly
+    # the shape it declares. Nothing is discarded.
+    declared_in = _fixed_output_extents(input_spec)
+    if declared_in is None:
+        return None
+
     for spec in outputs:
         if not isinstance(spec, dict):
             continue
@@ -218,13 +231,22 @@ def _unrepresentable_output_error(model_rdf, arrays):
             got = supplied.get(aid)
             if got is None or got <= cap:
                 continue
+            # ONLY the blocked path discards tiles. runtime.py routes there when
+            # every space axis is FIXED and the input does not fit whole
+            # (_all_space_axes_fixed -> predict_sample_with_blocking). If this
+            # axis is parameterized, or the input is within its declared extent,
+            # core never blocks it and the fixed output beside it is legitimate.
+            in_fixed = declared_in.get(aid)
+            if in_fixed is None or got <= in_fixed:
+                continue
             return (
                 f"This model's output {label!r} is declared at a fixed "
                 f"{aid}={cap}, so it cannot return more than {cap} along that "
                 f"axis — but the input supplies {got}. The server would predict "
                 f"the whole image in tiles and then return only one {cap}-wide "
-                f"piece of it, reporting success. Submit tiles of at most {cap} "
-                f"and assemble them yourself, so the result covers what you sent."
+                f"piece of it, reporting success. Submit tiles of "
+                f"{in_fixed} — the model's own declared input size — and "
+                f"assemble the results yourself, so they cover what you sent."
             )
     return None
 
