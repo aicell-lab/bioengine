@@ -265,9 +265,10 @@ def test_the_docstrings_SPLIT_of_those_fields_is_true():
     """The prose also splits them 3-and-2 and NAMES both groups, so the split must be true.
 
     The count arm above polices the total. It does not police the sentence right after it,
-    which asserts that three fields carry a version string and two report whether what is running matches what was expected,
-    and names all five. Changing "Three" to "Four" there passed every arm -- so the sentence
-    was prose nothing checked, which is this file's whole subject.
+    which asserts that three fields carry a version string and two report whether what is
+    running matches what was expected, and names all five. Changing "Three" to "Four" there
+    passed every arm -- so the sentence was prose nothing checked, which is this file's
+    whole subject.
 
     The split is derivable: a field whose name contains "verified" reports a comparison, the
     rest carry a version string. So the prose can be checked against the allowlist rather than
