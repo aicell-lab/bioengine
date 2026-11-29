@@ -2255,9 +2255,27 @@ class EntryDeployment:
             if response.status_code != 404:
                 break
 
+        if self._is_artifact_absent(response):
+            # The docstring has always promised ValueError for a model that is
+            # not found; reporting it as a download failure sent readers to
+            # look at the network instead of at their own model id.
+            raise ValueError(
+                f"Unknown model '{model_id}': the bioimage.io collection has no "
+                "such entry. Give the model's bare alias ('affable-shark') or "
+                "its fully qualified id ('bioimage-io/affable-shark'), and use "
+                "search_models() to find one. Nothing failed to download."
+            )
+
         try:
             response.raise_for_status()
         except Exception as e:
+            if response.status_code == 404:
+                # The artifact exists, so this is a model published without an
+                # RDF under either name — distinct from both faults above.
+                raise FileNotFoundError(
+                    f"Model '{model_id}' exists but carries neither "
+                    "'bioimageio.yaml' nor 'rdf.yaml', so it has no RDF to read."
+                ) from e
             raise RuntimeError(f"Failed to download RDF from {rdf_url}") from e
 
         model_rdf = await asyncio.to_thread(yaml.safe_load, response.text)
@@ -2291,7 +2309,7 @@ class EntryDeployment:
         model_id = self._normalize_model_id(model_id)
         rdf = await self.get_model_rdf(model_id=model_id, stage=stage)
 
-        doc_path = rdf.get("documentation")
+        doc_path = self._rdf_file_source(rdf.get("documentation"))
         if not doc_path:
             logger.info(f"📄 No documentation field in RDF for model '{model_id}'.")
             return None
@@ -2370,6 +2388,45 @@ class EntryDeployment:
         """
         prefix = f"{self._MODELS_WORKSPACE}/"
         return model_id[len(prefix) :] if model_id.startswith(prefix) else model_id
+
+    @staticmethod
+    def _rdf_file_source(field: Any) -> Optional[str]:
+        """Resolve an RDF file-reference field to the path it points at.
+
+        RDF 0.5 writes a file reference either as a bare path string
+        (``documentation: README.md``) or as a mapping carrying a checksum
+        (``{"source": "README.md", "sha256": "..."}``). Both shapes are live in
+        the zoo today. A mapping is truthy and formats as a Python dict repr,
+        so reading the field directly passes an ``if not field`` guard and then
+        asks the artifact for a filename made out of that repr, which 404s.
+
+        Returns None when the field is absent, None, or neither shape.
+        """
+        if isinstance(field, dict):
+            source = field.get("source")
+            return source if isinstance(source, str) else None
+        return field if isinstance(field, str) else None
+
+    @staticmethod
+    def _is_artifact_absent(response: Optional[httpx.Response]) -> bool:
+        """Say whether a 404 means "no such model" rather than "no such file".
+
+        The artifact endpoint answers both faults with 404 and separates them
+        only in the body: a missing artifact yields ``{"detail": "Artifact not
+        found"}``, while a missing file inside a real artifact yields ``File
+        not found`` plus the storage backend's NoSuchKey detail. The
+        distinction matters because an existing model legitimately 404s on the
+        first RDF name tried — ``affable-shark`` is served from ``rdf.yaml``
+        and has no ``bioimageio.yaml`` — so "any 404" must not be read as
+        "unknown model".
+        """
+        if response is None or response.status_code != 404:
+            return False
+        try:
+            body = response.text or ""
+        except Exception:  # pragma: no cover - a body we cannot read tells us nothing
+            return False
+        return "artifact not found" in body.lower()
 
     @bioengine.method(context=True)
     async def test(
