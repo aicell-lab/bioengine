@@ -1633,7 +1633,13 @@ class AppsManager:
         # produced by the stop itself.
         self._redeploy_backoff.pop(application_id, None)
         self._missing_from_status.pop(application_id, None)
-        self._dropped_from_serve.pop(application_id, None)
+        # `getattr` because this is newer than the siblings around it: the
+        # teardown path is driven in tests against managers built without
+        # __init__, which define those dicts and not this one. Measured: a
+        # direct read here raised AttributeError inside `_undeploy_application`
+        # and failed 10 cases in one module that are about teardown, not about
+        # this reconciliation.
+        getattr(self, "_dropped_from_serve", {}).pop(application_id, None)
         self._deleted_pending_redeploy.discard(application_id)
 
         delete_failed = False
@@ -1761,7 +1767,13 @@ class AppsManager:
         self._redeploy_backoff.pop(application_id, None)
         self._identity_warned.discard(application_id)
         self._missing_from_status.pop(application_id, None)
-        self._dropped_from_serve.pop(application_id, None)
+        # `getattr` because this is newer than the siblings around it: the
+        # teardown path is driven in tests against managers built without
+        # __init__, which define those dicts and not this one. Measured: a
+        # direct read here raised AttributeError inside `_undeploy_application`
+        # and failed 10 cases in one module that are about teardown, not about
+        # this reconciliation.
+        getattr(self, "_dropped_from_serve", {}).pop(application_id, None)
         self._deleted_pending_redeploy.discard(application_id)
         self.logger.info(f"Undeployment of application '{application_id}' completed.")
 
