@@ -3866,10 +3866,17 @@ class EntryDeployment:
         behind another predict is slow, not stuck, and failing it would convert
         a slow queue into lost work.
 
-        If a call we abandoned were somehow assigned afterwards, the failure
-        path has already removed the request dir, so ``predict_from_disk``
-        raises ``FileNotFoundError`` on its missing input and writes nothing —
-        it cannot resurrect a job this already failed.
+        If a call we abandoned were somehow assigned afterwards,
+        ``predict_from_disk`` checks the input directory FIRST — before it
+        stamps any marker, builds any venv or takes the GPU lock — and raises
+        ``FileNotFoundError``. So it cannot resurrect a job this already failed,
+        and it spends nothing finding that out.
+
+        Do not reason, as an earlier version of this docstring did, from "the
+        failure path removed the request dir": it removes the dir and then
+        re-creates it, because persisting the failed record calls
+        ``mkdir(parents=True)``. The directory existing again is why the input
+        check has to be explicit rather than implied.
         """
         try:
             from ray.serve.exceptions import BackPressureError
@@ -3942,16 +3949,22 @@ class EntryDeployment:
                 elif state == "env_setup":
                     counts["building_env"] += 1
                 elif state == "running":
-                    if job["run_started_ts"] is not None:
-                        counts["running_on_gpu"] += 1
-                    elif not is_infer:
-                        # No filesystem marker exists for a test job; it is
-                        # waiting on the GPU lock, not on the router.
-                        counts["waiting_for_gpu"] += 1
-                    elif self._runtime_has_received(job["job_id"]):
-                        counts["waiting_for_gpu"] += 1
+                    if not is_infer:
+                        # A test job writes no state.json — it stamps its start
+                        # in-process — so the filesystem cannot answer for it and
+                        # its own lazily-filled field is all there is.
+                        if job["run_started_ts"] is not None:
+                            counts["running_on_gpu"] += 1
+                        else:
+                            counts["waiting_for_gpu"] += 1
                     else:
-                        counts["waiting_to_route"] += 1
+                        phase = self._runtime_phase(job["job_id"])
+                        if phase == "started":
+                            counts["running_on_gpu"] += 1
+                        elif phase == "received":
+                            counts["waiting_for_gpu"] += 1
+                        else:
+                            counts["waiting_to_route"] += 1
         counts["unfinished"] = sum(
             counts[k]
             for k in (
@@ -3965,16 +3978,36 @@ class EntryDeployment:
         )
         return counts
 
+    def _runtime_phase(self, request_id: str) -> str:
+        """Where this request is, from ONE read of its ``state.json``.
+
+        ``"unrouted"`` — no marker: still at the router, no replica has it.
+        ``"received"``  — a replica has it but the GPU lock is not held yet
+                          (it may be building an alternate venv, or queued).
+        ``"started"``   — ``runtime_started_at`` is written: GPU work has begun.
+
+        Read here rather than from ``job["run_started_ts"]`` because that field
+        is filled LAZILY, only when a caller polls ``get_infer_status``. A job
+        nobody is polling — which is exactly the orphaned-backlog case this work
+        is about — keeps ``run_started_ts is None`` however long it has been
+        running, so a snapshot keyed on it reports ``running_on_gpu == 0`` while
+        the GPU is busy. One state-file read answers all three phases, so this
+        costs no more than the previous two-way check.
+        """
+        state = self._read_runtime_state_file(request_id) or {}
+        if "runtime_started_at" in state:
+            return "started"
+        if "runtime_received_at" in state:
+            return "received"
+        return "unrouted"
+
     def _runtime_has_received(self, request_id: str) -> bool:
         """True once a runtime replica has taken this request.
 
-        Reads the ``runtime_received_at`` marker ``predict_from_disk`` writes
-        before any slow work. Distinct from ``runtime_started_at``, which means
-        the GPU lock is held: between the two the request is a replica's but not
-        yet computing, and that gap is exactly what must NOT be timed out.
+        Kept as the name ``_dispatch_predict`` asks with, and now derived from
+        ``_runtime_phase`` so there is a single reader of the marker file.
         """
-        state = self._read_runtime_state_file(request_id)
-        return bool(state) and "runtime_received_at" in state
+        return self._runtime_phase(request_id) != "unrouted"
 
     async def _execute_infer(
         self,

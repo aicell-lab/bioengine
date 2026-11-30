@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import textwrap
 
 import pytest
 
@@ -129,8 +130,9 @@ class _Entry:
     Only what the methods touch is provided.
     """
 
-    def __init__(self, received=False, runtime_=None):
-        self._received = received
+    def __init__(self, received=False, runtime_=None, started=False):
+        self._received = received or started
+        self._started = started
         self.runtime = runtime_
         self._infer_jobs = {}
         self._test_jobs = {}
@@ -138,13 +140,22 @@ class _Entry:
         # Bind ONLY what the class actually has. Binding unconditionally would
         # make every arm die of AttributeError on an unfixed tree, including the
         # controls — an ERROR where a named assertion belongs.
-        for name in ("_dispatch_predict", "_queue_snapshot", "_runtime_has_received"):
+        for name in (
+            "_dispatch_predict",
+            "_queue_snapshot",
+            "_runtime_has_received",
+            "_runtime_phase",
+        ):
             fn = getattr(impl, name, None)
             if fn is not None:
                 setattr(self, name, fn.__get__(self))
 
-    # what _runtime_has_received would read off the shared PVC
+    # what the marker reader sees on the shared PVC. Every arm before this one
+    # returned at most ``runtime_received_at``, so no arm ever presented a
+    # STARTED job and the snapshot's blindness to one could not show up.
     def _read_runtime_state_file(self, request_id):
+        if self._started:
+            return {"runtime_received_at": 1.0, "runtime_started_at": 2.0}
         return {"runtime_received_at": 1.0} if self._received else None
 
 
@@ -311,13 +322,23 @@ def test_the_snapshot_separates_waiting_to_route_from_waiting_for_the_gpu():
 
 
 def test_the_snapshot_counts_a_running_job_as_running():
+    """A job actually on the GPU is counted as running.
+
+    The fixture uses ``started=True``, so the state file carries
+    ``runtime_started_at``. Its first version paired ``run_started_ts=5.0`` with
+    a state file holding only ``runtime_received_at``, which the system cannot
+    be in: ``run_started_ts`` is DERIVED from that file by the poll path, so a
+    set field implies the marker. The snapshot reads the file rather than the
+    field — see the arm about a job nobody polled — and the old pairing
+    described an unreachable state.
+    """
     _attr(
         _impl(entry.EntryDeployment),
         "_queue_snapshot",
         "no service-level backlog count",
         label="EntryDeployment",
     )
-    e = _Entry(received=True)
+    e = _Entry(started=True)
     e._infer_jobs["r1"] = _job("running", run_started_ts=5.0)
     counts = e._queue_snapshot()
     assert counts["running_on_gpu"] == 1, counts
@@ -368,4 +389,132 @@ def test_get_status_exposes_the_queue():
         "load signal remains the worker proxy's get_load — which measures the "
         "proxy's semaphore and reads ~0 through a full inference backlog "
         "(clause 2)"
+    )
+
+
+def test_a_job_on_the_gpu_counts_as_running_even_if_nobody_polled_it():
+    """The orphaned-backlog case: `run_started_ts` is filled only by a POLL.
+
+    `job["run_started_ts"]` is populated lazily, inside the `get_infer_status`
+    progress path. A job whose submitting session has stopped polling — which is
+    precisely the backlog this work is about — therefore keeps it None however
+    long the GPU has been busy with it. A snapshot keyed on that field reports
+    `running_on_gpu == 0` during a backlog, which is worse than no number: an
+    operator reads it as "nothing is running" and goes looking for the wrong
+    fault. The runtime marker is the authority, and it is on disk whether or not
+    anyone asks.
+    """
+    _attr(
+        _impl(entry.EntryDeployment),
+        "_queue_snapshot",
+        "no service-level backlog count",
+        label="EntryDeployment",
+    )
+    e = _Entry(started=True)
+    e._infer_jobs["r1"] = _job("running", run_started_ts=None)
+    counts = e._queue_snapshot()
+    assert counts["running_on_gpu"] == 1, (
+        "a job whose runtime wrote runtime_started_at is on the GPU; it must be "
+        f"counted as running even though nothing has polled it. got {counts}"
+    )
+    assert counts["waiting_for_gpu"] == 0, counts
+    assert counts["waiting_to_route"] == 0, counts
+
+
+def test_a_received_but_unstarted_job_is_still_waiting_for_the_gpu():
+    """The other side of the same read: received != started.
+
+    Without this, a fix could satisfy the arm above by counting every received
+    job as running, which would hide a real queue behind the GPU lock.
+    """
+    e = _Entry(received=True)
+    e._infer_jobs["r1"] = _job("running", run_started_ts=None)
+    counts = e._queue_snapshot()
+    assert counts["waiting_for_gpu"] == 1, counts
+    assert counts["running_on_gpu"] == 0, counts
+
+
+def test_the_runtime_checks_its_input_before_stamping_or_building_anything():
+    """The safety claim `_dispatch_predict` makes must be true in the runtime.
+
+    An abandoned request's dir is RE-CREATED by persisting its failed record
+    (`mkdir(parents=True)`), so "the dir is gone" cannot be the guarantee. The
+    input check therefore has to come before the received marker, before the
+    venv build and before the GPU lock — otherwise a late-assigned call stamps a
+    marker that confuses the snapshot, and may spend a multi-gigabyte venv build
+    and the GPU lock before failing.
+
+    Ordered by AST LINE NUMBER over the function BODY, not by string offset over
+    its source: the first version searched the whole source, and this function's
+    own docstring names `runtime_received_at` and `self._gpu_lock` in prose, so
+    the prose matched before the code and the arm failed on a correct tree.
+    """
+    import ast as _ast
+
+    impl = _impl(runtime.RuntimeDeployment)
+    src = inspect.getsource(impl)
+    tree = _ast.parse(textwrap.dedent(src))
+    fn = next(
+        (
+            n
+            for n in _ast.walk(tree)
+            if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+            and n.name == "predict_from_disk"
+        ),
+        None,
+    )
+    assert fn is not None, "predict_from_disk not found in the runtime class"
+
+    body = list(fn.body)
+    if (
+        body
+        and isinstance(body[0], _ast.Expr)
+        and isinstance(getattr(body[0], "value", None), _ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        body = body[1:]  # drop the docstring node, prose is not code
+
+    def first_line(needle):
+        for stmt in body:
+            for node in _ast.walk(stmt):
+                seg = _ast.get_source_segment(textwrap.dedent(src), node) or ""
+                if needle in seg:
+                    return stmt.lineno
+        return None
+
+    l_check = first_line("input_dir.is_dir")
+    l_marker = first_line("runtime_received_at")
+    l_venv = first_line("_ensure_alt_venv")
+    l_lock = first_line("self._gpu_lock")
+    assert l_check is not None, "predict_from_disk no longer checks the input directory"
+    for name, line in (
+        ("the received marker", l_marker),
+        ("the venv build", l_venv),
+        ("the GPU lock", l_lock),
+    ):
+        assert line is not None, f"{name} not found in predict_from_disk's body"
+        assert l_check < line, (
+            f"the input check is at line {l_check}, {name} at {line}: a "
+            "late-assigned call would reach the check having already paid for that"
+        )
+
+
+def test_the_router_queue_is_shallower_than_the_entrys():
+    """Kept from round 1, and now the depths must also be internally coherent.
+
+    The deadline is the guarantee; the depth decides how fast a request that
+    cannot be served finds out. A depth whose worst-case wait dwarfs the
+    deadline makes admission a promise the service cannot keep.
+    """
+    runtime_cap = _queued_cap(runtime.RuntimeDeployment)
+    entry_cap = _queued_cap(entry.EntryDeployment)
+    assert _is_bounded(runtime_cap) and _is_bounded(entry_cap)
+    assert entry_cap > runtime_cap, (entry_cap, runtime_cap)
+    # 2 GPU slots, up to `max_ongoing_requests` x replicas already at the
+    # replicas, 22 s per predict at the fast end, against the entry's deadline.
+    worst_fast_s = ((runtime_cap + 20) / 2) * 22
+    assert worst_fast_s <= entry._ROUTING_DEADLINE_S, (
+        f"a full {runtime_cap}-deep router queue waits ~{worst_fast_s:.0f}s even at the "
+        f"fastest observed predict, which exceeds the {entry._ROUTING_DEADLINE_S:.0f}s "
+        "deadline — so admission would routinely be followed by a refusal"
     )

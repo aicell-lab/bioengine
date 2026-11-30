@@ -778,23 +778,36 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
     # depth. Precedent: apps/cell-image-search/main.py uses the same
     # pattern with max_ongoing_requests=10 and target=3.
     max_ongoing_requests=10,
-    # Finite, deliberately. An absent ``max_queued_requests`` is
-    # Ray Serve's unbounded default: the router accepts every dispatch and
-    # retries placement for ever, logging "Failed to route request after 50
-    # attempts over 22.89s. Retrying." Measured on production KTH after the
+    # Finite, deliberately. An absent ``max_queued_requests`` is Ray Serve's
+    # unbounded sentinel (-1): the router accepts every dispatch and retries
+    # placement for ever, logging "Failed to route request after 50 attempts
+    # over 22.89s. Retrying." Measured on a production cluster after the
     # concurrent workload driving it was cut from 16 sessions to 2: the runtime
     # kept rejecting 341-700 requests a minute for at least 8 minutes while
-    # completing 4-11, and no metric counted the waiting work. With a finite
-    # depth the router instead
-    # raises ``BackPressureError`` promptly once it is full, and the entry turns
-    # that into a "busy, retry later" refusal the caller can act on.
+    # completing 4-11, and no metric counted the waiting work.
     #
-    # 60 = 6x the ongoing cap, so a burst still queues rather than bouncing,
-    # but the depth is bounded by a number instead of by memory. The entry's own
-    # cap stays higher (200) deliberately: dropping at the entry loses the
-    # request id a caller is already holding, while a refusal here reaches the
-    # caller as a failed job with a reason.
-    max_queued_requests=60,
+    # WHY 20 AND NOT MORE, with the arithmetic written out because a round
+    # number here is a claim about waiting time:
+    #   * throughput is 2 replicas serialised on ``_gpu_lock`` at 22-126 s per
+    #     predict, so the cluster retires 2 predicts per 22-126 s;
+    #   * up to ``max_ongoing_requests`` x replicas = 20 requests are already AT
+    #     the replicas holding the received marker, and those are exempt from
+    #     the entry's routing deadline;
+    #   * so a request admitted to THIS queue waits for those 20 to drain
+    #     first: 10 x 22-126 s = 220-1260 s before it can even be assigned.
+    # At the fast end a 20-deep queue is fully inside the entry's 600 s
+    # deadline ((20+20)/2 x 22 = 440 s). At the slow end nothing queued here can
+    # start within it, whatever the depth — which is the point: the DEADLINE is
+    # the guarantee, and the DEPTH only decides how quickly a request that
+    # cannot be served learns so. An immediate ``BackPressureError`` turned into
+    # "busy, retry later" is strictly more useful to a caller than the same
+    # answer after ten minutes of waiting, so the queue is kept shallow enough
+    # that admission is close to a promise.
+    #
+    # The entry's own cap stays deeper (200) deliberately: a refusal here
+    # reaches the caller as a failed job carrying a reason, while a drop at the
+    # entry loses a request id the caller is already holding.
+    max_queued_requests=20,
     autoscaling_config={
         "min_replicas": 1,
         "initial_replicas": 1,
@@ -1740,6 +1753,18 @@ class RuntimeDeployment:
         #
         # The same dict is carried through the two later writes so neither drops
         # this key.
+        # Check the input FIRST — before the marker, the venv build and the GPU
+        # lock. A request the entry has already given up on has had its record
+        # re-persisted, which re-creates the request dir, so the directory
+        # existing proves nothing; the INPUT is what distinguishes a live request
+        # from an abandoned one. Checking here means a late-assigned call costs a
+        # stat and nothing else: no marker to confuse the entry's snapshot, no
+        # multi-gigabyte venv build, no GPU lock taken for work that cannot run.
+        if not await asyncio.to_thread(input_dir.is_dir):
+            raise FileNotFoundError(
+                f"Input directory missing for request {request_id!r}: {input_dir}"
+            )
+
         state: Dict[str, float] = {"runtime_received_at": time.time()}
         await asyncio.to_thread(self._write_state_file, state_file, state)
 
