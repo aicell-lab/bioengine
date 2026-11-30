@@ -741,11 +741,14 @@ class BioEngineProxyActor:
             # than any one card has -- and both need nvidia-smi to answer. But
             # THEY DIFFER ON WHICH CARD THEY BELIEVE, and the difference matters
             # on a host whose cards are not all the same size:
-            #   * the head (_detect_gpu_vram_mb) asks only for the
-            #     CUDA_VISIBLE_DEVICES subset and GIVES UP, returning None, when
-            #     the visible cards differ in size -- it cannot tell which one
-            #     Ray took, so it advertises nothing. `--num-gpus=1` on a
-            #     mixed-GPU host therefore still advertises nothing.
+            #   * the head (_detect_gpu_vram_mb) asks nvidia-smi for the
+            #     CUDA_VISIBLE_DEVICES subset IF THAT IS SET, and otherwise for
+            #     every card on the host. It GIVES UP, returning None, when the
+            #     cards it asked about differ in size -- it cannot tell which one
+            #     Ray took. So what decides this is the VISIBLE set, not the
+            #     host: on a mixed-GPU host `--num-gpus=1` with
+            #     CUDA_VISIBLE_DEVICES unset advertises nothing, while the same
+            #     host pinned to one card advertises that card's VRAM.
             #   * the SLURM job script has NO size check. It takes `nvidia-smi
             #     ... | head -n 1`, i.e. the FIRST card listed, and advertises
             #     that if it is a positive integer. On a node where nvidia-smi
