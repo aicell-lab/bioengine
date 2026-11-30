@@ -735,23 +735,31 @@ class BioEngineProxyActor:
             # exists only where a node DECLARED it at `ray start`, and BioEngine
             # declares it from exactly two places, both on nodes it starts
             # itself: the single-machine head (ray_cluster.py) and a SLURM worker
-            # job (slurm_workers.py). Both gate on the SAME two conditions --
-            #   * the node has exactly one GPU, because a node-level total on a
-            #     multi-GPU node would be a sum Ray could satisfy across devices,
-            #     letting a replica claim more memory than any one card has; and
-            #   * nvidia-smi answered AND every GPU it reported is the SAME SIZE.
-            # The second half of that second condition is easy to miss: the head
-            # path asks nvidia-smi for the CUDA_VISIBLE_DEVICES subset and gives
-            # up (_detect_gpu_vram_mb returns None) when the visible cards differ
-            # in size, since it cannot tell which one Ray took. So `--num-gpus=1`
-            # on a mixed-GPU host still advertises nothing.
-            # Anything else is 0: a multi-GPU node, a node whose visible GPUs
-            # disagree on size, a host without nvidia-smi, and every
+            # job (slurm_workers.py). Both require the node to have exactly ONE
+            # GPU -- a node-level total on a multi-GPU node would be a sum Ray
+            # could satisfy across devices, letting a replica claim more memory
+            # than any one card has -- and both need nvidia-smi to answer. But
+            # THEY DIFFER ON WHICH CARD THEY BELIEVE, and the difference matters
+            # on a host whose cards are not all the same size:
+            #   * the head (_detect_gpu_vram_mb) asks only for the
+            #     CUDA_VISIBLE_DEVICES subset and GIVES UP, returning None, when
+            #     the visible cards differ in size -- it cannot tell which one
+            #     Ray took, so it advertises nothing. `--num-gpus=1` on a
+            #     mixed-GPU host therefore still advertises nothing.
+            #   * the SLURM job script has NO size check. It takes `nvidia-smi
+            #     ... | head -n 1`, i.e. the FIRST card listed, and advertises
+            #     that if it is a positive integer. On a node where nvidia-smi
+            #     is not confined to the allocated device, that need not be the
+            #     allocated card. Measured on a 2048/24576/24576 MiB host: the
+            #     head path returns None, the SLURM pipeline returns 2048.
+            # Anything else is 0: a multi-GPU node, a host without nvidia-smi,
+            # a HEAD whose visible GPUs disagree on size, and every
             # external-cluster node -- KubeRay starts those pods, and BioEngine
             # never puts VRAM_MB in their rayStartParams (an operator editing the
             # chart could, which is the only way a 0 here becomes non-zero
             # without the two paths above).
-            # Measured 2026-11-30, all three reachable modes:
+            # Measured 2026-11-30 on both reachable modes (SLURM: NOT MEASURED,
+            # read from source only):
             #   external cluster, two production workers: every GPU node 0 here
             #     with a real total_gpu_memory beside it (3x A40-16C at
             #     17179869184 bytes, 4x Tesla T4 at 16106127360); aggregate 0.
