@@ -1844,9 +1844,34 @@ class AppsManager:
             #
             # So the marker requires the delete to have failed AND the build cancel to have been
             # confirmed: Serve settling the application has to be the WHOLE of what is unknown.
-            if delete_failed and not build_cancel_unconfirmed:
-                application_info["stop_left_behind"] = True
-            self._deployed_applications[application_id] = application_info
+            # IDENTITY-GUARDED, for exactly the reason the success path's pop is (below). A
+            # deploy of this id can land WHILE this stop is still blocked in `serve.delete` —
+            # measured at up to 60 s — because `deploy_app` takes `_deployment_lock` and this
+            # path does not, and `deploy_app` does not consult `stopping`. Re-inserting this
+            # stop's own dict then overwrites the NEW deployment's entry, and since this PR it
+            # also marks it: the reconcile would read the OLD dict's `deployment_task` (None),
+            # the new deploy has already left `_in_flight_deploys`, and a LIVE deployment whose
+            # build is still coming up gets dropped after the tolerance. When it lands in Serve
+            # nothing lists it.
+            #
+            # The overwrite predates this change; what this change would add is turning a
+            # stale-but-visible entry into an invisible live application, which is the one
+            # direction this whole row exists to prevent.
+            #
+            # IDENTITY, not presence, for the same reason as below: the replacement is a
+            # different dict object, so `is` distinguishes "my entry is still here" from
+            # "somebody else's entry is here now", and a bare `in` cannot.
+            current_info = self._deployed_applications.get(application_id)
+            if current_info is not None and current_info is not application_info:
+                self.logger.info(
+                    f"Application '{application_id}' was deployed again while this "
+                    "undeployment was running, so its new tracking entry is left untouched "
+                    "and this stop's own entry is discarded rather than reinstated."
+                )
+            else:
+                if delete_failed and not build_cancel_unconfirmed:
+                    application_info["stop_left_behind"] = True
+                self._deployed_applications[application_id] = application_info
             # "FAILED" is kept as the one greppable token for "this stop left something
             # behind", whichever of the two reasons it was: an operator and a log watcher
             # should not need to know the difference to find it.

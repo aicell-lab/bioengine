@@ -623,8 +623,85 @@ async def test_the_reconcile_also_runs_when_the_worker_HAS_an_auto_redeploy_app(
     ), "premise: at least one app must be opted IN, or this is the early-return path again"
 
     await _sweeps(manager, ["healthy-other"], _MISSING_FROM_STATUS_TOLERANCE)
+    # The STRONGER premise: "some app is opted in" only shows the early return was not taken.
+    # This shows the main loop actually reached the RUNNING branch for the healthy app, so the
+    # path the arm claims to exercise is not hollow.
+    assert manager._verify_running_identities.await_count >= 1, (
+        "the main path was never actually walked for the healthy application, so this arm does "
+        "not establish that the reconcile runs there"
+    )
     assert _tracked(manager) == ["healthy-other"], (
         "on a worker that also tracks an auto-redeploy app the monitor takes its main path, and "
         "the reconcile must still run there — otherwise the entry a failed stop left behind "
         "survives for ever on exactly the kind of worker the incident happened on"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_redeploy_DURING_a_failing_stop_is_not_marked_or_overwritten() -> None:
+    """The fourth state: a LIVE deployment of the same id, landing while the stop is blocked.
+
+    `deploy_app` takes `_deployment_lock` and the stop path does not, and `deploy_app` never
+    consults `stopping` — while `serve.delete` can block for up to 60 s, which is what the
+    measured incident did. So an operator redeploying the id during a hanging stop (the
+    incident's other two ids recovered exactly that way) installs a NEW entry with its own
+    running deployment task, and the stop's failure branch then re-inserted its OWN dict over
+    the top.
+
+    Marking that overwritten dict is what makes it dangerous: the reconcile reads the OLD
+    dict's `deployment_task` (None), and the new deploy has already left `_in_flight_deploys`,
+    so a live deployment still coming up is dropped after the tolerance and nothing lists it
+    when it reaches Serve. The overwrite predates this change; turning a stale-but-visible entry
+    into an invisible live application would not.
+
+    So the failure branch is identity-guarded, exactly like the success path's pop.
+    """
+    manager = _make_stop_manager(delete_raises=True, build_cancel_unconfirmed=False)
+    stop_entry = manager._deployed_applications[APP_ID]
+
+    async def _still_building() -> None:
+        await asyncio.sleep(3600)
+
+    new_task = asyncio.create_task(_still_building())
+    replacement = dict(stop_entry)
+    replacement["deployment_task"] = new_task
+    replacement.pop("stop_left_behind", None)
+    replacement["is_deployed"] = asyncio.Event()  # a build still coming up: NOT set
+
+    driver = manager._stop_driver
+    original_call = driver.__class__.__call__
+
+    def _deploy_then_fail(self, fn, *args):
+        # The redeploy lands DURING the delete, before it raises — the real ordering.
+        if getattr(fn, "__name__", "") == "delete":
+            manager._deployed_applications[APP_ID] = replacement
+        return original_call(self, fn, *args)
+
+    manager.ray_cluster.call_with_reconnect = AsyncMock(
+        side_effect=lambda fn, *a: _deploy_then_fail(driver, fn, *a)
+    )
+
+    try:
+        await _stop(manager)
+        assert driver.deletes == 1, "premise: the stop must have reached serve.delete"
+        assert (
+            not new_task.done()
+        ), "premise: the new deployment's build is still running"
+
+        tracked_entry = manager._deployed_applications.get(APP_ID)
+        assert tracked_entry is replacement, (
+            "the stop re-inserted its OWN entry over a deployment that landed during the "
+            "teardown, discarding the new deployment's tracking"
+        )
+        assert tracked_entry.get("stop_left_behind") is not True, (
+            "a LIVE deployment's entry carries the reconcile marker, so it will be dropped "
+            "after the tolerance while its build is still coming up"
+        )
+
+        await _sweeps_driven(manager, [], _MISSING_FROM_STATUS_TOLERANCE * 3)
+        assert _tracked(manager) == [APP_ID], (
+            "the live deployment was untracked while its build was still running — when it "
+            "reaches Ray Serve nothing will list it and stop_app will refuse it"
+        )
+    finally:
+        new_task.cancel()
