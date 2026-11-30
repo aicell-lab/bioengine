@@ -197,3 +197,54 @@ def test_the_credential_bearing_git_config_is_the_specific_file_kept_out(
     assert (
         ENV_MARKER not in blob
     ), "the credential from the git-ignored prod.env reached the upload payload"
+
+
+def test_outside_a_work_tree_there_is_no_git_filtering_and_that_is_deliberate(
+    tmp_path, captured
+):
+    """An app directory outside any repository gets NO git filtering, by design.
+
+    Pinned rather than merely documented, because it is the one case where a reader could
+    reasonably expect the opposite: a `.gitignore` sitting in the directory is inert if the
+    directory is not inside a work tree, so a file it names IS published. Both upload routes
+    behave this way, so it is not a divergence -- but it is the sharp edge of "skips anything
+    git would ignore", and an arm is what stops a future change from flipping it silently.
+    """
+    app = tmp_path / "loose-app"
+    app.mkdir()
+    (app / "manifest.yaml").write_text(
+        "id: loose-app\n"
+        'id_emoji: "ok"\n'
+        "name: Loose\n"
+        "description: d\n"
+        "type: ray-serve\n"
+        "format_version: 0.6.0\n"
+        "entry: loose.deployment:Cls\n"
+        "version: 1.0.0\n"
+    )
+    pkg = app / "loose"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("")
+    (pkg / "deployment.py").write_text("x = 1\n")
+    # A .gitignore with no repository around it: inert.
+    (app / ".gitignore").write_text("*.env\n")
+    (app / "prod.env").write_text(f"TOKEN={ENV_MARKER}\n")
+
+    runner = CliRunner()
+    result = runner.invoke(apps_group, ["upload", str(app)], catch_exceptions=False)
+    assert (
+        captured
+    ), f"upload never reached upload_app. exit={result.exit_code} output={result.output!r}"
+    names = _names(captured[0])
+
+    assert "prod.env" in names, (
+        "outside a work tree the .gitignore is inert, so prod.env is expected to be PACKED; "
+        f"it was not: {names}"
+    )
+    assert (
+        "manifest.yaml" in names and "loose/deployment.py" in names
+    ), f"the real app files must still be packed: {names}"
+    # There is no repository here, so there is nothing for the .git exclusion to act on.
+    assert not [
+        n for n in names if n == ".git" or n.startswith(".git/")
+    ], f"there is no repository in this fixture, so no .git entry can be legitimate: {names}"

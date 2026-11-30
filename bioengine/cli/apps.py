@@ -249,8 +249,10 @@ def upload(app_dir, public, worker_service_id, token, server_url):
 
     APP_DIR must contain a manifest.yaml and at least one Python deployment file.
     Uploads the files in the directory, skipping __pycache__, .git, and anything
-    git ignores; each skipped file is logged with the rule that excluded it. The
-    artifact ID is printed on success — use it with `bioengine apps run`.
+    git ignores. Each git-ignored file is logged with the rule that excluded it;
+    __pycache__ and .git are dropped without a log line. Filtering by git applies
+    only inside a work tree. The artifact ID is printed on success — use it with
+    `bioengine apps run`.
 
     \b
     Expected directory structure (v0.6.0 manifest format):
