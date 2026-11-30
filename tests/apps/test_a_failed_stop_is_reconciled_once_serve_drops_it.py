@@ -548,3 +548,83 @@ async def test_an_unconfirmed_build_cancel_is_NOT_reconciled_away() -> None:
     assert _tracked(manager) == [
         APP_ID
     ], "the build task re-created the application and the worker must still be listing it"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_delete_with_an_unconfirmed_build_cancel_is_NOT_marked() -> None:
+    """The THIRD case: both risks at once, and only one of them is Serve's to settle.
+
+    `delete_failed` and `build_cancel_unconfirmed` are computed independently in the stop path,
+    and the if/elif that picks the message lets `delete_failed` win. So this stop reports the
+    delete reason while carrying both risks. Keying the marker on `delete_failed` alone marks it,
+    and once Serve finishes the slow delete the reconcile drops the entry — while the wedged
+    build task can still re-create the application. That is the same hazard the build-cancel arm
+    guards, reached through the other door, and it is not exotic: the measured incident's delete
+    failed on a 60 s timeout for an application that could not be placed, which is exactly when a
+    build stuck in a runtime_env install is likeliest.
+
+    So the marker requires BOTH: the delete failed, and the build cancel WAS confirmed.
+    """
+    manager = _make_stop_manager(delete_raises=True, build_cancel_unconfirmed=True)
+
+    await _stop(manager)
+    assert (
+        manager._stop_driver.deletes == 1
+    ), "premise: the arm must actually have reached serve.delete"
+    entry = manager._deployed_applications.get(APP_ID)
+    assert entry is not None, "premise: this stop keeps the entry either way"
+    assert entry.get("stop_left_behind") is not True, (
+        "the delete failed AND the build cancel was never confirmed, so Serve settling the "
+        "application is NOT the whole of what is unknown — marking it lets the reconcile drop "
+        "an entry whose build task may still re-create the application"
+    )
+
+    await _sweeps_driven(manager, [], _MISSING_FROM_STATUS_TOLERANCE * 3)
+    assert _tracked(manager) == [APP_ID], (
+        "the entry was reconciled away while an unconfirmed build task could still re-create "
+        "the application, which would make the re-creation an untracked orphan"
+    )
+    await _sweeps_driven(manager, [APP_ID], 1)
+    assert _tracked(manager) == [
+        APP_ID
+    ], "the application came back and the worker must still be listing it"
+
+
+@pytest.mark.asyncio
+async def test_the_reconcile_also_runs_when_the_worker_HAS_an_auto_redeploy_app() -> (
+    None
+):
+    """The MAIN monitor path, not just the early-return one.
+
+    Every other arm here sweeps a worker whose apps are all opted out of auto-redeploy — a stop
+    turns `auto_redeploy` off — so they only ever exercise the `if not apps_to_redeploy: return`
+    branch. The common worker is the opposite: new apps default to auto-redeploy on, and the
+    worker that produced the measured incident tracked 21 other applications.
+
+    On such a worker the monitor runs its main path, and without this arm nothing pins the
+    reconcile there: moving the call INSIDE the `if not apps_to_redeploy:` block leaves the whole
+    of tests/apps green.
+    """
+    manager = _make_manager(stop_left_behind=True)
+
+    other = dict(manager._deployed_applications[APP_ID])
+    other["auto_redeploy"] = True
+    other.pop("stop_left_behind", None)
+    other["is_deployed"] = asyncio.Event()
+    other["is_deployed"].set()
+    manager._deployed_applications["healthy-other"] = other
+
+    # Serve lists ONLY the healthy app, so the marked entry is absent while a genuine
+    # auto-redeploy app keeps `apps_to_redeploy` non-empty and the main path running.
+    manager._verify_running_identities = AsyncMock(return_value=(None, None, None))
+
+    assert any(
+        info.get("auto_redeploy") for info in manager._deployed_applications.values()
+    ), "premise: at least one app must be opted IN, or this is the early-return path again"
+
+    await _sweeps(manager, ["healthy-other"], _MISSING_FROM_STATUS_TOLERANCE)
+    assert _tracked(manager) == ["healthy-other"], (
+        "on a worker that also tracks an auto-redeploy app the monitor takes its main path, and "
+        "the reconcile must still run there — otherwise the entry a failed stop left behind "
+        "survives for ever on exactly the kind of worker the incident happened on"
+    )

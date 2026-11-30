@@ -1827,7 +1827,24 @@ class AppsManager:
             #   therefore drop it after the tolerance and turn a late re-creation into an
             #   orphan nothing lists and `stop_app` refuses: strictly worse than the defect
             #   this change fixes. Its remedy stays the orphan sweep, as its branch says.
-            if delete_failed:
+            #
+            # AND THE TWO ARE NOT MUTUALLY EXCLUSIVE, which is why this needs both halves rather
+            # than mirroring the if/elif above. `delete_failed` and `build_cancel_unconfirmed`
+            # are computed independently, and the if/elif only decides which MESSAGE is reported
+            # — `delete_failed` wins it. So a stop where the delete raised AND the build cancel
+            # was never confirmed reports the delete reason while carrying BOTH risks. Keying the
+            # marker on `delete_failed` alone marks exactly that case, and once Serve finishes
+            # the slow delete the reconcile drops the entry while the wedged build task can
+            # still re-create the application: the precise hazard the bullet above says the
+            # marker must exclude, reached through the other door.
+            #
+            # It is not a corner either. The measured incident's delete failed on a 60 s timeout
+            # for an application that could not be placed, and a build wedged in a runtime_env
+            # install is likeliest in exactly those conditions.
+            #
+            # So the marker requires the delete to have failed AND the build cancel to have been
+            # confirmed: Serve settling the application has to be the WHOLE of what is unknown.
+            if delete_failed and not build_cancel_unconfirmed:
                 application_info["stop_left_behind"] = True
             self._deployed_applications[application_id] = application_info
             # "FAILED" is kept as the one greppable token for "this stop left something
