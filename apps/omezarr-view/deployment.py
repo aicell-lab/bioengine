@@ -112,10 +112,26 @@ _RECOVERY_STUCK_AFTER_S = 120.0
 # caused the original outage. This is the same shape, and the same reasoning, as the proxy's own
 # `_VERIFY_TIMEOUTS_BEFORE_REBUILD`.
 _UNANSWERED_BEFORE_RECONNECT = 6
-# DETECTION BOUND, stated rather than implied: worst case a loss is noticed one
-# `_VERIFY_INTERVAL_S` plus one `health_check_period_s` after it happens (the interval can expire
-# just after a check), so <= 90 s at the current settings, and recovery is attempted on that same
-# pass. This is the number DONE WHEN 3 has to measure against a real server.
+# DETECTION BOUND, stated rather than implied -- and there are TWO of them, because the two routes
+# to the same fault are detected by different paths. Stating only the fast one, as an earlier
+# version of this comment did, understates the real exposure by a factor of four.
+#
+# CONFIRMED ABSENCE (the server answers "not found"): one `_VERIFY_INTERVAL_S` plus one
+# `health_check_period_s`, because the interval can expire just after a check, so
+#   60 + 30 = <= 90 s, and the recovery is started on that same pass.
+#
+# REAPED CLIENT (the server has deleted this client's entry, so it cannot answer at all -- the
+# route the production mechanism actually takes): every check is UNANSWERED, and it takes
+# `_UNANSWERED_BEFORE_RECONNECT` of them before one earns a reconnect. The verify only runs once
+# per interval, so
+#   6 * 60 + 30 = <= 390 s, about six and a half minutes.
+# That is the honest number for the case this check exists for, and it is deliberately slower: one
+# unanswered check says nothing about the registration, and tearing a healthy one down on a slow
+# server is the inversion that caused the outage this all descends from. Trading six minutes of 404
+# for not doing that is the choice, stated so it can be argued with rather than discovered.
+#
+# BOTH caps still apply on either route: the flap window rate-limits repeated repairs and the
+# consecutive cap bounds repeated failures, so neither route can turn into a reconnect loop.
 
 
 def _short_note(exc: BaseException) -> str:

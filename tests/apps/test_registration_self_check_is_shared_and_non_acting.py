@@ -903,3 +903,38 @@ async def test_only_ONE_recovery_runs_at_a_time_under_the_pinned_id():
     )
     gate.set()
     await app._recovery_task
+
+
+# ---------------------------------------------------------------------------- arm 26
+def test_the_DOCUMENTED_detection_bounds_match_the_constants():
+    """A bound in a comment rots the moment a constant moves, and nothing notices.
+
+    Two bounds, because the two routes to the same fault are detected differently: a confirmed
+    absence is seen on the first check after the interval, while a REAPED client -- which cannot
+    answer any question, the route the production mechanism takes -- needs a whole unanswered
+    streak. Stating only the fast one understates the real exposure fourfold, which an earlier
+    version of this file did.
+    """
+    module, _ = _load_app_class()
+    import pathlib as _p
+
+    src = _p.Path(module.__file__).read_text()
+    period = 30.0  # the app's own health_check_period_s, asserted below
+
+    absence_bound = module._VERIFY_INTERVAL_S + period
+    reaped_bound = (
+        module._UNANSWERED_BEFORE_RECONNECT * module._VERIFY_INTERVAL_S + period
+    )
+    assert (
+        f"health_check_period_s={period:g}" in src
+        or "health_check_period_s=30.0" in src
+    ), "the arm's assumed health check period is not the one the deployment declares"
+    assert (
+        f"{absence_bound:.0f} s" in src or f"<= {absence_bound:.0f} s" in src
+    ), f"the absence bound of {absence_bound:.0f}s is not stated in the file"
+    assert f"{reaped_bound:.0f} s" in src, (
+        f"the reaped-client bound of {reaped_bound:.0f}s is not stated in the file; a comment that "
+        "states only the fast route understates the exposure fourfold"
+    )
+    # and the two must not be equal, or one of them is wrong
+    assert reaped_bound > absence_bound
