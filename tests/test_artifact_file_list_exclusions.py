@@ -313,7 +313,12 @@ def test_pycache_only_directory_does_not_blame_git(tmp_path):
     So a directory holding only __pycache__ packs to [] with nothing git-ignored, and must not
     raise a git-ignore error. This separates the unconditional exclusion from the git one.
     """
-    _git_init(tmp_path, None)
+    # The .gitignore MATTERS here. With `_git_init(tmp_path, None)` this passed for the wrong
+    # reason: nothing was git-ignored, so no ordering bug could show. `__pycache__/` is in this
+    # repository's own .gitignore and in most global excludes, and with the git check running
+    # first this directory RAISED "git ignores every file in it" -- the exact misblame this
+    # control claims to prevent.
+    _git_init(tmp_path, "__pycache__/\n")
     app = tmp_path / "pyc-app"
     (app / "__pycache__").mkdir(parents=True)
     (app / "__pycache__" / "x.pyc").write_bytes(b"\x00pyc")
@@ -343,3 +348,59 @@ def test_an_ignored_file_with_a_non_ascii_name_is_still_excluded(tmp_path):
         "modèle.secret" not in names
     ), f"a git-ignored non-ASCII file was packed: {names}"
     assert "manifest.yaml" in names
+
+
+def test_a_negated_rule_does_not_count_as_ignored(tmp_path):
+    """`!keep.pt` means NOT ignored, and must not be dropped or reported.
+
+    ``check-ignore -v`` prints paths matched by a negation rule as well, which plain
+    ``check-ignore`` does not. Taking every printed line as ignored therefore dropped a file the
+    author had explicitly un-ignored, and told the caller a false reason for it. Measured before
+    the fix: with ``*.pt`` plus ``!keep.pt``, ``keep.pt`` went from packed to dropped with a
+    WARNING naming ``.gitignore:2:!keep.pt``; and with ``*.yaml`` plus ``!manifest.yaml`` the
+    packer RAISED "git ignores every file in it" over a directory whose manifest was fine.
+    """
+    _git_init(tmp_path, "*.pt\n!keep.pt\n")
+    app = _app(tmp_path)
+    (app / "keep.pt").write_bytes(b"\x00kept")
+    (app / "drop.pt").write_bytes(b"\x00dropped")
+
+    cap = _Capture()
+    logger = create_logger("ArtifactUtils")
+    logger.addHandler(cap)
+    try:
+        names = {f["name"] for f in create_file_list_from_directory(app)}
+    finally:
+        logger.removeHandler(cap)
+
+    assert "keep.pt" in names, f"an explicitly un-ignored file was dropped: {names}"
+    assert "drop.pt" not in names
+    assert not [
+        w for w in (r.getMessage() for r in cap.records) if "keep.pt" in w
+    ], "a negated path was reported as git-ignored"
+
+
+def test_a_git_ignored_pycache_produces_no_warning(tmp_path):
+    """__pycache__ is excluded unconditionally, so it must never be REPORTED as a git drop.
+
+    Checking git before the unconditional skip turned every .pyc into a WARNING. Measured on this
+    repository's 13 app directories: 169 warnings, 162 of them __pycache__; model-finetune alone
+    emitted 102 of which 5 were real. A dropped weights file would be one line among a hundred
+    identical ones, which is not a caller learning what was skipped.
+    """
+    _git_init(tmp_path, "__pycache__/\n")
+    app = _app(tmp_path)
+    (app / "__pycache__").mkdir()
+    (app / "__pycache__" / "x.pyc").write_bytes(b"\x00pyc")
+
+    cap = _Capture()
+    logger = create_logger("ArtifactUtils")
+    logger.addHandler(cap)
+    try:
+        names = {f["name"] for f in create_file_list_from_directory(app)}
+    finally:
+        logger.removeHandler(cap)
+
+    assert "__pycache__/x.pyc" not in names
+    assert "manifest.yaml" in names
+    assert cap.records == [], [r.getMessage() for r in cap.records]
