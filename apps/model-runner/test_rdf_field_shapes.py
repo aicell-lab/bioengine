@@ -35,19 +35,26 @@ they are the whole basis for telling the faults apart.
 e6d5f480 with only this file added: 19 failed, 4 passed. Those numbers are not
 the evidence, and quoting them as if they were would overstate the module:
 
-* **17 of the 23** are unit arms on helpers that do not exist there. They fail
-  by absence, which says nothing about behaviour.
-* **6 of the 23 discriminate**, because they run through one of the THREE paths
+* **18 of the 26** are unit arms on helpers and a type that do not exist there.
+  They fail by absence, which says nothing about behaviour.
+* **8 of the 26 discriminate**, because they run through one of the THREE paths
   into a model — ``get_model_rdf``, ``_check_model_published_status`` (which is
-  ``infer``'s) and ``_fetch_file_list`` (which is ``test``'s) — and fail on what
-  the old code *does*: the documentation URL carrying a dict repr, and the error
-  paths that came back as ``Failed to download`` / ``Failed to fetch file list``.
-* **The 7 that pass are the controls**, and they are the reason the above is
+  ``infer``'s) and ``_fetch_file_list`` (which is ``test``'s) — or through
+  ``get_model_package``, which is what ``infer`` and ``test`` actually call.
+  They fail on what the old code *does*: the documentation URL carrying a dict
+  repr, and the error paths that came back as ``Failed to download`` /
+  ``Failed to fetch file list`` / ``Failed to download manifest``.
+* **The 8 that pass are the controls**, and they are the reason the above is
   worth anything: a string documentation field, a declared documentation file
-  that is genuinely missing, a missing *file* on a real model, a 500, and one
-  same-shaped control per cache path. Each describes behaviour the old code
-  already had correct, so a change that broke it would be caught here rather
-  than shipped.
+  that is genuinely missing, a missing *file* on a real model, a 500, one
+  same-shaped control per cache path, and a genuine fetch failure reaching the
+  caller AS a fetch failure. Each describes behaviour the old code already had
+  correct, so a change that broke it would be caught here rather than shipped.
+
+**Where to aim a new arm.** Twice this module guarded the method that DETECTS a
+bad id while a generic ``except Exception`` one hop up relabelled the result, so
+the caller still saw a download failure. Aim at ``get_model_package`` — the call
+``infer`` and ``test`` make — not at the method that raises.
 
 Plain pytest: no Ray, no network, no GPU.
 """
@@ -495,3 +502,92 @@ async def test_a_real_failure_on_the_TEST_path_still_says_fetch_failed():
 
     assert "Failed to fetch file list" in str(excinfo.value)
     assert not isinstance(excinfo.value, ValueError)
+
+
+# =========================================================================
+# AIMED AT THE ENTRY POINT, not at the method that detects it.
+#
+# Guarding the detecting method is not enough and this is the third place it
+# showed: `_fetch_file_list` raised the right error and `_create_package`'s
+# `except Exception` relabelled it, so `test()` still reported
+#
+#     RuntimeError: Failed to fetch file list for model 1: Unknown model '1':
+#     ... Nothing failed to download.
+#
+# — a message that blames the network in its first clause and denies it in its
+# last. These arms call `get_model_package`, which is what `infer` and `test`
+# actually call, so a fix that stops one hop short cannot satisfy them.
+# =========================================================================
+
+
+def _cache_for_package(response: _Response, cache_dir):
+    """A ModelCache bare enough to call get_model_package on, with every
+    network read answered by one canned response.
+
+    ``cache_dir`` is required: get_model_package builds ``self.cache_dir /
+    model_id`` before it reaches the fetch, so omitting it makes every arm here
+    die of AttributeError — which looks like a failure of the code under test
+    and is a failure of the stand-in.
+    """
+    cache = cache_module.ModelCache.__new__(cache_module.ModelCache)
+    cache._get_url_with_retry = _StubCacheResponses(response)
+    cache.cache_dir = cache_dir
+    return cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "allow_unpublished", [False, True], ids=["infers_path", "tests_path"]
+)
+async def test_an_unknown_id_reaches_the_caller_as_a_ValueError(
+    allow_unpublished, tmp_path
+):
+    """Both entry points, because they take different routes to the same id.
+
+    allow_unpublished=False is infer's route (via the published-status check);
+    True is test's (which skips that check and lands in the file-list fetch).
+    """
+    cache = _cache_for_package(_Response(404, BODY_ARTIFACT_ABSENT), tmp_path)
+    get_pkg = _method_of(cache_module.ModelCache, "get_model_package", cache)
+
+    with pytest.raises(ValueError) as excinfo:
+        await get_pkg(model_id="1", stage=True, allow_unpublished=allow_unpublished)
+
+    message = str(excinfo.value)
+    assert "Unknown model '1'" in message
+    # The wrapping is the defect, so assert the wrappers' own wording is absent.
+    assert (
+        "Failed to fetch file list" not in message
+    ), "a wrapper relabelled the unknown-model error as a fetch failure"
+    assert (
+        "Failed to download" not in message
+    ), "a wrapper relabelled the unknown-model error as a download failure"
+    assert "Failed to download manifest" not in message
+
+
+@pytest.mark.asyncio
+async def test_the_unknown_model_error_is_a_ValueError_subclass():
+    """The documented contract is ValueError; the subclass is for the wrappers.
+
+    If it were a bare ValueError the wrappers could not re-raise it by type
+    without also passing through every unrelated ValueError; if it were not a
+    ValueError, get_model_rdf's documented contract would break.
+    """
+    err = cache_module.unknown_model_error("zz")
+    assert isinstance(err, ValueError)
+    assert type(err) is cache_module.UnknownModelError
+
+
+@pytest.mark.asyncio
+async def test_a_real_fetch_failure_still_reaches_the_caller_as_a_fetch_failure(
+    tmp_path,
+):
+    """Control: the wrappers must keep doing their job for everything else."""
+    cache = _cache_for_package(_Response(500, "upstream exploded"), tmp_path)
+    get_pkg = _method_of(cache_module.ModelCache, "get_model_package", cache)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await get_pkg(model_id="affable-shark", stage=False, allow_unpublished=True)
+
+    assert not isinstance(excinfo.value, ValueError)
+    assert "Failed to" in str(excinfo.value)

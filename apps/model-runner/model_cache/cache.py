@@ -70,9 +70,25 @@ def is_artifact_absent(response) -> bool:
     return "artifact not found" in body.lower()
 
 
-def unknown_model_error(model_id: str) -> ValueError:
+class UnknownModelError(ValueError):
+    """The model id is not in the collection.
+
+    A ``ValueError`` subclass so the documented contract (``ValueError`` for an
+    invalid or absent model id) still holds for every caller, and its OWN type
+    so the generic ``except Exception`` wrappers further up the package path can
+    re-raise it instead of relabelling it as a failed fetch or download.
+
+    That relabelling is why this type exists rather than a bare ValueError:
+    guarding ``_fetch_file_list`` alone left ``test()`` reporting
+    "Failed to fetch file list for model 1: Unknown model '1': ... Nothing
+    failed to download" — a message that blames the network in its first clause
+    and denies it in its last.
+    """
+
+
+def unknown_model_error(model_id: str) -> "UnknownModelError":
     """One wording for an unknown model id, wherever it is detected."""
-    return ValueError(
+    return UnknownModelError(
         f"Unknown model '{model_id}': the bioimage.io collection has no such "
         "entry. Give the model's bare alias ('affable-shark') or its fully "
         "qualified id ('bioimage-io/affable-shark'), and use search_models() to "
@@ -757,6 +773,10 @@ class ModelCache:
         file_list = None
         try:
             file_list = await self._fetch_file_list(model_id, stage=stage)
+        except UnknownModelError:
+            # Pass straight through. Wrapping it produced a self-contradicting
+            # message and put the download-type exception back on test()'s path.
+            raise
         except Exception as e:
             logger.error(f"❌ Failed to fetch file list for model '{model_id}': {e}")
             raise RuntimeError(f"Failed to fetch file list for model {model_id}: {e}")
@@ -980,6 +1000,8 @@ class ModelCache:
             except (OSError, IOError) as e:
                 logger.warning(f"⚠️ Failed to create access file for new model: {e}")
 
+        except UnknownModelError:
+            raise
         except Exception as e:
             logger.error(f"❌ Failed to download model '{model_id}': {e}")
             # Clean up temporary directory
