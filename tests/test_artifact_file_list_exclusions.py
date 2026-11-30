@@ -211,7 +211,7 @@ async def test_a_committed_version_does_not_carry_a_gitignored_file(
             pass
 
 
-# ── #1179: the drop must be AUDIBLE, and an all-ignored directory must refuse ──────────
+# ── the drop must be AUDIBLE, and an all-ignored directory must refuse ─────────────────
 #
 # The skipping itself is deliberate and tested above. What these pin is that it is no longer
 # SILENT. Two failure shapes, and they differ in how loud they already were:
