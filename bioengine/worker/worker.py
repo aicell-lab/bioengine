@@ -661,6 +661,49 @@ class BioEngineWorker:
         self._forbid_wildcard_admin_users(f"'{self._admin_users_file}'")
         self._restore_founding_admin_users()
 
+    def _seed_admin_users_from_identity(
+        self, user_id: str, user_email: Optional[str]
+    ) -> None:
+        """Make the account that started this worker an admin of it.
+
+        Only the email is injected: ``generate_token`` issues a fresh haikunated ``sub``
+        per token, so adding ``user_id`` accumulates a new entry on every reconnect and
+        3-hour refresh and never matches a human admin.
+
+        An identity CAN have no email -- Hypha's anonymous users carry ``email: None``.
+        Inserting that put ``None`` into the admin list, and the next call validates that
+        every entry is a string, so the worker refused to start with *"Invalid admin_users
+        list provided"*. That message named the caller's ``--admin-users`` when the
+        caller's list was a valid list of strings and the offending entry was this one,
+        and the refusal landed only after the Ray cluster and Ray Serve were already up,
+        costing a full startup each time. There is simply no identifier to add in that
+        case, so nothing is added.
+        """
+        if user_email:
+            # Re-inserted at the head rather than left in place so the starting account
+            # is first whatever order --admin-users gave.
+            if user_email in self.admin_users:
+                self.admin_users.remove(user_email)
+            self.admin_users.insert(0, user_email)
+            return
+
+        self.logger.warning(
+            f"The account that started this worker (user '{user_id}') has no email "
+            "address, so it is NOT automatically an admin of this worker -- there is no "
+            "stable identifier to grant. Name admins explicitly with --admin-users, or "
+            "grant them later with 'add_admin_user'."
+        )
+        # With no email AND no names given, nothing can administer this worker: every
+        # admin-only call would refuse for everyone, including whoever started it. Say
+        # that, rather than coming up unmanageable and silent. Reachable only on the
+        # no-email path, so every worker that starts today still starts.
+        if not self.admin_users:
+            raise ValueError(
+                f"This worker would have no admin users: the account that started it "
+                f"(user '{user_id}') has no email address to grant, and --admin-users "
+                "named nobody. Pass --admin-users with at least one user id or email."
+            )
+
     def _forbid_wildcard_admin_users(self, source: str) -> None:
         """Drop every '*' entry from the worker's admin users.
 
@@ -1011,12 +1054,7 @@ class BioEngineWorker:
             f"'{self.client_id}' to workspace '{self.workspace}' on server '{self.server_url}'."
         )
 
-        # Inject only the email — generate_token issues a fresh haikunated
-        # `sub` per token, so adding user_id accumulates a new entry on
-        # every reconnect / 3-hour refresh and never matches a human admin.
-        if user_email in self.admin_users:
-            self.admin_users.remove(user_email)
-        self.admin_users.insert(0, user_email)
+        self._seed_admin_users_from_identity(user_id, user_email)
         self._worker_user_email = user_email
 
         # Create admin context for internal operations
