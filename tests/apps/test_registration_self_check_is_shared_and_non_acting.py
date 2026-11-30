@@ -858,3 +858,48 @@ async def test_any_ANSWER_resets_the_no_answer_streak():
     assert (
         calls == []
     ), "the streak restarted from zero, so one more timeout must do nothing"
+
+
+# ---------------------------------------------------------------------------- arm 25
+@pytest.mark.asyncio
+async def test_only_ONE_recovery_runs_at_a_time_under_the_pinned_id():
+    """The one-at-a-time guard had NO arm, and losing it is silent.
+
+    Measured by the reviewer at the head before this one: replacing the guard with `if False:`
+    leaves all twenty of these arms green, while a register slower than the gap between checks goes
+    from 1 reconnect to 2. A second reconnect under the pinned identity is the churn this whole
+    check exists to avoid — and the collision it causes is the suspected trigger of the original
+    outage — so the guard being lost must not be invisible.
+
+    Both clocks are forced on the second pass, so nothing but the guard can stop it.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    gate = asyncio.Event()
+
+    async def slow_repair(_url):
+        await gate.wait()  # still in flight until the arm says otherwise
+
+    app, calls = _instance(
+        module, cls, FakeClient(mode="absent"), handle, recover=slow_repair
+    )
+
+    await cls._health(app)  # pass 1: starts the recovery
+    await asyncio.sleep(0)  # let it enter
+    assert (
+        len(calls) == 1
+    ), f"premise: one recovery should have started, got {len(calls)}"
+    assert app._recovery_task is not None and not app._recovery_task.done()
+
+    app._next_verify_at = 0.0  # force BOTH clocks, so only the guard can hold it
+    app._next_recovery_at = 0.0
+    out = await cls._health(app)
+    await asyncio.sleep(0)
+
+    assert out["status"] == "ok"
+    assert len(calls) == 1, (
+        f"a SECOND recovery started while one was in flight ({len(calls)} total). That is a second "
+        "reconnect under the pinned client id, which is the collision this check exists to avoid."
+    )
+    gate.set()
+    await app._recovery_task
