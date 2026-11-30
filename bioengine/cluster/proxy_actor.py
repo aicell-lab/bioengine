@@ -633,8 +633,27 @@ class BioEngineProxyActor:
                     "used_cpu": float,
                     "total_gpu": float,
                     "used_gpu": float,
-                    "total_vram_mb": float,
-                    "used_vram_mb": float,
+                    # VRAM_MB is a Ray custom resource a node ADVERTISES, not a
+                    # measurement of GPU memory. 0 means "no node advertises
+                    # VRAM_MB" -- which is the case on Kubernetes, where packing
+                    # falls back to a GPU fraction -- and NOT "no VRAM". Sized in
+                    # MB only because that is the unit the resource is declared
+                    # in. For physical GPU memory use the two byte fields below.
+                    "total_vram_mb": float,  # VRAM_MB advertised, 0 if none
+                    "used_vram_mb": float,   # VRAM_MB booked by the scheduler
+                    # Physical GPU memory, summed over nodes, in BYTES. These are
+                    # what a capacity or fit check wants.
+                    "total_gpu_memory": int,
+                    # A LOWER BOUND, not a total: a node whose per-node value is
+                    # "NA" (no live GPU replica pushed a fresh sample) is skipped
+                    # by the rollup while still counting in total_gpu_memory, and
+                    # nothing in the payload says how many were skipped. Read the
+                    # per-node values when the difference matters.
+                    "used_gpu_memory": int,
+                    "total_memory": float,
+                    "used_memory": float,
+                    "total_object_store_memory": float,
+                    "used_object_store_memory": float,
                     "pending_resources": {  # if check_pending_resources=True
                         "actors": List[Dict],
                         "jobs": List[Dict],
