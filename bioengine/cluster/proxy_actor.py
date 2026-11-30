@@ -457,8 +457,15 @@ class BioEngineProxyActor:
         So a consumer card truncating to "G" is correct, and so is a datacentre
         card reporting "A40" -- the rule is not "keep the uppercase letters",
         which would predict "NVIDIAGEFORCERTX3090" and makes the A40 case look
-        like a bug. This derivation has changed between Ray releases, so check it
-        against the Ray the worker actually runs rather than assuming 2.55.1.
+        like a bug.
+
+        This derivation CHANGES AT RAY 2.56.0, and ``pyproject.toml`` allows
+        ``ray>=2.53,<3``. From 2.56.0 a match of one character falls back to the
+        name with a leading "NVIDIA " stripped and spaces hyphenated, so the same
+        card reports "GeForce-RTX-3090" rather than "G"; 2.57.0 then replaces the
+        pattern outright. The datacentre cases above are unaffected. Read from
+        Ray's source at those tags, not from a running worker, so check against
+        the Ray the worker actually runs.
 
         It is still the exact value ``@ray.remote(accelerator_type=...)`` matches
         on, so it is reported verbatim; the untruncated device name is reported
@@ -468,7 +475,9 @@ class BioEngineProxyActor:
             resources: Node resource dictionary with resource names as keys.
 
         Returns:
-            Accelerator type string if found (e.g., "NVIDIA-A100"), None otherwise.
+            Accelerator type string if the node advertises one (e.g. "A100" for
+            "NVIDIA A100-SXM4-40GB"), None when no ``accelerator_type:`` key is
+            present. The label never carries a vendor prefix -- see the rule above.
         """
         for resource_name in resources:
             if resource_name.startswith("accelerator_type:"):
