@@ -385,6 +385,13 @@ _ARTIFACT_MANAGER_RESOLVE_BACKOFF_MAX_S = 30.0
 # monitor interval.
 _MISSING_FROM_STATUS_TOLERANCE = 3
 
+# Consecutive monitor ticks an application may be ABSENT from the Serve status
+# report, with nothing left that would bring it back, before its tracking entry
+# is dropped. The same count as the tolerance above and for the same reason — one
+# incomplete report is not a verdict — but counted in its own dict, so a redeploy
+# decision and an untrack decision never consume the same observation.
+_DROPPED_FROM_SERVE_TOLERANCE = _MISSING_FROM_STATUS_TOLERANCE
+
 # Minimum gap between in-place Serve-controller-loss recovery sweeps: long
 # enough for a redeploy's serve.run to bootstrap the controller before we'd
 # consider re-firing.
@@ -780,6 +787,13 @@ class AppsManager:
         # Consecutive monitor ticks each app has been missing from the Serve
         # status report. Cleared the moment the app reappears, in any state.
         self._missing_from_status: Dict[str, int] = {}
+
+        # Consecutive monitor ticks each app has been absent from the Serve
+        # status report while nothing remains that would bring it back, keyed to
+        # the DEPLOY that accrued them (`{"ticks": n, "for_deploy": ...}`).
+        # Separate from _missing_from_status above so an app still eligible for
+        # redeploy never has one observation spent on both decisions.
+        self._dropped_from_serve: Dict[str, Dict[str, Any]] = {}
 
         # Apps the monitor itself deleted to force fresh replicas. Their next
         # absence is expected, not an untrustworthy report, so it skips the
@@ -1619,6 +1633,7 @@ class AppsManager:
         # produced by the stop itself.
         self._redeploy_backoff.pop(application_id, None)
         self._missing_from_status.pop(application_id, None)
+        self._dropped_from_serve.pop(application_id, None)
         self._deleted_pending_redeploy.discard(application_id)
 
         delete_failed = False
@@ -1746,8 +1761,127 @@ class AppsManager:
         self._redeploy_backoff.pop(application_id, None)
         self._identity_warned.discard(application_id)
         self._missing_from_status.pop(application_id, None)
+        self._dropped_from_serve.pop(application_id, None)
         self._deleted_pending_redeploy.discard(application_id)
         self.logger.info(f"Undeployment of application '{application_id}' completed.")
+
+    async def _untrack_applications_serve_has_dropped(
+        self, serve_status: Any
+    ) -> List[str]:
+        """Drop tracking entries for applications Ray Serve no longer has.
+
+        A failed undeploy KEEPS its entry on purpose: the application may still
+        be running in Serve, and the entry is the only thing that makes it
+        visible and stoppable. What was missing is the exit. Nothing re-checked
+        afterwards, so once Serve did drop the application the entry outlived the
+        thing it described — a permanently UNHEALTHY row in ``get_app_status``
+        that re-emits "marked as deployed but not found in Ray Serve status" on
+        every call and can never converge. MEASURED on a Kubernetes site: 592 of
+        those warnings in the hour after one delete timed out at 60 s.
+
+        Only an entry with nothing left to bring it back is dropped, so this
+        never pre-empts a recovery that was still owed:
+
+        * reported by Serve -> kept, and its counter cleared. This is the case
+          the keep-tracked behaviour exists for, and it is checked first.
+        * a deployment task still in flight -> kept. Absence while a build runs
+          is the ordinary deploy window, not a dropped application.
+        * never finished deploying (``is_deployed`` unset) -> kept. It was never
+          in Serve, so Serve cannot have dropped it.
+        * still eligible for auto-redeploy -> kept. That path owns it until its
+          attempts are exhausted.
+
+        Returns the ids dropped, so a caller can log or assert on them.
+        """
+        serve_apps = set(getattr(serve_status, "applications", None) or {})
+        candidates: List[Tuple[str, Dict[str, Any]]] = []
+        for application_id, application_info in list(
+            self._deployed_applications.items()
+        ):
+            if application_id in serve_apps:
+                self._dropped_from_serve.pop(application_id, None)
+                continue
+            if not application_info["is_deployed"].is_set():
+                continue
+            deployment_task = application_info.get("deployment_task")
+            if deployment_task is not None and not deployment_task.done():
+                continue
+            if (
+                application_info.get("auto_redeploy")
+                and application_info.get("auto_redeploy_exhausted_at") is None
+            ):
+                continue
+            candidates.append((application_id, application_info))
+
+        if not candidates:
+            return []
+
+        # Ask about the controller only when something would otherwise be
+        # dropped, which keeps this off the common tick entirely. A lost
+        # controller reports EVERY application as absent, so untracking on that
+        # report would erase the worker's whole application list in one tick —
+        # the exact opposite of the visibility this exists to restore.
+        if await _controller_is_missing_off_loop():
+            self.logger.warning(
+                f"{len(candidates)} tracked application(s) are absent from the "
+                f"Ray Serve status report, but the Serve controller is missing, "
+                f"so absence says nothing about any one of them; keeping every "
+                f"tracking entry."
+            )
+            return []
+
+        dropped: List[str] = []
+        for application_id, application_info in candidates:
+            # The budget belongs to ONE deploy, exactly as the redeploy backoff's
+            # does. `deploy_app` bumps `last_updated_at` whenever it (re)deploys
+            # an id, so ticks recorded against an older value were accrued by a
+            # deployment that is already gone and must not be charged to the one
+            # tracked now. Without this a fresh deploy that REUSES the id
+            # inherits its predecessor's absence and is untracked within a tick
+            # or two of starting — destroying a live application. The identity
+            # check further down only closes the window INSIDE one call; this is
+            # what closes it across calls.
+            for_deploy = application_info.get("last_updated_at")
+            state = self._dropped_from_serve.get(application_id)
+            if state is None or state.get("for_deploy") != for_deploy:
+                state = {"ticks": 0, "for_deploy": for_deploy}
+            state["ticks"] += 1
+            self._dropped_from_serve[application_id] = state
+            ticks = state["ticks"]
+            if ticks < _DROPPED_FROM_SERVE_TOLERANCE:
+                self.logger.info(
+                    f"Application '{application_id}' is absent from the Ray "
+                    f"Serve status report with nothing left to restore it "
+                    f"({ticks}/{_DROPPED_FROM_SERVE_TOLERANCE}); keeping its "
+                    f"tracking entry for now."
+                )
+                continue
+            # Identity, not presence. A deploy may have replaced this entry
+            # between the walk above and here, and that replacement is a LIVE
+            # application which must not be untracked. The undeploy path guards
+            # itself the same way, for the same reason: the replacement is a
+            # different dict object, so `is` distinguishes "my entry is still
+            # here" from "somebody else's entry is here now", and a bare `in`
+            # cannot.
+            if self._deployed_applications.get(application_id) is not application_info:
+                self._dropped_from_serve.pop(application_id, None)
+                continue
+            self._deployed_applications.pop(application_id, None)
+            self._dropped_from_serve.pop(application_id, None)
+            self._redeploy_backoff.pop(application_id, None)
+            self._missing_from_status.pop(application_id, None)
+            self._deleted_pending_redeploy.discard(application_id)
+            self._identity_warned.discard(application_id)
+            dropped.append(application_id)
+            self.logger.warning(
+                f"Dropping the tracking entry for application "
+                f"'{application_id}' (artifact "
+                f"'{application_info.get('artifact_id')}'): Ray Serve has not "
+                f"reported it for {ticks} consecutive checks and nothing "
+                f"remains that would bring it back. It is no longer listed by "
+                f"get_app_status; redeploy it explicitly to run it again."
+            )
+        return dropped
 
     def _project_replicas(self, replicas: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Pick the fields the dashboard needs from each ReplicaDetails entry.
@@ -3322,6 +3456,11 @@ class AppsManager:
             )
             backoff_state["consecutive_failures"] = attempt
             backoff_state["next_attempt_at"] = now + delay
+
+        # Finally, reconcile entries for applications Serve has dropped. Done
+        # AFTER the redeploy walk so an application this tick just redeployed is
+        # never judged on the status report that preceded its redeploy.
+        await self._untrack_applications_serve_has_dropped(serve_status)
 
     async def _recover_from_controller_loss(self, application_ids: List[str]) -> bool:
         """Re-establish Ray Serve in-place after the controller was lost.
