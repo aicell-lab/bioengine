@@ -29,6 +29,8 @@ APP_DIR = Path(__file__).resolve().parent
 # losing that race once is ordinary, so retry briefly before failing the replica.
 _REGISTER_ATTEMPTS = 3
 _REGISTER_RETRY_SECONDS = 2.0
+# A disconnect is not instantaneous server-side, so the active-client refusal is waited out.
+_RECONNECT_ATTEMPTS = 3
 SERVICE_ID = "omezarr-view"
 
 
@@ -107,18 +109,20 @@ class OmeZarrViewApp:
         recreate. So re-registering through the same connection is refused identically, for ever.
         Only a new connection creates a new client entry.
 
-        The previous client is disconnected afterwards, not before: if the new connection fails we
-        still hold the old one. A torn-down client cannot always be disconnected cleanly, so that
-        failure is logged and swallowed -- it must not mask the registration outcome.
+        THE OLD CLIENT IS DISCONNECTED FIRST, and the order is the whole correctness of this
+        method. Hypha refuses a second LIVE client under an id that is already connected --
+        ``check_client`` pings the existing one and aborts with ``Client already exists and is
+        active`` -- so connecting before disconnecting guarantees the refusal, at the first
+        attempt, every time. Measured against a real server: with the old order the reconnect
+        raised ``ConnectionAbortedError`` immediately and the attempt budget was never reached,
+        and because ``async_init`` re-runs from the health check the replica could never
+        self-heal.
+
+        Holding the old client as a fallback was the reason for the old order, and it does not
+        apply: in the state that brings us here the server is not honouring that client's
+        registrations, so keeping it buys nothing and costs the reconnect.
         """
         previous = getattr(self, "hypha_client", None)
-        self.hypha_client = await connect_to_server(
-            {
-                "server_url": self.server_url,
-                "token": self._token,
-                "client_id": self.client_id,
-            }
-        )
         if previous is not None:
             try:
                 await previous.disconnect()
@@ -128,6 +132,43 @@ class OmeZarrViewApp:
                     type(exc).__name__,
                     exc,
                 )
+        self.hypha_client = await self._connect_pinned()
+
+    async def _connect_pinned(self):
+        """Connect under the pinned id, tolerating a server that still sees the old client.
+
+        Disconnecting is not instantaneous server-side: the id can still be held when the new
+        connection is attempted, and that is answered with ``Client already exists and is
+        active`` rather than a retryable error. So the active-client refusal specifically is
+        waited out; anything else propagates.
+        """
+        last: Optional[BaseException] = None
+        for attempt in range(1, _RECONNECT_ATTEMPTS + 1):
+            try:
+                return await connect_to_server(
+                    {
+                        "server_url": self.server_url,
+                        "token": self._token,
+                        "client_id": self.client_id,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - one refusal is retryable, others are not
+                if "already exists and is active" not in str(exc).lower():
+                    raise
+                last = exc
+                logger.warning(
+                    "the server still holds client %r as active (attempt %d/%d); waiting for "
+                    "it to drop before reconnecting.",
+                    self.client_id,
+                    attempt,
+                    _RECONNECT_ATTEMPTS,
+                )
+                if attempt < _RECONNECT_ATTEMPTS:
+                    await asyncio.sleep(_REGISTER_RETRY_SECONDS)
+        raise RuntimeError(
+            f"could not reconnect as client {self.client_id!r}: the server reports it still "
+            f"active after {_RECONNECT_ATTEMPTS} attempts. Last error: {last}"
+        )
 
     @staticmethod
     def _reads_as_absent(exc: BaseException) -> bool:
