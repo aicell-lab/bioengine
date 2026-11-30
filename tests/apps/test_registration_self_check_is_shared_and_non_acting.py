@@ -1007,3 +1007,77 @@ async def test_a_CONFIRMED_ABSENCE_also_opens_a_new_connection():
     assert (
         calls
     ), "premise: the register-and-confirm step must still run after the reconnect"
+
+
+# ---------------------------------------------------------------------------- arm 29
+@pytest.mark.asyncio
+async def test_the_REAL_register_and_confirm_opens_exactly_one_connection_when_it_works():
+    """Arm 28 measures the RIG'S STUB, and I put that in the brief myself. This measures the code.
+
+    `_register_and_confirm` has its own `_open_client()` call on its retry path, so now that the
+    recovery opens one up front the two could add up to a redundant second reconnect under the
+    pinned id — which is the churn everything here exists to avoid. Arm 28 cannot see it, because
+    the recovery it drives is a stub.
+
+    Two properties, and the second is what stops this arm being the next vacuous one:
+      * the happy case opens EXACTLY one — no redundant reconnect;
+      * the retry case is BOUNDED by one plus the register attempts, not unbounded.
+    """
+    module, cls = _load_app_class()
+
+    class _CountingClient(FakeClient):
+        """Reads absent until the service is registered, then present."""
+
+        def __init__(self, absent_reads=0):
+            super().__init__(mode="present")
+            self.registered = False
+            self.absent_reads = absent_reads
+            self.registers = 0
+
+        async def register_service(self, info):
+            self.registers += 1
+            self.registered = True
+            return {"id": f"{self.config.client_id}:{info['id']}"}
+
+        async def get_service(self, scoped):
+            self.asked.append(scoped)
+            if self.absent_reads > 0:
+                self.absent_reads -= 1
+                raise Exception(REAL_ABSENCE)
+            if not self.registered:
+                raise Exception(REAL_ABSENCE)
+            return {"id": scoped}
+
+    for absent_reads, label in ((0, "happy"), (99, "always absent")):
+        client = _CountingClient(absent_reads=absent_reads)
+        app = cls.__new__(cls)
+        app.hypha_client = client
+        app._asgi = object()
+        app.service_url = "https://example.invalid/app"
+        opens = []
+
+        async def _open(_c=client, _o=opens):
+            _o.append(1)
+            _c.registered = False  # a fresh connection has registered nothing yet
+
+        app._open_client = _open
+
+        if absent_reads == 0:
+            await app._recover_with_fresh_client()
+            assert len(opens) == 1, (
+                f"{label}: a successful recovery opened {len(opens)} connections; more than one is "
+                "a redundant reconnect under the pinned id"
+            )
+            assert (
+                client.registers == 1
+            ), f"{label}: registered {client.registers} times"
+        else:
+            with pytest.raises(RuntimeError):
+                await app._recover_with_fresh_client()
+            bound = 1 + (module._REGISTER_ATTEMPTS - 1)
+            assert len(opens) <= bound, (
+                f"{label}: {len(opens)} connections opened, bound is {bound}; the retry path must "
+                "not reconnect without limit"
+            )
+            # and the bound must actually be exercised, or the arm says nothing about it
+            assert len(opens) > 1, f"{label}: the retry path never reconnected at all"
