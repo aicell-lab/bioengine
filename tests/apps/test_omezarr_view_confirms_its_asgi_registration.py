@@ -56,17 +56,19 @@ def _load_app_class():
 class FakeServer:
     def __init__(self, drops: int = 0, read_error: Exception = None):
         self.store = {}
-        self.live_clients = set()      # ids with a LIVE connection -- behaviour (2)
+        self.live_clients = set()  # ids with a LIVE connection -- behaviour (2)
         self.drops = drops
         self.read_error = read_error
         self.queried = []
-        self.events = []               # ordered: ("connect", id) / ("disconnect", id)
+        self.events = []  # ordered: ("connect", id) / ("disconnect", id)
         self.connects = 0
         self.disconnects = 0
 
     def seed_proxy(self):
         self.store[f"{PROXY_CLIENT}:{SERVICE_ID}"] = {
-            "id": f"{PROXY_CLIENT}:{SERVICE_ID}", "type": "bioengine-app"}
+            "id": f"{PROXY_CLIENT}:{SERVICE_ID}",
+            "type": "bioengine-app",
+        }
         self.live_clients.add(PROXY_CLIENT)
 
     def tear_down(self, client_id):
@@ -84,7 +86,9 @@ class FakeServer:
         if not hits:
             raise KeyError(f"Service not found: ws/*:{sid}@*")
         if len(hits) > 1:
-            raise AssertionError(f"Multiple services found for ws/*:{sid}, e.g. {sorted(hits)}")
+            raise AssertionError(
+                f"Multiple services found for ws/*:{sid}, e.g. {sorted(hits)}"
+            )
         return self.store[hits[0]]
 
 
@@ -97,10 +101,11 @@ class FakeClient:
         key = f"{self.config.client_id}:{info['id']}"
         if self.server.drops > 0:
             self.server.drops -= 1
-            return {"id": key}              # RETURNS, stores nothing -- the measured failure
+            return {"id": key}  # RETURNS, stores nothing -- the measured failure
         if key in self.server.store:
             raise Exception(
-                f"Service already exists: {info['id']}, please specify a different id")
+                f"Service already exists: {info['id']}, please specify a different id"
+            )
         self.server.store[key] = dict(info)
         return {"id": key}
 
@@ -122,7 +127,8 @@ def _make_app(module, cls, server, *, start_connected=True):
         # BEHAVIOUR (2): one live connection per client id.
         if cid in server.live_clients:
             raise ConnectionAbortedError(
-                f"Failed to establish connection: Client already exists and is active: ws/{cid}")
+                f"Failed to establish connection: Client already exists and is active: ws/{cid}"
+            )
         server.connects += 1
         server.events.append(("connect", cid))
         server.live_clients.add(cid)
@@ -141,7 +147,9 @@ def _make_app(module, cls, server, *, start_connected=True):
         app.hypha_client = FakeClient(server, PINNED)
         server.live_clients.add(PINNED)
     else:
-        app.hypha_client = FakeClient(server, PINNED)   # object exists, server does NOT hold it
+        app.hypha_client = FakeClient(
+            server, PINNED
+        )  # object exists, server does NOT hold it
     return app
 
 
@@ -204,7 +212,9 @@ def test_a_healthy_register_RETURNS_with_the_proxy_present() -> None:
 
 
 # ---------------------------------------------------------------- ARM 4: recovery, with the refusal armed
-def test_a_confirmed_absence_DISCONNECTS_BEFORE_reconnecting_and_then_succeeds() -> None:
+def test_a_confirmed_absence_DISCONNECTS_BEFORE_reconnecting_and_then_succeeds() -> (
+    None
+):
     """A real Hypha server refuses a second live client under one id.
 
     Connecting before disconnecting is therefore refused at the first attempt with `Client already
@@ -220,8 +230,10 @@ def test_a_confirmed_absence_DISCONNECTS_BEFORE_reconnecting_and_then_succeeds()
     assert f"{PINNED}:{SERVICE_ID}" in server.store
     # the ORDER is the correctness: disconnect of the pinned id must precede its reconnect
     pinned = [e for e in server.events if e[1] == PINNED]
-    assert pinned[:2] == [("disconnect", PINNED), ("connect", PINNED)], (
-        f"expected disconnect-then-connect for {PINNED!r}, saw {pinned[:3]!r}")
+    assert pinned[:2] == [
+        ("disconnect", PINNED),
+        ("connect", PINNED),
+    ], f"expected disconnect-then-connect for {PINNED!r}, saw {pinned[:3]!r}"
 
 
 # ---------------------------------------------------------------- ARM 5: cannot-tell is not absence
@@ -234,7 +246,9 @@ def test_a_read_FAILURE_does_not_reconnect() -> None:
     with pytest.raises(RuntimeError):
         asyncio.run(app._register_and_confirm(URL))
 
-    assert server.connects == 0, "a read that merely FAILED must not trigger a reconnect"
+    assert (
+        server.connects == 0
+    ), "a read that merely FAILED must not trigger a reconnect"
 
 
 # ---------------------------------------------------------------- ARM 6: the torn-down state
@@ -250,7 +264,7 @@ def test_recovery_also_works_when_the_client_was_TORN_DOWN_server_side() -> None
     server = FakeServer(drops=1)
     server.seed_proxy()
     app = _make_app(module, cls, server)
-    server.tear_down(PINNED)        # client gone server-side; the app still holds its handle
+    server.tear_down(PINNED)  # client gone server-side; the app still holds its handle
 
     asyncio.run(app._register_and_confirm(URL))
 

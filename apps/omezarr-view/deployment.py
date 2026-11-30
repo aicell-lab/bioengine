@@ -126,7 +126,8 @@ class OmeZarrViewApp:
         if previous is not None:
             try:
                 await previous.disconnect()
-            except Exception as exc:  # noqa: BLE001 - never mask the registration outcome
+            except Exception as exc:  # noqa: BLE001
+                # A failed teardown must never mask the registration outcome.
                 logger.warning(
                     "could not disconnect the previous Hypha client cleanly: %s: %s",
                     type(exc).__name__,
@@ -158,7 +159,8 @@ class OmeZarrViewApp:
                         "client_id": self.client_id,
                     }
                 )
-            except Exception as exc:  # noqa: BLE001 - one refusal is retryable, others are not
+            except Exception as exc:  # noqa: BLE001
+                # One refusal is retryable; every other error propagates.
                 if "already exists and is active" not in str(exc).lower():
                     raise
                 last = exc
