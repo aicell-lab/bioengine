@@ -126,7 +126,8 @@ def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, 
     check NOTHING rather than to guess.
 
     Both spec formats are handled because the Zoo serves both, and reading one
-    through the other's shape is how #0958 broke six models:
+    through the other's shape is how a previous regression made six Zoo models
+    unreachable:
 
     * **0.4** carries a STRING ``axes`` ("bcyx") plus a separate ``shape``, which
       is either a fixed list ``[1, 1, 512, 512]`` or ``{"min": [...],
@@ -250,7 +251,7 @@ def _input_fit_error(
 ) -> Optional[str]:
     """Why these arrays cannot fit this model, or ``None`` if they might.
 
-    #1103. ``infer`` used to queue any array it could decode and only discover a
+    ``infer`` used to queue any array it could decode and only discover a
     shape mismatch after the model download and the queue wait — measured at
     334 s for a 2-D ``.npy`` sent to a 4-axis model, which spends a screening
     batch to learn something knowable up front. The model's declared input sizes
@@ -314,7 +315,8 @@ def _input_fit_error(
                 # Cellpose-SAM image over 256 px — a regression that already has
                 # an arm named after it in test_halo_skip_path.py. Whether a
                 # larger input is nonetheless unreturnable is the OUTPUT's
-                # question, and belongs to #1074, not here.
+                # question, and is the output-representability check's, not
+                # this one's.
                 if axis.get("space") and int(extent) > int(axis["fixed"]):
                     continue
                 if int(extent) != int(axis["fixed"]):
@@ -3941,8 +3943,9 @@ class EntryDeployment:
                     f"{type(value).__name__})."
                 )
 
-        # Two pre-checks, one RDF read. #1103 refuses an input that cannot FIT this
-        # model; #1074 refuses an input whose result this model cannot RETURN. The
+        # Two pre-checks, one RDF read. The first refuses an input that cannot FIT
+        # this model; the second refuses an input whose result this model cannot
+        # RETURN. The
         # declared sizes live in the RDF, a small YAML beside the weights, so both
         # share a single HTTP GET rather than the model download plus the queue wait
         # that used to precede the same refusal - measured at 334 s for a 2-D array

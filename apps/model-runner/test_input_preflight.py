@@ -1,4 +1,4 @@
-"""#1103 — an input that cannot fit the model is refused BEFORE it is queued.
+"""An input that cannot fit the model is refused BEFORE it is queued.
 
 ``infer`` used to queue any array it could decode. The shape mismatch surfaced
 only after the model download and the queue wait: measured at 334 s for a 2-D
@@ -10,7 +10,7 @@ The declared sizes are in the RDF, a small YAML beside the weights, so the
 answer is available before anything is enqueued.
 
 TWO SPEC FORMATS, and reading one through the other's shape is exactly how
-#0958 made six Zoo models unreachable, so both are covered here:
+A previous regression made six Zoo models unreachable, so both are covered here:
 
 * 0.4 — a STRING ``axes`` ("bcyx") plus a separate ``shape``, either a fixed
   list or ``{"min": [...], "step": [...]}``, where a step of 0 means fixed.
@@ -43,7 +43,7 @@ def _preflight():
     fn = getattr(entry, "_input_fit_error", None)
     assert fn is not None, (
         "entry._input_fit_error is absent: infer still queues an input that "
-        "cannot fit the model and fails it only after the queue wait (#1103)"
+        "cannot fit the model and fails it only after the queue wait"
     )
     return fn
 
