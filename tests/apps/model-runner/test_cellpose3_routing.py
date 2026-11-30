@@ -66,11 +66,70 @@ def test_every_listed_cellpose3_model_routes(entry_ns):
 
 
 def test_infer_passes_the_env_to_the_runtime():
-    """``infer`` must hand the chosen venv to ``predict_from_disk``."""
-    src = ENTRY.read_text()
-    call = src[src.index("predict_from_disk(") :]
-    call = call[: call.index(")\n")]
-    assert "python_env=_python_env_for(model_id)" in call, call
+    """The chosen venv must reach ``predict_from_disk``, through any indirection.
+
+    Asserted as a CHAIN over the AST, not by slicing the source from the first
+    occurrence of ``predict_from_disk(``. That slicing broke the moment the
+    dispatch moved behind a wrapper: the first occurrence became a mention in
+    the wrapper's own docstring, so the slice contained no ``python_env=`` and
+    the guard failed while the behaviour was intact. A guard keyed on one
+    textual call site cannot survive the call site moving, and its failure then
+    says nothing about the env.
+
+    The two links checked here are what the env actually travels along:
+      1. the infer driver passes ``python_env=_python_env_for(model_id)`` to
+         whatever performs the dispatch;
+      2. that dispatcher forwards its kwargs to ``predict_from_disk``.
+    """
+    tree = ast.parse(ENTRY.read_text())
+
+    def fn(name):
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name
+            ):
+                return node
+        return None
+
+    driver = fn("_execute_infer")
+    assert driver is not None, "_execute_infer not found in entry.py"
+
+    # link 1: the driver passes the chosen env to its dispatch call
+    dispatch_name, passed_env = None, False
+    for node in ast.walk(driver):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = getattr(node.func, "attr", None)
+        if callee not in ("predict_from_disk", "_dispatch_predict"):
+            continue
+        for kw in node.keywords:
+            if kw.arg == "python_env":
+                seg = ast.get_source_segment(ENTRY.read_text(), kw.value) or ""
+                if "_python_env_for(model_id)" in seg:
+                    dispatch_name, passed_env = callee, True
+    assert passed_env, (
+        "_execute_infer does not pass python_env=_python_env_for(model_id) to its "
+        "dispatch call, so a Cellpose-3 model would run in the wrong venv"
+    )
+
+    # link 2: if the dispatch is a wrapper, it must forward to the runtime
+    if dispatch_name == "_dispatch_predict":
+        wrapper = fn("_dispatch_predict")
+        assert wrapper is not None, "_dispatch_predict is called but not defined"
+        forwards = any(
+            getattr(node.func, "attr", None) == "predict_from_disk"
+            and (
+                any(k.arg is None for k in node.keywords)  # **call_kwargs
+                or any(k.arg == "python_env" for k in node.keywords)
+            )
+            for node in ast.walk(wrapper)
+            if isinstance(node, ast.Call)
+        )
+        assert forwards, (
+            "_dispatch_predict does not forward its kwargs to predict_from_disk, "
+            "so the env stops at the wrapper"
+        )
 
 
 def test_infer_no_longer_refuses_cellpose3():
