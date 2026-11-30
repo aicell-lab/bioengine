@@ -35,18 +35,19 @@ they are the whole basis for telling the faults apart.
 e6d5f480 with only this file added: 19 failed, 4 passed. Those numbers are not
 the evidence, and quoting them as if they were would overstate the module:
 
-* **16 of the 21** are unit arms on helpers that do not exist there. They fail
+* **17 of the 23** are unit arms on helpers that do not exist there. They fail
   by absence, which says nothing about behaviour.
-* **5 of the 21 discriminate**, because they run through ``get_model_rdf``,
-  ``get_model_documentation`` or ``_check_model_published_status`` and fail on
-  what the old code *does*: the documentation URL carrying a dict repr, and the
-  error paths that all came back as ``RuntimeError: Failed to download``.
-* **The 6 that pass are the controls**, and they are the reason the above is
+* **6 of the 23 discriminate**, because they run through one of the THREE paths
+  into a model — ``get_model_rdf``, ``_check_model_published_status`` (which is
+  ``infer``'s) and ``_fetch_file_list`` (which is ``test``'s) — and fail on what
+  the old code *does*: the documentation URL carrying a dict repr, and the error
+  paths that came back as ``Failed to download`` / ``Failed to fetch file list``.
+* **The 7 that pass are the controls**, and they are the reason the above is
   worth anything: a string documentation field, a declared documentation file
-  that is genuinely missing, a missing *file* on a real model, a 500, and the
-  two same-shaped controls on the cache path. Each describes behaviour the old
-  code already had correct, so a change that broke it would be caught here
-  rather than shipped.
+  that is genuinely missing, a missing *file* on a real model, a 500, and one
+  same-shaped control per cache path. Each describes behaviour the old code
+  already had correct, so a change that broke it would be caught here rather
+  than shipped.
 
 Plain pytest: no Ray, no network, no GPU.
 """
@@ -436,16 +437,61 @@ async def test_a_missing_FILE_body_on_the_infer_path_is_not_an_unknown_model():
     assert not isinstance(excinfo.value, ValueError)
 
 
-def test_both_paths_share_one_predicate_and_one_wording():
-    """A second copy of either is how the two paths would drift apart.
+def test_the_entry_predicate_DELEGATES_rather_than_copying(monkeypatch):
+    """A pasted copy of the predicate must not satisfy this.
 
-    This is a source-level identity check, not a behavioural one: the entry
-    deployment's staticmethod must BE the cache's function, and its own
-    unknown-model error must come from the cache's factory.
+    Comparing the two results instead — `True is True` — would pass on a
+    duplicated body, which is the exact drift the shared helper exists to
+    prevent, so this arm patches and checks that the call FOLLOWS.
+
+    So: replace the function the entry module resolves and assert the
+    staticmethod FOLLOWS. Note the patch target is ``entry.is_artifact_absent``,
+    not ``cache_module.is_artifact_absent``: entry does a ``from ... import``,
+    which binds its own name, so patching the cache module would not be seen
+    here and the arm would pass for the wrong reason.
     """
-    assert _ENTRY_CLS._is_artifact_absent(
-        _Response(404, BODY_ARTIFACT_ABSENT)
-    ) is cache_module.is_artifact_absent(_Response(404, BODY_ARTIFACT_ABSENT))
+    sentinel = object()
+    monkeypatch.setattr(entry, "is_artifact_absent", lambda _response: sentinel)
+    assert _ENTRY_CLS._is_artifact_absent(_Response(404, BODY_ARTIFACT_ABSENT)) is (
+        sentinel
+    ), (
+        "EntryDeployment._is_artifact_absent did not go through the shared "
+        "function — it carries its own copy, so the two paths can drift"
+    )
+
+
+def test_one_wording_for_an_unknown_model_wherever_it_is_raised():
     from_cache = str(cache_module.unknown_model_error("zz"))
     assert "Unknown model 'zz'" in from_cache
     assert "search_models" in from_cache
+    assert "Nothing failed to download." in from_cache
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_model_id_on_the_TEST_path_blames_the_id():
+    """``test()`` never reaches the published-status check.
+
+    It calls ``get_model_package`` with ``allow_unpublished=True``, which skips
+    that guard, so it lands in ``_fetch_file_list`` instead — where a mistyped
+    id used to come back as ``Failed to fetch file list for model '1'``.
+    """
+    cache = _cache_with(_Response(404, BODY_ARTIFACT_ABSENT))
+    fetch = _method_of(cache_module.ModelCache, "_fetch_file_list", cache)
+    with pytest.raises(ValueError) as excinfo:
+        await fetch(model_id="1", stage=True)
+
+    message = str(excinfo.value)
+    assert "Unknown model '1'" in message
+    assert "Failed to fetch file list" not in message
+
+
+@pytest.mark.asyncio
+async def test_a_real_failure_on_the_TEST_path_still_says_fetch_failed():
+    """Control: the same shape as the other two paths' controls."""
+    cache = _cache_with(_Response(500, "upstream exploded"))
+    fetch = _method_of(cache_module.ModelCache, "_fetch_file_list", cache)
+    with pytest.raises(RuntimeError) as excinfo:
+        await fetch(model_id="affable-shark", stage=False)
+
+    assert "Failed to fetch file list" in str(excinfo.value)
+    assert not isinstance(excinfo.value, ValueError)

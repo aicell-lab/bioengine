@@ -39,12 +39,19 @@ logger = logging.getLogger("ray.serve")
 def is_artifact_absent(response) -> bool:
     """Say whether a 404 means "no such model" rather than "no such file".
 
-    Defined here rather than on the entry deployment because BOTH paths into a
-    model need it and they do not share a class: ``get_model_rdf`` asks for a
-    file inside the artifact, while ``_check_model_published_status`` asks for
-    the artifact itself, and ``infer``/``test`` take the second one. Fixing only
-    the first left a mistyped model id still reported as a download failure on
-    the path callers actually use.
+    Defined here rather than on the entry deployment because THREE paths into a
+    model need it and they do not share a class:
+
+    * ``get_model_rdf`` asks for a file inside the artifact;
+    * ``_check_model_published_status`` asks for the artifact itself, and that
+      is the one ``infer`` takes;
+    * ``_fetch_file_list`` asks for the artifact's file listing, and that is the
+      one ``test`` takes — it calls ``get_model_package`` with
+      ``allow_unpublished=True``, which skips the published-status check
+      entirely.
+
+    Fixing only the first left a mistyped model id still reported as a download
+    failure on both of the paths callers actually use.
 
     The artifact endpoint answers both faults with 404 and separates them only
     in the body: a missing artifact yields ``{"detail": "Artifact not found"}``,
@@ -248,9 +255,10 @@ class ModelCache:
             )
 
         if is_artifact_absent(response):
-            # This is the path infer() and test() take, so it is the one a
-            # caller with a mistyped model id actually hits. Reporting it as a
-            # failed manifest download sent them to look at the network
+            # This is the path infer() takes, so it is one of the two a
+            # caller with a mistyped model id actually hits (test() takes
+            # _fetch_file_list instead, guarded the same way). Reporting it as
+            # a failed manifest download sent them to look at the network
             # instead of at their own string.
             raise unknown_model_error(model_id)
 
@@ -598,6 +606,13 @@ class ModelCache:
             response = await self._get_url_with_retry(
                 url=files_url, params={"stage": "false"}
             )
+
+        if is_artifact_absent(response):
+            # The third way into a model, and the one ``test()`` takes: it calls
+            # get_model_package with allow_unpublished=True, which SKIPS the
+            # published-status check, so it never reaches the guard there and
+            # would otherwise still report a mistyped id as a failed fetch.
+            raise unknown_model_error(model_id)
 
         try:
             response.raise_for_status()

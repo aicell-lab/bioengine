@@ -2408,10 +2408,11 @@ class EntryDeployment:
         """Say whether a 404 means "no such model" rather than "no such file".
 
         Delegates to ``model_cache.cache`` so this deployment and the cache
-        agree by construction. The cache needs the same question because
-        ``infer`` and ``test`` reach a model through
-        ``_check_model_published_status``, not through ``get_model_rdf`` — and
-        a second copy of the predicate here is how the two paths would drift.
+        agree by construction. The cache needs the same question twice over,
+        because neither ``infer`` nor ``test`` goes through ``get_model_rdf``:
+        ``infer`` reaches a model via ``_check_model_published_status`` and
+        ``test`` via ``_fetch_file_list``. A second copy of the predicate here
+        is how those paths would drift apart.
         """
         return is_artifact_absent(response)
 
