@@ -397,11 +397,16 @@ async def test_the_REAL_check_still_REFUSES_MEMORY_held_by_somebody_else():
 #
 # The delete's `except` used to only log, so the redeploy continued as though the old application
 # were gone. Measured live with an injected delete failure, against a control where the delete
-# succeeds: `serve.run` reused the surviving replica, so the call RETURNED SUCCESS, the status
-# reported the new version and RUNNING, and the application went on serving the OLD code. The
-# version field read the new version in BOTH columns, so only calling the application could tell
-# them apart. These arms pin the abort at the level a unit test can see: the raise, and the tracked
-# state left behind.
+# succeeds: the call RETURNED SUCCESS and the status reported the new version and RUNNING while
+# the OLD code was still answering. On a cluster with surge headroom the replica was then replaced
+# within seconds, so that is a WINDOW of false success, not a permanent stale deployment -- an
+# earlier reading here said "went on serving the old code" on the strength of a single ping taken
+# just after RUNNING, and a second ping 15s later would have corrected it.
+#
+# Whether it can last indefinitely is UNMEASURED; the case to suspect is `num_replicas=1` with no
+# room for a surge replica. The version field reads the new version in BOTH columns regardless, so
+# only calling the application can tell them apart. These arms pin the abort at the level a unit
+# test can see: the raise, and the tracked state left behind.
 
 
 def _make_manager_delete_fails(timeline: list, *, delete_raises: bool):
@@ -475,7 +480,13 @@ async def test_after_an_aborted_update_the_TRACKED_STATE_matches_what_is_running
         "`is_deployed` was cleared before the delete and never restored, so the monitor loop is "
         "told a running application is not deployed"
     )
-    assert "deployment_task" not in entry or entry.get("version") == OLD_VERSION
+    # The abort must not leave a half-built deployment behind that a later pass could mistake for
+    # work in progress. (The previous assertion here was `"deployment_task" not in entry or
+    # entry.get("version") == OLD_VERSION`, which the version assert above already guarantees --
+    # it could not fail, so it tested nothing.)
+    assert entry.get("deployment_task") is None, (
+        f"the aborted update left a deployment_task on the entry: {entry.get('deployment_task')!r}"
+    )
 
 
 @pytest.mark.asyncio
