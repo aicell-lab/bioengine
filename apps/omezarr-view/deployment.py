@@ -69,17 +69,34 @@ _NOTE_MAX_CHARS = 300
 # the endless reconnect loop the cap exists to prevent, arriving by the one route the consecutive
 # counter cannot see. So repairs are ALSO rate-limited: this many successful repairs inside the
 # window and the replica stops repairing and only reports.
+#
+# A RATE LIMIT, NOT A LATCH, and the difference matters to whoever reads the status. The window is
+# PRUNED on every count, so a flapping app stops repairing for the remainder of the window and then
+# repairs again -- it does not stay 404 until a human intervenes. A registration lost once an hour
+# never comes near the limit.
 _REPAIR_FLAP_CAP = 3
 _REPAIR_FLAP_WINDOW_S = 600.0
-# R1-2: THE WHOLE RECOVERY IS BOUNDED, because it runs inside the health check and every call in it
-# was unbounded: register, read-back, disconnect, connect, plus two 2 s sleeps. Measured with every
-# Hypha call taking L seconds and the register never sticking: L=2 -> `_health` took 24.0 s;
-# L=3 -> 34.0 s, over this deployment's `health_check_timeout_s=30`. A slow Hypha -- the premise of
-# the proxy-side outage -- therefore made the self-check itself fail a Serve health check, which is
-# the rejected design arriving through the timeout. The verify is bounded at _VERIFY_TIMEOUT_S and
-# the recovery at _RECOVERY_BUDGET_S, so one pass costs at most 5 + 10 = 15 s against a 30 s
-# timeout.
-_RECOVERY_BUDGET_S = 10.0
+# THE HEALTH CHECK MUST NOT WAIT FOR THE RECOVERY, and it must not CANCEL it either. Two measured
+# failures, in that order:
+#
+# 1. awaiting an unbounded recovery inside the health check: with every Hypha call at L seconds and
+#    the register never sticking, L=2 gave `_health` 24.0 s and L=3 gave 34.0 s, over this
+#    deployment's `health_check_timeout_s=30`. A slow server therefore made the self-check itself
+#    fail a Serve health check -- the rejected design arriving through the timeout.
+# 2. wrapping it in `asyncio.wait_for` fixed the timing and BROKE the recovery. The cancel lands
+#    wherever the recovery happens to be, and `_open_client` disconnects the old client BEFORE the
+#    new one is assigned -- an order that is itself required, because the server refuses a second
+#    LIVE client under a pinned id. A cancel in between leaves `self.hypha_client` pointing at a
+#    DISCONNECTED client, and the non-absence verdicts never reconnect, so the replica loses the
+#    RPC surface as well as the HTTP one. Measured: connects started/done 1/0, client closed, then
+#    five further checks reporting `unreachable` with no reconnect and `giving_up` false. That is
+#    strictly worse than the 404 this check exists to repair.
+#
+# So the recovery runs as a TASK the health check does not await and never cancels. The pass then
+# costs only the verify's bound (<= 5 s against 30 s), and the reconnect always runs to completion.
+# A recovery still in flight is not restarted; one that has been in flight for longer than the
+# watchdog is reported as stuck rather than cancelled, because cancelling is what caused (2).
+_RECOVERY_STUCK_AFTER_S = 120.0
 # DETECTION BOUND, stated rather than implied: worst case a loss is noticed one
 # `_VERIFY_INTERVAL_S` plus one `health_check_period_s` after it happens (the interval can expire
 # just after a check), so <= 90 s at the current settings, and recovery is attempted on that same
@@ -185,6 +202,10 @@ class OmeZarrViewApp:
         # absence report is overwritten by the PRESENT report of the same pass; without a
         # field that survives, the durable record would not show the loss at all.
         self._last_absence_at: Optional[float] = None
+        # The in-flight recovery. Never awaited by the health check and never cancelled.
+        self._recovery_task = None
+        self._recovery_started_at: Optional[float] = None
+        self._recovery_stuck = False
         self._last_verdict: Optional[str] = None
         self._last_verified_at: Optional[float] = None
         self._verify_note: Optional[str] = None
@@ -492,6 +513,46 @@ class OmeZarrViewApp:
                 exc,
             )
 
+    def _harvest_recovery(self, now: float) -> None:
+        """Fold a finished recovery task's outcome into the counters. Never raises.
+
+        The task is started and not awaited, so this is where its result is read. A task that is
+        still running is left alone -- the caller decides what to do about that.
+        """
+        task = self._recovery_task
+        if task is None or not task.done():
+            return
+        self._recovery_task = None
+        self._recovery_started_at = None
+        self._recovery_stuck = False
+        exc = None
+        try:
+            exc = task.exception()
+        except asyncio.CancelledError:
+            # Nothing in this class cancels it; a cancel can only come from the event loop
+            # shutting down, and then there is nothing to record.
+            return
+        if exc is None:
+            logger.info(
+                "in-place registration recovery for %r succeeded; the server holds it again.",
+                SERVICE_ID,
+            )
+            self._last_verdict = RegistrationVerdict.PRESENT.value
+            self._verify_note = None
+            self._consecutive_recoveries = 0
+            self._repairs_total += 1
+            self._repair_times.append(now)
+        else:
+            logger.error(
+                "in-place registration recovery for %r failed: %s: %s",
+                SERVICE_ID,
+                type(exc).__name__,
+                exc,
+            )
+            self._verify_note = _prefixed_note("recovery failed: ", _short_note(exc))
+        self._last_verified_at = time.time()
+        self._report_self_registration()
+
     async def _verify_and_recover(self) -> None:
         """Re-ask the server whether it still holds our registration, and fix it if not.
 
@@ -507,6 +568,30 @@ class OmeZarrViewApp:
         down, which is why there is no second copy of it to drift.
         """
         now = time.monotonic()
+        # Collect whatever a previously started recovery did, BEFORE deciding anything. A recovery
+        # is a task now, so its outcome arrives between passes rather than inline.
+        self._harvest_recovery(now)
+        if self._recovery_task is not None and not self._recovery_task.done():
+            # One at a time. Starting a second reconnect under the same pinned id while the first
+            # is still handshaking is precisely the collision this whole row is about, and
+            # cancelling the first is what broke the client last time.
+            elapsed = now - (self._recovery_started_at or now)
+            if elapsed >= _RECOVERY_STUCK_AFTER_S and not self._recovery_stuck:
+                self._recovery_stuck = True
+                logger.error(
+                    "in-place registration recovery for %r has been running %.0fs, past the %.0fs "
+                    "watchdog. NOT cancelling it: a cancel lands mid-reconnect and leaves this "
+                    "replica holding a disconnected client, which loses the RPC surface too. "
+                    "Reported as stuck instead.",
+                    SERVICE_ID,
+                    elapsed,
+                    _RECOVERY_STUCK_AFTER_S,
+                )
+                self._verify_note = _prefixed_note(
+                    "recovery stuck: ", f"{elapsed:.0f}s and still running"
+                )
+                self._report_self_registration()
+            return
         if now < self._next_verify_at:
             return
         self._next_verify_at = now + _VERIFY_INTERVAL_S
@@ -544,9 +629,10 @@ class OmeZarrViewApp:
         if self._recent_repairs() >= _REPAIR_FLAP_CAP:
             logger.error(
                 "registration self-check for %r: the server does not hold it, and %d repairs in "
-                "the last %.0fs have each been undone. NOT repairing again: the registration is "
-                "flapping, and reconnecting once a minute under the pinned id for ever is the "
-                "churn this cap exists to prevent. The condition is reported, not acted on.",
+                "the last %.0fs have each been undone. NOT repairing again IN THIS WINDOW: the "
+                "registration is flapping, and reconnecting once a minute under the pinned id for "
+                "ever is the churn this cap exists to prevent. The window is a rate limit and is "
+                "pruned, so repairs resume once the oldest falls out of it.",
                 SERVICE_ID,
                 self._recent_repairs(),
                 _REPAIR_FLAP_WINDOW_S,
@@ -583,51 +669,14 @@ class OmeZarrViewApp:
             self._consecutive_recoveries,
             _RECOVERY_ATTEMPT_CAP,
         )
-        try:
-            # The same recovery startup uses, and reusing it is the point: a confirmed absence
-            # under our own pinned client id means the client entry is the suspect, and only a new
-            # connection recreates it. `_register_and_confirm` reconnects on each confirmed
-            # absence and raises only if it never confirms.
-            #
-            # BOUNDED, because this runs inside the health check: every call inside it is
-            # unbounded and two 2 s sleeps are built in, so against a slow server the pass ran
-            # past `health_check_timeout_s` and failed the health check -- handing the condition
-            # to Serve, which is the design this avoids.
-            await asyncio.wait_for(
-                self._register_and_confirm(self.service_url or ""),
-                timeout=_RECOVERY_BUDGET_S,
-            )
-        except asyncio.TimeoutError:
-            logger.error(
-                "in-place registration recovery for %r did not finish within %.0fs and was "
-                "abandoned for this pass, so the health check stays inside its own timeout. "
-                "It will be retried after the backoff.",
-                SERVICE_ID,
-                _RECOVERY_BUDGET_S,
-            )
-            self._verify_note = _prefixed_note(
-                "recovery abandoned at the budget: ",
-                f"{_RECOVERY_BUDGET_S:.0f}s elapsed",
-            )
-        except Exception as exc:  # noqa: BLE001 - the health check must not raise
-            logger.error(
-                "in-place registration recovery for %r failed: %s: %s",
-                SERVICE_ID,
-                type(exc).__name__,
-                exc,
-            )
-            self._verify_note = _prefixed_note("recovery failed: ", _short_note(exc))
-        else:
-            logger.info(
-                "in-place registration recovery for %r succeeded; the server holds it again.",
-                SERVICE_ID,
-            )
-            self._last_verdict = RegistrationVerdict.PRESENT.value
-            self._verify_note = None
-            self._consecutive_recoveries = 0
-            self._repairs_total += 1
-            self._repair_times.append(time.monotonic())
-        self._last_verified_at = time.time()
+        # STARTED, not awaited, and never cancelled. The health check returns as soon as the
+        # verify's own bound is spent; the reconnect runs to completion on its own, so it can never
+        # be torn off between `_open_client`'s disconnect and its assignment.
+        self._recovery_task = asyncio.ensure_future(
+            self._register_and_confirm(self.service_url or "")
+        )
+        self._recovery_started_at = now
+        self._recovery_stuck = False
         self._report_self_registration()
 
     @bioengine.health_check

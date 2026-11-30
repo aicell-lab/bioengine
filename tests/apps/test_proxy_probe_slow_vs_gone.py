@@ -780,3 +780,48 @@ async def test_the_guard_asks_the_SERVER_not_the_local_registry(caplog) -> None:
         "the fix's clothes"
     )
     assert inst._registration_absent is True, "the flag must stay set"
+
+
+@pytest.mark.asyncio
+async def test_a_probe_whose_ask_RETURNS_NONE_is_treated_as_an_absence() -> None:
+    """Nothing here pinned the None case, so reverting it would have left this file green.
+
+    Every other `get_service_info` double in this file returns a dict or raises, so the branch that
+    reads a non-raising None as an absence had no arm at all. It is the stricter of the two
+    readings and the right one — reading a non-raising call as a registration that took is the bug
+    the verify exists to close — but "right and unpinned" is how a behaviour gets reverted by
+    someone who cannot see it.
+
+    Measured against production hypha for a service that IS present, `get_service_info` answers
+    with a truthy proxy and never None, so this branch does not fire in practice there. It still
+    has to be the behaviour, and it still has to be pinned.
+    """
+
+    class _NoneServer:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.disconnects = 0
+
+        async def get_service_info(self, _sid):
+            self.calls += 1
+            return None  # no exception, no service
+
+        async def disconnect(self):
+            self.disconnects += 1
+
+    server = _NoneServer()
+    inst = _bare_proxy(server=server, websocket_service_id="ws")
+    reported: list = []
+    inst._report_service_registration = lambda ok: reported.append(ok)
+
+    await inst._maintenance_tick()
+
+    assert server.calls == 1, "premise: the probe must have asked"
+    assert inst._registration_absent is True, (
+        "a non-raising None is the server answering that it does not have the service; reading it "
+        "as confirmation is the bug the verify was added to close"
+    )
+    assert (
+        inst._connection_lost is False
+    ), "an absence must not take the rebuild branch — that is the slow-vs-gone distinction"
+    assert reported == [], "nothing may be advertised on the strength of a None"

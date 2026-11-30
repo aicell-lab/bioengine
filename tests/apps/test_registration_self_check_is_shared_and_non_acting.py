@@ -119,6 +119,25 @@ class FakeProxyHandle:
         return self._Method(self)
 
 
+async def _drive(cls, app, passes=1):
+    """Run `passes` health checks, letting a started recovery task finish between them.
+
+    The recovery is a TASK the health check does not await, so its outcome is folded in by the
+    NEXT pass. An arm that ran one pass and asserted the repair had landed would be asserting
+    against a task that is still running.
+    """
+    out = None
+    for _ in range(passes):
+        out = await cls._health(app)
+        task = getattr(app, "_recovery_task", None)
+        if task is not None:
+            try:
+                await task
+            except Exception:
+                pass
+    return out
+
+
 def _instance(module, cls, client, handle=None, recover=None):
     """A part-built app instance: the self-check must not need a real __init__."""
     app = cls.__new__(cls)
@@ -131,6 +150,9 @@ def _instance(module, cls, client, handle=None, recover=None):
     app._repairs_total = 0
     app._repair_times = []
     app._last_absence_at = None
+    app._recovery_task = None
+    app._recovery_started_at = None
+    app._recovery_stuck = False
     app._last_verdict = None
     app._last_verified_at = None
     app._verify_note = None
@@ -253,7 +275,10 @@ async def test_a_confirmed_absence_RECOVERS_in_place_and_reports():
     handle = FakeProxyHandle()
     app, calls = _instance(module, cls, FakeClient(mode="absent"), handle)
 
-    out = await cls._health(app)
+    # TWO passes: the recovery is a task the health check does not await, so the first pass
+    # STARTS it and the second folds in its outcome. An arm that ran one pass and asserted the
+    # budget was cleared would be asserting against a task that is still running.
+    out = await _drive(cls, app, passes=2)
 
     assert calls == [app.service_url], "a confirmed absence must run the recovery"
     assert app._consecutive_recoveries == 0, "a successful recovery clears the budget"
@@ -307,7 +332,7 @@ async def test_recovery_is_CAPPED_so_a_reconnect_loop_cannot_replace_a_restart_l
         # force both clocks so the test measures the CAP and not the backoff
         app._next_verify_at = 0.0
         app._next_recovery_at = 0.0
-        out = await cls._health(app)
+        out = await _drive(cls, app)
         assert out["status"] == "ok", "the health check must never raise, even here"
 
     assert len(calls) == cap, f"expected exactly {cap} attempts, got {len(calls)}"
@@ -332,7 +357,7 @@ async def test_recovery_BACKS_OFF_so_a_refusing_server_costs_one_attempt_per_win
     # what the backoff is. If backoff were missing, every round would recover.
     for _ in range(5):
         app._next_verify_at = 0.0
-        await cls._health(app)
+        await _drive(cls, app)
 
     assert (
         len(calls) == 1
@@ -383,7 +408,7 @@ async def test_an_unreportable_signal_does_not_break_the_replica_or_the_recovery
     handle = FakeProxyHandle(explode=True)
     app, calls = _instance(module, cls, FakeClient(mode="absent"), handle)
 
-    out = await cls._health(app)
+    out = await _drive(cls, app, passes=2)
 
     assert out["status"] == "ok"
     assert calls == [app.service_url], "the recovery still ran"
@@ -399,7 +424,7 @@ async def test_an_app_with_no_proxy_handle_still_self_checks():
     app, calls = _instance(module, cls, FakeClient(mode="absent"), handle=None)
     assert not hasattr(app, "_bioengine_proxy_handle")
 
-    out = await cls._health(app)
+    out = await _drive(cls, app, passes=2)
 
     assert out["status"] == "ok"
     assert calls == [app.service_url]
@@ -419,8 +444,12 @@ async def test_cancellation_is_not_a_verdict():
 
 # ---------------------------------------------------------------------------- arm 13
 @pytest.mark.asyncio
-async def test_a_loss_REPAIRED_IN_THE_SAME_PASS_is_still_visible_in_the_signal():
-    """A repair that works inside one pass must not read like an app that never lost anything.
+async def test_a_loss_REPAIRED_BETWEEN_PASSES_is_still_visible_in_the_signal():
+    """A repair that works must not read like an app that never lost anything.
+
+    The repair is a task the health check does not await, so its success lands on the NEXT pass --
+    and the success path resets the verdict to PRESENT and clears the consecutive counter, so the
+    record at that point looks exactly like an app that never lost a thing.
 
     Measured against a real server before this arm existed: a confirmed absence repaired within the
     same `_health` call reported `verdict: present, recoveries: 0`, because the success path resets
@@ -435,7 +464,7 @@ async def test_a_loss_REPAIRED_IN_THE_SAME_PASS_is_still_visible_in_the_signal()
     handle = FakeProxyHandle()
     app, calls = _instance(module, cls, FakeClient(mode="absent"), handle)
 
-    out = await cls._health(app)
+    out = await _drive(cls, app, passes=2)
 
     assert calls, "premise: the recovery must have run for this arm to mean anything"
     assert out["status"] == "ok"
@@ -518,7 +547,7 @@ async def test_a_FLAPPING_loss_is_capped_too_not_just_a_failing_repair():
     for _ in range(20):
         app._next_verify_at = 0.0
         app._next_recovery_at = 0.0
-        out = await cls._health(app)
+        out = await _drive(cls, app)
         assert out["status"] == "ok", "the health check must never raise, even here"
 
     assert len(calls) == module._REPAIR_FLAP_CAP, (
@@ -527,6 +556,16 @@ async def test_a_FLAPPING_loss_is_capped_too_not_just_a_failing_repair():
     )
     assert handle.reports[-1]["giving_up"] is True
     assert handle.reports[-1]["repairs_total"] == module._REPAIR_FLAP_CAP
+    # A RATE LIMIT, NOT A LATCH: pruning the window lets repairs resume. Without this the cap
+    # could be a permanent give-up and the arm above would not notice.
+    app._repair_times = []
+    app._next_verify_at = 0.0
+    app._next_recovery_at = 0.0
+    await _drive(cls, app)
+    assert len(calls) == module._REPAIR_FLAP_CAP + 1, (
+        "once the window has emptied the app must repair again; a cap that never lifts would "
+        "leave the surface 404 until a human intervened"
+    )
 
 
 # ---------------------------------------------------------------------------- arm 16
@@ -556,15 +595,28 @@ async def test_the_health_check_stays_INSIDE_its_own_timeout_against_a_slow_serv
     elapsed = asyncio.get_running_loop().time() - t0
 
     assert out["status"] == "ok", "the health check must not raise"
+    # The TASK is the evidence the recovery was started, not `calls`: the pass returns before the
+    # scheduled coroutine has had a chance to run its first line, so asserting `calls` here reads
+    # as "no recovery" when in fact one is queued. This ordering is deliberate.
+    assert app._recovery_task is not None, "no recovery was started at all"
+    await asyncio.sleep(0)  # one loop tick, so the queued recovery actually enters
     assert calls, "premise: the recovery must have been attempted"
-    budget = module._RECOVERY_BUDGET_S + module._VERIFY_TIMEOUT_S
-    assert elapsed < budget + 1.0, f"_health took {elapsed:.1f}s, budget {budget:.0f}s"
-    # and the bound has to be comfortably under the deployment's own health check timeout, or the
-    # arm would pass while still being able to fail a real health check
+    # The pass does not await the recovery at all now, so the only thing it can spend is the
+    # verify's own bound. That is STRICTER than the earlier verify-plus-recovery budget.
+    budget = module._VERIFY_TIMEOUT_S
+    assert (
+        elapsed < budget + 1.0
+    ), f"_health took {elapsed:.1f}s, verify bound {budget:.0f}s"
     assert (
         budget < 30.0 * 0.6
-    ), f"the per-pass budget {budget:.0f}s is not comfortably inside health_check_timeout_s=30"
-    assert handle.reports[-1]["note"] and "budget" in handle.reports[-1]["note"]
+    ), f"the per-pass cost {budget:.0f}s is not comfortably inside health_check_timeout_s=30"
+    # AND the recovery must still be RUNNING after the pass returned. That is the direct evidence
+    # it was neither awaited nor cancelled -- and a cancel mid-reconnect is what left the replica
+    # holding a disconnected client, losing the RPC surface as well as the HTTP one.
+    assert (
+        app._recovery_task is not None and not app._recovery_task.done()
+    ), "the recovery was awaited or cancelled on the way out of the health check"
+    app._recovery_task.cancel()  # the arm's own cleanup, not the code's behaviour
 
 
 # ---------------------------------------------------------------------------- arm 17
@@ -591,7 +643,7 @@ async def test_the_absence_SURVIVES_the_last_write_wins_sink():
     handle = FakeProxyHandle()
     app, _ = _instance(module, cls, FakeClient(mode="absent"), handle)
 
-    await cls._health(app)
+    await _drive(cls, app, passes=2)
 
     final = handle.reports[-1]
     assert (
