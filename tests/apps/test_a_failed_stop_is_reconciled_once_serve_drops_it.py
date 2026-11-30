@@ -86,6 +86,23 @@ def _make_manager(
             spec={"entry_id": f"deployment:{ENTRY}", "classes": {}}
         ),
         "deployment_task": None,
+        # The remaining keys are the ones the status helper subscripts WITHOUT a default, so a
+        # missing one is a KeyError rather than a wrong answer. Enumerated over the helper's
+        # whole AST span (289 lines) rather than added one crash at a time — a first pass that
+        # read a fixed 250-line window reported 14 of the 18 and sent me round the loop twice.
+        "display_name": "Model Runner",
+        "description": "a worker-deployed application",
+        "authorized_users": ["*"],
+        "available_methods": [],
+        "application_kwargs": {},
+        "application_env_vars": {},
+        "application_resources": {},
+        "max_ongoing_requests": 10,
+        "disable_gpu": False,
+        "recovered_app": False,
+        "started_at": 1764000000.0,
+        "last_updated_at": 1764000000.0,
+        "last_updated_by": "a-worker-client",
     }
     if stop_left_behind:
         entry["stop_left_behind"] = True
@@ -103,7 +120,31 @@ def _make_manager(
     manager.ray_cluster = ray_cluster
     manager._deploy_application = AsyncMock()
     manager._renew_proxy_tokens = AsyncMock()
+    # Only reached on the TRACKED branch of _get_app_status; the reconciled branch returns
+    # before either of these. Stubbed so the status arm below can call the real status helper
+    # rather than a paraphrase of it.
+    manager._get_application_service_ids = AsyncMock(return_value=([], False))
+    manager._reported_token_issued_at = AsyncMock(return_value=None)
+    # Read by _get_startup_version_pin on the tracked branch of the status helper. Empty = no
+    # startup pin, which is the case under test; absent would be an AttributeError.
+    manager.startup_applications = []
     return manager
+
+
+async def _status(manager: AppsManager) -> dict:
+    """What a caller gets from ONE status read, with Ray Serve holding nothing.
+
+    Clause 4 is written about `get_app_status`'s own answer, "checkable from one call without
+    cross-referencing Serve" — so this arm calls the shipped status helper instead of asserting
+    the backing mapping, which is all the other arms here can see. `instance_details={}` is Ray
+    Serve reporting no applications, the state the whole row is about.
+    """
+    return await manager._get_app_status(
+        application_id=APP_ID,
+        instance_details={},
+        n_previous_replica=0,
+        logs_tail=0,
+    )
 
 
 def _tracked(manager: AppsManager) -> list:
@@ -261,3 +302,249 @@ async def test_a_running_deployment_task_defers_reconciliation() -> None:
         )
     finally:
         task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_one_status_call_distinguishes_the_reconciled_state() -> None:
+    """Clause 4, asserted on `get_app_status`'s OWN answer rather than the backing mapping.
+
+    The other arms read ``_deployed_applications``, which is what the status surface projects —
+    necessary, but a paraphrase. The clause is written about what a CALLER sees from one read,
+    so this drives the shipped status helper on both sides of reconciliation and shows the two
+    states are told apart without anyone consulting Ray Serve.
+
+    Before: the worker believes it is deployed, Serve has nothing, and the honest answer is
+    ``UNHEALTHY`` — indistinguishable, by design, from an application that really is unhealthy.
+    That ambiguity is the defect's user-visible face, and it persisted indefinitely.
+
+    After: the entry is gone, so the status helper's own early return answers ``NOT_RUNNING``
+    and names the remedy. A caller can act on that from one call.
+    """
+    manager = _make_manager(stop_left_behind=True)
+
+    before = await _status(manager)
+    assert before["status"] == "UNHEALTHY", (
+        "premise: before reconciliation the tracked-but-absent entry must read UNHEALTHY, or "
+        f"this arm is not measuring the state the row is about (got {before['status']!r})"
+    )
+
+    await _sweeps(manager, [], _MISSING_FROM_STATUS_TOLERANCE)
+    # NO assertion on the tracked mapping here, deliberately. An
+    # `assert _tracked(manager) == []` at this point reads like a harmless premise check and is
+    # not harmless: it restates what the first arm already pins, and because it comes FIRST it
+    # fires before the status read whenever reconciliation is broken. Measured — the mutant that
+    # removes the reconcile call then killed this arm on the mapping line instead of on the
+    # clause-4 line, so the arm's own claim was never the thing being tested. The status read
+    # below is this arm's whole verdict: if nothing was reconciled it still answers UNHEALTHY,
+    # and that is exactly the failure this arm should report.
+    after = await _status(manager)
+    assert after["status"] != "UNHEALTHY", (
+        "after reconciliation a caller still cannot tell this from a live-but-unhealthy "
+        f"application, which is the ambiguity clause 4 exists to remove (got {after!r})"
+    )
+    assert (
+        after["status"] == "NOT_RUNNING"
+    ), f"expected the reconciled state to read NOT_RUNNING from one call, got {after!r}"
+    # And the two answers must be distinguishable WITHOUT a second source: it is the status
+    # field itself that differs, not something the caller has to cross-reference.
+    assert before["status"] != after["status"]
+
+
+def test_the_fixture_entry_covers_every_key_the_status_helper_requires() -> None:
+    """One named failure instead of a KeyError in whichever arm happens to run first.
+
+    The status arm calls the real `_get_app_status`, which subscripts the tracked entry for 18
+    keys with no default. Building that fixture by crashing and adding a key at a time took two
+    rounds, and a window-bounded grep reported 14 of the 18 — so the set is derived here from
+    the helper's own AST span, and compared against what `_make_manager` actually builds.
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    # The METHOD's source, dedented -- not the class's. `inspect.cleandoc` on a whole class
+    # strips the body's indentation relative to the `class` line and the result does not parse.
+    src = textwrap.dedent(inspect.getsource(AppsManager._get_app_status))
+    helper = next(
+        n
+        for n in ast.walk(ast.parse(src))
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "_get_app_status"
+    )
+    required = {
+        n.slice.value
+        for n in ast.walk(helper)
+        if isinstance(n, ast.Subscript)
+        and isinstance(n.value, ast.Name)
+        and n.value.id == "application_info"
+        and isinstance(n.slice, ast.Constant)
+        and isinstance(n.slice.value, str)
+    }
+    assert len(required) >= 15, (
+        f"only {len(required)} required keys were found, which means this extraction has "
+        "stopped matching the helper and would pass vacuously"
+    )
+    have = set(_make_manager(stop_left_behind=True)._deployed_applications[APP_ID])
+    assert not (required - have), (
+        f"the status helper now subscripts {sorted(required - have)}, which the fixture entry "
+        "does not provide — add them to _make_manager rather than letting an arm KeyError"
+    )
+
+
+# ──────── the production half: arms that drive the REAL _undeploy_application ────────────────
+#
+# Every arm above hand-writes `stop_left_behind` into the fixture. That pins the reconcile and
+# pins NOTHING about the code that sets the marker — measured by an independent reviewer:
+# replacing the marker write with `pass` left 35 arms and all of tests/apps green with the defect
+# fully restored. These arms close that hole by running the real stop path.
+
+
+class _StopDriver:
+    """Routes `call_with_reconnect` by the function being called.
+
+    A blanket mock cannot express these arms: the same method carries BOTH `serve.delete` (which
+    one arm needs to RAISE) and the `serve.status` read the monitor sweeps use (which must keep
+    answering). Keying on the callable's name is what lets one arm fail the delete and still
+    sweep afterwards.
+    """
+
+    def __init__(self, delete_raises: bool) -> None:
+        self.delete_raises = delete_raises
+        self.serve_ids: list = []
+        self.deletes = 0
+
+    def __call__(self, fn, *args):
+        # SYNCHRONOUS on purpose. As an `AsyncMock` side effect, an `async def` is called but
+        # its coroutine is handed back unawaited — measured: the router's body never ran, the
+        # delete silently "succeeded", and the Serve read returned a coroutine object that
+        # `_serve_application_names` turned into "cannot tell". Two arms then passed for
+        # reasons that had nothing to do with what they assert. A sync side effect's return
+        # value (or exception) is what AsyncMock resolves to, which is the behaviour wanted.
+        name = getattr(fn, "__name__", "")
+        if name == "delete":
+            self.deletes += 1
+            if self.delete_raises:
+                raise RuntimeError("Ray Serve refused the delete")
+            return None
+        return _serve_status(self.serve_ids)
+
+
+def _make_stop_manager(
+    *, delete_raises: bool, build_cancel_unconfirmed: bool
+) -> AppsManager:
+    """A manager whose `_undeploy_application` can actually be driven."""
+    manager = _make_manager(stop_left_behind=False, auto_redeploy=True)
+    manager._deployed_applications[APP_ID]["stopping"] = False
+
+    driver = _StopDriver(delete_raises)
+    manager._stop_driver = driver
+    manager.ray_cluster.call_with_reconnect = AsyncMock(side_effect=driver)
+    manager.ray_cluster.proxy_actor_handle.clear_application_replicas.remote = (
+        AsyncMock(return_value=None)
+    )
+
+    manager.app_builder = MagicMock()
+    # Called TWICE by the stop path: once to discard any stale record, once to read this
+    # stop's. Only the SECOND answer decides `build_cancel_unconfirmed`.
+    manager.app_builder.take_unconfirmed_build_cancellation = MagicMock(
+        side_effect=[False, build_cancel_unconfirmed, False, False]
+    )
+    manager._cancel_deployment_process = AsyncMock(return_value=None)
+    # A delete that SUCCEEDED and whose confirm window stayed clear. The failed-delete arm
+    # never reaches this, because a raising delete skips the confirm entirely.
+    manager._delete_and_confirm_absent = AsyncMock(return_value=True)
+    manager._unregister_application_services = AsyncMock(return_value=None)
+    return manager
+
+
+async def _stop(manager: AppsManager) -> None:
+    await manager._undeploy_application(APP_ID, user_id="a-user")
+
+
+async def _sweeps_driven(manager: AppsManager, serve_app_ids, n: int) -> None:
+    """Sweeps for a driven manager, whose Serve answer comes from the router."""
+    manager._stop_driver.serve_ids = list(serve_app_ids)
+    for _ in range(n):
+        await manager.monitor_applications()
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_FAILS_sets_the_marker_and_is_later_reconciled() -> None:
+    """The production half, end to end, through the real stop path.
+
+    This is the state the incident was in: `serve.delete` raised, so the stop could not confirm
+    the application gone and kept the entry. Nothing here writes the marker by hand — if the
+    stop path stops setting it, this arm is what notices.
+    """
+    manager = _make_stop_manager(delete_raises=True, build_cancel_unconfirmed=False)
+
+    await _stop(manager)
+    assert manager._stop_driver.deletes == 1, (
+        "premise: the arm must actually have reached serve.delete, or it is not driving the "
+        "stop path at all"
+    )
+    entry = manager._deployed_applications.get(APP_ID)
+    assert entry is not None, (
+        "a stop that could not confirm the application gone must KEEP the entry — dropping it "
+        "makes the application invisible to get_app_status and unstoppable"
+    )
+    assert entry.get("stop_left_behind") is True, (
+        "the stop path did not mark the entry, so reconciliation will never consider it and "
+        "the entry stays for ever — the defect, with the fix present but unreachable"
+    )
+    assert (
+        entry.get("auto_redeploy") is False
+    ), "a failed stop must not leave auto_redeploy on"
+
+    await _sweeps_driven(manager, [], _MISSING_FROM_STATUS_TOLERANCE)
+    assert _tracked(manager) == [], (
+        "Ray Serve reported it absent on the full tolerance of sweeps after a failed stop, so "
+        "the entry must be gone"
+    )
+    assert APP_ID not in manager._missing_from_status, (
+        "the absence counter outlived the entry it belonged to. A later redeploy of this id "
+        "with auto_redeploy on would then have its FIRST absence read as already past the "
+        "tolerance and be redeployed immediately"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_build_cancel_is_NOT_reconciled_away() -> None:
+    """The fifth state: all four reconcile conditions hold and the application may still return.
+
+    Found by an independent reviewer, and it is a real hazard rather than a theoretical one.
+    Here the delete SUCCEEDED and the confirm window stayed clear, so Serve already reports the
+    application absent. The entry is kept for a different reason: the build task behind it was
+    never confirmed finished, and if it reaches ``serve.run`` the application comes back.
+
+    None of the reconcile's guards can see that task — ``_in_flight_deploys`` covers only
+    ``deploy_app``'s own call, and ``deployment_task`` is set to None by its own ``finally``. So
+    if this branch carried the marker, the entry would be dropped after the tolerance and a late
+    re-creation would be an orphan nothing lists and ``stop_app`` refuses: strictly worse than
+    the defect being fixed. The marker therefore belongs to the failed-delete case ONLY, and the
+    remedy for this branch stays the orphan sweep, exactly as its own comment says.
+    """
+    manager = _make_stop_manager(delete_raises=False, build_cancel_unconfirmed=True)
+
+    await _stop(manager)
+    entry = manager._deployed_applications.get(APP_ID)
+    assert (
+        entry is not None
+    ), "premise: this branch keeps the entry, so that a late re-creation is visible"
+    assert entry.get("stop_left_behind") is not True, (
+        "an unconfirmed build cancellation must NOT carry the reconcile marker: the reconcile "
+        "cannot see the build task that may re-create the application, so marking this entry "
+        "makes a late re-creation an untracked orphan"
+    )
+
+    await _sweeps_driven(manager, [], _MISSING_FROM_STATUS_TOLERANCE * 3)
+    assert _tracked(manager) == [APP_ID], (
+        "the entry was reconciled away while a never-confirmed build task could still "
+        "re-create the application — the re-creation is now invisible and unstoppable"
+    )
+
+    # And the thing it was kept FOR: Ray Serve lists the application again.
+    await _sweeps_driven(manager, [APP_ID], 1)
+    assert _tracked(manager) == [
+        APP_ID
+    ], "the build task re-created the application and the worker must still be listing it"

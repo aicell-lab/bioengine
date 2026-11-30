@@ -1444,7 +1444,12 @@ class AppsManager:
         Four conditions, every one required, because each rules out a way of untracking something
         that is still real:
 
-        * the entry carries ``stop_left_behind`` — only a stop that failed is ever a candidate;
+        * the entry carries ``stop_left_behind`` — set ONLY where the Ray Serve delete itself
+          failed, so only that case is ever a candidate. A stop kept for an unconfirmed build
+          cancellation deliberately does NOT carry it: there the delete succeeded and Serve
+          already reports the application absent, and the entry is kept for a build task none
+          of the conditions below can see, so reconciling it would turn a late re-creation into
+          an orphan. That branch's remedy is the orphan sweep, not this;
         * Ray Serve does not list the application;
         * no deploy is mid-build for that id (``_in_flight_deploys``) — absence from Serve during
           a build is the normal deploy window, not a ghost, and this is the condition that keeps
@@ -1805,7 +1810,25 @@ class AppsManager:
             # reconciliation to stops that left something behind: an application that is merely
             # absent mid-build is never a candidate, which is how the exit below can exist
             # without untracking a deploy that is still coming up.
-            application_info["stop_left_behind"] = True
+            #
+            # ONLY for the failed-delete reason, and that restriction is load-bearing. The two
+            # reasons keep the entry for DIFFERENT facts, and only one of them is a fact Ray
+            # Serve can later settle:
+            #
+            # * `delete_failed` — the application is (or may still be) IN Ray Serve. Serve
+            #   dropping it is therefore a real answer, and reconciling on that answer is the
+            #   whole point of this change.
+            # * `build_cancel_unconfirmed` — the delete SUCCEEDED and the confirm window stayed
+            #   clear, so Serve already reports it absent. The entry is kept for something
+            #   Serve cannot speak to at all: a build task that was never confirmed finished
+            #   and may yet reach `serve.run`. None of the reconcile's guards can see that task
+            #   — `_in_flight_deploys` covers only `deploy_app`'s own call, and
+            #   `deployment_task` is set to None by its own `finally`. Marking this entry would
+            #   therefore drop it after the tolerance and turn a late re-creation into an
+            #   orphan nothing lists and `stop_app` refuses: strictly worse than the defect
+            #   this change fixes. Its remedy stays the orphan sweep, as its branch says.
+            if delete_failed:
+                application_info["stop_left_behind"] = True
             self._deployed_applications[application_id] = application_info
             # "FAILED" is kept as the one greppable token for "this stop left something
             # behind", whichever of the two reasons it was: an operator and a log watcher
