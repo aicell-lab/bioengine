@@ -2780,10 +2780,24 @@ class AppsManager:
         """
         if not server or not isinstance(server, RemoteService):
             raise ValueError("Invalid server connection provided.")
-        if not isinstance(admin_users, list) or not all(
-            isinstance(user, str) for user in admin_users
-        ):
-            raise ValueError("Invalid admin_users list provided.")
+        if not isinstance(admin_users, list):
+            raise ValueError(
+                f"Invalid admin users: expected a list, got {type(admin_users).__name__}."
+            )
+        # Name the entries that are wrong. The bare "Invalid admin_users list provided."
+        # sent an operator looking at their own --admin-users, which was a valid list of
+        # strings -- the offending entry had been added by the worker itself, so no value
+        # of that flag could get past it, and each guess cost a full cluster start because
+        # this runs after Ray is up. A message that says WHICH entry is wrong turns that
+        # into one read.
+        not_strings = [user for user in admin_users if not isinstance(user, str)]
+        if not_strings:
+            raise ValueError(
+                f"Invalid admin users: {len(not_strings)} entr"
+                f"{'y is' if len(not_strings) == 1 else 'ies are'} not a string: "
+                f"{', '.join(repr(user) for user in not_strings)}. "
+                f"Full list: {admin_users!r}."
+            )
 
         # Store server connection and list of admin users
         self.server = server
