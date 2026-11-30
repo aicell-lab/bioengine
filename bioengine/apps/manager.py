@@ -1485,6 +1485,10 @@ class AppsManager:
             # Cannot tell. Not "absent".
             return []
 
+        # THIS reconcile's own counter, deliberately NOT the monitor's `_missing_from_status`.
+        # See `_stop_left_behind_absences` for why sharing it was a measured defect.
+        absences = self._stop_left_behind_absences()
+
         reconciled: List[str] = []
         for application_id in candidates:
             application_info = self._deployed_applications.get(application_id)
@@ -1493,21 +1497,25 @@ class AppsManager:
             if application_id in serve_names:
                 # Still there: this is the case the retention exists for. Keep it, and reset the
                 # absence count so a reappearance cannot be averaged away with earlier absences.
-                self._missing_from_status.pop(application_id, None)
+                absences.pop(application_id, None)
                 continue
             if application_id in self._in_flight_deploys():
+                # A build interrupts "consecutive absence of THIS ghost".
+                absences.pop(application_id, None)
                 continue
             task = application_info.get("deployment_task")
             if task is not None and not task.done():
+                # So does a live task.
+                absences.pop(application_id, None)
                 continue
 
-            missing_ticks = self._missing_from_status.get(application_id, 0) + 1
-            self._missing_from_status[application_id] = missing_ticks
+            missing_ticks = absences.get(application_id, 0) + 1
+            absences[application_id] = missing_ticks
             if missing_ticks < _MISSING_FROM_STATUS_TOLERANCE:
                 continue
 
             self._deployed_applications.pop(application_id, None)
-            self._missing_from_status.pop(application_id, None)
+            absences.pop(application_id, None)
             reconciled.append(application_id)
             self.logger.info(
                 f"Application '{application_id}' was kept tracked by a failed stop; Ray Serve "
@@ -4275,6 +4283,36 @@ class AppsManager:
                 f"code that is already running — pass version='{latest_version}' "
                 f"to roll forward."
             )
+
+    def _stop_left_behind_absences(self) -> dict:
+        """Consecutive absences counted for entries a failed stop left behind: id -> count.
+
+        SEPARATE from `_missing_from_status`, and the separation is a fix for a measured defect
+        rather than a preference. This reconcile first reused the monitor's counter, reasoning
+        that the monitor only walks `auto_redeploy` entries while a marked entry has the flag
+        off, so the two could not collide. That is true of the marked ENTRY and false of the
+        ID. `_missing_from_status` is keyed by application id, so once a redeploy installs a
+        fresh dict under the same id — `auto_redeploy` True, no marker — the monitor reads the
+        GHOST's accumulated count as the new application's. One incomplete Serve report then
+        fires an immediate redeploy, logged as "absent for N consecutive checks" over checks
+        that belonged to the dead entry, which is precisely what that tolerance exists to
+        prevent. Recovery BY redeploy is how the measured incident's other ids came back, so
+        the window is ordinary.
+
+        Clearing the shared counter at this method's own exits does NOT fix it: the replacement
+        dict carries no marker, so it is never a candidate here and no exit of this method ever
+        runs for it. Nor may this method clear counts for non-candidates wholesale — the
+        monitor's own legitimate counts live in that dict, and wiping them would disable the
+        auto-redeploy tolerance outright. Not sharing is the only version with neither failure.
+
+        Lazily, because ``AppsManager`` is also built with ``object.__new__`` on test and
+        recovery paths that never run ``__init__``.
+        """
+        counts = getattr(self, "_stop_left_behind_absence_counts", None)
+        if counts is None:
+            counts = {}
+            self._stop_left_behind_absence_counts = counts
+        return counts
 
     def _in_flight_deploys(self) -> dict:
         """Mid-build deploys: application_id -> the version the caller asked for.

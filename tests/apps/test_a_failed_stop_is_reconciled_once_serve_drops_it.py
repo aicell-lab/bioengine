@@ -501,10 +501,15 @@ async def test_a_delete_that_FAILS_sets_the_marker_and_is_later_reconciled() -> 
         "Ray Serve reported it absent on the full tolerance of sweeps after a failed stop, so "
         "the entry must be gone"
     )
+    assert APP_ID not in manager._stop_left_behind_absences(), (
+        "the absence counter outlived the entry it belonged to. A later marked entry under the "
+        "same id would start from a count that was never about it"
+    )
+    # And the MONITOR's counter must never have been touched by the reconcile at all: sharing
+    # it is what let a ghost's count be inherited by a redeploy of the same id.
     assert APP_ID not in manager._missing_from_status, (
-        "the absence counter outlived the entry it belonged to. A later redeploy of this id "
-        "with auto_redeploy on would then have its FIRST absence read as already past the "
-        "tolerance and be redeployed immediately"
+        "the reconcile wrote to the monitor's shared counter; a redeploy of this id would "
+        "inherit the ghost's absence count and could be redeployed on its first absent tick"
     )
 
 
@@ -705,3 +710,63 @@ async def test_a_redeploy_DURING_a_failing_stop_is_not_marked_or_overwritten() -
         )
     finally:
         new_task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_redeploy_does_not_INHERIT_the_ghosts_absence_count() -> None:
+    """The fifth state, and a different class from the other four.
+
+    `_missing_from_status` is keyed by application ID, not by dict, and it is shared with the
+    monitor's own auto-redeploy tolerance. The reconcile increments it for a marked entry; if a
+    redeploy of that id then installs a fresh dict — `auto_redeploy` True, no marker — the main
+    loop reads the GHOST's count as the new application's. One incomplete Serve report then
+    fires an immediate redeploy, logged as "absent for 3 consecutive checks" where the checks
+    belonged to the dead entry.
+
+    That defeats precisely what the tolerance exists for: redeploying on a single incomplete
+    report destroys the in-flight state of a healthy application. And recovery BY redeploy is
+    how the measured incident's other two ids came back, so the window is ordinary.
+
+    It is round 1's counter leak reached through REPLACEMENT rather than through the drop, which
+    is why fixing the drop path alone was not enough.
+    """
+    manager = _make_manager(stop_left_behind=True)
+    manager._deploy_application = AsyncMock()
+
+    # Run the ghost's count up to one below the tolerance.
+    await _sweeps(manager, [], _MISSING_FROM_STATUS_TOLERANCE - 1)
+    ghost_count = manager._missing_from_status.get(APP_ID)
+    assert _tracked(manager) == [APP_ID], "premise: the marked entry is still tracked"
+
+    # Now replace the dict the way deploy_app's update path does: fresh entry, auto_redeploy ON,
+    # no marker, and a build still running.
+    async def _building() -> None:
+        await asyncio.sleep(3600)
+
+    task = asyncio.create_task(_building())
+    try:
+        fresh = dict(manager._deployed_applications[APP_ID])
+        fresh.pop("stop_left_behind", None)
+        fresh["auto_redeploy"] = True
+        fresh["deployment_task"] = task
+        fresh["is_deployed"] = asyncio.Event()
+        fresh["is_deployed"].set()
+        manager._deployed_applications[APP_ID] = fresh
+        manager._verify_running_identities = AsyncMock(return_value=(None, None, None))
+
+        # ONE absent tick. For a genuinely new application this is its FIRST absence.
+        await _sweeps(manager, [], 1)
+
+        inherited = manager._missing_from_status.get(APP_ID, 0)
+        assert inherited <= 1, (
+            f"the replacement application inherited the ghost's absence count "
+            f"(ghost had {ghost_count}, the new entry reads {inherited} after ONE absent tick), "
+            f"so the monitor's tolerance is spent before this application has been absent twice"
+        )
+        assert manager._deploy_application.await_count == 0, (
+            "a redeploy fired on the replacement application's FIRST absent tick, because the "
+            "tolerance was already spent by the ghost that previously held this id — one "
+            "incomplete Serve report is now enough to destroy a healthy app's in-flight state"
+        )
+    finally:
+        task.cancel()
