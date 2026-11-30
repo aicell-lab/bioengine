@@ -147,29 +147,41 @@ def latest_committed_version(artifact: Dict[str, Any]) -> Optional[str]:
     return max(versions, key=lambda v: v["created_at"])["version"]
 
 
-def _git_ignored(directory_path: Path, relative_paths: List[Path]) -> Set[Path]:
-    """The subset of ``relative_paths`` git would ignore, empty if it cannot say.
+def _git_ignored(directory_path: Path, relative_paths: List[Path]) -> Dict[Path, str]:
+    """``relative_paths`` git would ignore, mapped to the rule that matched; empty if it cannot say.
+
+    The rule is git's own ``<source>:<line>:<pattern>`` from ``check-ignore -v``, so a caller can
+    quote the exact line responsible instead of saying only that something was ignored. That is
+    the difference between "a file was dropped" and "``.gitignore:12:*.pt`` dropped it".
 
     An app directory is not always a checkout — this also runs inside a Ray actor
     against a runtime_env staging directory — so "not a work tree" is a normal
     answer and yields no filtering rather than an error.
     """
     if not relative_paths:
-        return set()
+        return {}
     try:
         proc = subprocess.run(
-            ["git", "-C", str(directory_path), "check-ignore", "--stdin"],
+            ["git", "-C", str(directory_path), "check-ignore", "-v", "--stdin"],
             input="\n".join(str(p) for p in relative_paths),
             capture_output=True,
             text=True,
         )
     except OSError:
-        return set()
+        return {}
     # 0 = some path is ignored, 1 = none are. Anything else (128 for "not a git
     # repository") means git did not answer the question that was asked.
     if proc.returncode not in (0, 1):
-        return set()
-    return {Path(line) for line in proc.stdout.splitlines() if line}
+        return {}
+    # `-v` prints `<source>:<line>:<pattern>\t<path>`. Split on the LAST tab: a pattern may
+    # itself contain one, while a path reported by --stdin is echoed back as it was given.
+    ignored: Dict[Path, str] = {}
+    for line in proc.stdout.splitlines():
+        if not line or "\t" not in line:
+            continue
+        rule, _, name = line.rpartition("\t")
+        ignored[Path(name)] = rule
+    return ignored
 
 
 def create_file_list_from_directory(
@@ -221,6 +233,7 @@ def create_file_list_from_directory(
     candidates = sorted(p for p in directory_path.rglob("*") if p.is_file())
     relatives = [p.relative_to(directory_path) for p in candidates]
     ignored = _git_ignored(directory_path, relatives)
+    skipped_by_git: List[Tuple[Path, str]] = []
 
     for file_path, relative_path in zip(candidates, relatives):
         # A committed artifact version is immutable, so a local leftover swept in
@@ -230,10 +243,16 @@ def create_file_list_from_directory(
         # no work tree for git to answer from, and `git check-ignore` never reports
         # `.git` as ignored, so uploading a directory that is itself a repository
         # root would otherwise publish `.git/config` and any token in a remote URL.
+        if relative_path in ignored:
+            # Recorded, not silently dropped. A single ignored asset is the dangerous case:
+            # the upload SUCCEEDS, the version commits immutably, and the app then fails at
+            # import against something nobody can amend. One WARNING per path, naming git's
+            # own rule, is what lets a caller see it while the upload can still be stopped.
+            skipped_by_git.append((relative_path, ignored[relative_path]))
+            continue
         if (
             "__pycache__" not in relative_path.parts
             and ".git" not in relative_path.parts
-            and relative_path not in ignored
         ):
             # Read file content
             try:
@@ -271,6 +290,31 @@ def create_file_list_from_directory(
             files.append(
                 {"name": str(relative_path), "content": content, "type": file_type}
             )
+
+    if skipped_by_git:
+        # One line per path, so a reader sees WHICH files and WHICH rule, not a count.
+        logger = create_logger("ArtifactUtils")
+        for relative_path, rule in skipped_by_git:
+            logger.warning(
+                f"Not packing '{relative_path}': git ignores it ({rule}). A committed "
+                f"artifact version is immutable, so anything git hides is left out. Run "
+                f"`git check-ignore -v {relative_path}` in {directory_path} to confirm."
+            )
+
+    if not files and skipped_by_git:
+        # Refuse ONLY here. Without this the caller gets [] and the first failure is
+        # `No manifest file found in files list` further down, which names neither git nor
+        # the empty list -- so a present, correctly named manifest reads as missing.
+        # A partially ignored directory is NOT refused: measured against this repo's own
+        # apps, that would block three working uploads whose only ignored files are tool
+        # droppings (.pytest_cache, .svamp).
+        detail = "; ".join(f"'{rp}' ({rule})" for rp, rule in skipped_by_git)
+        raise ValueError(
+            f"No files to upload from {directory_path}: git ignores every file in it. "
+            f"Ignored: {detail}. A committed artifact version is immutable, so git-ignored "
+            f"files are never packed. Move the app outside the ignored path, or narrow the "
+            f"rule; `git check-ignore -v <path>` names the line responsible."
+        )
 
     return files
 
