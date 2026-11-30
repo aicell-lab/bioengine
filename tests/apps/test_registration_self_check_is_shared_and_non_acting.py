@@ -668,3 +668,89 @@ def test_the_reported_replica_id_is_not_a_field_that_is_always_None():
     ), "the report still reads an environment variable nothing sets, so the field is always None"
     # outside a replica the honest answer is None, and it must not raise
     assert module._replica_id() is None
+
+
+# ---------------------------------------------------------------------------- arm 21
+@pytest.mark.asyncio
+async def test_a_failed_recovery_never_logs_TASK_EXCEPTION_NEVER_RETRIEVED():
+    """An unharvested task exception is logged by asyncio WITH A TRACEBACK.
+
+    Measured: a finished-and-failed task whose `.exception()` nobody calls makes asyncio log
+    "Task exception was never retrieved" and the whole traceback. In a replica log that reads
+    exactly like a crash, and it fires in the bad case — a failed recovery outstanding when the
+    replica goes away before the next health check. A done-callback that retrieves at completion
+    removes it; measured both ways.
+    """
+    import gc
+    import io
+    import logging
+
+    module, cls = _load_app_class()
+    buf = io.StringIO()
+    handler = logging.StreamHandler(buf)
+    aio_log = logging.getLogger("asyncio")
+    saved = aio_log.handlers[:]
+    aio_log.handlers = [handler]
+    aio_log.setLevel(logging.DEBUG)
+    try:
+
+        async def failing(_url):
+            raise RuntimeError("the recovery failed")
+
+        app, calls = _instance(
+            module, cls, FakeClient(mode="absent"), FakeProxyHandle(), recover=failing
+        )
+        await cls._health(app)  # starts the task
+        task = app._recovery_task
+        assert task is not None, "premise: a recovery must have been started"
+        await asyncio.sleep(0.05)  # it finishes and FAILS; no harvest happens
+        app._recovery_task = None  # the replica goes away before the next pass
+        del task
+        gc.collect()
+        await asyncio.sleep(0.05)
+        gc.collect()
+    finally:
+        aio_log.handlers = saved
+
+    out = buf.getvalue()
+    assert "never retrieved" not in out, (
+        "asyncio logged an un-retrieved task exception, which in a replica log reads as a crash:\n"
+        + out[:400]
+    )
+
+
+# ---------------------------------------------------------------------------- arm 22
+@pytest.mark.asyncio
+async def test_the_stuck_watchdog_is_REACHABLE_and_does_not_cancel():
+    """A watchdog that can never fire is decoration; one that cancels causes the defect above."""
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    started = asyncio.Event()
+
+    async def hangs(_url):
+        started.set()
+        await asyncio.sleep(3600)
+
+    app, calls = _instance(
+        module, cls, FakeClient(mode="absent"), handle, recover=hangs
+    )
+    await cls._health(app)
+    await started.wait()
+    task = app._recovery_task
+    assert task is not None and not task.done()
+
+    # Walk the clock past the watchdog without waiting for it in real time.
+    app._recovery_started_at -= module._RECOVERY_STUCK_AFTER_S + 1
+    app._next_verify_at = 0.0
+    out = await cls._health(app)
+
+    assert out["status"] == "ok", "the watchdog must not fail the health check"
+    assert app._recovery_stuck is True, "the watchdog never fired, so it is decoration"
+    assert not task.done(), (
+        "the watchdog CANCELLED the recovery; a cancel mid-reconnect is what left the replica "
+        "holding a disconnected client"
+    )
+    assert len(calls) == 1, "a second recovery must not start while one is in flight"
+    note = handle.reports[-1]["note"] or ""
+    assert "stuck" in note, f"the stuck state is not in the signal: {note!r}"
+    task.cancel()  # the arm's own cleanup

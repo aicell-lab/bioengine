@@ -206,6 +206,15 @@ class OmeZarrViewApp:
         self._recovery_task = None
         self._recovery_started_at: Optional[float] = None
         self._recovery_stuck = False
+        # The finished task's outcome, retrieved by a done-callback the moment it completes rather
+        # than by the next health check. An exception on a task nobody has called `.exception()` on
+        # is logged by asyncio as "Task exception was never retrieved" WITH THE TRACEBACK -- which
+        # in a replica log reads exactly like a crash, and fires precisely in the bad case, a
+        # failed recovery outstanding when the replica goes away. Measured: no callback -> the
+        # warning fires; with a callback that retrieves -> it does not. A task still PENDING at
+        # loop close logs nothing either way, also measured.
+        self._recovery_outcome: Any = None
+        self._recovery_finished = False
         self._last_verdict: Optional[str] = None
         self._last_verified_at: Optional[float] = None
         self._verify_note: Optional[str] = None
@@ -513,6 +522,25 @@ class OmeZarrViewApp:
                 exc,
             )
 
+    def _on_recovery_done(self, task: Any) -> None:
+        """Retrieve the task's outcome AT COMPLETION, not at the next health check.
+
+        Runs on the loop the instant the recovery finishes. Retrieving here is what stops asyncio
+        logging "Task exception was never retrieved" with a traceback if the replica goes away
+        before the next pass -- a line that reads like a crash in a log somebody is debugging.
+
+        Never raises: a callback that raises is itself reported through the loop's exception
+        handler, which would be the same problem again.
+        """
+        self._recovery_finished = True
+        try:
+            if task.cancelled():
+                self._recovery_outcome = None
+                return
+            self._recovery_outcome = task.exception()
+        except Exception:  # noqa: BLE001 - a callback must not raise
+            self._recovery_outcome = None
+
     def _harvest_recovery(self, now: float) -> None:
         """Fold a finished recovery task's outcome into the counters. Never raises.
 
@@ -522,16 +550,19 @@ class OmeZarrViewApp:
         task = self._recovery_task
         if task is None or not task.done():
             return
+        # The outcome was retrieved by the done-callback; this reads what it stored rather than
+        # asking the task again, so the exception is never left un-retrieved.
+        exc = self._recovery_outcome
         self._recovery_task = None
         self._recovery_started_at = None
         self._recovery_stuck = False
-        exc = None
-        try:
-            exc = task.exception()
-        except asyncio.CancelledError:
-            # Nothing in this class cancels it; a cancel can only come from the event loop
-            # shutting down, and then there is nothing to record.
+        self._recovery_outcome = None
+        if not self._recovery_finished:
+            # done() is True but the callback has not run yet: it is scheduled on the loop. Leave
+            # everything alone and read it next pass rather than guess at the outcome.
+            self._recovery_task = task
             return
+        self._recovery_finished = False
         if exc is None:
             logger.info(
                 "in-place registration recovery for %r succeeded; the server holds it again.",
@@ -675,8 +706,11 @@ class OmeZarrViewApp:
         self._recovery_task = asyncio.ensure_future(
             self._register_and_confirm(self.service_url or "")
         )
+        self._recovery_task.add_done_callback(self._on_recovery_done)
         self._recovery_started_at = now
         self._recovery_stuck = False
+        self._recovery_finished = False
+        self._recovery_outcome = None
         self._report_self_registration()
 
     @bioengine.health_check
