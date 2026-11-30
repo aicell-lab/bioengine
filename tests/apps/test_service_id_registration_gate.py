@@ -217,11 +217,16 @@ def _bare_actor() -> object:
     actor.replica_identities = {}
     actor.service_registrations = {}
     actor._pending_tokens = {}
-    # clear_application_replicas pops this too, and object.__new__ skips __init__, so without it
+    # clear_application_replicas pops these too, and object.__new__ skips __init__, so without them
     # both clearing tests raise AttributeError rather than asserting anything. Set here beside the
-    # other five rather than guarded at the pop: a defensive pop would let production tolerate the
+    # others rather than guarded at the pop: a defensive pop would let production tolerate the
     # attribute being genuinely absent, which is a real bug worth crashing on.
+    #
+    # Every field the actor's __init__ creates and clear_application_replicas pops has to be
+    # repeated here, so adding one to __init__ silently reds these two tests until it is added
+    # here as well. That has now happened twice; the AttributeError names the missing field.
     actor._app_secret_env_vars = {}
+    actor.app_self_registrations = {}
     return actor
 
 
@@ -505,13 +510,22 @@ def test_a_replica_that_died_without_deregistering_loses_the_record(
 
 
 class _LiveServer:
-    """A Hypha connection whose reachability probe answers."""
+    """A Hypha connection whose reachability probe answers, for a service that IS there."""
 
     def __init__(self) -> None:
         self.probes = 0
 
     async def get_service_info(self, _sid):
         self.probes += 1
+        # Returning a service info object, not None, is what makes this double mean "present".
+        # The probe treats a call that RETURNS None as a definitive absence, so a bare counter
+        # with no return statement read as "the registration is gone" and the re-assert below
+        # never fired. Measured against production Hypha: get_service_info for a service that
+        # exists answers with an object (and raises "Service not found" when it does not); it
+        # never answers None. So the object is the faithful double and None was the unfaithful
+        # one -- and the strict reading is the safe direction, because treating None as present
+        # is what lets an app serve 404s for ever.
+        return {"id": _sid}
 
     async def unregister_service(self, _sid):
         return None
