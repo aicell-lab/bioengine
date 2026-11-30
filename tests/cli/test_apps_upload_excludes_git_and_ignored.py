@@ -161,6 +161,20 @@ def test_neither_command_publishes_git_internals_or_ignored_files(
     # __pycache__ is excluded on every version, git or no git.
     assert not [n for n in names if "__pycache__" in n], f"__pycache__ leaked: {names}"
 
+    # THE CONTRACT clause 2 is actually about: the CLI route must agree with the PACKER.
+    # `upload` and `deploy` agreeing with each other is structural now that they share one
+    # helper; it would still hold if both drifted away from the packer together, which is the
+    # divergence this change exists to remove. This comparison has teeth HERE, inside a work
+    # tree, where the unfixed CLI packs .git and the packer does not.
+    from bioengine.utils.artifact_utils import create_file_list_from_directory
+
+    packer_names = sorted(f["name"] for f in create_file_list_from_directory(app_repo))
+    assert names == packer_names, (
+        f"`apps {command}` and the packer disagree about what to publish.\n"
+        f"  only in CLI   : {sorted(set(names) - set(packer_names))}\n"
+        f"  only in packer: {sorted(set(packer_names) - set(names))}"
+    )
+
     # POSITIVE half: the real app files must still be there. Without this, a packer that
     # returned nothing at all would satisfy every assertion above.
     assert "manifest.yaml" in names, f"the manifest was dropped: {names}"
@@ -277,3 +291,17 @@ def test_outside_a_work_tree_both_routes_agree_that_gitignore_is_inert(
     assert not [
         n for n in names if n == ".git" or n.startswith(".git/")
     ], f"there is no repository in this fixture, so no .git entry can be legitimate: {names}"
+
+    # THE ACTUAL CONTRACT: the CLI route must agree with the PACKER, not merely with its own
+    # other subcommand. `upload` and `deploy` now share one helper, so their agreeing with each
+    # other is structural and would hold even if both drifted away from the packer together --
+    # which is the divergence this whole change exists to remove. Comparing against the packer's
+    # own output is what makes the claimed contract the thing being tested.
+    from bioengine.utils.artifact_utils import create_file_list_from_directory
+
+    packer_names = sorted(f["name"] for f in create_file_list_from_directory(app))
+    assert names == packer_names, (
+        f"`apps {command}` and the packer disagree about what to publish.\n"
+        f"  CLI   : {names}\n"
+        f"  packer: {packer_names}"
+    )
