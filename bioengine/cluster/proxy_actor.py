@@ -633,6 +633,10 @@ class BioEngineProxyActor:
                     "used_cpu": float,
                     "total_gpu": float,
                     "used_gpu": float,
+                    # Summed over the nodes. 0 means NO NODE ADVERTISED
+                    # VRAM_MB, not "this cluster has no GPU memory" -- read
+                    # total_gpu_memory for that. See the comment at the
+                    # assignment below for what advertises it.
                     "total_vram_mb": float,
                     "used_vram_mb": float,
                     "pending_resources": {  # if check_pending_resources=True
@@ -650,9 +654,9 @@ class BioEngineProxyActor:
                         "used_cpu": float,
                         "total_gpu": float,
                         "used_gpu": float,
-                        # 0 means NO NODE ADVERTISED VRAM_MB, not "no GPU
-                        # memory" -- always 0 on an external cluster. See the
-                        # comment at the assignment below for the three cases.
+                        # 0 means THIS NODE ADVERTISED NO VRAM_MB, not "this
+                        # node has no GPU memory" -- read total_gpu_memory for
+                        # that. See the comment at the assignment below.
                         "total_vram_mb": float,
                         "used_vram_mb": float,   # VRAM_MB booked by the scheduler
                         "total_gpu_memory": Union[int, str],  # in bytes or "NA"
@@ -728,21 +732,36 @@ class BioEngineProxyActor:
             # replica purely to bind a device, so used_gpu reads as near-idle on
             # a GPU whose VRAM is fully reserved.
             # The 0 default is load-bearing and is NOT "no GPU memory". VRAM_MB
-            # exists only where a node DECLARED it at `ray start`, and the worker
-            # declares it only on nodes it starts itself, only for a single GPU
-            # (a node-level total on a multi-GPU node would be a sum Ray could
-            # satisfy across devices, letting a replica claim more memory than
-            # any one card has), and only when nvidia-smi answered. So:
-            #   SLURM worker job, 1 GPU, nvidia-smi present  -> the real VRAM
-            #   single-machine head, 1 GPU, nvidia-smi present -> the real VRAM
-            #   multi-GPU head or worker                     -> 0, deliberately
-            #   external cluster (KubeRay starts the pods)    -> 0, always
-            # Measured 2026-11-30 on two production external-cluster workers:
-            # every GPU node reported 0 here with a real total_gpu_memory beside
-            # it (3x A40-16C at 17179869184 bytes, 4x Tesla T4 at 16106127360),
-            # and the cluster aggregate was 0 too. Anything that wants a GPU size
-            # must divide total_gpu_memory; this field answers the narrower
-            # question of what Ray will schedule a VRAM_MB request against.
+            # exists only where a node DECLARED it at `ray start`, and BioEngine
+            # declares it from exactly two places, both on nodes it starts
+            # itself: the single-machine head (ray_cluster.py) and a SLURM worker
+            # job (slurm_workers.py). Both gate on the SAME two conditions --
+            #   * the node has exactly one GPU, because a node-level total on a
+            #     multi-GPU node would be a sum Ray could satisfy across devices,
+            #     letting a replica claim more memory than any one card has; and
+            #   * nvidia-smi answered AND every GPU it reported is the SAME SIZE.
+            # The second half of that second condition is easy to miss: the head
+            # path asks nvidia-smi for the CUDA_VISIBLE_DEVICES subset and gives
+            # up (_detect_gpu_vram_mb returns None) when the visible cards differ
+            # in size, since it cannot tell which one Ray took. So `--num-gpus=1`
+            # on a mixed-GPU host still advertises nothing.
+            # Anything else is 0: a multi-GPU node, a node whose visible GPUs
+            # disagree on size, a host without nvidia-smi, and every
+            # external-cluster node -- KubeRay starts those pods, and BioEngine
+            # never puts VRAM_MB in their rayStartParams (an operator editing the
+            # chart could, which is the only way a 0 here becomes non-zero
+            # without the two paths above).
+            # Measured 2026-11-30, all three reachable modes:
+            #   external cluster, two production workers: every GPU node 0 here
+            #     with a real total_gpu_memory beside it (3x A40-16C at
+            #     17179869184 bytes, 4x Tesla T4 at 16106127360); aggregate 0.
+            #   single machine, head_num_gpus=1 on a host whose visible GPUs are
+            #     2048 and 24576 MiB: 0, the mixed-size case above.
+            #   single machine, same worker with CUDA_VISIBLE_DEVICES pinned to
+            #     one 24576 MiB card: 24576. Only the visible set changed.
+            # Anything that wants a GPU size must divide total_gpu_memory; this
+            # field answers the narrower question of what Ray will schedule a
+            # VRAM_MB request against.
             total_vram_mb = total_resources.get("VRAM_MB", 0)
             available_vram_mb = available_resources.get("VRAM_MB", 0)
             accelerator_type = (
