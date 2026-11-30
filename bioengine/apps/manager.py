@@ -1766,7 +1766,7 @@ class AppsManager:
         self.logger.info(f"Undeployment of application '{application_id}' completed.")
 
     async def _untrack_applications_serve_has_dropped(
-        self, serve_status: Any
+        self, serve_application_names: Optional[Set[str]]
     ) -> List[str]:
         """Drop tracking entries for applications Ray Serve no longer has.
 
@@ -1793,13 +1793,32 @@ class AppsManager:
 
         Returns the ids dropped, so a caller can log or assert on them.
         """
-        serve_apps = set(getattr(serve_status, "applications", None) or {})
+        if serve_application_names is None:
+            # "Serve could not be read" is NOT "Serve holds nothing", and only the
+            # second one says anything about a particular application. Treating an
+            # unreadable list as an empty one would untrack every application the
+            # worker has, which is why `_serve_application_names` returns None
+            # rather than an empty set when the call fails.
+            return []
+
+        serve_apps = serve_application_names
+
+        # Resolved rather than assumed, the way `_report_orphans_if_due` resolves
+        # `_last_orphan_report`. The monitor is driven in tests against managers
+        # built without running __init__, so state added to it later is absent on
+        # those instances; a direct attribute read turns this reconciliation into
+        # an AttributeError that fails the whole tick and reports as a defect in
+        # whatever the test was actually about.
+        dropped_counts = getattr(self, "_dropped_from_serve", None)
+        if dropped_counts is None:
+            dropped_counts = self._dropped_from_serve = {}
+
         candidates: List[Tuple[str, Dict[str, Any]]] = []
         for application_id, application_info in list(
             self._deployed_applications.items()
         ):
             if application_id in serve_apps:
-                self._dropped_from_serve.pop(application_id, None)
+                dropped_counts.pop(application_id, None)
                 continue
             if not application_info["is_deployed"].is_set():
                 continue
@@ -1842,11 +1861,11 @@ class AppsManager:
             # check further down only closes the window INSIDE one call; this is
             # what closes it across calls.
             for_deploy = application_info.get("last_updated_at")
-            state = self._dropped_from_serve.get(application_id)
+            state = dropped_counts.get(application_id)
             if state is None or state.get("for_deploy") != for_deploy:
                 state = {"ticks": 0, "for_deploy": for_deploy}
             state["ticks"] += 1
-            self._dropped_from_serve[application_id] = state
+            dropped_counts[application_id] = state
             ticks = state["ticks"]
             if ticks < _DROPPED_FROM_SERVE_TOLERANCE:
                 self.logger.info(
@@ -1864,14 +1883,14 @@ class AppsManager:
             # here" from "somebody else's entry is here now", and a bare `in`
             # cannot.
             if self._deployed_applications.get(application_id) is not application_info:
-                self._dropped_from_serve.pop(application_id, None)
+                dropped_counts.pop(application_id, None)
                 continue
             self._deployed_applications.pop(application_id, None)
-            self._dropped_from_serve.pop(application_id, None)
-            self._redeploy_backoff.pop(application_id, None)
-            self._missing_from_status.pop(application_id, None)
-            self._deleted_pending_redeploy.discard(application_id)
-            self._identity_warned.discard(application_id)
+            dropped_counts.pop(application_id, None)
+            for sibling in ("_redeploy_backoff", "_missing_from_status"):
+                getattr(self, sibling, {}).pop(application_id, None)
+            for sibling in ("_deleted_pending_redeploy", "_identity_warned"):
+                getattr(self, sibling, set()).discard(application_id)
             dropped.append(application_id)
             self.logger.warning(
                 f"Dropping the tracking entry for application "
@@ -3151,6 +3170,30 @@ class AppsManager:
         await self._report_orphans_if_due()
 
         if not apps_to_redeploy:
+            # A tracking entry Serve has dropped must be reconciled HERE as well,
+            # not only on the path below. The orphan sweep above sits before this
+            # return for exactly this reason, in its own words: the state a stop
+            # leaves is a worker tracking nothing, or only opted-out apps, and
+            # everything after the return is skipped in precisely that state. An
+            # opted-out application is also the one this reconciliation is most
+            # often about, since the redeploy path never examines it.
+            #
+            # Rate-limited on its own stamp, to the same cooldown as the orphan
+            # sweep: this path deliberately avoids the `serve.status` the path
+            # below makes, so paying for one per cooldown keeps that promise while
+            # still converging. The tolerance is counted in sweeps either way, so
+            # a worker on this path takes longer in wall-clock to drop an entry —
+            # which is the right direction for the cheaper, rarer path.
+            if (
+                self._deployed_applications
+                and time.time() - getattr(self, "_last_dropped_sweep", 0.0)
+                >= _ORPHAN_REPORT_COOLDOWN_SECONDS
+            ):
+                self._last_dropped_sweep = time.time()
+                await self._untrack_applications_serve_has_dropped(
+                    await self._serve_application_names()
+                )
+
             # Noticing is not redeploying. A worker tracking only opted-out apps
             # used to return here and never read Serve's state at all, which made
             # controller loss undetectable for it rather than merely unactioned.
@@ -3459,8 +3502,12 @@ class AppsManager:
 
         # Finally, reconcile entries for applications Serve has dropped. Done
         # AFTER the redeploy walk so an application this tick just redeployed is
-        # never judged on the status report that preceded its redeploy.
-        await self._untrack_applications_serve_has_dropped(serve_status)
+        # never judged on the status report that preceded its redeploy. The names
+        # come from the status report already fetched above, so this costs no
+        # extra call.
+        await self._untrack_applications_serve_has_dropped(
+            set(serve_status.applications or {})
+        )
 
     async def _recover_from_controller_loss(self, application_ids: List[str]) -> bool:
         """Re-establish Ray Serve in-place after the controller was lost.

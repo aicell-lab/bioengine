@@ -30,13 +30,6 @@ import logging
 import pytest
 
 
-class _Status:
-    """The shape of the object ``serve.status()`` returns, as this code reads it."""
-
-    def __init__(self, applications=()):
-        self.applications = dict.fromkeys(applications, object())
-
-
 class _Task:
     """A deployment task whose doneness the reconciliation asks about."""
 
@@ -123,7 +116,7 @@ def test_a_an_app_serve_dropped_is_untracked(manager):
     mgr, mod = manager
     mgr._deployed_applications["ghost"] = _entry()
 
-    dropped = _run_until_dropped(mgr, _Status(["other"]), mod._DROPPED_FROM_SERVE_TOLERANCE)
+    dropped = _run_until_dropped(mgr, {"other"}, mod._DROPPED_FROM_SERVE_TOLERANCE)
 
     assert dropped == ["ghost"], f"expected the ghost to be reported dropped, got {dropped!r}"
     assert "ghost" not in mgr._deployed_applications, (
@@ -138,7 +131,7 @@ def test_b_get_app_status_stops_listing_it(manager):
     """
     mgr, mod = manager
     mgr._deployed_applications["ghost"] = _entry()
-    _run_until_dropped(mgr, _Status(["other"]), mod._DROPPED_FROM_SERVE_TOLERANCE)
+    _run_until_dropped(mgr, {"other"}, mod._DROPPED_FROM_SERVE_TOLERANCE)
 
     status = asyncio.run(
         mgr._get_app_status(
@@ -168,7 +161,7 @@ def test_c_an_app_serve_still_reports_is_kept(manager):
     mgr._deployed_applications["survivor"] = _entry()
 
     dropped = _run_until_dropped(
-        mgr, _Status(["survivor"]), mod._DROPPED_FROM_SERVE_TOLERANCE + 2
+        mgr, {"survivor"}, mod._DROPPED_FROM_SERVE_TOLERANCE + 2
     )
 
     assert dropped == []
@@ -192,7 +185,7 @@ def test_d_an_app_mid_build_is_kept(manager):
     mgr._deployed_applications["building"] = _entry(task=_Task(done=False))
 
     dropped = _run_until_dropped(
-        mgr, _Status(["other"]), mod._DROPPED_FROM_SERVE_TOLERANCE + 2
+        mgr, {"other"}, mod._DROPPED_FROM_SERVE_TOLERANCE + 2
     )
 
     assert dropped == []
@@ -210,7 +203,7 @@ def test_e_an_app_that_never_deployed_is_kept(manager):
     mgr._deployed_applications["pending"] = _entry(deployed=False)
 
     dropped = _run_until_dropped(
-        mgr, _Status(["other"]), mod._DROPPED_FROM_SERVE_TOLERANCE + 2
+        mgr, {"other"}, mod._DROPPED_FROM_SERVE_TOLERANCE + 2
     )
 
     assert dropped == []
@@ -224,7 +217,7 @@ def test_f_an_app_still_eligible_for_redeploy_is_kept(manager):
     mgr._deployed_applications["retrying"] = _entry(auto_redeploy=True, exhausted=None)
 
     dropped = _run_until_dropped(
-        mgr, _Status(["other"]), mod._DROPPED_FROM_SERVE_TOLERANCE + 2
+        mgr, {"other"}, mod._DROPPED_FROM_SERVE_TOLERANCE + 2
     )
 
     assert dropped == []
@@ -238,7 +231,7 @@ def test_g_an_exhausted_opted_in_app_is_untracked(manager):
     mgr, mod = manager
     mgr._deployed_applications["spent"] = _entry(auto_redeploy=True, exhausted=1234.0)
 
-    dropped = _run_until_dropped(mgr, _Status(["other"]), mod._DROPPED_FROM_SERVE_TOLERANCE)
+    dropped = _run_until_dropped(mgr, {"other"}, mod._DROPPED_FROM_SERVE_TOLERANCE)
 
     assert dropped == ["spent"], f"got {dropped!r}"
     assert "spent" not in mgr._deployed_applications
@@ -264,7 +257,7 @@ def test_h_a_missing_controller_untracks_nothing(manager):
         for name in ("a", "b", "c"):
             mgr._deployed_applications[name] = _entry()
         dropped = _run_until_dropped(
-            mgr, _Status([]), mod._DROPPED_FROM_SERVE_TOLERANCE + 3
+            mgr, set(), mod._DROPPED_FROM_SERVE_TOLERANCE + 3
         )
     finally:
         pass
@@ -286,7 +279,7 @@ def test_i_a_reused_id_is_not_untracked(manager):
     old = _entry()
     mgr._deployed_applications["recycled"] = old
 
-    status = _Status(["other"])
+    status = {"other"}
     # Wear the counter down to one tick short of removal...
     for _ in range(mod._DROPPED_FROM_SERVE_TOLERANCE - 1):
         asyncio.run(mgr._untrack_applications_serve_has_dropped(status))
@@ -322,7 +315,7 @@ def test_j_one_absent_report_is_not_enough(manager):
     )
     mgr._deployed_applications["ghost"] = _entry()
 
-    dropped = asyncio.run(mgr._untrack_applications_serve_has_dropped(_Status(["other"])))
+    dropped = asyncio.run(mgr._untrack_applications_serve_has_dropped({"other"}))
 
     assert dropped == []
     assert "ghost" in mgr._deployed_applications
@@ -336,16 +329,16 @@ def test_k_the_counter_resets_when_the_app_comes_back(manager):
     mgr._deployed_applications["flapper"] = _entry()
 
     for _ in range(mod._DROPPED_FROM_SERVE_TOLERANCE - 1):
-        asyncio.run(mgr._untrack_applications_serve_has_dropped(_Status(["other"])))
+        asyncio.run(mgr._untrack_applications_serve_has_dropped({"other"}))
     assert (
         mgr._dropped_from_serve["flapper"]["ticks"]
         == mod._DROPPED_FROM_SERVE_TOLERANCE - 1
     )
 
-    asyncio.run(mgr._untrack_applications_serve_has_dropped(_Status(["flapper"])))
+    asyncio.run(mgr._untrack_applications_serve_has_dropped({"flapper"}))
     assert "flapper" not in mgr._dropped_from_serve, "the counter survived a recovery"
 
-    dropped = asyncio.run(mgr._untrack_applications_serve_has_dropped(_Status(["other"])))
+    dropped = asyncio.run(mgr._untrack_applications_serve_has_dropped({"other"}))
     assert dropped == [], "one absent tick after a recovery untracked it"
     assert "flapper" in mgr._deployed_applications
 
@@ -360,7 +353,7 @@ def test_l_sibling_state_is_cleared_with_the_entry(manager):
     mgr._deleted_pending_redeploy.add("ghost")
     mgr._identity_warned.add("ghost")
 
-    _run_until_dropped(mgr, _Status(["other"]), mod._DROPPED_FROM_SERVE_TOLERANCE)
+    _run_until_dropped(mgr, {"other"}, mod._DROPPED_FROM_SERVE_TOLERANCE)
 
     assert "ghost" not in mgr._deployed_applications
     leftovers = {
@@ -388,7 +381,7 @@ def test_m_a_deploy_landing_mid_sweep_is_not_untracked(manager, monkeypatch):
     mgr, mod = manager
     old = _entry()
     mgr._deployed_applications["recycled"] = old
-    status = _Status(["other"])
+    status = {"other"}
     for _ in range(mod._DROPPED_FROM_SERVE_TOLERANCE - 1):
         asyncio.run(mgr._untrack_applications_serve_has_dropped(status))
 
@@ -413,4 +406,29 @@ def test_m_a_deploy_landing_mid_sweep_is_not_untracked(manager, monkeypatch):
     assert mgr._deployed_applications.get("recycled") is fresh, (
         "the entry of a deploy that landed during the sweep was removed, leaving a running "
         "application that the worker does not list — the very fault this file is about"
+    )
+
+
+def test_n_an_unreadable_serve_list_untracks_nothing(manager):
+    """`_serve_application_names` returns None when Serve could not be read, which is NOT the
+    same answer as "Serve holds nothing" — and only the second one says anything about any
+    particular application.
+
+    Treating None as an empty set would untrack every application the worker has the first time
+    a status call failed three times. RED under a mutant that drops the None guard.
+    """
+    mgr, mod = manager
+    for name in ("a", "b", "c"):
+        mgr._deployed_applications[name] = _entry()
+
+    dropped = _run_until_dropped(mgr, None, mod._DROPPED_FROM_SERVE_TOLERANCE + 3)
+
+    assert dropped == []
+    assert set(mgr._deployed_applications) == {"a", "b", "c"}, (
+        f"an unreadable Serve list erased tracking entries: "
+        f"{sorted(mgr._deployed_applications)}"
+    )
+    assert mgr._dropped_from_serve == {}, (
+        "an unreadable list must not even accrue ticks, or three failed status calls untrack a "
+        "healthy application"
     )
