@@ -4932,6 +4932,9 @@ class AppsManager:
                     )
                 )
                 if content_changed:
+                    # Remember whether this application was actually serving, so a failed delete
+                    # can put the flag back exactly as it found it rather than guessing.
+                    was_deployed = existing_app["is_deployed"].is_set()
                     existing_app["is_deployed"].clear()
                     try:
                         await self.ray_cluster.call_with_reconnect(
@@ -4943,10 +4946,55 @@ class AppsManager:
                             f"the new source."
                         )
                     except Exception as delete_err:
+                        # ABORT, do not continue. This used to only log, and the redeploy carried
+                        # on as though the old application were gone. Measured live with an
+                        # injected delete failure: the call RETURNED SUCCESS and `get_app_status`
+                        # reported the new version and RUNNING while the OLD code was still
+                        # answering. On a cluster with surge headroom `serve.run` then replaced
+                        # the replica within seconds, so the stale answer is a WINDOW rather than
+                        # a permanent state -- but it is a window in which every observable a
+                        # caller or a dashboard reads already says the new version is live, and
+                        # only calling the application could tell otherwise.
+                        #
+                        # Whether it can last indefinitely is NOT measured. The case to suspect is
+                        # the one the comment above describes: `num_replicas=1` with nowhere to
+                        # put a surge replica, e.g. a single GPU, where there is no second slot to
+                        # roll into. That has not been reproduced either way.
+                        #
+                        # A deploy that reports the requested version must mean that version is
+                        # serving by the time it returns; returning the error is what keeps that
+                        # true, and it does not depend on how long the window lasts.
+                        #
+                        # Restoring is_deployed. The tracked entry is only replaced further
+                        # below, so nothing else here has moved. How much of the application
+                        # survives, though, depends on HOW the delete failed, and this code
+                        # cannot tell:
+                        #   * the injected fault the tests use raises before Serve is asked to
+                        #     do anything, so nothing was torn down;
+                        #   * a real failure -- a timeout, say -- can land after Serve has begun
+                        #     tearing replicas down, leaving the application partly gone. That
+                        #     is why the raised error says it was NOT CONFIRMED deleted.
+                        # The flag is restored in BOTH cases deliberately. is_deployed means
+                        # "this entry is not mid-redeploy", not "this application is healthy":
+                        # with it set, the monitor evaluates the app and reports it UNHEALTHY or
+                        # missing from status if it is damaged, which is the honest outcome.
+                        # Leaving it clear would instead suppress that reporting and present a
+                        # half-deleted application as a redeploy still in progress, which is the
+                        # one state that is certainly false.
+                        if was_deployed:
+                            existing_app["is_deployed"].set()
                         self.logger.error(
                             f"Error deleting Ray Serve application "
                             f"'{application_id}' before redeploy: {delete_err}"
                         )
+                        raise RuntimeError(
+                            f"Aborting update of application '{application_id}': the running "
+                            f"application could not be deleted, so the new version cannot be "
+                            f"guaranteed to replace it. No new version was deployed; the old "
+                            f"application was NOT CONFIRMED DELETED and may be partially torn "
+                            f"down, so check it before relying on it. Recorded version: "
+                            f"'{existing_app['version']}'. Cause: {delete_err}"
+                        ) from delete_err
 
             # Derive static site URL from the manifest's frontend_entry field.
             # If frontend_entry is set, view_config was configured during upload_app.

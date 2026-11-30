@@ -391,3 +391,122 @@ async def test_the_REAL_check_still_REFUSES_MEMORY_held_by_somebody_else():
         await manager._check_resources(
             application_id=APP_ID, required_resources=_asks(memory=7 * gib)
         )
+
+
+# ── a redeploy whose DELETE fails must abort, not carry on ────────────────────
+#
+# The delete's `except` used to only log, so the redeploy continued as though the old application
+# were gone. Measured live with an injected delete failure, against a control where the delete
+# succeeds: the call RETURNED SUCCESS and the status reported the new version and RUNNING while
+# the OLD code was still answering. On a cluster with surge headroom the replica was then replaced
+# within seconds, so that is a WINDOW of false success, not a permanent stale deployment -- an
+# earlier reading here said "went on serving the old code" on the strength of a single ping taken
+# just after RUNNING, and a second ping 15s later would have corrected it.
+#
+# Whether it can last indefinitely is UNMEASURED; the case to suspect is `num_replicas=1` with no
+# room for a surge replica. The version field reads the new version in BOTH columns regardless, so
+# only calling the application can tell them apart. These arms pin the abort at the level a unit
+# test can see: the raise, and the tracked state left behind.
+
+
+def _make_manager_delete_fails(timeline: list, *, delete_raises: bool):
+    """Like `_make_manager`, but the delete itself can be made to fail."""
+    manager = _make_manager(timeline, refuse=False)
+
+    async def _call_with_reconnect(fn, *args, **kwargs):
+        if fn is serve.delete:
+            timeline.append(("delete", args[0] if args else None))
+            if delete_raises:
+                raise RuntimeError("injected: serve.delete failed")
+        return None
+
+    manager.ray_cluster.call_with_reconnect = AsyncMock(
+        side_effect=_call_with_reconnect
+    )
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_a_redeploy_whose_delete_FAILS_aborts_instead_of_reporting_success() -> (
+    None
+):
+    timeline: list = []
+    manager = _make_manager_delete_fails(timeline, delete_raises=True)
+
+    with pytest.raises(Exception) as excinfo:
+        await manager.deploy_app(
+            context=CONTEXT,
+            artifact_id=ARTIFACT_ID,
+            application_id=APP_ID,
+            version=NEW_VERSION,
+        )
+
+    msg = str(excinfo.value)
+    assert "could not be deleted" in msg, (
+        "the error must name the failed delete, or an operator cannot tell this apart from any "
+        f"other deployment failure; got {msg!r}"
+    )
+    assert (
+        OLD_VERSION in msg
+    ), f"the error should say which version is still running; got {msg!r}"
+
+
+@pytest.mark.asyncio
+async def test_after_an_aborted_update_the_TRACKED_STATE_matches_what_is_running() -> (
+    None
+):
+    # The lead's condition 2. Nothing was torn down, so the recorded version must still be the old
+    # one and the application must still be marked deployed -- a half-updated entry would make the
+    # status endpoint lie in the other direction.
+    timeline: list = []
+    manager = _make_manager_delete_fails(timeline, delete_raises=True)
+    entry = manager._deployed_applications[APP_ID]
+    assert entry["is_deployed"].is_set(), "precondition: the fixture starts deployed"
+
+    with pytest.raises(Exception):
+        await manager.deploy_app(
+            context=CONTEXT,
+            artifact_id=ARTIFACT_ID,
+            application_id=APP_ID,
+            version=NEW_VERSION,
+        )
+
+    entry = manager._deployed_applications[APP_ID]
+    assert entry["version"] == OLD_VERSION, (
+        f"the aborted update moved the recorded version to {entry['version']!r} while the old "
+        "application is what is still running"
+    )
+    assert entry["is_deployed"].is_set(), (
+        "`is_deployed` was cleared before the delete and never restored, so the monitor loop is "
+        "told a running application is not deployed"
+    )
+    # The abort must not leave a half-built deployment behind that a later pass could mistake for
+    # work in progress. (The previous assertion here was `"deployment_task" not in entry or
+    # entry.get("version") == OLD_VERSION`, which the version assert above already guarantees --
+    # it could not fail, so it tested nothing.)
+    assert (
+        entry.get("deployment_task") is None
+    ), f"the aborted update left a deployment_task on the entry: {entry.get('deployment_task')!r}"
+
+
+@pytest.mark.asyncio
+async def test_a_redeploy_whose_delete_SUCCEEDS_still_updates() -> None:
+    # The control. Without it, "it raised" could be caused by anything in the harness rather than
+    # by the delete failing.
+    timeline: list = []
+    manager = _make_manager_delete_fails(timeline, delete_raises=False)
+
+    await manager.deploy_app(
+        context=CONTEXT,
+        artifact_id=ARTIFACT_ID,
+        application_id=APP_ID,
+        version=NEW_VERSION,
+    )
+    task = manager._deployed_applications[APP_ID].get("deployment_task")
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert [op for op in timeline if op[0] == "delete"] == [("delete", APP_ID)]
+    assert (
+        manager._deployed_applications[APP_ID]["version"] == NEW_VERSION
+    ), "a successful delete must still let the update through"
