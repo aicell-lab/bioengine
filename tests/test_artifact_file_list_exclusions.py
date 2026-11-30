@@ -326,27 +326,43 @@ def test_pycache_only_directory_does_not_blame_git(tmp_path):
     assert create_file_list_from_directory(app) == []
 
 
-def test_an_ignored_file_with_a_non_ascii_name_is_still_excluded(tmp_path):
-    """git C-quotes non-ASCII paths by default, and a quoted name matches nothing.
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "modèle.secret",  # a byte above 0x80: octal-escaped unless core.quotePath is off
+        "od\td.secret",  # a tab: quoted REGARDLESS of core.quotePath
+        'a"b.secret',  # a double quote: likewise
+        "a\\b.secret",  # a backslash: likewise
+    ],
+)
+def test_an_ignored_file_with_an_awkward_name_is_still_excluded(tmp_path, filename):
+    """git QUOTES such paths, and a quoted name matches nothing, so the file was packed.
 
-    ``core.quotePath`` defaults to true, so ``check-ignore`` reports ``modèle.pt`` as
-    ``"mod\\303\\250le.pt"``. Compared against the real path from ``rglob`` that never matches,
-    so the file was not recognised as ignored and was PACKED -- the opposite of the protection,
-    for an entirely ordinary filename. Measured before the fix: packed by this branch and by
-    main alike.
+    ``check-ignore`` C-quotes any path holding a byte above 0x80, a tab, a newline, a ``"`` or a
+    ``\\``. The quoted string never equals the path ``rglob`` produced, so the file is not
+    recognised as ignored and is PACKED -- the opposite of the protection, and on a path the
+    docstring calls a credential path.
 
-    This is the arm that makes "every git-ignored drop is reported" true rather than nearly true:
-    an unrecognised ignore is also an unreported one.
+    Measured across three versions of this helper, with ``*.secret`` ignored:
+
+        filename          before        core.quotePath=false     -z
+        plain.secret      excluded      excluded                 excluded
+        modèle.secret     PACKED        excluded                 excluded
+        od<TAB>d.secret   PACKED        PACKED                   excluded
+        a"b.secret        PACKED        PACKED                   excluded
+        a\\b.secret        PACKED        PACKED                   excluded
+
+    So ``core.quotePath=false`` fixed only the high-byte column. An earlier commit message of
+    mine claimed it fixed the tab case; that was wrong, and this parametrisation is what would
+    have caught it. ``-z`` covers every byte because it stops quoting altogether.
     """
     _git_init(tmp_path, "*.secret\n")
     app = _app(tmp_path)
-    (app / "modèle.secret").write_text("ignored, and its name is not ASCII")
+    (app / filename).write_text("ignored, and its name needs quoting")
 
     names = {f["name"] for f in create_file_list_from_directory(app)}
 
-    assert (
-        "modèle.secret" not in names
-    ), f"a git-ignored non-ASCII file was packed: {names}"
+    assert filename not in names, f"a git-ignored file was packed: {sorted(names)}"
     assert "manifest.yaml" in names
 
 
