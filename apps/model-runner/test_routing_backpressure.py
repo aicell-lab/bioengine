@@ -499,22 +499,56 @@ def test_the_runtime_checks_its_input_before_stamping_or_building_anything():
         )
 
 
+def _scaling(deployment):
+    """``(max_ongoing_requests, max_replicas)`` off the BUILT deployment config.
+
+    Derived rather than hard-coded: the queue-coherence arm below reasons from
+    how many requests can be at the replicas holding the marker, and that is
+    ``max_ongoing_requests x max_replicas``. Writing those as literals makes the
+    arm silently wrong the day either is changed — which is the same drift this
+    file exists to catch, one level up.
+    """
+    cfg = getattr(deployment, "_deployment_config", None)
+    ongoing = getattr(cfg, "max_ongoing_requests", None)
+    auto = getattr(cfg, "autoscaling_config", None)
+    replicas = getattr(auto, "max_replicas", None)
+    return ongoing, replicas
+
+
 def test_the_router_queue_is_shallower_than_the_entrys():
-    """Kept from round 1, and now the depths must also be internally coherent.
+    """The two bounds must stay coherent, derived from the config.
 
     The deadline is the guarantee; the depth decides how fast a request that
     cannot be served finds out. A depth whose worst-case wait dwarfs the
     deadline makes admission a promise the service cannot keep.
+
+    FAST_PREDICT_S is the only literal left, and it is an observed property of
+    the workload rather than a setting: 22 s was the quickest completion seen on
+    the production cluster. Everything else is read from the deployments.
     """
+    FAST_PREDICT_S = 22.0
+
     runtime_cap = _queued_cap(runtime.RuntimeDeployment)
     entry_cap = _queued_cap(entry.EntryDeployment)
-    assert _is_bounded(runtime_cap) and _is_bounded(entry_cap)
-    assert entry_cap > runtime_cap, (entry_cap, runtime_cap)
-    # 2 GPU slots, up to `max_ongoing_requests` x replicas already at the
-    # replicas, 22 s per predict at the fast end, against the entry's deadline.
-    worst_fast_s = ((runtime_cap + 20) / 2) * 22
+    assert _is_bounded(runtime_cap), f"the runtime router is unbounded: {runtime_cap!r}"
+    assert _is_bounded(entry_cap), f"entry max_queued_requests={entry_cap!r}"
+    assert entry_cap > runtime_cap, (
+        f"entry max_queued_requests={entry_cap} is not deeper than the runtime's "
+        f"{runtime_cap}: back pressure would surface as an entry-side drop, "
+        "which loses the caller's request id"
+    )
+
+    ongoing, replicas = _scaling(runtime.RuntimeDeployment)
+    assert ongoing and replicas, (
+        f"could not read the runtime's scaling from its config "
+        f"(max_ongoing_requests={ongoing!r}, max_replicas={replicas!r}); this arm "
+        "cannot reason about the queue without them"
+    )
+    at_replicas = ongoing * replicas  # already hold the marker, deadline-exempt
+    worst_fast_s = ((runtime_cap + at_replicas) / replicas) * FAST_PREDICT_S
     assert worst_fast_s <= entry._ROUTING_DEADLINE_S, (
-        f"a full {runtime_cap}-deep router queue waits ~{worst_fast_s:.0f}s even at the "
-        f"fastest observed predict, which exceeds the {entry._ROUTING_DEADLINE_S:.0f}s "
-        "deadline — so admission would routinely be followed by a refusal"
+        f"a full {runtime_cap}-deep router queue waits ~{worst_fast_s:.0f}s even at "
+        f"the fastest observed predict ({at_replicas} already at {replicas} replicas), "
+        f"which exceeds the {entry._ROUTING_DEADLINE_S:.0f}s deadline — admission "
+        "would routinely be followed by a refusal"
     )

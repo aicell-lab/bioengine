@@ -1742,17 +1742,6 @@ class RuntimeDeployment:
         output_dir = request_dir / "output"
         state_file = request_dir / "state.json"
 
-        # Stamp "a replica has this request" BEFORE anything slow — before the
-        # venv build and before the GPU lock. This is what lets the entry bound
-        # the one wait that is safe to bound: with no ``runtime_received_at``,
-        # the request is still at the ROUTER and no replica has begun any work
-        # on it, so abandoning it can destroy nothing. Once this exists the
-        # request is a replica's, and the entry must not time it out — it may be
-        # legitimately building a multi-gigabyte alternate venv below, or
-        # waiting on ``_gpu_lock`` behind another prediction.
-        #
-        # The same dict is carried through the two later writes so neither drops
-        # this key.
         # Check the input FIRST — before the marker, the venv build and the GPU
         # lock. A request the entry has already given up on has had its record
         # re-persisted, which re-creates the request dir, so the directory
@@ -1765,6 +1754,17 @@ class RuntimeDeployment:
                 f"Input directory missing for request {request_id!r}: {input_dir}"
             )
 
+        # Stamp "a replica has this request" BEFORE anything slow — before the
+        # venv build and before the GPU lock. This is what lets the entry bound
+        # the one wait that is safe to bound: with no ``runtime_received_at``,
+        # the request is still at the ROUTER and no replica has begun any work
+        # on it, so abandoning it can destroy nothing. Once this exists the
+        # request is a replica's, and the entry must not time it out — it may be
+        # legitimately building a multi-gigabyte alternate venv below, or
+        # waiting on ``_gpu_lock`` behind another prediction.
+        #
+        # The same dict is carried through the two later writes so neither drops
+        # this key.
         state: Dict[str, float] = {"runtime_received_at": time.time()}
         await asyncio.to_thread(self._write_state_file, state_file, state)
 
