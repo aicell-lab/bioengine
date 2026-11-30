@@ -147,29 +147,59 @@ def latest_committed_version(artifact: Dict[str, Any]) -> Optional[str]:
     return max(versions, key=lambda v: v["created_at"])["version"]
 
 
-def _git_ignored(directory_path: Path, relative_paths: List[Path]) -> Set[Path]:
-    """The subset of ``relative_paths`` git would ignore, empty if it cannot say.
+def _git_ignored(directory_path: Path, relative_paths: List[Path]) -> Dict[Path, str]:
+    """``relative_paths`` git would ignore, mapped to the rule that matched; empty if it cannot say.
+
+    The rule is git's own ``<source>:<line>:<pattern>`` from ``check-ignore -v``, so a caller can
+    quote the exact line responsible instead of saying only that something was ignored. That is
+    the difference between "a file was dropped" and "``.gitignore:12:*.pt`` dropped it".
 
     An app directory is not always a checkout — this also runs inside a Ray actor
     against a runtime_env staging directory — so "not a work tree" is a normal
     answer and yields no filtering rather than an error.
     """
     if not relative_paths:
-        return set()
+        return {}
     try:
         proc = subprocess.run(
-            ["git", "-C", str(directory_path), "check-ignore", "--stdin"],
-            input="\n".join(str(p) for p in relative_paths),
+            # `-z` is load-bearing twice over, and it governs the INPUT as well as the output.
+            #
+            # Without it git C-QUOTES any path holding a tab or a non-ASCII byte -- `core.quotePath`
+            # defaults to true -- so a git-ignored `sécret.env` comes back as
+            # `"s\303\251cret.env"`. That never equals the path `rglob` produced, the file is not
+            # recognised as ignored, and it is PACKED: the credential guard misses it entirely.
+            # Measured before this flag, on both this code and its predecessor.
+            #
+            # `-z` also splits the record into four NUL-separated fields -- source, line, pattern,
+            # path -- so the PATTERN is readable on its own. That matters because `-v` reports
+            # paths matched by a NEGATION rule (`!keep.pt`) as well, which plain `check-ignore`
+            # does not. Those are NOT ignored; treating them as such drops a file the author
+            # explicitly un-ignored. Reading the pattern as a field beats parsing it out of
+            # `source:line:pattern`, where a pattern may itself contain a colon.
+            ["git", "-C", str(directory_path), "check-ignore", "-v", "-z", "--stdin"],
+            input="\0".join(str(p) for p in relative_paths) + "\0",
             capture_output=True,
             text=True,
         )
     except OSError:
-        return set()
+        return {}
     # 0 = some path is ignored, 1 = none are. Anything else (128 for "not a git
     # repository") means git did not answer the question that was asked.
     if proc.returncode not in (0, 1):
-        return set()
-    return {Path(line) for line in proc.stdout.splitlines() if line}
+        return {}
+    fields = proc.stdout.split("\0")
+    ignored: Dict[Path, str] = {}
+    # Four fields per record; a trailing empty element from the final NUL is expected.
+    for i in range(0, len(fields) - 3, 4):
+        source, line, pattern, name = fields[i : i + 4]
+        if not name:
+            continue
+        if pattern.startswith("!"):
+            # A negation says the path is NOT ignored. Recording it would drop a file the
+            # author deliberately un-ignored, and report a false reason for doing so.
+            continue
+        ignored[Path(name)] = f"{source}:{line}:{pattern}"
+    return ignored
 
 
 def create_file_list_from_directory(
@@ -221,6 +251,7 @@ def create_file_list_from_directory(
     candidates = sorted(p for p in directory_path.rglob("*") if p.is_file())
     relatives = [p.relative_to(directory_path) for p in candidates]
     ignored = _git_ignored(directory_path, relatives)
+    skipped_by_git: List[Tuple[Path, str]] = []
 
     for file_path, relative_path in zip(candidates, relatives):
         # A committed artifact version is immutable, so a local leftover swept in
@@ -230,47 +261,84 @@ def create_file_list_from_directory(
         # no work tree for git to answer from, and `git check-ignore` never reports
         # `.git` as ignored, so uploading a directory that is itself a repository
         # root would otherwise publish `.git/config` and any token in a remote URL.
-        if (
-            "__pycache__" not in relative_path.parts
-            and ".git" not in relative_path.parts
-            and relative_path not in ignored
-        ):
-            # Read file content
+        if "__pycache__" in relative_path.parts or ".git" in relative_path.parts:
+            # Unconditional and FIRST. These are excluded whatever git thinks, so they must not
+            # be reported as git-ignored drops: `__pycache__/` is in this repo's own .gitignore
+            # and in most global excludes, and checking git first turned every .pyc into a
+            # WARNING -- measured 169 warnings across this repo's 13 app directories, 162 of them
+            # __pycache__, with model-finetune alone emitting 102 of which 5 were real. A dropped
+            # weights file would have been one line among a hundred identical ones, which is not
+            # a caller learning what was skipped. Ordering it first also stops a
+            # __pycache__-only directory raising "git ignores every file in it".
+            continue
+        if relative_path in ignored:
+            # Recorded, not silently dropped. A single ignored asset is the dangerous case:
+            # the upload SUCCEEDS, the version commits immutably, and the app then fails at
+            # import against something nobody can amend. One WARNING per path, naming git's
+            # own rule, is what lets a caller see it while the upload can still be stopped.
+            skipped_by_git.append((relative_path, ignored[relative_path]))
+            continue
+        # Read file content
+        try:
+            # Try to read as text first
+            content = file_path.read_text(encoding="utf-8")
+            file_type = "text"
+        except UnicodeDecodeError:
+            # If it fails, read as binary and encode as base64
+            content = base64.b64encode(file_path.read_bytes()).decode("ascii")
+            file_type = "base64"
+        except Exception as e:
+            raise RuntimeError(f"Failed to read file {relative_path}: {e}")
+
+        # Update manifest files with suffix if specified
+        if str(relative_path) == "manifest.yaml" and _artifact_id_suffix:
             try:
-                # Try to read as text first
-                content = file_path.read_text(encoding="utf-8")
-                file_type = "text"
-            except UnicodeDecodeError:
-                # If it fails, read as binary and encode as base64
-                content = base64.b64encode(file_path.read_bytes()).decode("ascii")
-                file_type = "base64"
+                manifest = yaml.safe_load(content)
+                if not isinstance(manifest, dict):
+                    raise ValueError(
+                        f"Invalid manifest structure: expected dict, got {type(manifest)}"
+                    )
+                if "id" not in manifest:
+                    raise ValueError("Manifest missing required 'id' field")
+
+                # Append suffix to ID
+                hyphen_suffix = _artifact_id_suffix.replace("_", "-")
+                original_id = manifest["id"]
+                manifest["id"] = f"{original_id}-{hyphen_suffix}"
+                content = yaml.dump(manifest)
+            except yaml.YAMLError as e:
+                raise ValueError(f"Failed to parse manifest YAML: {e}")
             except Exception as e:
-                raise RuntimeError(f"Failed to read file {relative_path}: {e}")
+                raise ValueError(f"Failed to update manifest: {e}")
 
-            # Update manifest files with suffix if specified
-            if str(relative_path) == "manifest.yaml" and _artifact_id_suffix:
-                try:
-                    manifest = yaml.safe_load(content)
-                    if not isinstance(manifest, dict):
-                        raise ValueError(
-                            f"Invalid manifest structure: expected dict, got {type(manifest)}"
-                        )
-                    if "id" not in manifest:
-                        raise ValueError("Manifest missing required 'id' field")
+        files.append(
+            {"name": str(relative_path), "content": content, "type": file_type}
+        )
 
-                    # Append suffix to ID
-                    hyphen_suffix = _artifact_id_suffix.replace("_", "-")
-                    original_id = manifest["id"]
-                    manifest["id"] = f"{original_id}-{hyphen_suffix}"
-                    content = yaml.dump(manifest)
-                except yaml.YAMLError as e:
-                    raise ValueError(f"Failed to parse manifest YAML: {e}")
-                except Exception as e:
-                    raise ValueError(f"Failed to update manifest: {e}")
-
-            files.append(
-                {"name": str(relative_path), "content": content, "type": file_type}
+    if skipped_by_git:
+        # One line per path, so a reader sees WHICH files and WHICH rule, not a count.
+        logger = create_logger("ArtifactUtils")
+        for relative_path, rule in skipped_by_git:
+            logger.warning(
+                f"Not packing '{relative_path}': git ignores it ({rule}). A committed "
+                f"artifact version is immutable, so anything git hides is left out. Run "
+                f"`git check-ignore -v {relative_path}` in {directory_path} to confirm."
             )
+
+    if not files and skipped_by_git:
+        # Refuse ONLY here. Without this the caller gets [] and the first failure is
+        # `No manifest file found in files list` further down, which names neither git nor
+        # the empty list -- so a present, correctly named manifest reads as missing.
+        # A partially ignored directory is NOT refused: measured against this repo's own
+        # apps, that would block three working uploads whose only ignored files are tool
+        # droppings (.pytest_cache, .svamp).
+        detail = "; ".join(f"'{rp}' ({rule})" for rp, rule in skipped_by_git)
+        raise ValueError(
+            f"No files to upload from {directory_path}: git ignores every file in it. "
+            f"Ignored: {detail}. A committed artifact version is immutable, so git-ignored "
+            f"files are never packed. Move the app outside the ignored path, or narrow the "
+            f"rule; `git check-ignore -v <path>` names the line responsible."
+        )
 
     return files
 

@@ -355,8 +355,14 @@ async def test_undeploying_clears_the_warning_marker() -> None:
 # ───────────────────── the delete must happen after the build ─────────────────────
 
 
-class _StopAfterDelete(Exception):
-    """Sentinel: deploy_app got past the delete decision, stop it going further."""
+class _StopAfterDelete(BaseException):
+    """Sentinel: deploy_app got past the delete decision, stop it going further.
+
+    A BaseException, deliberately: this is raised from inside the delete call, and the delete is
+    wrapped in an ``except Exception`` that only LOGS. An Exception sentinel is swallowed there, so
+    deploy_app would sail past the stop and the arm would never see it. Nothing in production
+    depends on this; it is a test tripwire that has to be able to escape a broad handler.
+    """
 
 
 def _make_deploy_manager(build_fails: bool) -> tuple[AppsManager, list]:
@@ -394,6 +400,11 @@ def _make_deploy_manager(build_fails: bool) -> tuple[AppsManager, list]:
     async def call_with_reconnect(fn, *args):
         if getattr(fn, "__name__", "") == "delete":
             events.append(("delete", args[0]))
+            # STOP HERE, not in _check_resources. This arm only cares about build-then-delete, and
+            # it used the resource check as its tripwire because admission used to run after the
+            # delete. Admission now runs FIRST, so a tripwire there fires before the delete and the
+            # arm would assert against an events list the deploy never got far enough to fill.
+            raise _StopAfterDelete
         return None
 
     manager.ray_cluster = MagicMock()
@@ -418,7 +429,7 @@ def _make_deploy_manager(build_fails: bool) -> tuple[AppsManager, list]:
     manager.app_builder.build = AsyncMock(side_effect=build)
 
     async def _check_resources(**_kwargs):
-        raise _StopAfterDelete
+        return None
 
     manager._check_resources = _check_resources
 
