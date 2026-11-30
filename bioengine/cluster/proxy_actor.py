@@ -446,12 +446,23 @@ class BioEngineProxyActor:
     def _get_accelerator_type(self, resources: Dict[str, float]) -> Optional[str]:
         """Extract the GPU/accelerator type from a node's resource dictionary.
 
-        Ray derives this label from the NVML device name with a regex that keeps
-        only uppercase letters and digits, so consumer cards truncate ("NVIDIA
-        GeForce RTX 3090" becomes "G"). It is still the exact value
-        ``@ray.remote(accelerator_type=...)`` matches on, so it is reported
-        verbatim; the untruncated device name is reported separately as
-        ``gpu_device_name``.
+        Ray derives this label from the NVML device name with the regex
+        ``\\w+\\s+([A-Z0-9]+)``: it skips the first word and keeps the leading run
+        of capitals and digits of the SECOND. Measured on Ray 2.55.1::
+
+            "NVIDIA A40-16C"          -> "A40"
+            "Tesla T4"                -> "T4"
+            "NVIDIA GeForce RTX 3090" -> "G"
+
+        So a consumer card truncating to "G" is correct, and so is a datacentre
+        card reporting "A40" -- the rule is not "keep the uppercase letters",
+        which would predict "NVIDIAGEFORCERTX3090" and makes the A40 case look
+        like a bug. This derivation has changed between Ray releases, so check it
+        against the Ray the worker actually runs rather than assuming 2.55.1.
+
+        It is still the exact value ``@ray.remote(accelerator_type=...)`` matches
+        on, so it is reported verbatim; the untruncated device name is reported
+        separately as ``gpu_device_name``.
 
         Args:
             resources: Node resource dictionary with resource names as keys.
