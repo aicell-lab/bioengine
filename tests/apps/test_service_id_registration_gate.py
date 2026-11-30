@@ -632,6 +632,12 @@ async def test_a_probe_answered_after_a_deregistration_does_not_re_register() ->
         async def get_service_info(self, _sid):
             entered.set()
             await release.wait()
+            # Answers once released -- so it must hand back an OBJECT. With no return statement
+            # the probe reads the implicit None as a definitive absence, takes the absence branch,
+            # and never reaches the readiness gate this test exists to pin: the arm then passes
+            # whatever the gate does. Verified by mutation -- with `if True:` in place of the gate
+            # this arm goes RED, which is what makes it a test.
+            return {"id": _sid}
 
         async def unregister_service(self, _sid):
             return None

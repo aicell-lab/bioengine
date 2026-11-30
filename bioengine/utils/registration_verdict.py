@@ -128,6 +128,27 @@ async def verify_registration(
     present is the same mistake as reading a non-raising ``register_service`` as
     a registration that took.
 
+    .. warning::
+
+       **If you are writing a test double for this, it MUST return an object.**
+       The rule above means a double written as a bare counter —
+
+       .. code-block:: python
+
+          async def get_service_info(self, _sid):
+              self.pings += 1          # no return statement
+
+       — answers an implicit ``None`` and is therefore classified ``ABSENT``,
+       however much it is *named* like a server that answers. The caller then
+       takes its absence branch and never reaches the guard the arm exists to
+       pin, so **the arm passes no matter what that guard does**. This has
+       already happened to three doubles across three files, two of them
+       silently. Measured against production Hypha: a service that exists is
+       answered with an object and a missing one RAISES ``Service not found`` —
+       the server never answers ``None``, so an object is the faithful double
+       and a counter is not. To stand for an absence, raise with the marker or
+       write ``return None`` explicitly so the intent is on the page.
+
     Never raises. A check that blows up in the checker is the checker's problem,
     not evidence about the service.
     """
