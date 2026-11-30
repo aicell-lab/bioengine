@@ -241,7 +241,16 @@ async def test_an_ADMITTED_update_still_deletes_so_replicas_reload_the_new_sourc
 # thing that can make them pass.
 
 
-def _manager_for_real_check(*, total_cpu: float, used_cpu: float, holding):
+def _manager_for_real_check(
+    *,
+    total_cpu: float = 10,
+    used_cpu: float = 0,
+    total_gpu: float = 0,
+    used_gpu: float = 0,
+    total_memory: float = 64 * 1024**3,
+    used_memory: float = 0,
+    holding=None,
+):
     """A manager with just enough state for the real ``_check_resources``.
 
     One node, single-machine, so per-node and aggregate coincide and the only variable is whether
@@ -259,20 +268,34 @@ def _manager_for_real_check(*, total_cpu: float, used_cpu: float, holding):
                 "node-1": {
                     "total_cpu": total_cpu,
                     "used_cpu": used_cpu,
-                    "total_gpu": 0,
-                    "used_gpu": 0,
-                    "total_memory": 64 * 1024**3,
-                    "used_memory": 0,
+                    "total_gpu": total_gpu,
+                    "used_gpu": used_gpu,
+                    "total_memory": total_memory,
+                    "used_memory": used_memory,
                 }
             }
         },
     )
     manager._deployed_applications = {}
     if holding is not None:
+        # `holding` is the full resource dict this application already reserves, so a test can
+        # exercise the CPU, GPU and memory credits independently. It used to be a bare CPU count,
+        # which is why only the CPU credit ever had an arm.
         manager._deployed_applications[APP_ID] = {
-            "application_resources": {"num_cpus": holding, "num_gpus": 0, "memory": 0},
+            "application_resources": dict(holding)
         }
     return manager
+
+
+_NO_HOLD = None
+
+
+def _holds(*, cpus=0, gpus=0, memory=0):
+    return {"num_cpus": cpus, "num_gpus": gpus, "memory": memory}
+
+
+def _asks(*, cpus=0, gpus=0, memory=0):
+    return {"num_cpus": cpus, "num_gpus": gpus, "memory": memory}
 
 
 @pytest.mark.asyncio
@@ -281,11 +304,11 @@ async def test_the_REAL_check_admits_a_growth_that_only_fits_once_its_OWN_reserv
     # own 8 are credited back: free would otherwise be 2. Deleting the CPU credit in
     # `_check_resources` makes this arm RED, which is what makes it a test of clause 3 rather than
     # a test of a stub.
-    manager = _manager_for_real_check(total_cpu=10, used_cpu=8, holding=8)
+    manager = _manager_for_real_check(total_cpu=10, used_cpu=8, holding=_holds(cpus=8))
 
     shortfall = await manager._check_resources(
         application_id=APP_ID,
-        required_resources={"num_cpus": 9, "num_gpus": 0, "memory": 0},
+        required_resources=_asks(cpus=9),
     )
 
     assert shortfall is None, (
@@ -300,10 +323,71 @@ async def test_the_REAL_check_still_REFUSES_a_growth_that_does_not_fit_even_with
     # The discriminating control. Same node, same ask, but the 8 in use belong to somebody else,
     # so there is nothing of this application's to credit: free is 2 and 9 does not fit. Without
     # this, the arm above could pass because the check is simply lax.
-    manager = _manager_for_real_check(total_cpu=10, used_cpu=8, holding=None)
+    manager = _manager_for_real_check(total_cpu=10, used_cpu=8, holding=_NO_HOLD)
 
     with pytest.raises(ValueError):
         await manager._check_resources(
             application_id=APP_ID,
-            required_resources={"num_cpus": 9, "num_gpus": 0, "memory": 0},
+            required_resources=_asks(cpus=9),
+        )
+
+
+# The GPU and memory credits had no arm at all. A review measured that: deleting the GPU credit
+# left every arm green. Each resource is credited by its own line in `_check_resources`, so one
+# arm per resource is the only thing that pins all three.
+
+
+@pytest.mark.asyncio
+async def test_the_REAL_check_credits_this_applications_own_GPUs_on_an_update():
+    # Both GPUs are busy and this application is what holds them. Asking for both again fits only
+    # if its own 2 are credited back; without the credit free_gpu is 0.
+    manager = _manager_for_real_check(
+        total_gpu=2, used_gpu=2, holding=_holds(gpus=2), total_cpu=4, used_cpu=0
+    )
+
+    shortfall = await manager._check_resources(
+        application_id=APP_ID, required_resources=_asks(gpus=2)
+    )
+
+    assert shortfall is None, f"the GPU credit was not applied; shortfall={shortfall!r}"
+
+
+@pytest.mark.asyncio
+async def test_the_REAL_check_still_REFUSES_GPUs_held_by_somebody_else():
+    manager = _manager_for_real_check(
+        total_gpu=2, used_gpu=2, holding=_NO_HOLD, total_cpu=4, used_cpu=0
+    )
+
+    with pytest.raises(ValueError):
+        await manager._check_resources(
+            application_id=APP_ID, required_resources=_asks(gpus=2)
+        )
+
+
+@pytest.mark.asyncio
+async def test_the_REAL_check_credits_this_applications_own_MEMORY_on_an_update():
+    gib = 1024**3
+    manager = _manager_for_real_check(
+        total_memory=8 * gib, used_memory=6 * gib, holding=_holds(memory=6 * gib)
+    )
+
+    shortfall = await manager._check_resources(
+        application_id=APP_ID, required_resources=_asks(memory=7 * gib)
+    )
+
+    assert (
+        shortfall is None
+    ), f"the memory credit was not applied; shortfall={shortfall!r}"
+
+
+@pytest.mark.asyncio
+async def test_the_REAL_check_still_REFUSES_MEMORY_held_by_somebody_else():
+    gib = 1024**3
+    manager = _manager_for_real_check(
+        total_memory=8 * gib, used_memory=6 * gib, holding=_NO_HOLD
+    )
+
+    with pytest.raises(ValueError):
+        await manager._check_resources(
+            application_id=APP_ID, required_resources=_asks(memory=7 * gib)
         )
