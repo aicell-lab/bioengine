@@ -141,6 +141,12 @@ class OmeZarrViewApp:
         connection is attempted, and that is answered with ``Client already exists and is
         active`` rather than a retryable error. So the active-client refusal specifically is
         waited out; anything else propagates.
+
+        DEFENSIVE, and deliberately so: against a real server the disconnect-then-connect pair
+        was admitted on the first attempt every time, so this wait has never been observed to
+        fire and no test pins it. It is kept because the alternative failure -- a replica that
+        cannot re-register under its own pinned id -- is the outage this whole module exists to
+        prevent, and one extra attempt costs a single handshake.
         """
         last: Optional[BaseException] = None
         for attempt in range(1, _RECONNECT_ATTEMPTS + 1):
@@ -202,9 +208,12 @@ class OmeZarrViewApp:
     async def _register_once(self) -> None:
         """Register the ASGI service, treating ``already exists`` as NOT an error.
 
-        The read-back is the authority on whether the service is there. A register that reports
-        the id is taken is reporting that the server HOLDS it, which is the outcome we want -- so
-        raising here would turn a success into a failed replica. Every other error propagates.
+        That error is raised by the CLIENT, out of its own local service table, before the server
+        is contacted -- so it is evidence that this process already registered the id, and no
+        evidence at all about what the server holds. Client and server disagreeing is the whole
+        defect this method exists for, so the error must not be read as success; it is simply not
+        a reason to fail. The read-back that follows is the only authority. Every other error
+        propagates.
         """
         try:
             await self.hypha_client.register_service(

@@ -6,8 +6,8 @@ id -- every HTTP path 404'd with "Service not found" for hours while Ray Serve r
 application RUNNING. The server answers a register against a client it has already torn down with a
 log line and a plain return, so the absence of an exception proves nothing.
 
-THE FAKE MODELS THREE HYPHA BEHAVIOURS, and every one of them has already produced a wrong verdict
-on this row when it was missing:
+THE FAKE MODELS THREE HYPHA BEHAVIOURS, and a fake missing any one of them
+reports this implementation working when it is not:
 
 1. **Bare ids expand.** A bare service id resolves to `<ws>/*:<name>@*`, i.e. ANY client's service
    of that name -- and the worker's proxy registers `<proxy-client>:omezarr-view` in the SAME
@@ -16,14 +16,15 @@ on this row when it was missing:
    (`Multiple services found`, failing a working deploy).
 2. **A client id may have ONE live connection.** `check_client` pings the existing client and
    refuses a second with `Client already exists and is active`. A reconnect that does not disconnect
-   first is therefore refused at the first attempt, for ever -- the review measured exactly that
-   against a real server, after an earlier version of this file let two live clients share the id
-   and so reported the recovery path working.
+   first is therefore refused at the first attempt, for ever, and because ``async_init`` re-runs
+   from the health check the replica can never self-heal. An earlier version of this file let two
+   live clients share one id, and so reported the recovery path working where a real server
+   refuses it.
 3. **A torn-down client is NOT live.** In that state the reconnect is allowed, which is the state
    the production outage was in. The fix has to work in both, so both are armed.
 
 Arm 1 is a CONTROL over the fake itself: without it these arms can pass because the fake is too
-permissive in the implementation's favour, which is how (2) was missed.
+permissive in the implementation's favour, which is how behaviour (2) came to be missing.
 """
 
 import asyncio
@@ -202,9 +203,11 @@ def test_a_healthy_register_RETURNS_with_the_proxy_present() -> None:
 
 # ---------------------------------------------------------------- ARM 4: recovery, with the refusal armed
 def test_a_confirmed_absence_DISCONNECTS_BEFORE_reconnecting_and_then_succeeds() -> None:
-    """RED before the fix: the reconnect connected first and the server refused it with
-    `Client already exists and is active`, at the first attempt, so the budget was never used and
-    the replica could never self-heal. Measured against a real hypha server by review round 2."""
+    """A real Hypha server refuses a second live client under one id.
+
+    Connecting before disconnecting is therefore refused at the first attempt with `Client already
+    exists and is active`, the retry budget is never reached, and the replica cannot self-heal.
+    """
     module, cls = _load_app_class()
     server = FakeServer(drops=1)
     server.seed_proxy()
@@ -234,11 +237,12 @@ def test_a_read_FAILURE_does_not_reconnect() -> None:
 
 # ---------------------------------------------------------------- ARM 6: the torn-down state
 def test_recovery_also_works_when_the_client_was_TORN_DOWN_server_side() -> None:
-    """The other half of the state space, which round 2 could not reproduce against a real server.
+    """The other half of the state space, and the one the outage was actually in.
 
-    Here the server has already dropped the client (no live entry, no keys) -- the production
-    outage's own state. The reconnect must be allowed and must succeed. A fix that only handled the
-    still-live case would pass arm 4 and wedge here.
+    Here the server has already dropped the client: no live entry and no keys. The reconnect must
+    then be allowed and must succeed. A fix that handled only the still-live case would pass arm 4
+    and wedge here. This state is hard to reach against a real server, because `delete_client` is
+    not reachable over RPC, so the fake is the only cover for it.
     """
     module, cls = _load_app_class()
     server = FakeServer(drops=1)
