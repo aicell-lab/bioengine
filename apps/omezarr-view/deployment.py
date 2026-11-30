@@ -56,10 +56,28 @@ _RECOVERY_ATTEMPT_CAP = 3
 # Wait between recoveries, so a server that is refusing for a reason of its own costs one attempt
 # per minute rather than one per health check.
 _RECOVERY_BACKOFF_S = 60.0
+# Cap on the `note` the report carries. Measured against a real server: the absence answer is a
+# RemoteException whose message embeds the server's FULL traceback twice -- about 2.5 kB for one
+# event. The record is pushed into the worker's app status, which a dashboard polls for every app,
+# so an unbounded note is a status payload that grows with the length of somebody else's stack
+# trace. The head identifies the error; the rest is the server's own frames.
+_NOTE_MAX_CHARS = 300
 # DETECTION BOUND, stated rather than implied: worst case a loss is noticed one
 # `_VERIFY_INTERVAL_S` plus one `health_check_period_s` after it happens (the interval can expire
 # just after a check), so <= 90 s at the current settings, and recovery is attempted on that same
 # pass. This is the number DONE WHEN 3 has to measure against a real server.
+
+
+def _short_note(exc: BaseException) -> str:
+    """A bounded one-line description of an exception, for a record a dashboard polls.
+
+    Collapses whitespace first, so an embedded traceback becomes one line rather than fifty, then
+    truncates. The type name is kept whole because it is the part that identifies the failure.
+    """
+    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    if len(text) <= _NOTE_MAX_CHARS:
+        return text
+    return text[: _NOTE_MAX_CHARS - 1] + "\u2026"
 
 
 def _read_pip(name: str) -> List[str]:
@@ -428,9 +446,7 @@ class OmeZarrViewApp:
         )
         self._last_verdict = verdict.value
         self._last_verified_at = time.time()
-        self._verify_note = (
-            None if error is None else f"{type(error).__name__}: {error}"
-        )
+        self._verify_note = None if error is None else _short_note(error)
 
         if verdict is RegistrationVerdict.PRESENT:
             # A confirmed presence is the only thing that clears the recovery budget. Clearing it
@@ -495,7 +511,7 @@ class OmeZarrViewApp:
                 type(exc).__name__,
                 exc,
             )
-            self._verify_note = f"recovery failed: {type(exc).__name__}: {exc}"
+            self._verify_note = f"recovery failed: {_short_note(exc)}"
         else:
             logger.info(
                 "in-place registration recovery for %r succeeded; the server holds it again.",

@@ -451,3 +451,42 @@ async def test_a_loss_REPAIRED_IN_THE_SAME_PASS_is_still_visible_in_the_signal()
         "the CONSECUTIVE counter should still be cleared by a success -- the two counters mean "
         "different things and this arm must not conflate them"
     )
+
+
+# ---------------------------------------------------------------------------- arm 14
+@pytest.mark.asyncio
+async def test_the_reported_note_is_BOUNDED_and_one_line():
+    """The record goes into worker app status, which a dashboard polls for every app.
+
+    Measured against a real server: the absence answer is a `RemoteException` whose message embeds
+    the server's full traceback TWICE — about 2.5 kB for a single event, newlines and all. An
+    unbounded note makes the status payload grow with the length of somebody else's stack trace.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    # a server answer shaped like the real one: the marker, then a long embedded traceback
+    huge = Exception(
+        "RemoteError:Traceback (most recent call last):\n"
+        + '  File "x.py", line 1, in f\n    raise KeyError\n' * 60
+        + "KeyError: 'Service not found: ws/p:omezarr-view@*'"
+    )
+
+    class HugeClient(FakeClient):
+        async def get_service(self, scoped):
+            self.asked.append(scoped)
+            raise huge
+
+    app, calls = _instance(module, cls, HugeClient(mode="absent"), handle)
+    await cls._health(app)
+
+    notes = [r["note"] for r in handle.reports if r["note"]]
+    assert notes, "premise: the absence must have been reported with a note"
+    for note in notes:
+        assert len(note) <= module._NOTE_MAX_CHARS, f"note is {len(note)} chars"
+        assert "\n" not in note, "a note with newlines is a traceback in a status field"
+    # and the bound must actually have bitten, or this arm proves nothing
+    assert (
+        len(str(huge)) > module._NOTE_MAX_CHARS * 3
+    ), "the fixture is not long enough for the truncation to be exercised"
+    # the part that identifies the failure survives
+    assert notes[0].startswith("Exception:")
