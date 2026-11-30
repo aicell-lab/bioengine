@@ -667,6 +667,12 @@ class _SweepManager(_ManagerStub):
 
     get_orphaned_applications = _real_or_missing("get_orphaned_applications")
     _report_orphans_if_due = _real_or_missing("_report_orphans_if_due")
+    # The monitor tick also reconciles entries a failed stop left behind, next to the orphan
+    # sweep and for the same reason — both have to run before the `apps_to_redeploy` early
+    # return. The SHIPPED method, not a no-op stub: none of this file's arms tracks an entry
+    # carrying `stop_left_behind`, so the real one finds no candidate and returns without
+    # asking Serve anything. A stub would also hide it being renamed out from under this tick.
+    _reconcile_stops_left_behind = _real_or_missing("_reconcile_stops_left_behind")
 
     def __init__(self, cluster, logger, tracked):
         super().__init__(cluster, logger)

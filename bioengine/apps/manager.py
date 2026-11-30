@@ -1430,6 +1430,88 @@ class AppsManager:
         )
         return True
 
+    async def _reconcile_stops_left_behind(self) -> List[str]:
+        """Drop an entry a failed stop kept, once Ray Serve reports the application absent.
+
+        A stop that cannot confirm the application gone keeps its entry on purpose: that is what
+        makes the application visible to ``get_app_status`` and reachable by ``stop_app`` instead
+        of an orphan holding resources with no API route to release it. What was missing is the
+        EXIT. Ray Serve does eventually drop such an application, nothing re-checked, and the
+        entry then described a state that had stopped being true — measured on a live cluster as
+        an ``UNHEALTHY`` entry with zero deployments 65 minutes after the delete, behind a
+        "marked as deployed but not found in Ray Serve status" warning every ~4 s.
+
+        Four conditions, every one required, because each rules out a way of untracking something
+        that is still real:
+
+        * the entry carries ``stop_left_behind`` — only a stop that failed is ever a candidate;
+        * Ray Serve does not list the application;
+        * no deploy is mid-build for that id (``_in_flight_deploys``) — absence from Serve during
+          a build is the normal deploy window, not a ghost, and this is the condition that keeps
+          those two apart rather than treating every absence alike;
+        * no deployment task is still running for it.
+
+        Absence must hold on ``_MISSING_FROM_STATUS_TOLERANCE`` consecutive passes, reusing the
+        counter the monitor already keeps. That is Ray Serve's own answer, repeated — NOT an
+        elapsed-time bound. A time bound would also untrack a slow-but-recovering deploy, which
+        is why the adjacent missing-from-status path counts consecutive sweeps rather than
+        seconds, and this reuses that counter instead of introducing a second rule.
+
+        An unreadable Serve list answers nothing: ``_serve_application_names`` returns ``None``
+        there, deliberately distinct from "Serve holds nothing", and this returns early rather
+        than reading a broken status call as every application being gone.
+
+        Costs nothing on a healthy worker: with no candidate it returns before asking Serve.
+
+        Returns:
+            The application ids reconciled, so a caller — and a test — can assert on the
+            worker's own tracking rather than on a log line.
+        """
+        candidates = [
+            application_id
+            for application_id, application_info in self._deployed_applications.items()
+            if application_info.get("stop_left_behind")
+        ]
+        if not candidates:
+            return []
+
+        serve_names = await self._serve_application_names()
+        if serve_names is None:
+            # Cannot tell. Not "absent".
+            return []
+
+        reconciled: List[str] = []
+        for application_id in candidates:
+            application_info = self._deployed_applications.get(application_id)
+            if application_info is None:
+                continue
+            if application_id in serve_names:
+                # Still there: this is the case the retention exists for. Keep it, and reset the
+                # absence count so a reappearance cannot be averaged away with earlier absences.
+                self._missing_from_status.pop(application_id, None)
+                continue
+            if application_id in self._in_flight_deploys():
+                continue
+            task = application_info.get("deployment_task")
+            if task is not None and not task.done():
+                continue
+
+            missing_ticks = self._missing_from_status.get(application_id, 0) + 1
+            self._missing_from_status[application_id] = missing_ticks
+            if missing_ticks < _MISSING_FROM_STATUS_TOLERANCE:
+                continue
+
+            self._deployed_applications.pop(application_id, None)
+            self._missing_from_status.pop(application_id, None)
+            reconciled.append(application_id)
+            self.logger.info(
+                f"Application '{application_id}' was kept tracked by a failed stop; Ray Serve "
+                f"has now reported it absent on {missing_ticks} consecutive sweeps with no "
+                f"build in flight, so the entry has been dropped. It is no longer listed by "
+                f"get_app_status. A late re-creation would be reported by the orphan sweep."
+            )
+        return reconciled
+
     async def _delete_and_confirm_absent(
         self,
         application_id: str,
@@ -1712,6 +1794,18 @@ class AppsManager:
         if not_safely_gone is not None and application_info is not None:
             application_info["auto_redeploy"] = False
             application_info.pop("stopping", None)
+            # Keeping the entry is right, and `auto_redeploy` staying off is right. Together
+            # they were also why nothing ever re-checked it: Ray Serve does eventually drop
+            # such an application, and the entry then described a state that had stopped being
+            # true. Measured on a live cluster: an UNHEALTHY entry with zero deployments 65
+            # minutes after the delete, and a "marked as deployed but not found" warning every
+            # ~4 s behind it.
+            #
+            # So mark it as awaiting Serve's confirmation. The marker is what SCOPES
+            # reconciliation to stops that left something behind: an application that is merely
+            # absent mid-build is never a candidate, which is how the exit below can exist
+            # without untracking a deploy that is still coming up.
+            application_info["stop_left_behind"] = True
             self._deployed_applications[application_id] = application_info
             # "FAILED" is kept as the one greppable token for "this stop left something
             # behind", whichever of the two reasons it was: an operator and a log watcher
@@ -3015,6 +3109,11 @@ class AppsManager:
         # after it. The sweep makes its own serve.status call at most once per cooldown, so the
         # hot path pays nothing on the ticks in between.
         await self._report_orphans_if_due()
+        # BEFORE the early return, for the same reason the orphan sweep is: an entry a failed
+        # stop left behind carries `auto_redeploy` False by design, so it is never in
+        # `apps_to_redeploy`, and a reconcile placed after the return would never see the only
+        # entries it exists for.
+        await self._reconcile_stops_left_behind()
 
         if not apps_to_redeploy:
             # Noticing is not redeploying. A worker tracking only opted-out apps
