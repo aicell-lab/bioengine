@@ -333,6 +333,7 @@ def test_pycache_only_directory_does_not_blame_git(tmp_path):
         "od\td.secret",  # a tab: quoted REGARDLESS of core.quotePath
         'a"b.secret',  # a double quote: likewise
         "a\\b.secret",  # a backslash: likewise
+        "a\nb.secret",  # a newline: likewise, and the one case -z covers that no flag can
     ],
 )
 def test_an_ignored_file_with_an_awkward_name_is_still_excluded(tmp_path, filename):
