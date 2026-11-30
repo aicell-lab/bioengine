@@ -607,3 +607,158 @@ async def test_verifies_that_never_answer_do_eventually_escalate(monkeypatch) ->
     assert pd_module._VERIFY_TIMEOUTS_BEFORE_REBUILD > (
         pd_module._INPLACE_FAILURES_BEFORE_REBUILD
     ), "the timeout threshold must be LOOSER than the failed-re-assert one"
+
+
+# --------------------------------------------------------------------------
+# A TIMED-OUT REGISTER IS NOT A SLOW VERIFY.
+#
+# hypha_rpc rejects a timed-out RPC with the builtin ``TimeoutError``, and on
+# Python 3.11 that IS ``asyncio.TimeoutError`` — the type the slow-verify branch
+# catches. Sharing one ``try`` between the register and the verify therefore
+# mislabelled a timed-out REGISTER as an unanswered verify and doubled the
+# cycles it took to escalate. A half-dead connection is exactly what makes a
+# register time out, so this is the common case, not a corner.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_register_that_times_out_escalates_at_the_reassert_threshold(
+    caplog,
+) -> None:
+    absent = KeyError("Service not found: ws@*")
+    inst = _bare_proxy(
+        server=_RecordingServer(absent, raise_times=1), websocket_service_id="ws"
+    )
+    # The REGISTER times out. Builtin TimeoutError on purpose: that is what the
+    # RPC layer raises, and it is indistinguishable from asyncio.TimeoutError.
+    inst._register_services = _RecordingRegister(TimeoutError("register timed out"))
+
+    with _capture_proxy_logs(caplog):
+        for _ in range(pd_module._INPLACE_FAILURES_BEFORE_REBUILD):
+            inst._probe_due_at = 0.0
+            await inst._maintenance_tick()
+            inst._next_register_at = 0.0
+            await inst._maintenance_tick()
+
+    assert inst._connection_lost is True, (
+        "a register that times out must escalate at "
+        f"{pd_module._INPLACE_FAILURES_BEFORE_REBUILD} cycles like any other "
+        "failed re-assert, not at the looser verify-timeout threshold"
+    )
+    assert (
+        inst._verify_timeouts == 0
+    ), "a timed-out REGISTER was counted as an unanswered VERIFY; no verify ran"
+    assert (
+        "did not answer the re-assert verify" not in caplog.text
+    ), "the log blamed the verify for a register failure — no verify ran"
+    assert (
+        "the re-assert itself" in caplog.text
+    ), "the log must name the call that actually failed"
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_verify_resets_the_slow_verify_counter(monkeypatch) -> None:
+    """ "Consecutive" must mean consecutive.
+
+    Episode one: several slow verifies, then a confirmed one. Episode two, any
+    time later: a single slow verify. If the counter carried over, that one
+    slow answer would read as the Nth in a row and tear down a healthy
+    connection — the exact harm the separate counter exists to prevent.
+
+    Note the call pattern, which is a property of the code and not a choice
+    here: once ``_registration_absent`` is set the probe STOPS running, so the
+    first call is the probe and every call after it is a verify.
+    """
+    carry = pd_module._VERIFY_TIMEOUTS_BEFORE_REBUILD - 1
+
+    class _SlowThenConfirming:
+        def __init__(self, slow: int) -> None:
+            self.slow = slow
+            self.calls = 0
+            self.verifies = 0
+            self.disconnects = 0
+
+        async def get_service_info(self, _sid):
+            self.calls += 1
+            if self.calls == 1:
+                raise KeyError("Service not found: ws@*")  # the probe
+            self.verifies += 1
+            if self.verifies <= self.slow:
+                await asyncio.sleep(3600)  # a verify that never answers
+            return {"id": "ws"}  # and finally one that does
+
+        async def disconnect(self):
+            self.disconnects += 1
+
+    monkeypatch.setattr(pd_module, "_PROBE_TIMEOUT_S", 0.01)
+    server = _SlowThenConfirming(carry)
+    inst = _bare_proxy(server=server, websocket_service_id="ws")
+    inst._register_services = _RecordingRegister()
+
+    inst._probe_due_at = 0.0
+    await inst._maintenance_tick()  # probe -> definitive absence
+    assert inst._registration_absent is True
+
+    for _ in range(carry + 1):  # `carry` slow verifies, then a confirmed one
+        inst._next_register_at = 0.0
+        await inst._maintenance_tick()
+
+    assert (
+        server.verifies == carry + 1
+    ), f"expected {carry + 1} verifies, got {server.verifies}"
+    assert inst._registration_absent is False, "the confirmed verify should clear it"
+    assert inst._verify_timeouts == 0, (
+        f"the confirmed verify left {inst._verify_timeouts} timeout(s) on the "
+        "counter, so a single slow verify in a later episode would escalate"
+    )
+    assert inst._connection_lost is False, "nothing here should force a rebuild"
+
+
+# --------------------------------------------------------------------------
+# The guard's check must be a SERVER ROUND-TRIP, never a local lookup.
+#
+# Required by the lead's ruling that an own-connection get_service_info
+# satisfies the "separate client" clause: it does so ONLY because the server
+# answers it. The client's own registry would say "registered" in exactly the
+# state that matters, so a guard reading it would re-create the defect while
+# looking like the fix.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_guard_asks_the_SERVER_not_the_local_registry(caplog) -> None:
+    class _ServerWithAStaleLocalRegistry:
+        """The reaped state: the client still lists the service, the server does not."""
+
+        def __init__(self) -> None:
+            # What a local lookup would consult, and it is WRONG here.
+            self._services = {"ws": {"id": "ws", "name": "ws"}}
+            self.asked = 0
+            self.disconnects = 0
+
+        async def get_service_info(self, _sid):
+            self.asked += 1
+            raise KeyError("Service not found: ws@*")
+
+        async def disconnect(self):
+            self.disconnects += 1
+
+    server = _ServerWithAStaleLocalRegistry()
+    inst = _bare_proxy(server=server, websocket_service_id="ws")
+    inst._register_services = _RecordingRegister()
+
+    with _capture_proxy_logs(caplog):
+        await inst._maintenance_tick()  # probe: absent
+        inst._next_register_at = 0.0
+        await inst._maintenance_tick()  # the re-assert + its verify
+
+    assert server.asked >= 2, (
+        "the guard did not go to the server: it must ask get_service_info after "
+        f"the re-assert, not read the client's own registry. asked={server.asked}"
+    )
+    assert "Re-asserted" not in caplog.text, (
+        "the guard logged success while the SERVER said absent and only the "
+        "client's local registry said otherwise — that is the defect wearing "
+        "the fix's clothes"
+    )
+    assert inst._registration_absent is True, "the flag must stay set"

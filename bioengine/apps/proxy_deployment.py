@@ -1882,6 +1882,44 @@ class ProxyDeployment:
                 f"Will retry next tick."
             )
 
+    def _note_inplace_failure(self, stage: str, error: BaseException) -> None:
+        """Count a CONFIRMED in-place failure and escalate once it is hopeless.
+
+        ``_registration_absent`` is intentionally LEFT SET so the next tick
+        retries — but not forever. If the cause is a connection Hypha has
+        actually reaped, re-asserting on it can never succeed, and retrying
+        every ``_REREGISTER_BACKOFF_S`` would be an unrecoverable state with no
+        path back to the full rebuild. After ``_INPLACE_FAILURES_BEFORE_REBUILD``
+        attempts we stop insisting the connection is fine and hand it over.
+
+        ``stage`` names which call failed, because the two read differently:
+        the re-assert itself raising, and the server declining to confirm it.
+        The exception type is included because ``str(TimeoutError())`` is the
+        empty string, which would otherwise log a bare colon.
+
+        A confirmable failure also resets the slow-verify counter: the server
+        answered, so what it answered is the thing to act on.
+        """
+        self._verify_timeouts = 0
+        self._inplace_failures += 1
+        detail = f"{type(error).__name__}: {error}"
+        if self._inplace_failures >= _INPLACE_FAILURES_BEFORE_REBUILD:
+            logger.warning(
+                f"⚠️ In-place re-registration for '{self.application_id}' "
+                f"failed {self._inplace_failures} times ({stage}); escalating "
+                f"to a full client rebuild: {detail}"
+            )
+            self._registration_absent = False
+            self._inplace_failures = 0
+            self._connection_lost = True
+        else:
+            logger.warning(
+                f"⚠️ In-place re-registration for '{self.application_id}' "
+                f"failed ({self._inplace_failures}/"
+                f"{_INPLACE_FAILURES_BEFORE_REBUILD}, {stage}); retrying in "
+                f"{_REREGISTER_BACKOFF_S}s: {detail}"
+            )
+
     async def _maintenance_tick(self) -> None:
         """One pass of connection upkeep. Never raises.
 
@@ -1946,13 +1984,24 @@ class ProxyDeployment:
             # Same lock as the full rebuild: an in-flight rebuild and an
             # in-place re-assert must not interleave on ``self.server``.
             async with self._registration_lock:
-                # Which call failed changes how the line should be read, so
-                # the message names it rather than leaving a reader to infer
-                # it from the exception type alone.
+                # THE REGISTER AND THE VERIFY GET SEPARATE ``try`` BLOCKS, and
+                # that separation is load-bearing rather than cosmetic. hypha_rpc
+                # rejects a timed-out RPC with the builtin ``TimeoutError``,
+                # which on Python 3.11 IS ``asyncio.TimeoutError`` — the very
+                # type the slow-verify branch below catches. Sharing one
+                # ``try`` therefore made a timed-out REGISTER (exactly what a
+                # half-dead connection does) log "Hypha did not answer the
+                # verify" when no verify had run, and raised its escalation
+                # from three cycles to six.
                 stage = "the re-assert itself"
                 try:
                     await self._register_services(reuse_connection=True)
-                    stage = "the server's confirmation"
+                except Exception as e:
+                    self._note_inplace_failure(stage, e)
+                    return
+
+                stage = "the server's confirmation"
+                try:
                     # A REGISTER THAT DID NOT RAISE IS NOT A REGISTER THAT
                     # WORKED, and treating it as one cost a 10-minute KTH
                     # outage of the public model runner. When Hypha has reaped this
@@ -1987,6 +2036,11 @@ class ProxyDeployment:
                     # life of the replica.
                     self._registration_absent = False
                     self._inplace_failures = 0
+                    # Reset HERE as well, or "consecutive" is a lie: five slow
+                    # verifies in one episode, a confirmed one, then a single
+                    # slow verify in a later episode would read as six in a row
+                    # and tear down a connection that was fine.
+                    self._verify_timeouts = 0
                     self._probe_due_at = time.time() + _REACHABILITY_PROBE_INTERVAL_S
                     self._next_register_at = 0.0
                     self._report_service_registration(True)
@@ -2033,39 +2087,7 @@ class ProxyDeployment:
                             f"{_REREGISTER_BACKOFF_S}s"
                         )
                 except Exception as e:
-                    # Flag intentionally LEFT SET so the next tick retries —
-                    # but NOT forever. If the cause is a connection Hypha has
-                    # actually reaped, re-asserting on it can never succeed and
-                    # retrying in place every _REREGISTER_BACKOFF_S would be an
-                    # unrecoverable state with no path back to the full
-                    # rebuild. After _INPLACE_FAILURES_BEFORE_REBUILD attempts
-                    # we stop insisting the connection is fine and let the
-                    # rebuild branch have it.
-                    #
-                    # A confirmable failure resets the timeout counter: the
-                    # server is answering, so whatever it answered is the thing
-                    # to act on.
-                    self._verify_timeouts = 0
-                    self._inplace_failures += 1
-                    detail = f"{type(e).__name__}: {e}"
-                    if self._inplace_failures >= _INPLACE_FAILURES_BEFORE_REBUILD:
-                        logger.warning(
-                            f"⚠️ In-place re-registration for "
-                            f"'{self.application_id}' failed "
-                            f"{self._inplace_failures} times ({stage}); "
-                            f"escalating to a full client rebuild: {detail}"
-                        )
-                        self._registration_absent = False
-                        self._inplace_failures = 0
-                        self._connection_lost = True
-                    else:
-                        logger.warning(
-                            f"⚠️ In-place re-registration for "
-                            f"'{self.application_id}' failed "
-                            f"({self._inplace_failures}/"
-                            f"{_INPLACE_FAILURES_BEFORE_REBUILD}, {stage}); "
-                            f"retrying in {_REREGISTER_BACKOFF_S}s: {detail}"
-                        )
+                    self._note_inplace_failure(stage, e)
             return
 
         if time.time() < self._probe_due_at:
