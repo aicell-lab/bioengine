@@ -650,7 +650,10 @@ class BioEngineProxyActor:
                         "used_cpu": float,
                         "total_gpu": float,
                         "used_gpu": float,
-                        "total_vram_mb": float,  # VRAM_MB advertised, 0 if none
+                        # 0 means NO NODE ADVERTISED VRAM_MB, not "no GPU
+                        # memory" -- always 0 on an external cluster. See the
+                        # comment at the assignment below for the three cases.
+                        "total_vram_mb": float,
                         "used_vram_mb": float,   # VRAM_MB booked by the scheduler
                         "total_gpu_memory": Union[int, str],  # in bytes or "NA"
                         "used_gpu_memory": Union[int, str],  # in bytes or "NA"
@@ -724,6 +727,22 @@ class BioEngineProxyActor:
             # what bounds packing: the AppBuilder books a 0.01 GPU handle per
             # replica purely to bind a device, so used_gpu reads as near-idle on
             # a GPU whose VRAM is fully reserved.
+            # The 0 default is load-bearing and is NOT "no GPU memory". VRAM_MB
+            # exists only where a node DECLARED it at `ray start`, and the worker
+            # declares it only on nodes it starts itself, only for a single GPU
+            # (a node-level total on a multi-GPU node would be a sum Ray could
+            # satisfy across devices, letting a replica claim more memory than
+            # any one card has), and only when nvidia-smi answered. So:
+            #   SLURM worker job, 1 GPU, nvidia-smi present  -> the real VRAM
+            #   single-machine head, 1 GPU, nvidia-smi present -> the real VRAM
+            #   multi-GPU head or worker                     -> 0, deliberately
+            #   external cluster (KubeRay starts the pods)    -> 0, always
+            # Measured 2026-11-30 on two production external-cluster workers:
+            # every GPU node reported 0 here with a real total_gpu_memory beside
+            # it (3x A40-16C at 17179869184 bytes, 4x Tesla T4 at 16106127360),
+            # and the cluster aggregate was 0 too. Anything that wants a GPU size
+            # must divide total_gpu_memory; this field answers the narrower
+            # question of what Ray will schedule a VRAM_MB request against.
             total_vram_mb = total_resources.get("VRAM_MB", 0)
             available_vram_mb = available_resources.get("VRAM_MB", 0)
             accelerator_type = (
