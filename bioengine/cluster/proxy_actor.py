@@ -236,7 +236,7 @@ class BioEngineProxyActor:
         # acting record would reinstate exactly that.
         #
         # Structure: {app_id: {"verdict": str, "checked_at": float,
-        #                      "recoveries": int, "giving_up": bool,
+        #                      "recoveries": int, "repairs_total": int, "giving_up": bool,
         #                      "replica_id": str|None, "note": str|None}}
         self.app_self_registrations: Dict[str, Dict[str, Any]] = {}
 
@@ -1070,6 +1070,7 @@ class BioEngineProxyActor:
         verdict: str,
         checked_at: float,
         recoveries: int = 0,
+        repairs_total: int = 0,
         giving_up: bool = False,
         replica_id: Optional[str] = None,
         note: Optional[str] = None,
@@ -1096,6 +1097,9 @@ class BioEngineProxyActor:
             "verdict": verdict,
             "checked_at": checked_at,
             "recoveries": recoveries,
+            # MONOTONIC across this replica's life. `recoveries` is the CONSECUTIVE count and a
+            # success clears it, so a loss repaired inside one pass leaves no trace in it.
+            "repairs_total": repairs_total,
             "giving_up": giving_up,
             "replica_id": replica_id,
             "note": note,

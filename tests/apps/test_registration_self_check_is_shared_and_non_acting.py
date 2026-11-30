@@ -128,6 +128,7 @@ def _instance(module, cls, client, handle=None, recover=None):
     app._next_verify_at = 0.0
     app._next_recovery_at = 0.0
     app._consecutive_recoveries = 0
+    app._repairs_total = 0
     app._last_verdict = None
     app._last_verified_at = None
     app._verify_note = None
@@ -412,3 +413,41 @@ async def test_cancellation_is_not_a_verdict():
 
     with pytest.raises(asyncio.CancelledError):
         await verify_registration(cancelled, timeout=1.0)
+
+
+# ---------------------------------------------------------------------------- arm 13
+@pytest.mark.asyncio
+async def test_a_loss_REPAIRED_IN_THE_SAME_PASS_is_still_visible_in_the_signal():
+    """A repair that works inside one pass must not read like an app that never lost anything.
+
+    Measured against a real server before this arm existed: a confirmed absence repaired within the
+    same `_health` call reported `verdict: present, recoveries: 0`, because the success path resets
+    the consecutive counter and the verdict. The only trace was a log line. A registration flapping
+    once a minute and self-healing would have been invisible to the one signal this design has, and
+    `giving_up` only flips at the cap, so nothing would ever surface it.
+
+    Two things make it visible, and this arm requires BOTH: the absence is reported BEFORE the
+    repair is attempted, and a monotonic repair count survives the reset.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    app, calls = _instance(module, cls, FakeClient(mode="absent"), handle)
+
+    out = await cls._health(app)
+
+    assert calls, "premise: the recovery must have run for this arm to mean anything"
+    assert out["status"] == "ok"
+    verdicts = [r["verdict"] for r in handle.reports]
+    assert RegistrationVerdict.ABSENT.value in verdicts, (
+        "the ABSENCE itself was never reported, so a loss repaired in the same pass leaves no "
+        f"trace in the signal; reports were {verdicts}"
+    )
+    assert handle.reports[-1]["verdict"] == RegistrationVerdict.PRESENT.value
+    assert handle.reports[-1]["repairs_total"] == 1, (
+        "the monotonic repair count did not survive the success-path reset, so a flapping "
+        "registration would read as healthy"
+    )
+    assert handle.reports[-1]["recoveries"] == 0, (
+        "the CONSECUTIVE counter should still be cleared by a success -- the two counters mean "
+        "different things and this arm must not conflate them"
+    )

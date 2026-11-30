@@ -107,6 +107,13 @@ class OmeZarrViewApp:
         self._next_verify_at = 0.0
         self._next_recovery_at = 0.0
         self._consecutive_recoveries = 0
+        # MONOTONIC, never reset. `_consecutive_recoveries` is cleared by a success, so on
+        # its own the record of a loss that was repaired is indistinguishable from a loss
+        # that never happened -- measured on a real server: a confirmed absence repaired
+        # inside the same pass reported `verdict: present, recoveries: 0`, and the only
+        # trace left was a log line. A flapping registration that self-heals every minute
+        # would have been invisible to the one signal this design has.
+        self._repairs_total = 0
         self._last_verdict: Optional[str] = None
         self._last_verified_at: Optional[float] = None
         self._verify_note: Optional[str] = None
@@ -382,6 +389,7 @@ class OmeZarrViewApp:
                 verdict=self._last_verdict or RegistrationVerdict.UNANSWERED.value,
                 checked_at=self._last_verified_at or 0.0,
                 recoveries=self._consecutive_recoveries,
+                repairs_total=self._repairs_total,
                 giving_up=self._consecutive_recoveries >= _RECOVERY_ATTEMPT_CAP,
                 replica_id=os.environ.get("BIOENGINE_REPLICA_ID"),
                 note=self._verify_note,
@@ -461,6 +469,11 @@ class OmeZarrViewApp:
 
         self._next_recovery_at = now + _RECOVERY_BACKOFF_S
         self._consecutive_recoveries += 1
+        # Report the ABSENCE before trying to repair it. The repair can succeed within this same
+        # pass, and the success path resets the verdict to PRESENT -- so without this the only
+        # record of the loss would be a log line, and the signal would read exactly like an app
+        # that never lost anything.
+        self._report_self_registration()
         logger.warning(
             "registration self-check for %r: the server does not hold it under %r. Recovering in "
             "place (attempt %d/%d).",
@@ -491,6 +504,7 @@ class OmeZarrViewApp:
             self._last_verdict = RegistrationVerdict.PRESENT.value
             self._verify_note = None
             self._consecutive_recoveries = 0
+            self._repairs_total += 1
         self._last_verified_at = time.time()
         self._report_self_registration()
 
