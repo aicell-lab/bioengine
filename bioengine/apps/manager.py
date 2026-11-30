@@ -1430,6 +1430,101 @@ class AppsManager:
         )
         return True
 
+    async def _reconcile_stops_left_behind(self) -> List[str]:
+        """Drop an entry a failed stop kept, once Ray Serve reports the application absent.
+
+        A stop that cannot confirm the application gone keeps its entry on purpose: that is what
+        makes the application visible to ``get_app_status`` and reachable by ``stop_app`` instead
+        of an orphan holding resources with no API route to release it. What was missing is the
+        EXIT. Ray Serve does eventually drop such an application, nothing re-checked, and the
+        entry then described a state that had stopped being true — measured on a live cluster as
+        an ``UNHEALTHY`` entry with zero deployments 65 minutes after the delete, behind a
+        "marked as deployed but not found in Ray Serve status" warning every ~4 s.
+
+        Four conditions, every one required, because each rules out a way of untracking something
+        that is still real:
+
+        * the entry carries ``stop_left_behind`` — set ONLY where the Ray Serve delete itself
+          failed, so only that case is ever a candidate. A stop kept for an unconfirmed build
+          cancellation deliberately does NOT carry it: there the delete succeeded and Serve
+          already reports the application absent, and the entry is kept for a build task none
+          of the conditions below can see, so reconciling it would turn a late re-creation into
+          an orphan. That branch's remedy is the orphan sweep, not this;
+        * Ray Serve does not list the application;
+        * no deploy is mid-build for that id (``_in_flight_deploys``) — absence from Serve during
+          a build is the normal deploy window, not a ghost, and this is the condition that keeps
+          those two apart rather than treating every absence alike;
+        * no deployment task is still running for it.
+
+        Absence must hold on ``_MISSING_FROM_STATUS_TOLERANCE`` consecutive passes, reusing the
+        counter the monitor already keeps. That is Ray Serve's own answer, repeated — NOT an
+        elapsed-time bound. A time bound would also untrack a slow-but-recovering deploy, which
+        is why the adjacent missing-from-status path counts consecutive sweeps rather than
+        seconds, and this reuses that counter instead of introducing a second rule.
+
+        An unreadable Serve list answers nothing: ``_serve_application_names`` returns ``None``
+        there, deliberately distinct from "Serve holds nothing", and this returns early rather
+        than reading a broken status call as every application being gone.
+
+        Costs nothing on a healthy worker: with no candidate it returns before asking Serve.
+
+        Returns:
+            The application ids reconciled, so a caller — and a test — can assert on the
+            worker's own tracking rather than on a log line.
+        """
+        candidates = [
+            application_id
+            for application_id, application_info in self._deployed_applications.items()
+            if application_info.get("stop_left_behind")
+        ]
+        if not candidates:
+            return []
+
+        serve_names = await self._serve_application_names()
+        if serve_names is None:
+            # Cannot tell. Not "absent".
+            return []
+
+        # THIS reconcile's own counter, deliberately NOT the monitor's `_missing_from_status`.
+        # See `_stop_left_behind_absences` for why sharing it was a measured defect.
+        absences = self._stop_left_behind_absences()
+
+        reconciled: List[str] = []
+        for application_id in candidates:
+            application_info = self._deployed_applications.get(application_id)
+            if application_info is None:
+                continue
+            if application_id in serve_names:
+                # Still there: this is the case the retention exists for. Keep it, and reset the
+                # absence count so a reappearance cannot be averaged away with earlier absences.
+                absences.pop(application_id, None)
+                continue
+            if application_id in self._in_flight_deploys():
+                # A build interrupts "consecutive absence of THIS ghost".
+                absences.pop(application_id, None)
+                continue
+            task = application_info.get("deployment_task")
+            if task is not None and not task.done():
+                # So does a live task.
+                absences.pop(application_id, None)
+                continue
+
+            missing_ticks = absences.get(application_id, 0) + 1
+            absences[application_id] = missing_ticks
+            if missing_ticks < _MISSING_FROM_STATUS_TOLERANCE:
+                continue
+
+            self._deployed_applications.pop(application_id, None)
+            absences.pop(application_id, None)
+            reconciled.append(application_id)
+            self.logger.info(
+                f"Application '{application_id}' was kept tracked by a failed stop; Ray Serve "
+                f"has now reported it absent on {missing_ticks} consecutive sweeps with no "
+                f"build in flight, so the entry has been dropped. It is no longer listed by "
+                f"get_app_status. A late re-creation would be reported by the orphan sweep."
+            )
+        return reconciled
+
     async def _delete_and_confirm_absent(
         self,
         application_id: str,
@@ -1712,7 +1807,98 @@ class AppsManager:
         if not_safely_gone is not None and application_info is not None:
             application_info["auto_redeploy"] = False
             application_info.pop("stopping", None)
-            self._deployed_applications[application_id] = application_info
+            # Keeping the entry is right, and `auto_redeploy` staying off is right. Together
+            # they were also why nothing ever re-checked it: Ray Serve does eventually drop
+            # such an application, and the entry then described a state that had stopped being
+            # true. Measured on a live cluster: an UNHEALTHY entry with zero deployments 65
+            # minutes after the delete, and a "marked as deployed but not found" warning every
+            # ~4 s behind it.
+            #
+            # So mark it as awaiting Serve's confirmation. The marker is what SCOPES
+            # reconciliation to stops that left something behind: an application that is merely
+            # absent mid-build is never a candidate, which is how the exit below can exist
+            # without untracking a deploy that is still coming up.
+            #
+            # ONLY for the failed-delete reason, and that restriction is load-bearing. The two
+            # reasons keep the entry for DIFFERENT facts, and only one of them is a fact Ray
+            # Serve can later settle:
+            #
+            # * `delete_failed` — the application is (or may still be) IN Ray Serve. Serve
+            #   dropping it is therefore a real answer, and reconciling on that answer is the
+            #   whole point of this change.
+            # * `build_cancel_unconfirmed` — the delete SUCCEEDED and the confirm window stayed
+            #   clear, so Serve already reports it absent. The entry is kept for something
+            #   Serve cannot speak to at all: a build task that was never confirmed finished
+            #   and may yet reach `serve.run`. None of the reconcile's guards can see that task
+            #   — `_in_flight_deploys` covers only `deploy_app`'s own call, and
+            #   `deployment_task` is set to None by its own `finally`. Marking this entry would
+            #   therefore drop it after the tolerance and turn a late re-creation into an
+            #   orphan nothing lists and `stop_app` refuses: strictly worse than the defect
+            #   this change fixes. Its remedy stays the orphan sweep, as its branch says.
+            #
+            # AND THE TWO ARE NOT MUTUALLY EXCLUSIVE, which is why this needs both halves rather
+            # than mirroring the if/elif above. `delete_failed` and `build_cancel_unconfirmed`
+            # are computed independently, and the if/elif only decides which MESSAGE is reported
+            # — `delete_failed` wins it. So a stop where the delete raised AND the build cancel
+            # was never confirmed reports the delete reason while carrying BOTH risks. Keying the
+            # marker on `delete_failed` alone marks exactly that case, and once Serve finishes
+            # the slow delete the reconcile drops the entry while the wedged build task can
+            # still re-create the application: the precise hazard the bullet above says the
+            # marker must exclude, reached through the other door.
+            #
+            # It is not a corner either. The measured incident's delete failed on a 60 s timeout
+            # for an application that could not be placed, and a build wedged in a runtime_env
+            # install is likeliest in exactly those conditions.
+            #
+            # So the marker requires the delete to have failed AND the build cancel to have been
+            # confirmed: Serve settling the application has to be the WHOLE of what is unknown.
+            # IDENTITY-GUARDED, for exactly the reason the success path's pop is (below). A
+            # deploy of this id can land WHILE this stop is still blocked in `serve.delete` —
+            # measured at up to 60 s — because `deploy_app` takes `_deployment_lock` and this
+            # path does not, and `deploy_app` does not consult `stopping`. Re-inserting this
+            # stop's own dict then overwrites the NEW deployment's entry, and since this PR it
+            # also marks it: the reconcile would read the OLD dict's `deployment_task` (None),
+            # the new deploy has already left `_in_flight_deploys`, and a LIVE deployment whose
+            # build is still coming up gets dropped after the tolerance. When it lands in Serve
+            # nothing lists it.
+            #
+            # The overwrite predates this change; what this change would add is turning a
+            # stale-but-visible entry into an invisible live application, which is the one
+            # direction this whole row exists to prevent.
+            #
+            # IDENTITY, not presence, for the same reason as below: the replacement is a
+            # different dict object, so `is` distinguishes "my entry is still here" from
+            # "somebody else's entry is here now", and a bare `in` cannot.
+            current_info = self._deployed_applications.get(application_id)
+            if current_info is not None and current_info is not application_info:
+                self.logger.info(
+                    f"Application '{application_id}' was deployed again while this "
+                    "undeployment was running, so its new tracking entry is left untouched "
+                    "and this stop's own entry is discarded rather than reinstated."
+                )
+            else:
+                if delete_failed and not build_cancel_unconfirmed:
+                    application_info["stop_left_behind"] = True
+                    # A marked entry starts its tolerance from ZERO.
+                    #
+                    # The absence count is keyed by application id, and the entry it was
+                    # counting for is gone by the time a later stop marks a NEW dict under
+                    # that id. The reconcile cannot clear it in between: a replacement dict
+                    # carries no marker, so it is never a candidate there, and none of that
+                    # loop's four clearing exits runs for the id however long the
+                    # replacement lives healthily. So a leftover count survives any number
+                    # of healthy sweeps and is inherited by the next failed stop of the same
+                    # id — whose first absent report then reaches the tolerance at once.
+                    #
+                    # That is the dangerous direction: the delete has just FAILED, so the
+                    # application may well still be in Serve, and one incomplete status
+                    # report would drop a LIVE application's entry on the strength of
+                    # absences counted for a different, already-dead entry.
+                    #
+                    # Here is the one place a marked entry is born, so here is where the
+                    # count belongs to nobody yet.
+                    self._stop_left_behind_absences().pop(application_id, None)
+                self._deployed_applications[application_id] = application_info
             # "FAILED" is kept as the one greppable token for "this stop left something
             # behind", whichever of the two reasons it was: an operator and a log watcher
             # should not need to know the difference to find it.
@@ -3015,6 +3201,11 @@ class AppsManager:
         # after it. The sweep makes its own serve.status call at most once per cooldown, so the
         # hot path pays nothing on the ticks in between.
         await self._report_orphans_if_due()
+        # BEFORE the early return, for the same reason the orphan sweep is: an entry a failed
+        # stop left behind carries `auto_redeploy` False by design, so it is never in
+        # `apps_to_redeploy`, and a reconcile placed after the return would never see the only
+        # entries it exists for.
+        await self._reconcile_stops_left_behind()
 
         if not apps_to_redeploy:
             # Noticing is not redeploying. A worker tracking only opted-out apps
@@ -4111,6 +4302,36 @@ class AppsManager:
                 f"code that is already running — pass version='{latest_version}' "
                 f"to roll forward."
             )
+
+    def _stop_left_behind_absences(self) -> dict:
+        """Consecutive absences counted for entries a failed stop left behind: id -> count.
+
+        SEPARATE from `_missing_from_status`, and the separation is a fix for a measured defect
+        rather than a preference. This reconcile first reused the monitor's counter, reasoning
+        that the monitor only walks `auto_redeploy` entries while a marked entry has the flag
+        off, so the two could not collide. That is true of the marked ENTRY and false of the
+        ID. `_missing_from_status` is keyed by application id, so once a redeploy installs a
+        fresh dict under the same id — `auto_redeploy` True, no marker — the monitor reads the
+        GHOST's accumulated count as the new application's. One incomplete Serve report then
+        fires an immediate redeploy, logged as "absent for N consecutive checks" over checks
+        that belonged to the dead entry, which is precisely what that tolerance exists to
+        prevent. Recovery BY redeploy is how the measured incident's other ids came back, so
+        the window is ordinary.
+
+        Clearing the shared counter at this method's own exits does NOT fix it: the replacement
+        dict carries no marker, so it is never a candidate here and no exit of this method ever
+        runs for it. Nor may this method clear counts for non-candidates wholesale — the
+        monitor's own legitimate counts live in that dict, and wiping them would disable the
+        auto-redeploy tolerance outright. Not sharing is the only version with neither failure.
+
+        Lazily, because ``AppsManager`` is also built with ``object.__new__`` on test and
+        recovery paths that never run ``__init__``.
+        """
+        counts = getattr(self, "_stop_left_behind_absence_counts", None)
+        if counts is None:
+            counts = {}
+            self._stop_left_behind_absence_counts = counts
+        return counts
 
     def _in_flight_deploys(self) -> dict:
         """Mid-build deploys: application_id -> the version the caller asked for.
