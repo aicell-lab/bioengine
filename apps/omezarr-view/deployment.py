@@ -554,6 +554,28 @@ class OmeZarrViewApp:
                 exc,
             )
 
+    async def _recover_with_fresh_client(self) -> None:
+        """Open a NEW connection under the pinned id FIRST, then register and confirm.
+
+        `_register_and_confirm` on its own is not a recovery. It reconnects only when its own
+        read-back reads as a DEFINITIVE ABSENCE -- which is right at startup, and useless here:
+        measured in the reaped state, every read from inside the replica times out, so the
+        read-back comes back "could not tell", the retries go to the SAME dead client, and the
+        method raises after its attempts with NO reconnect at all. `connects=0`. The escalation
+        that exists for exactly that state was therefore inert, and its arm was green because it
+        counted calls to a mocked `_register_and_confirm` -- and a call to the recovery is not a
+        reconnect.
+
+        A confirmed absence under our own pinned client id, and a client that cannot answer its own
+        questions, both mean the same thing: the CLIENT ENTRY is the suspect, and only a new
+        connection recreates it. So the recovery always starts with one, on both routes, rather
+        than leaving the decision to a read-back that may be unable to answer.
+
+        Raises on failure, which is what the harvester records.
+        """
+        await self._open_client()
+        await self._register_and_confirm(self.service_url or "")
+
     def _on_recovery_done(self, task: Any) -> None:
         """Retrieve the task's outcome AT COMPLETION, not at the next health check.
 
@@ -762,9 +784,7 @@ class OmeZarrViewApp:
         # STARTED, not awaited, and never cancelled. The health check returns as soon as the
         # verify's own bound is spent; the reconnect runs to completion on its own, so it can never
         # be torn off between `_open_client`'s disconnect and its assignment.
-        self._recovery_task = asyncio.ensure_future(
-            self._register_and_confirm(self.service_url or "")
-        )
+        self._recovery_task = asyncio.ensure_future(self._recover_with_fresh_client())
         self._recovery_task.add_done_callback(self._on_recovery_done)
         self._recovery_started_at = now
         self._recovery_stuck = False

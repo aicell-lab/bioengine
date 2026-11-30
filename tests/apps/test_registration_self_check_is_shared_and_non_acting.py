@@ -175,6 +175,16 @@ def _instance(module, cls, client, handle=None, recover=None):
             await original(_url)
 
     app._register_and_confirm = recover
+    # The recovery opens a FRESH client first, so the rig has to stand in for that too -- and
+    # COUNT it, because "a new connection was opened" is the thing a recovery actually means. An
+    # arm that counts calls to `_register_and_confirm` instead counts the intention, not the act.
+    opens: list = []
+
+    async def _open():
+        opens.append(1)
+
+    app._open_client = _open
+    app.opened = opens
 
     # GUARD AGAINST RIG DRIFT. This helper hand-lists the instance state, so the app gaining a
     # field makes every arm here fail with an AttributeError that looks like a subject failure --
@@ -938,3 +948,62 @@ def test_the_DOCUMENTED_detection_bounds_match_the_constants():
     )
     # and the two must not be equal, or one of them is wrong
     assert reaped_bound > absence_bound
+
+
+# ---------------------------------------------------------------------------- arm 27
+@pytest.mark.asyncio
+async def test_the_escalation_OPENS_A_NEW_CONNECTION_not_merely_calls_the_recovery():
+    """The escalation was INERT and its arm was green, because the arm counted the wrong thing.
+
+    `_register_and_confirm` reconnects only when its OWN read-back reads a definitive absence —
+    right at startup, useless in the reaped state, where every read from inside the replica times
+    out. So the read-back came back "could not tell", the retries went to the same dead client, and
+    the method raised with `connects=0`. The previous arm asserted "the replica must reconnect" from
+    a count of calls to a MOCKED `_register_and_confirm`, and a call to the recovery is not a
+    reconnect.
+
+    This arm counts the ACT: a new connection opened. Nothing else is evidence of a recovery.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    client = FakeClient(
+        mode="slow", slow_s=10.0
+    )  # every read times out: the reaped shape
+    app, calls = _instance(module, cls, client, handle)
+    module._VERIFY_TIMEOUT_S = 0.05
+
+    for _ in range(module._UNANSWERED_BEFORE_RECONNECT):
+        app._next_verify_at = 0.0
+        app._next_recovery_at = 0.0
+        await _drive(cls, app)
+
+    assert app.opened, (
+        "the escalation never opened a new connection, so it cannot have recovered anything — "
+        "which is the state it was added for"
+    )
+    assert len(app.opened) == 1, (
+        f"exactly one reconnect per streak, got {len(app.opened)}; more than one is the churn the "
+        "guard and the caps exist to prevent"
+    )
+
+
+# ---------------------------------------------------------------------------- arm 28
+@pytest.mark.asyncio
+async def test_a_CONFIRMED_ABSENCE_also_opens_a_new_connection():
+    """The same act on the other route, so the two cannot drift apart.
+
+    A confirmed absence under our own pinned client id means the client entry is the suspect, so
+    the recovery starts with a fresh connection there too rather than leaving it to a read-back.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    app, calls = _instance(module, cls, FakeClient(mode="absent"), handle)
+
+    await _drive(cls, app, passes=2)
+
+    assert (
+        len(app.opened) == 1
+    ), f"a confirmed absence must also open a fresh connection; opened={len(app.opened)}"
+    assert (
+        calls
+    ), "premise: the register-and-confirm step must still run after the reconnect"
