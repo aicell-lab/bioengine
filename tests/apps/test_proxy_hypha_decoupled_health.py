@@ -273,6 +273,11 @@ async def test_probe_is_skipped_until_the_interval_elapses() -> None:
 
         async def get_service_info(self, _sid):
             self.pings += 1
+            # Counts a probe that ANSWERS, so it must hand back an object. An implicit None is
+            # read as a definitive absence, which sends the tick down the absence branch and lets
+            # this arm pass without the probe interval ever mattering. Verified by mutation --
+            # with the interval gate deleted this arm goes RED.
+            return {"id": _sid}
 
     server = _CountingServer()
     inst = _bare_proxy(server=server, websocket_service_id="ws")

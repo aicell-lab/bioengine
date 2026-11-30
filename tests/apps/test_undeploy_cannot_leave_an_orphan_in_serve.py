@@ -41,7 +41,7 @@ import pytest
 import bioengine.apps.builder as builder_mod
 import bioengine.apps.manager as manager_mod
 from bioengine.apps.builder import AppBuilder
-from bioengine.apps.manager import AppsManager
+from bioengine.apps.manager import _MISSING_FROM_STATUS_TOLERANCE, AppsManager
 
 APP = "throwaway-app"
 
@@ -433,6 +433,11 @@ class _ManagerStub:
         return True
 
     _undeploy_application = _real_or_missing("_undeploy_application")
+    # The REAL accessor, not a dict the stub invents: a failed stop clears this id's
+    # absence count at the point it marks the entry, so the arms must reach the shipped
+    # implementation. Handing the stub a plain `{}` here would let the arms pass while
+    # the accessor itself was broken or absent.
+    _stop_left_behind_absences = _real_or_missing("_stop_left_behind_absences")
 
     def __init__(self, cluster, logger):
         self.ray_cluster = cluster
@@ -497,6 +502,59 @@ async def test_an_app_that_survives_both_deletes_stays_VISIBLE_in_the_worker_lis
     assert (
         mgr._deployed_applications[APP]["auto_redeploy"] is False
     ), "a kept entry must not be auto-redeployed by the monitor"
+
+
+@pytest.mark.asyncio
+async def test_a_marked_entry_does_not_inherit_an_earlier_ghosts_absence_count() -> (
+    None
+):
+    """A failed stop starts its own tolerance, never a dead entry's.
+
+    The absence count is keyed by application id, so a count left over from an EARLIER
+    entry under that id outlives it. The reconcile cannot clear it in between: a
+    replacement dict carries no marker, so it is never a candidate there, and none of
+    that loop's clearing exits runs for the id however long the replacement lives
+    healthily. The leftover then waits for the next failed stop of the same id.
+
+    That is the dangerous direction. This stop's delete has just FAILED, so the
+    application may well still be in Serve; if its fresh entry inherited a count already
+    at the tolerance, ONE incomplete Serve report would untrack a LIVE application on the
+    strength of absences counted for something else. Keeping it tracked is the whole point
+    of the entry.
+
+    This drives the REAL `_undeploy_application`, so it pins the clear at the site that
+    performs it rather than asserting on a count the arm set itself.
+    """
+    log = _Logger()
+    # Both deletes leave it present: the failure path that marks the entry.
+    cluster = _ClusterStub(present_after_delete=[[APP], [APP]])
+    mgr = _ManagerStub(cluster, log)
+
+    # What an earlier, now-dead entry under this id left behind: already AT the tolerance,
+    # so an inherited count fires on the very next absent report.
+    stale = _MISSING_FROM_STATUS_TOLERANCE
+    AppsManager._stop_left_behind_absences(mgr)[APP] = stale
+
+    await AppsManager._undeploy_application(mgr, APP, "tester")
+
+    # Premise: this arm only means something if the stop actually took the failure path.
+    # The count is `>= 2`, not `== 2`: the delete is retried while Serve keeps reporting the
+    # application present, so pinning an exact number here would assert the retry policy,
+    # which this arm is not about and which would make it fail for an unrelated change.
+    assert (
+        cluster.deletes >= 2
+    ), f"expected the failing-delete path, saw {cluster.deletes}"
+    assert (
+        mgr._deployed_applications.get(APP, {}).get("stop_left_behind") is True
+    ), "the entry was not marked, so this arm never reached the code it is about"
+
+    counts = AppsManager._stop_left_behind_absences(mgr)
+    assert counts.get(APP, 0) == 0, (
+        f"the freshly marked entry inherited {counts.get(APP)} absences from an earlier "
+        f"entry under the same id (tolerance is {_MISSING_FROM_STATUS_TOLERANCE}), so one "
+        "absent report would untrack an application whose delete has just FAILED and which "
+        "may still be live in Ray Serve"
+    )
 
 
 @pytest.mark.asyncio
@@ -667,6 +725,12 @@ class _SweepManager(_ManagerStub):
 
     get_orphaned_applications = _real_or_missing("get_orphaned_applications")
     _report_orphans_if_due = _real_or_missing("_report_orphans_if_due")
+    # The monitor tick also reconciles entries a failed stop left behind, next to the orphan
+    # sweep and for the same reason — both have to run before the `apps_to_redeploy` early
+    # return. The SHIPPED method, not a no-op stub: none of this file's arms tracks an entry
+    # carrying `stop_left_behind`, so the real one finds no candidate and returns without
+    # asking Serve anything. A stub would also hide it being renamed out from under this tick.
+    _reconcile_stops_left_behind = _real_or_missing("_reconcile_stops_left_behind")
 
     def __init__(self, cluster, logger, tracked):
         super().__init__(cluster, logger)

@@ -51,7 +51,6 @@ from runtime import (
     resolve_conda_binary,
 )
 
-
 logger = logging.getLogger("ray.serve")
 logger.setLevel("INFO")
 
@@ -97,6 +96,401 @@ def _read_pip(name: str) -> List[str]:
         for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
+
+
+# How long the pre-queue RDF read may take before it is abandoned.
+#
+# Round-1 review of #1074 and #1103 independently raised the same cost: this read
+# goes through ``model_cache._get_url_with_retry`` on EVERY submit, so a slow
+# Hypha adds its whole retry budget to every call — including the hot path for a
+# model already warm, and including ``cache='reuse'``, which promises no
+# freshness round-trip.
+#
+# Bounded rather than cached DELIBERATELY. A per-model cache would have to decide
+# when a newly published version invalidates it, and getting that wrong makes the
+# pre-check answer about the wrong model. A bound cannot be wrong: the check is
+# an optimisation over failing later, so abandoning it costs only the early
+# refusal, and the run proceeds exactly as it did before.
+_PREFLIGHT_RDF_TIMEOUT_S = 5.0
+
+
+def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """Normalise ONE RDF input entry into a per-axis size description.
+
+    Returns a list, one entry per declared axis, in axis order::
+
+        {"id": "y", "fixed": 512}            # must be exactly 512
+        {"id": "y", "min": 64, "step": 16}   # min + n*step, n >= 0
+        {"id": "b", "any": True}             # nothing declared, or not parseable
+
+    or ``None`` when the entry cannot be read at all — which is the signal to
+    check NOTHING rather than to guess.
+
+    Both spec formats are handled because the Zoo serves both, and reading one
+    through the other's shape is how a previous regression made six Zoo models
+    unreachable:
+
+    * **0.4** carries a STRING ``axes`` ("bcyx") plus a separate ``shape``, which
+      is either a fixed list ``[1, 1, 512, 512]`` or ``{"min": [...],
+      "step": [...]}``. A ``step`` of 0 means that axis is fixed at ``min``.
+    * **0.5** carries ``axes`` as a LIST of objects, each with its own ``size``:
+      an int (fixed), ``{"min":, "step":}``, or a REFERENCE to another tensor's
+      axis (``{"axis_id":, "tensor_id":}``), which this cannot resolve and
+      therefore reports as unconstrained.
+    """
+    axes = input_spec.get("axes")
+    if axes is None:
+        return None
+
+    # ---- 0.5: a list of axis objects, each carrying its own size ----
+    if isinstance(axes, list):
+        out: List[Dict[str, Any]] = []
+        for axis in axes:
+            if not isinstance(axis, dict):
+                return None
+            aid = str(axis.get("id") or axis.get("type") or "?")
+            aspace = axis.get("type") == "space"
+            size = axis.get("size")
+            if isinstance(size, bool):
+                return None
+            if isinstance(size, int):
+                out.append({"id": aid, "fixed": int(size), "space": aspace})
+            elif isinstance(size, dict) and "min" in size and "step" in size:
+                try:
+                    out.append(
+                        {
+                            "id": aid,
+                            "min": int(size["min"]),
+                            "step": int(size["step"]),
+                            "space": aspace,
+                        }
+                    )
+                except (TypeError, ValueError):
+                    return None
+            else:
+                # Absent, or a reference to another tensor's axis: unconstrained
+                # as far as this check is concerned.
+                out.append({"id": aid, "any": True, "space": aspace})
+        return out
+
+    # ---- 0.4: string axes + a separate shape ----
+    if isinstance(axes, str):
+        ids = list(axes)
+        shape = input_spec.get("shape")
+        if isinstance(shape, list):
+            if len(shape) != len(ids):
+                return None
+            try:
+                return [
+                    {"id": i, "fixed": int(sz), "space": i not in ("b", "c", "i")}
+                    for i, sz in zip(ids, shape)
+                ]
+            except (TypeError, ValueError):
+                return None
+        if isinstance(shape, dict) and "min" in shape:
+            mins = shape.get("min")
+            steps = shape.get("step")
+            if not isinstance(mins, list) or len(mins) != len(ids):
+                return None
+            if steps is not None and (
+                not isinstance(steps, list) or len(steps) != len(ids)
+            ):
+                return None
+            out = []
+            try:
+                for idx, aid in enumerate(ids):
+                    lo = int(mins[idx])
+                    st = int(steps[idx]) if steps is not None else 0
+                    # step 0 is how 0.4 spells "this axis is fixed at min".
+                    sp = aid not in ("b", "c", "i")
+                    out.append(
+                        {"id": aid, "fixed": lo, "space": sp}
+                        if st == 0
+                        else {"id": aid, "min": lo, "step": st, "space": sp}
+                    )
+            except (TypeError, ValueError):
+                return None
+            return out
+        # Axes are known but no shape is declared: axis COUNT is still checkable.
+        return [{"id": i, "any": True, "space": i not in ("b", "c", "i")} for i in ids]
+
+    return None
+
+
+def _nearest_valid_sizes(lo: int, step: int, n: int) -> List[int]:
+    """The valid sizes either side of ``n`` on the ``lo + k*step`` grid."""
+    if n <= lo:
+        return [lo]
+    k = (n - lo) // step
+    below = lo + k * step
+    return [below] if below == n else [below, below + step]
+
+
+def _rdf_is_cellpose(model_rdf):
+    """Mirror of runtime.py's ``_is_cellpose`` against the RAW RDF dict.
+
+    runtime.py reads a LOADED descriptor (`descr.outputs[*].postprocessing`);
+    `infer` only has the parsed YAML, so the same question is asked of the dict.
+    Used to FAIL OPEN, so a false negative merely restores the old behaviour for
+    one model while a false positive would refuse nothing — the safe direction.
+    """
+    for output in model_rdf.get("outputs") or []:
+        if not isinstance(output, dict):
+            continue
+        for op in output.get("postprocessing") or []:
+            if isinstance(op, dict):
+                ident = str(op.get("id") or op.get("name") or "")
+            else:
+                ident = str(op)
+            if "cellpose" in ident.lower():
+                return True
+    return False
+
+
+def _input_fit_error(
+    model_rdf: Dict[str, Any], arrays: Dict[str, "np.ndarray"]
+) -> Optional[str]:
+    """Why these arrays cannot fit this model, or ``None`` if they might.
+
+    ``infer`` used to queue any array it could decode and only discover a
+    shape mismatch after the model download and the queue wait — measured at
+    334 s for a 2-D ``.npy`` sent to a 4-axis model, which spends a screening
+    batch to learn something knowable up front. The model's declared input sizes
+    are in the RDF, which is a small YAML next to the weights, so the answer is
+    available before anything is enqueued.
+
+    FAILS OPEN, deliberately and in every unclear case: a missing RDF field, an
+    unrecognised spec layout, a size that is a reference to another tensor, a
+    name this cannot match to a declared input — all return ``None``, meaning
+    "queue it and let the runtime decide". A pre-check that guesses would refuse
+    work the model would in fact have accepted, which is strictly worse than the
+    slow failure it replaces. The only refusals are ones this can show.
+    """
+    inputs = model_rdf.get("inputs")
+    if not isinstance(inputs, list) or not inputs:
+        return None
+
+    # One unnamed array against a single-input model is the common case; match
+    # by position. Anything else matches by the input's declared id/name, and a
+    # key this cannot place is left alone.
+    def _spec_for(key: str, index: int) -> Optional[Dict[str, Any]]:
+        if len(inputs) == 1 and (len(arrays) == 1 or key == SINGLE_INPUT_KEY):
+            return inputs[0] if isinstance(inputs[0], dict) else None
+        for spec in inputs:
+            if not isinstance(spec, dict):
+                continue
+            if key in (spec.get("id"), spec.get("name")):
+                return spec
+        return None
+
+    for index, (key, array) in enumerate(arrays.items()):
+        shape = getattr(array, "shape", None)
+        if shape is None:
+            continue
+        spec = _spec_for(key, index)
+        if spec is None:
+            continue
+        declared = _declared_axis_sizes(spec)
+        if declared is None:
+            continue
+
+        label = spec.get("id") or spec.get("name") or key
+
+        if len(shape) != len(declared):
+            axis_ids = ",".join(str(a["id"]) for a in declared)
+            return (
+                f"Input {label!r} has {len(shape)} axes {tuple(shape)}, but the "
+                f"model declares {len(declared)} ({axis_ids}). Reshape the array "
+                f"to {len(declared)} axes before submitting — a singleton batch "
+                f"or channel axis is usually what is missing."
+            )
+
+        for extent, axis in zip(shape, declared):
+            if axis.get("any"):
+                continue
+            if "fixed" in axis:
+                # A fixed SPACE axis is only a problem when the input is too
+                # SMALL: core tiles a LARGER one correctly, which is why
+                # runtime.py's fixed-extent branch refuses only `too_small`.
+                # Round-1 review: refusing any mismatch here would reject every
+                # Cellpose-SAM image over 256 px — a regression that already has
+                # an arm named after it in test_halo_skip_path.py. Whether a
+                # larger input is nonetheless unreturnable is the OUTPUT's
+                # question, and is the output-representability check's, not
+                # this one's.
+                if axis.get("space") and int(extent) > int(axis["fixed"]):
+                    continue
+                if int(extent) != int(axis["fixed"]):
+                    return (
+                        f"Input {label!r} axis {axis['id']!r} is {int(extent)}, but "
+                        f"the model declares a fixed {int(axis['fixed'])}. Valid "
+                        f"size: {int(axis['fixed'])}."
+                    )
+                continue
+            lo, step = int(axis["min"]), int(axis["step"])
+            if int(extent) < lo or (int(extent) - lo) % step != 0:
+                options = _nearest_valid_sizes(lo, step, int(extent))
+                nearest = " or ".join(str(o) for o in options)
+                return (
+                    f"Input {label!r} axis {axis['id']!r} is {int(extent)}, which is "
+                    f"not on the model's grid (min {lo}, step {step}). Nearest "
+                    f"valid size: {nearest}."
+                )
+    return None
+
+
+def _fixed_output_extents(output_spec):
+    """Spatial axes of ONE RDF output entry that are declared at a FIXED size.
+
+    Returns ``{axis_id: extent}`` for axes whose size cannot grow with the input,
+    or ``None`` when the entry cannot be read.
+
+    A DERIVED output is not fixed and must not appear here. In 0.4 that is
+    ``shape: {reference_tensor, scale, offset}`` — the output tracks the input,
+    so a larger input simply yields a larger output. In 0.5 it is a size that is
+    a ParameterizedSize or a reference to another tensor's axis. Reporting
+    either as fixed would refuse work that works.
+    """
+    axes = output_spec.get("axes")
+
+    if isinstance(axes, list):  # 0.5
+        fixed = {}
+        for axis in axes:
+            if not isinstance(axis, dict):
+                return None
+            if axis.get("type") != "space":
+                continue
+            size = axis.get("size")
+            if isinstance(size, bool):
+                return None
+            if isinstance(size, int):
+                fixed[str(axis.get("id") or "?")] = int(size)
+            # dicts are {min,step} or a tensor reference: NOT fixed, skip.
+        return fixed
+
+    if isinstance(axes, str):  # 0.4
+        shape = output_spec.get("shape")
+        if isinstance(shape, dict):
+            # reference_tensor/scale/offset: derived from the input, not fixed.
+            return {}
+        if isinstance(shape, list):
+            ids = list(axes)
+            if len(shape) != len(ids):
+                return None
+            out = {}
+            for aid, extent in zip(ids, shape):
+                if aid in ("b", "c", "i"):  # batch/channel/index are not spatial
+                    continue
+                try:
+                    out[aid] = int(extent)
+                except (TypeError, ValueError):
+                    return None
+            return out
+        return {}
+
+    return None
+
+
+def _unrepresentable_output_error(model_rdf, arrays):
+    """Why this model cannot RETURN a result for these inputs, or ``None``.
+
+    #1074. A model whose OUTPUT spatial extent is fixed cannot return more than
+    that extent, however large the input is. bioimageio.core still tiles the
+    input and predicts every block — measured 12/12 blocks for a 768x1024 input
+    to a fixed-256 model — and then writes all of them into an output canvas
+    sized from the declared output, so all but one block is discarded and the
+    call reports success. The caller gets a correct-looking measurement of 8% of
+    their image.
+
+    Refusing here spends none of that GPU. This is a DIFFERENT question from
+    "does the input fit the model's input grid": a 768x1024 input to a 256 model
+    is perfectly on-grid, and only the OUTPUT makes it unreturnable.
+
+    FAILS OPEN on anything it cannot read, for the same reason as every other
+    pre-check here: refusing work the model would have handled is worse than the
+    silent crop it replaces.
+    """
+    outputs = model_rdf.get("outputs")
+    inputs = model_rdf.get("inputs")
+    if not isinstance(outputs, list) or not outputs:
+        return None
+    if not isinstance(inputs, list) or not inputs:
+        return None
+
+    # Which spatial extents did the caller actually supply? Positional against
+    # the single-input case only; anything ambiguous is left alone.
+    if len(inputs) != 1 or len(arrays) != 1:
+        return None
+    input_spec = inputs[0]
+    if not isinstance(input_spec, dict):
+        return None
+    in_axes = input_spec.get("axes")
+    array = next(iter(arrays.values()))
+    shape = getattr(array, "shape", None)
+    if shape is None:
+        return None
+
+    # Map the supplied extents onto the input's declared spatial axis ids.
+    if isinstance(in_axes, list):
+        ids = [str(a.get("id") or "?") for a in in_axes if isinstance(a, dict)]
+        kinds = [a.get("type") for a in in_axes if isinstance(a, dict)]
+    elif isinstance(in_axes, str):
+        ids = list(in_axes)
+        kinds = ["space" if c not in ("b", "c", "i") else c for c in in_axes]
+    else:
+        return None
+    if len(ids) != len(shape):
+        return None
+    supplied = {
+        aid: int(extent)
+        for aid, kind, extent in zip(ids, kinds, shape)
+        if kind == "space"
+    }
+    if not supplied:
+        return None
+
+    # The INPUT's own declared extents decide whether tiling happens at all, and
+    # that is the difference between a crop and a model simply answering in its
+    # declared output shape. Round-1 review fed every single-input model on
+    # bioimage.io its own declared minimum and found 8 that this refused while
+    # the runtime handles them fine -- ambitious-sloth (fixed 1235x1425 in,
+    # fixed 244x284 out), six micro-sam models (parameterized input beside a
+    # fixed 64x64 embeddings output) and witty-whale (fixed 800x1067 in, 28x28
+    # mask out). Each FITS WHOLE, takes the unblocked path, and returns exactly
+    # the shape it declares. Nothing is discarded.
+    declared_in = _fixed_output_extents(input_spec)
+    if declared_in is None:
+        return None
+
+    for spec in outputs:
+        if not isinstance(spec, dict):
+            continue
+        fixed = _fixed_output_extents(spec)
+        if not fixed:
+            continue
+        label = spec.get("id") or spec.get("name") or "output"
+        for aid, cap in fixed.items():
+            got = supplied.get(aid)
+            if got is None or got <= cap:
+                continue
+            # ONLY the blocked path discards tiles. runtime.py routes there when
+            # every space axis is FIXED and the input does not fit whole
+            # (_all_space_axes_fixed -> predict_sample_with_blocking). If this
+            # axis is parameterized, or the input is within its declared extent,
+            # core never blocks it and the fixed output beside it is legitimate.
+            in_fixed = declared_in.get(aid)
+            if in_fixed is None or got <= in_fixed:
+                continue
+            return (
+                f"This model's output {label!r} is declared at a fixed "
+                f"{aid}={cap}, so it cannot return more than {cap} along that "
+                f"axis — but the input supplies {got}. The server would predict "
+                f"the whole image in tiles and then return only one {cap}-wide "
+                f"piece of it, reporting success. Submit tiles of "
+                f"{in_fixed} — the model's own declared input size — and "
+                f"assemble the results yourself, so they cover what you sent."
+            )
+    return None
 
 
 @bioengine.app(
@@ -3593,6 +3987,56 @@ class EntryDeployment:
                     f"Input {key!r} did not resolve to a numpy array (got "
                     f"{type(value).__name__})."
                 )
+
+        # Two pre-checks, one RDF read. The first refuses an input that cannot FIT
+        # this model; the second refuses an input whose result this model cannot
+        # RETURN. The
+        # declared sizes live in the RDF, a small YAML beside the weights, so both
+        # share a single HTTP GET rather than the model download plus the queue wait
+        # that used to precede the same refusal - measured at 334 s for a 2-D array
+        # sent to a 4-axis model. Without the output half, a fixed-output model still
+        # tiles and predicts the whole image - 12/12 blocks for 768x1024 against a
+        # fixed-256 model - then discards all but one tile and reports success.
+        #
+        # EVERY half fails OPEN. An RDF this cannot fetch, and an RDF whose layout
+        # neither helper can read, queue the job exactly as before: a pre-check that
+        # refuses on a guess would reject work the model would have accepted, which
+        # is worse than the slow failure it replaces.
+        try:
+            model_rdf = await asyncio.wait_for(
+                self.get_model_rdf(model_id=model_id),
+                timeout=_PREFLIGHT_RDF_TIMEOUT_S,
+            )
+        except Exception as rdf_error:
+            logger.warning(
+                f"⚠️ Could not read the RDF for '{model_id}' before queueing, so "
+                f"neither the input fit nor the output extent was pre-checked: "
+                f"{type(rdf_error).__name__}: {rdf_error}"
+            )
+            model_rdf = None
+        if isinstance(model_rdf, dict) and not (
+            default_blocksize_parameter is not None or _rdf_is_cellpose(model_rdf)
+        ):
+            # Both of these route the run through BLOCKED prediction, where core
+            # builds on-grid blocks and pads, so an off-grid whole-image size is
+            # not a model error and must not be refused here. Round-1 review:
+            # without this, a Cellpose-DINO image of 1000x1000 - tiled at 384
+            # today - was refused with "Nearest valid size: 496 or 512".
+            fit_error = _input_fit_error(model_rdf, inputs)
+            if fit_error:
+                logger.info(
+                    f"⛔ Refusing inference for '{model_id}' before queueing: "
+                    f"{fit_error}"
+                )
+                raise ValueError(fit_error)
+        if isinstance(model_rdf, dict):
+            output_error = _unrepresentable_output_error(model_rdf, inputs)
+            if output_error:
+                logger.info(
+                    f"⛔ Refusing inference for '{model_id}' before queueing: "
+                    f"{output_error}"
+                )
+                raise ValueError(output_error)
 
         job = self._new_infer_job(
             model_id=model_id, return_download_url=bool(return_download_url)

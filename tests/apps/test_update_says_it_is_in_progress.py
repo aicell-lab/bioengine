@@ -119,7 +119,19 @@ class _Harness:
         m.artifact_manager.read = AsyncMock(return_value={"versions": VERSIONS})
         m.ray_cluster = MagicMock()
         m.ray_cluster.check_connection = AsyncMock()
-        m.ray_cluster.call_with_reconnect = AsyncMock()
+
+        # A gate that pauses in the ACTUAL delete-to-redeploy window. The "resources" gate used
+        # to sit there by accident, because admission ran after the delete; admission now runs
+        # first (a refused update must not have deleted anything), so pausing in the resource
+        # check is BEFORE the delete and the application is still live in Serve. Pinning the
+        # window needs a gate on the delete itself.
+        async def _call_with_reconnect(fn, *args, **kwargs):
+            if gate == "delete" and getattr(fn, "__name__", "") == "delete":
+                self.reached.set()
+                await self.release.wait()
+            return None
+
+        m.ray_cluster.call_with_reconnect = AsyncMock(side_effect=_call_with_reconnect)
         m._cancel_deployment_process = AsyncMock()
         m._deploy_application = AsyncMock()
         m._generate_application_id = AsyncMock(return_value=APP_ID)
@@ -142,9 +154,11 @@ class _Harness:
             return _fake_app()
 
         async def _check_resources(**_kw):
-            if gate == "resources":
-                self.reached.set()
-                await self.release.wait()
+            # No `"resources"` gate any more. It existed to pause in the delete-to-redeploy
+            # window, which worked only while admission ran after the delete; admission now runs
+            # first, so pausing here is BEFORE anything is torn down and no arm wants that. The
+            # `"delete"` gate above is the one that reaches that window. Leaving a dead gate here
+            # would be an invitation to use it and get a window it no longer opens.
             return None
 
         m.app_builder = SimpleNamespace(build=_build)
@@ -267,7 +281,7 @@ async def test_B_a_deployed_application_being_updated_is_not_called_never_deploy
     None
 ):
     """RED today. The sentence is false whatever the fix's shape."""
-    h = _Harness(gate="resources")
+    h = _Harness(gate="delete")
     fut = h.start()
     try:
         await asyncio.wait_for(h.reached.wait(), timeout=5)
