@@ -22,6 +22,11 @@ from bioengine.apps.usage_ledger import (
     ledger_dir_for_app,
     read_usage,
 )
+from bioengine.utils.registration_verdict import (
+    RegistrationVerdict,
+    is_definitive_absence,
+    verify_registration,
+)
 
 # The Ray Serve controller imports this module to register the
 # deployment, but runs in the base Python env Ray was started with —
@@ -80,6 +85,15 @@ _PROBE_TIMEOUT_S = 5.0
 # is reached through _connection_lost, which this path deliberately does not
 # set. Three attempts at _REREGISTER_BACKOFF_S apart is ~90 s of insisting.
 _INPLACE_FAILURES_BEFORE_REBUILD = 3
+
+# How many CONSECUTIVE unanswered verifies before the in-place path gives up.
+# Deliberately looser than _INPLACE_FAILURES_BEFORE_REBUILD: a verify that times
+# out says nothing about the registration, so it must not be counted as a failed
+# re-assert -- that is the probe's own rule, and counting it here would reinstate
+# exactly the teardown that rule removed. But a verify that NEVER answers while
+# the service is believed absent is its own stuck state, so the path cannot
+# insist for ever either.
+_VERIFY_TIMEOUTS_BEFORE_REBUILD = 6
 # Backoff between re-registration attempts, so a Hypha outage costs a retry per
 # interval rather than a reconnect storm. It is NOT what clears a stale client:
 # Hypha's check_client pings the existing client and reaps it on the spot if it
@@ -421,6 +435,7 @@ class ProxyDeployment:
         self._probe_timeouts = 0
         self._probe_timeouts_consecutive = 0
         self._inplace_failures = 0
+        self._verify_timeouts = 0
         self._registration_failure: Optional[BaseException] = None
         self._probe_due_at = 0.0
         self._next_register_at = 0.0
@@ -1753,8 +1768,15 @@ class ProxyDeployment:
         timeouts and exposes the count rather than only logging it. Matching a
         server-side message format will rot across Hypha versions, and when it
         does, it rots towards leaving a working service alone.
+
+        THE DEFINITION NOW LIVES IN ONE PLACE —
+        ``bioengine.utils.registration_verdict.is_definitive_absence``. An app
+        that registers its own service under a pinned client id asks exactly
+        this question and had its own copy, which had already drifted wider.
+        This method stays as the name its call sites and arms use, and delegates
+        so the two layers cannot diverge again.
         """
-        return "service not found" in str(exc).lower()
+        return is_definitive_absence(exc)
 
     async def _collect_renewed_token(self) -> None:
         """Adopt a replacement Hypha token the worker has left for us.
@@ -1872,6 +1894,44 @@ class ProxyDeployment:
                 f"Will retry next tick."
             )
 
+    def _note_inplace_failure(self, stage: str, error: BaseException) -> None:
+        """Count a CONFIRMED in-place failure and escalate once it is hopeless.
+
+        ``_registration_absent`` is intentionally LEFT SET so the next tick
+        retries — but not forever. If the cause is a connection Hypha has
+        actually reaped, re-asserting on it can never succeed, and retrying
+        every ``_REREGISTER_BACKOFF_S`` would be an unrecoverable state with no
+        path back to the full rebuild. After ``_INPLACE_FAILURES_BEFORE_REBUILD``
+        attempts we stop insisting the connection is fine and hand it over.
+
+        ``stage`` names which call failed, because the two read differently:
+        the re-assert itself raising, and the server declining to confirm it.
+        The exception type is included because ``str(TimeoutError())`` is the
+        empty string, which would otherwise log a bare colon.
+
+        A confirmable failure also resets the slow-verify counter: the server
+        answered, so what it answered is the thing to act on.
+        """
+        self._verify_timeouts = 0
+        self._inplace_failures += 1
+        detail = f"{type(error).__name__}: {error}"
+        if self._inplace_failures >= _INPLACE_FAILURES_BEFORE_REBUILD:
+            logger.warning(
+                f"⚠️ In-place re-registration for '{self.application_id}' "
+                f"failed {self._inplace_failures} times ({stage}); escalating "
+                f"to a full client rebuild: {detail}"
+            )
+            self._registration_absent = False
+            self._inplace_failures = 0
+            self._connection_lost = True
+        else:
+            logger.warning(
+                f"⚠️ In-place re-registration for '{self.application_id}' "
+                f"failed ({self._inplace_failures}/"
+                f"{_INPLACE_FAILURES_BEFORE_REBUILD}, {stage}); retrying in "
+                f"{_REREGISTER_BACKOFF_S}s: {detail}"
+            )
+
     async def _maintenance_tick(self) -> None:
         """One pass of connection upkeep. Never raises.
 
@@ -1936,63 +1996,148 @@ class ProxyDeployment:
             # Same lock as the full rebuild: an in-flight rebuild and an
             # in-place re-assert must not interleave on ``self.server``.
             async with self._registration_lock:
+                # THE REGISTER AND THE VERIFY GET SEPARATE ``try`` BLOCKS, and
+                # that separation is load-bearing rather than cosmetic. hypha_rpc
+                # rejects a timed-out RPC with the builtin ``TimeoutError``,
+                # which on Python 3.11 IS ``asyncio.TimeoutError`` — the very
+                # type the slow-verify branch below catches. Sharing one
+                # ``try`` therefore made a timed-out REGISTER (exactly what a
+                # half-dead connection does) log "Hypha did not answer the
+                # verify" when no verify had run, and raised its escalation
+                # from three cycles to six.
+                stage = "the re-assert itself"
                 try:
                     await self._register_services(reuse_connection=True)
-                    # Cleared HERE and only here. ``_reset_server_connection``
-                    # is what clears ``_connection_lost``, and this path
-                    # deliberately does not call it — so without this line the
-                    # flag would stay set and every later tick would
-                    # re-register for the life of the replica.
+                except Exception as e:
+                    self._note_inplace_failure(stage, e)
+                    return
+
+                stage = "the server's confirmation"
+                # THE CLASSIFICATION COMES FROM THE SHARED HELPER, not from a
+                # second copy of it here. An app that registers its own service
+                # asks the same question one layer up, and two copies of
+                # "absence before timeout before the rest" drift -- they already
+                # had, on the substring test. The POLICY below stays
+                # proxy-specific, because what to do with the answer differs:
+                # this path rebuilds a client, an app re-registers in place.
+                #
+                # One deliberate behaviour change, not a refactor: the helper
+                # reports a call that RETURNS None as ABSENT, where the old
+                # ``try`` body treated any non-raising return as confirmation.
+                # Reading a non-raising call as a registration that took is the
+                # exact bug this verify was added to close, so the stricter
+                # reading is the correct one here.
+                verdict, verify_error, _ = await verify_registration(
+                    lambda: self.server.get_service_info(self.websocket_service_id),
+                    timeout=_PROBE_TIMEOUT_S,
+                )
+                if verdict is RegistrationVerdict.PRESENT:
+                    # A REGISTER THAT DID NOT RAISE IS NOT A REGISTER THAT
+                    # WORKED, and treating it as one cost a 10-minute KTH
+                    # outage of the public model runner. When Hypha has reaped this
+                    # client's server-side record while leaving the socket
+                    # open, ``register_service`` still returns normally: it
+                    # writes this client's own ``_services`` dict and notifies
+                    # a connection the server no longer has a record for.
+                    # Serve stays HEALTHY and cached handles keep working, so
+                    # nothing else notices either.
+                    #
+                    # The loop that follows was self-sustaining BECAUSE THE
+                    # THING THAT WOULD BREAK IT WAS RESET BY THE THING THAT
+                    # SHOULD TRIP IT: the success path zeroed
+                    # ``_inplace_failures``, so the escalation below — which
+                    # only ever counted exceptions — could never reach
+                    # _INPLACE_FAILURES_BEFORE_REBUILD. Production showed nine
+                    # cycles under a three-cycle threshold, which is only
+                    # arithmetically possible if the counter resets each cycle.
+                    #
+                    # So ASK THE SERVER before believing ourselves. This is the
+                    # same question the probe asks, and a definitive absence
+                    # here means the re-assert did not take. The ask itself is
+                    # the shared helper's, above.
+                    # Cleared HERE and only here, and only now that the server
+                    # has confirmed it. ``_reset_server_connection`` is what
+                    # clears ``_connection_lost``, and this path deliberately
+                    # does not call it — so without this line the flag would
+                    # stay set and every later tick would re-register for the
+                    # life of the replica.
                     self._registration_absent = False
                     self._inplace_failures = 0
+                    # Reset HERE as well, or "consecutive" is a lie: five slow
+                    # verifies in one episode, a confirmed one, then a single
+                    # slow verify in a later episode would read as six in a row
+                    # and tear down a connection that was fine.
+                    self._verify_timeouts = 0
                     self._probe_due_at = time.time() + _REACHABILITY_PROBE_INTERVAL_S
                     self._next_register_at = 0.0
                     self._report_service_registration(True)
+                    # Logged only on the confirmed path, so the success line
+                    # can no longer outrun the fact.
                     logger.info(
                         f"✅ Re-asserted Hypha services for '{self.application_id}' "
                         f"in place, without dropping the connection"
                     )
-                except Exception as e:
-                    # Flag intentionally LEFT SET so the next tick retries —
-                    # but NOT forever. If the cause is a connection Hypha has
-                    # actually reaped, re-asserting on it can never succeed and
-                    # retrying in place every _REREGISTER_BACKOFF_S would be an
-                    # unrecoverable state with no path back to the full
-                    # rebuild. After _INPLACE_FAILURES_BEFORE_REBUILD attempts
-                    # we stop insisting the connection is fine and let the
-                    # rebuild branch have it.
-                    self._inplace_failures += 1
-                    if self._inplace_failures >= _INPLACE_FAILURES_BEFORE_REBUILD:
+                elif verdict is RegistrationVerdict.UNANSWERED:
+                    # A SLOW VERIFY IS NOT A FAILED RE-ASSERT, and must not be
+                    # counted as one. The probe's whole rule is that a timeout
+                    # means the server did not answer, NOT that the service is
+                    # gone; counting it here would put back exactly what that
+                    # rule removed — a slow Hypha tearing down a connection
+                    # that was fine.
+                    #
+                    # It cannot be free either. We are in the believed-absent
+                    # state, so never being able to confirm is its own stuck
+                    # state, just a much less likely one. Hence a separate and
+                    # deliberately looser counter.
+                    self._verify_timeouts += 1
+                    if self._verify_timeouts >= _VERIFY_TIMEOUTS_BEFORE_REBUILD:
                         logger.warning(
-                            f"⚠️ In-place re-registration for "
-                            f"'{self.application_id}' failed "
-                            f"{self._inplace_failures} times; escalating to a "
-                            f"full client rebuild: {e}"
+                            f"⚠️ Hypha did not answer the re-assert verify for "
+                            f"'{self.application_id}' {self._verify_timeouts} "
+                            f"times running, so the re-assert can neither be "
+                            f"confirmed nor ruled out; escalating to a full "
+                            f"client rebuild"
                         )
                         self._registration_absent = False
                         self._inplace_failures = 0
+                        self._verify_timeouts = 0
                         self._connection_lost = True
                     else:
                         logger.warning(
-                            f"⚠️ In-place re-registration for "
-                            f"'{self.application_id}' failed "
-                            f"({self._inplace_failures}/"
-                            f"{_INPLACE_FAILURES_BEFORE_REBUILD}); retrying in "
-                            f"{_REREGISTER_BACKOFF_S}s: {e}"
+                            f"⚠️ Hypha did not answer the re-assert verify for "
+                            f"'{self.application_id}' within "
+                            f"{_PROBE_TIMEOUT_S}s "
+                            f"({self._verify_timeouts}/"
+                            f"{_VERIFY_TIMEOUTS_BEFORE_REBUILD}). NOT counting "
+                            f"it as a failed re-assert: a slow server is not an "
+                            f"absent registration. Retrying in "
+                            f"{_REREGISTER_BACKOFF_S}s"
                         )
+                else:
+                    # ABSENT or UNREACHABLE: the server ANSWERED that it does
+                    # not hold the service, or something answered fast and
+                    # badly. Both are confirmed in-place failures, which is
+                    # where the old catch-all sent them too.
+                    self._note_inplace_failure(
+                        stage, verify_error or RuntimeError(verdict.value)
+                    )
             return
 
         if time.time() < self._probe_due_at:
             return
-        try:
-            # Ask whether Hypha still knows our service, not merely whether the
-            # socket answers: a freeze long enough for Hypha to evict the client
-            # leaves the socket open from this side, so an echo keeps succeeding
-            # against a server that has dropped the registration.
-            await asyncio.wait_for(
-                self.server.get_service_info(self.websocket_service_id),
-                timeout=_PROBE_TIMEOUT_S,
-            )
+        # Ask whether Hypha still knows our service, not merely whether the
+        # socket answers: a freeze long enough for Hypha to evict the client
+        # leaves the socket open from this side, so an echo keeps succeeding
+        # against a server that has dropped the registration.
+        #
+        # The four-way classification is the SHARED one, so this layer and an
+        # app that registers its own service cannot drift apart on what counts
+        # as gone. The remedies below stay exactly as they were.
+        verdict, e, _ = await verify_registration(
+            lambda: self.server.get_service_info(self.websocket_service_id),
+            timeout=_PROBE_TIMEOUT_S,
+        )
+        if verdict is RegistrationVerdict.PRESENT:
             self._probe_due_at = time.time() + _REACHABILITY_PROBE_INTERVAL_S
             self._probe_timeouts_consecutive = 0
             # Re-assert rather than assume the record still says what we last
@@ -2007,23 +2152,23 @@ class ProxyDeployment:
             # every later tick returns at the gate.
             if self.entry_deployment_ready:
                 self._report_service_registration(True)
-        except Exception as e:
+        else:
             # Never a health-check failure either way — but WHICH remedy this
-            # earns depends entirely on whether Hypha ANSWERED. See
-            # _is_definitive_absence: only a definitive "Service not found" is
-            # evidence the registration is gone. A timeout is the absence of an
-            # answer, and the old code's single ``_connection_lost = True`` for
-            # both is what made a slow Hypha self-amplifying: the probe timed
-            # out, the proxy disconnected a registration that was fine, the
-            # rebuild took 23-44 s against the already-slow server, and 60 s
-            # later the probe timed out again (#1061).
-            if self._is_definitive_absence(e):
+            # earns depends entirely on whether Hypha ANSWERED. Only a
+            # definitive "Service not found" is evidence the registration is
+            # gone. A timeout is the absence of an answer, and the old code's
+            # single ``_connection_lost = True`` for both is what made a slow
+            # Hypha self-amplifying: the probe timed out, the proxy
+            # disconnected a registration that was fine, the rebuild took
+            # 23-44 s against the already-slow server, and 60 s later the probe
+            # timed out again.
+            if verdict is RegistrationVerdict.ABSENT:
                 logger.warning(
                     f"⚠️ Hypha reports '{self.websocket_service_id}' is not "
                     f"registered; re-asserting it on the existing connection: {e}"
                 )
                 self._registration_absent = True
-            elif isinstance(e, asyncio.TimeoutError):
+            elif verdict is RegistrationVerdict.UNANSWERED:
                 self._probe_timeouts += 1
                 self._probe_timeouts_consecutive += 1
                 # Loud, and counted: this is the branch that does NOTHING, so

@@ -221,6 +221,26 @@ class BioEngineProxyActor:
         #                      "token_issued_at": float|None}}
         self.service_registrations: Dict[str, Dict[str, Any]] = {}
 
+        # What an app says about the registration IT owns, as opposed to the
+        # one the proxy owns above. An app that registers its own service under
+        # a pinned client id can have that record reaped server-side while the
+        # replica stays healthy and Serve stays RUNNING, and nothing re-asks
+        # after startup — so the app re-checks and reports here.
+        #
+        # A SEPARATE dict on purpose. service_registrations answers "may the
+        # worker advertise this app's proxy address", and the worker ACTS on a
+        # False there. This record must never act: the whole point of routing it
+        # here instead of through the app's health check is that Ray Serve's only
+        # lever is replica replacement, which does not fix a server-side reap and
+        # kills the RPC surface the fault is diagnosed with. Writing it into the
+        # acting record would reinstate exactly that.
+        #
+        # Structure: {app_id: {"verdict": str, "checked_at": float,
+        #                      "recoveries": int, "repairs_total": int,
+        #                      "last_absence_at": float|None, "giving_up": bool,
+        #                      "replica_id": str|None, "note": str|None}}
+        self.app_self_registrations: Dict[str, Dict[str, Any]] = {}
+
         # Renewed Hypha tokens the worker has minted but no replica has picked
         # up yet. Deliberately NOT inside service_registrations: that record is
         # read by several getters and a future "return the whole record" change
@@ -950,6 +970,7 @@ class BioEngineProxyActor:
         self.application_replicas.pop(application_id, None)
         self.replica_identities.pop(application_id, None)
         self.service_registrations.pop(application_id, None)
+        self.app_self_registrations.pop(application_id, None)
         # An undeployed app has nobody left to collect its token.
         self._pending_tokens.pop(application_id, None)
         self._app_secret_env_vars.pop(application_id, None)
@@ -1043,6 +1064,67 @@ class BioEngineProxyActor:
             f"{'registered' if registered else 'not registered'} "
             f"(replica '{replica_id}')."
         )
+
+    def report_app_self_registration(
+        self,
+        application_id: str,
+        verdict: str,
+        checked_at: float,
+        recoveries: int = 0,
+        repairs_total: int = 0,
+        last_absence_at: Optional[float] = None,
+        giving_up: bool = False,
+        replica_id: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> None:
+        """Record what an app found when it re-checked its OWN registration.
+
+        Last-write-wins, like ``report_gpu_memory`` and for the same reason: the
+        freshest reading is the useful one and there is nothing to reconcile
+        between replicas of a one-replica app. No replica-id gate, because unlike
+        ``report_service_registration`` nothing acts on this, so a departing
+        replica's late report costs a stale diagnostic line and not a withdrawn
+        address.
+
+        Deliberately NOT ``@_touch_on_call``, exactly as ``report_gpu_memory``
+        is not: a background telemetry push must never keep an otherwise-idle
+        proxy actor alive past its eviction window. A periodic self-check that
+        extended every app's lifetime would be a resource leak dressed as
+        observability.
+
+        ``verdict`` is a ``bioengine.utils.registration_verdict.RegistrationVerdict``
+        value, passed as its string so the actor needs no import of it.
+        """
+        self.app_self_registrations[application_id] = {
+            "verdict": verdict,
+            "checked_at": checked_at,
+            "recoveries": recoveries,
+            # MONOTONIC across this replica's life. `recoveries` is the CONSECUTIVE count and a
+            # success clears it, so a loss repaired inside one pass leaves no trace in it.
+            "repairs_total": repairs_total,
+            # When an absence was last CONFIRMED. This record is last-write-wins, so the report
+            # made at the moment of the absence is overwritten by the one made after the repair in
+            # the same pass; without a field that survives that, the durable record would show a
+            # healthy app and no sign the loss ever happened.
+            "last_absence_at": last_absence_at,
+            "giving_up": giving_up,
+            "replica_id": replica_id,
+            "note": note,
+        }
+
+    @_touch_on_call
+    def get_app_self_registration(
+        self, application_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """What the app last said about its own registration, or None if never.
+
+        None means NEVER REPORTED and is not a verdict: an app that does not
+        register a service of its own, or one running a version without the
+        self-check, serves perfectly well and will never appear here. A caller
+        must not render a missing record as a problem.
+        """
+        record = self.app_self_registrations.get(application_id)
+        return None if record is None else dict(record)
 
     @_touch_on_call
     def get_service_registration(self, application_id: str) -> Optional[bool]:
