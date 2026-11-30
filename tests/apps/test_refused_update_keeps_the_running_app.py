@@ -230,3 +230,80 @@ async def test_an_ADMITTED_update_still_deletes_so_replicas_reload_the_new_sourc
     assert [op for op in timeline if op[0] == "delete"] == [
         ("delete", APP_ID)
     ], f"an admitted content change must still delete exactly once; timeline={timeline}"
+
+
+# ── the premise, driven through the REAL admission check ──────────────────────
+#
+# The arm above asserts the ORDER and that the entry is visible, but it stubs `_check_resources`.
+# That is not enough and a review proved it by mutation: with the per-node CPU credit deleted from
+# `_check_resources`, every arm above still passed, because a stub that always admits makes
+# "admitted" true by construction. The arms below run the REAL function, so the credit is the only
+# thing that can make them pass.
+
+
+def _manager_for_real_check(*, total_cpu: float, used_cpu: float, holding):
+    """A manager with just enough state for the real ``_check_resources``.
+
+    One node, single-machine, so per-node and aggregate coincide and the only variable is whether
+    this application's own reservation is credited back.
+    """
+    manager = object.__new__(AppsManager)
+    manager.logger = logging.getLogger("test.real_check")
+    ready = asyncio.Event()
+    ready.set()
+    manager.ray_cluster = SimpleNamespace(
+        mode="single-machine",
+        is_ready=ready,
+        status={
+            "nodes": {
+                "node-1": {
+                    "total_cpu": total_cpu,
+                    "used_cpu": used_cpu,
+                    "total_gpu": 0,
+                    "used_gpu": 0,
+                    "total_memory": 64 * 1024**3,
+                    "used_memory": 0,
+                }
+            }
+        },
+    )
+    manager._deployed_applications = {}
+    if holding is not None:
+        manager._deployed_applications[APP_ID] = {
+            "application_resources": {"num_cpus": holding, "num_gpus": 0, "memory": 0},
+        }
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_the_REAL_check_admits_a_growth_that_only_fits_once_its_OWN_reservation_counts():
+    # 8 of 10 CPUs are used, and this application is what uses them. Asking for 9 fits only if its
+    # own 8 are credited back: free would otherwise be 2. Deleting the CPU credit in
+    # `_check_resources` makes this arm RED, which is what makes it a test of clause 3 rather than
+    # a test of a stub.
+    manager = _manager_for_real_check(total_cpu=10, used_cpu=8, holding=8)
+
+    shortfall = await manager._check_resources(
+        application_id=APP_ID,
+        required_resources={"num_cpus": 9, "num_gpus": 0, "memory": 0},
+    )
+
+    assert shortfall is None, (
+        "an in-place growth that fits once the application's own reservation is credited was "
+        f"refused; shortfall={shortfall!r}. Clause 3 is what makes checking before the delete "
+        "safe, so this failing means the ordering change is not safe."
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_REAL_check_still_REFUSES_a_growth_that_does_not_fit_even_with_the_credit():
+    # The discriminating control. Same node, same ask, but the 8 in use belong to somebody else,
+    # so there is nothing of this application's to credit: free is 2 and 9 does not fit. Without
+    # this, the arm above could pass because the check is simply lax.
+    manager = _manager_for_real_check(total_cpu=10, used_cpu=8, holding=None)
+
+    with pytest.raises(ValueError):
+        await manager._check_resources(
+            application_id=APP_ID,
+            required_resources={"num_cpus": 9, "num_gpus": 0, "memory": 0},
+        )

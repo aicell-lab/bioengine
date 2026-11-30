@@ -154,9 +154,11 @@ class _Harness:
             return _fake_app()
 
         async def _check_resources(**_kw):
-            if gate == "resources":
-                self.reached.set()
-                await self.release.wait()
+            # No `"resources"` gate any more. It existed to pause in the delete-to-redeploy
+            # window, which worked only while admission ran after the delete; admission now runs
+            # first, so pausing here is BEFORE anything is torn down and no arm wants that. The
+            # `"delete"` gate above is the one that reaches that window. Leaving a dead gate here
+            # would be an invitation to use it and get a window it no longer opens.
             return None
 
         m.app_builder = SimpleNamespace(build=_build)
