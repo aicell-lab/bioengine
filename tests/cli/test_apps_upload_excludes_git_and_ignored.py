@@ -199,17 +199,29 @@ def test_the_credential_bearing_git_config_is_the_specific_file_kept_out(
     ), "the credential from the git-ignored prod.env reached the upload payload"
 
 
-def test_outside_a_work_tree_there_is_no_git_filtering_and_that_is_deliberate(
-    tmp_path, captured
+@pytest.mark.parametrize("command", ["upload", "deploy"])
+def test_outside_a_work_tree_both_routes_agree_that_gitignore_is_inert(
+    command, tmp_path, captured, monkeypatch
 ):
-    """An app directory outside any repository gets NO git filtering, by design.
+    """CHARACTERISATION, not a requirement: outside a work tree there is no git filtering.
 
-    Pinned rather than merely documented, because it is the one case where a reader could
-    reasonably expect the opposite: a `.gitignore` sitting in the directory is inert if the
-    directory is not inside a work tree, so a file it names IS published. Both upload routes
-    behave this way, so it is not a divergence -- but it is the sharp edge of "skips anything
-    git would ignore", and an arm is what stops a future change from flipping it silently.
+    A `.gitignore` beside an app is inert when no repository encloses it, so a file it names IS
+    published. What this arm asserts as a CONTRACT is that **both upload routes agree**. That
+    the ignored file is published is recorded as current behaviour, and **tightening it later
+    would be an improvement, not a regression** -- if the packer is made to filter outside a
+    work tree too, update this arm; do not treat it as a reason not to.
+
+    Written that way on review: an arm that pins a leak as required behaviour forces whoever
+    closes the leak to first delete a test calling it "deliberate".
+
+    The premise is CHECKED rather than assumed. `tmp_path` is outside a work tree only if the
+    basetemp happens to be; run with `--basetemp` inside a checkout, or a TMPDIR inside one, and
+    the first version of this arm went RED against perfectly correct code. The ceiling makes the
+    premise true, and the assertion below makes a broken premise say so instead of
+    masquerading as a behaviour change.
     """
+    # Stop git discovery walking above tmp_path, whatever encloses the basetemp.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
     app = tmp_path / "loose-app"
     app.mkdir()
     (app / "manifest.yaml").write_text(
@@ -230,16 +242,33 @@ def test_outside_a_work_tree_there_is_no_git_filtering_and_that_is_deliberate(
     (app / ".gitignore").write_text("*.env\n")
     (app / "prod.env").write_text(f"TOKEN={ENV_MARKER}\n")
 
+    # PREMISE CHECK before measuring anything: this directory must really be outside a work
+    # tree. A failure here is a broken fixture and says so, rather than reading as the
+    # behaviour under test having changed.
+    inside = subprocess.run(
+        ["git", "-C", str(app), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+    )
+    assert inside.returncode != 0 or inside.stdout.strip() != "true", (
+        "fixture premise broken: this directory IS inside a git work tree "
+        f"(git said {inside.stdout.strip()!r}), so it cannot measure the no-work-tree case. "
+        "Is the basetemp or TMPDIR inside a checkout?"
+    )
+
     runner = CliRunner()
-    result = runner.invoke(apps_group, ["upload", str(app)], catch_exceptions=False)
-    assert (
-        captured
-    ), f"upload never reached upload_app. exit={result.exit_code} output={result.output!r}"
+    result = runner.invoke(apps_group, [command, str(app)], catch_exceptions=False)
+    assert captured, (
+        f"`apps {command}` never reached upload_app. "
+        f"exit={result.exit_code} output={result.output!r}"
+    )
     names = _names(captured[0])
 
+    # CURRENT BEHAVIOUR (characterisation): the ignored file is published out here.
     assert "prod.env" in names, (
-        "outside a work tree the .gitignore is inert, so prod.env is expected to be PACKED; "
-        f"it was not: {names}"
+        "outside a work tree the .gitignore is inert, so prod.env is currently PACKED. If this "
+        "now fails because filtering was extended outside work trees, that is an IMPROVEMENT -- "
+        f"update this arm rather than reverting the change. Got: {names}"
     )
     assert (
         "manifest.yaml" in names and "loose/deployment.py" in names
