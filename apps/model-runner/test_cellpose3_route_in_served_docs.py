@@ -31,8 +31,9 @@ callers, and the comment says so itself.
 
 from __future__ import annotations
 
+import ast
 import inspect
-import re
+import pathlib
 
 import pytest
 
@@ -65,14 +66,60 @@ def _served_methods():
 
 
 def _field_descriptions():
-    """Every ``Field(description=...)`` string in the module source.
+    """Every ``Field(description=...)`` string in the module.
 
-    Read from the source rather than from signature defaults: the Field objects
-    are consumed by the schema decorator, and the source is what a reviewer
-    diffs. A description is served exactly like a docstring.
+    Walked with ``ast``, not matched with a regex. A regex for
+    ``description="..."`` reads only DOUBLE-quoted strings: measured at this
+    file's first version, it found 24 of the 26 descriptions in ``entry.py`` and
+    was blind to the two written with single quotes. A description is served to
+    callers exactly like a docstring, so a scan that cannot see one of them
+    cannot speak for it.
+
+    A description built by concatenation or an f-string is not literal-evaluable;
+    its SOURCE SEGMENT is returned instead, so the text still gets scanned.
     """
     src = inspect.getsource(entry)
-    return re.findall(r'description=\s*((?:"(?:[^"\\]|\\.)*"\s*)+)', src)
+    out = []
+    for node in ast.walk(ast.parse(src)):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+        if name != "Field":
+            continue
+        for kw in node.keywords:
+            if kw.arg != "description":
+                continue
+            try:
+                out.append(ast.literal_eval(kw.value))
+            except Exception:
+                out.append(ast.get_source_segment(src, kw.value) or "")
+    return out
+
+
+def _declared_documentation():
+    """The file ``manifest.yaml`` declares as the app's ``documentation``.
+
+    This is PUBLISHED with the bundle, so it is served text in the sense that
+    matters: it is what a caller reads before choosing a route. The first
+    version of this guard scanned only ``entry.py`` and therefore passed while
+    ``README.md`` still sent Cellpose-3 callers to the unreachable app.
+
+    Returns ``(path, text)``, or ``(None, "")`` when the manifest names nothing —
+    the caller asserts on that rather than skipping silently.
+    """
+    here = pathlib.Path(entry.__file__).parent
+    manifest = here / "manifest.yaml"
+    if not manifest.is_file():
+        return None, ""
+    name = None
+    for line in manifest.read_text().splitlines():
+        if line.startswith("documentation:"):
+            name = line.split(":", 1)[1].strip().strip("\"'")
+            break
+    if not name:
+        return None, ""
+    doc = here / name
+    return (doc, doc.read_text()) if doc.is_file() else (doc, "")
 
 
 def test_the_guard_can_see_the_served_docstrings_at_all():
@@ -153,7 +200,69 @@ def test_the_docstring_says_where_cellpose3_models_run(method):
     — which is the same failure in a quieter form.
     """
     doc = _served_methods()[method]
-    assert "cellpose3" in doc.lower(), (
-        f"{method}'s docstring no longer names the cellpose3 environment, so a "
-        "caller cannot tell where those models run"
+    # The marker is the REQUIREMENTS FILE, not the substring "cellpose3".
+    # Measured: the old text said "use the bioimage-io/cellpose3-runner app",
+    # whose lowercase contains "cellpose3" — so a substring check passed on the
+    # unfixed tree for the wrong reason, which is the same vacuity this file
+    # exists to prevent. The requirements file appears only in text that
+    # describes the real route.
+    assert "requirements-cellpose3.txt" in doc, (
+        f"{method}'s docstring does not name requirements-cellpose3.txt, so it "
+        "does not tell a caller where those models actually run"
+    )
+
+
+def test_the_guard_can_see_the_declared_documentation_at_all():
+    """Anti-vacuity for the published docs, which the first version never read."""
+    path, text = _declared_documentation()
+    assert path is not None, "manifest.yaml declares no documentation file to scan"
+    assert text, f"the declared documentation {path} is missing or empty"
+    assert (
+        "Cellpose" in text
+    ), f"{path} does not mention Cellpose, so this scan cannot speak for it"
+
+
+def test_the_published_documentation_does_not_route_to_cellpose3_runner():
+    """The app's OWN README is shipped as its documentation, so it is served text.
+
+    manifest.yaml names it in `documentation:`, which means it is uploaded with
+    the bundle and read by callers deciding how to reach these models. A fix
+    that corrects the docstrings and leaves this contradicting them is the
+    two-accounts drift this file exists to prevent, pointing the other way.
+    """
+    path, text = _declared_documentation()
+    assert UNREACHABLE not in text, (
+        f"{path} names {UNREACHABLE}, which answers 'Service not found' on the "
+        "public instance. It is the app's declared documentation and ships with "
+        "the bundle, so it misdirects callers exactly as the docstrings did."
+    )
+
+
+def test_the_published_documentation_says_where_cellpose3_models_run():
+    """Removing the bad referral is not enough; it must name the real route."""
+    _, text = _declared_documentation()
+    # Same reason as the docstring arm: "cellpose3" alone is satisfied by the
+    # old bad referral's own app name.
+    assert "requirements-cellpose3.txt" in text, (
+        "the declared documentation does not name requirements-cellpose3.txt, "
+        "so a reader cannot tell where those models actually run"
+    )
+
+
+def test_the_field_scan_sees_single_quoted_descriptions():
+    """The gap that let the regex version pass: 24 of 26 descriptions.
+
+    Asserts the scan's own reach rather than its verdict, because a verdict over
+    an incomplete set is what went wrong. The two single-quoted descriptions in
+    entry.py must be inside what the scan returns.
+    """
+    descs = _field_descriptions()
+    joined = "\n".join(descs)
+    assert "Supported types:" in joined, (
+        "the upload file-type description is single-quoted in the source and is "
+        "missing from the scan, so the scan cannot speak for it"
+    )
+    assert "Preferred model weights format" in joined, (
+        "the weights-format description is single-quoted in the source and is "
+        "missing from the scan"
     )

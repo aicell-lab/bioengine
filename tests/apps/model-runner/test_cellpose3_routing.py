@@ -18,6 +18,22 @@ ENTRY = APP / "entry.py"
 RUNTIME = APP / "runtime.py"
 
 
+def entry_module_docstring_of(method):
+    """The docstring of a method on ``entry.py``'s deployment class, via ``ast``.
+
+    Parsed rather than imported, for the same reason as ``_load`` below: this
+    file must not pull in bioengine, ray or bioimageio.
+    """
+    tree = ast.parse(ENTRY.read_text())
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == method
+        ):
+            return ast.get_docstring(node) or ""
+    return ""
+
+
 def _load(path, *names):
     """Exec just the named top-level defs/assignments out of ``path``.
 
@@ -74,8 +90,32 @@ def test_infer_passes_the_env_to_the_runtime():
 
 
 def test_infer_no_longer_refuses_cellpose3():
-    """The whole point of the change: these models are served, not rejected."""
-    assert "cellpose3-runner' app instead" not in ENTRY.read_text()
+    """The whole point of the change: these models are served, not rejected.
+
+    This asserted the literal substring ``cellpose3-runner' app instead``, which
+    never appeared in the source: the docstring wrapped the name in double
+    backticks and broke the line before "instead". Measured against the commit
+    where the bad referral was still live — 0 occurrences, so the assertion
+    passed throughout. A guard keyed on one exact spelling of prose cannot
+    survive the prose being rewrapped, and its passing says nothing.
+
+    What replaces it: ``apps/model-runner/test_cellpose3_route_in_served_docs.py``
+    scans every served docstring, every ``Field`` description (by ``ast``, so
+    quoting style cannot hide one) and the file ``manifest.yaml`` declares as the
+    app's documentation, for the app NAME rather than for a phrase. Keep this arm
+    pointed at the positive invariant instead, which cannot pass vacuously: the
+    docstring has to say where the models actually run.
+    """
+    doc = entry_module_docstring_of("infer")
+    assert doc, "infer has no docstring to check"
+    assert "cellpose3" in doc.lower(), (
+        "infer's docstring does not name the cellpose3 environment, so a caller "
+        "cannot tell where Cellpose-3 models run"
+    )
+    assert "cellpose3-runner" not in doc, (
+        "infer's docstring still routes callers to the unreachable "
+        "cellpose3-runner app"
+    )
 
 
 def _gpu_deployments(text):
