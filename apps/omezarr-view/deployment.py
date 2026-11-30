@@ -97,6 +97,21 @@ _REPAIR_FLAP_WINDOW_S = 600.0
 # A recovery still in flight is not restarted; one that has been in flight for longer than the
 # watchdog is reported as stuck rather than cancelled, because cancelling is what caused (2).
 _RECOVERY_STUCK_AFTER_S = 120.0
+# "ACT ON A CONFIRMED ABSENCE ONLY" is necessary and NOT sufficient, and only the production
+# mechanism shows why. Reproduced by that mechanism -- a replacement replica connects under the
+# pinned id while the incumbent cannot answer a ping, so the server reaps the incumbent's keys and
+# admits the newcomer -- the incumbent's registration really is gone (an outside reader gets a
+# clean "Service not found"), but from INSIDE the reaped replica every question TIMES OUT:
+# `get_service` and `get_service_info`, bare and workspace-qualified, all of them. The reap takes
+# the client's own entry, so its whole RPC path is dead while its socket stays open.
+#
+# A verdict of UNANSWERED is therefore what the reaped replica actually sees, and a design that
+# acts on ABSENT alone does NOTHING in the one state it was built for. So a PERSISTENT no-answer
+# earns a reconnect as well -- deliberately on a looser counter than an absence, because one
+# timeout still says nothing and tearing a healthy registration down on it is the inversion that
+# caused the original outage. This is the same shape, and the same reasoning, as the proxy's own
+# `_VERIFY_TIMEOUTS_BEFORE_REBUILD`.
+_UNANSWERED_BEFORE_RECONNECT = 6
 # DETECTION BOUND, stated rather than implied: worst case a loss is noticed one
 # `_VERIFY_INTERVAL_S` plus one `health_check_period_s` after it happens (the interval can expire
 # just after a check), so <= 90 s at the current settings, and recovery is attempted on that same
@@ -215,6 +230,7 @@ class OmeZarrViewApp:
         # loop close logs nothing either way, also measured.
         self._recovery_outcome: Any = None
         self._recovery_finished = False
+        self._unanswered_streak = 0
         self._last_verdict: Optional[str] = None
         self._last_verified_at: Optional[float] = None
         self._verify_note: Optional[str] = None
@@ -637,6 +653,7 @@ class OmeZarrViewApp:
         self._verify_note = None if error is None else _short_note(error)
 
         if verdict is RegistrationVerdict.PRESENT:
+            self._unanswered_streak = 0
             # A confirmed presence is the only thing that clears the recovery budget. Clearing it
             # on an unanswered check would make "consecutive" a lie and hand back an unlimited
             # number of reconnects to a server that never answers.
@@ -644,19 +661,41 @@ class OmeZarrViewApp:
             self._report_self_registration()
             return
 
+        unanswered_escalation = False
         if verdict is not RegistrationVerdict.ABSENT:
-            logger.warning(
-                "registration self-check for %r could not be answered (%s): %s. NOT reconnecting "
-                "-- no answer is not an absence.",
+            self._unanswered_streak += 1
+            if self._unanswered_streak < _UNANSWERED_BEFORE_RECONNECT:
+                logger.warning(
+                    "registration self-check for %r could not be answered (%s, %d/%d): %s. NOT "
+                    "reconnecting -- no answer is not an absence.",
+                    SERVICE_ID,
+                    verdict.value,
+                    self._unanswered_streak,
+                    _UNANSWERED_BEFORE_RECONNECT,
+                    self._verify_note,
+                )
+                self._report_self_registration()
+                return
+            # A PERSISTENT no-answer is its own stuck state. Measured by the production mechanism:
+            # a reaped replica cannot get an answer to ANY question on its own connection, so
+            # holding out for a confirmed absence means never recovering from the very fault this
+            # check exists for.
+            logger.error(
+                "registration self-check for %r has been unanswerable %d times running (%s). "
+                "Treating that as grounds to reconnect: a reaped client cannot answer its own "
+                "questions, so waiting for a confirmed absence would mean waiting for ever.",
                 SERVICE_ID,
+                self._unanswered_streak,
                 verdict.value,
-                self._verify_note,
             )
-            self._report_self_registration()
-            return
+            unanswered_escalation = True
+            self._unanswered_streak = 0
+        else:
+            self._unanswered_streak = 0
 
-        # --- confirmed absent from here on
-        self._last_absence_at = time.time()
+        # --- confirmed absent, or a persistent no-answer, from here on
+        if not unanswered_escalation:
+            self._last_absence_at = time.time()
         if self._recent_repairs() >= _REPAIR_FLAP_CAP:
             logger.error(
                 "registration self-check for %r: the server does not hold it, and %d repairs in "
@@ -693,9 +732,13 @@ class OmeZarrViewApp:
         # that never lost anything.
         self._report_self_registration()
         logger.warning(
-            "registration self-check for %r: the server does not hold it under %r. Recovering in "
-            "place (attempt %d/%d).",
+            "registration self-check for %r: %s under %r. Recovering in place (attempt %d/%d).",
             SERVICE_ID,
+            (
+                "no answer for a whole streak"
+                if unanswered_escalation
+                else "the server does not hold it"
+            ),
             self.hypha_client.config.client_id,
             self._consecutive_recoveries,
             _RECOVERY_ATTEMPT_CAP,

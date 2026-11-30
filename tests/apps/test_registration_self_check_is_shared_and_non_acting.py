@@ -153,6 +153,9 @@ def _instance(module, cls, client, handle=None, recover=None):
     app._recovery_task = None
     app._recovery_started_at = None
     app._recovery_stuck = False
+    app._unanswered_streak = 0
+    app._recovery_outcome = None
+    app._recovery_finished = False
     app._last_verdict = None
     app._last_verified_at = None
     app._verify_note = None
@@ -172,6 +175,34 @@ def _instance(module, cls, client, handle=None, recover=None):
             await original(_url)
 
     app._register_and_confirm = recover
+
+    # GUARD AGAINST RIG DRIFT. This helper hand-lists the instance state, so the app gaining a
+    # field makes every arm here fail with an AttributeError that looks like a subject failure --
+    # it has happened twice. Parse the methods under test and assert every `self._x` they read is
+    # actually set, so the failure names the missing field instead.
+    import ast as _ast
+    import inspect as _inspect
+
+    missing = set()
+    for meth in (
+        cls._verify_and_recover,
+        cls._report_self_registration,
+        cls._harvest_recovery,
+    ):
+        tree = _ast.parse(_inspect.getsource(meth).lstrip())
+        for node in _ast.walk(tree):
+            if (
+                isinstance(node, _ast.Attribute)
+                and isinstance(node.value, _ast.Name)
+                and node.value.id == "self"
+                and node.attr.startswith("_")
+                and not hasattr(app, node.attr)
+            ):
+                missing.add(node.attr)
+    assert not missing, (
+        f"the test rig does not set instance state the code reads: {sorted(missing)}. Add it to "
+        f"_instance rather than letting every arm fail with an AttributeError."
+    )
     return app, calls
 
 
@@ -754,3 +785,76 @@ async def test_the_stuck_watchdog_is_REACHABLE_and_does_not_cancel():
     note = handle.reports[-1]["note"] or ""
     assert "stuck" in note, f"the stuck state is not in the signal: {note!r}"
     task.cancel()  # the arm's own cleanup
+
+
+# ---------------------------------------------------------------------------- arm 23
+@pytest.mark.asyncio
+async def test_a_PERSISTENT_no_answer_eventually_earns_a_reconnect():
+    """ "Act on a confirmed absence only" is necessary and NOT sufficient.
+
+    Reproduced by the production mechanism: when a replacement connects under the pinned id while
+    the incumbent cannot answer a ping, the server reaps the incumbent — an outside reader then
+    gets a clean "Service not found", but from INSIDE the reaped replica every question TIMES OUT.
+    `get_service` and `get_service_info`, bare and workspace-qualified, all of them. So UNANSWERED
+    is what the reaped replica actually sees, and a design that acts on ABSENT alone does nothing
+    in the one state it exists for.
+
+    One timeout must still earn nothing — that inversion caused the original outage — so this is
+    deliberately a STREAK, and both halves are asserted.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    client = FakeClient(mode="slow", slow_s=10.0)
+    app, calls = _instance(module, cls, client, handle)
+    module._VERIFY_TIMEOUT_S = 0.05  # make the bound bite without waiting
+
+    cap = module._UNANSWERED_BEFORE_RECONNECT
+    for i in range(cap - 1):
+        app._next_verify_at = 0.0
+        await _drive(cls, app)
+        assert calls == [], (
+            f"a no-answer streak of {i + 1} must NOT reconnect; one timeout says nothing about "
+            "the registration and tearing it down on that is the original inversion"
+        )
+
+    app._next_verify_at = 0.0
+    app._next_recovery_at = 0.0
+    out = await _drive(cls, app, passes=2)
+
+    assert out["status"] == "ok", "the health check must not raise"
+    assert len(calls) == 1, (
+        f"after {cap} unanswerable checks the replica must reconnect, or a reaped client waits for "
+        f"a confirmed absence it can never receive; calls={len(calls)}"
+    )
+    assert (
+        app._unanswered_streak == 0
+    ), "the streak must reset once it has been acted on"
+
+
+# ---------------------------------------------------------------------------- arm 24
+@pytest.mark.asyncio
+async def test_any_ANSWER_resets_the_no_answer_streak():
+    """Otherwise "consecutive" is a lie: five slow checks spread over an hour, each with healthy
+    checks between them, would add up to a reconnect that nothing justified."""
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    client = FakeClient(mode="slow", slow_s=10.0)
+    app, calls = _instance(module, cls, client, handle)
+    module._VERIFY_TIMEOUT_S = 0.05
+
+    for _ in range(module._UNANSWERED_BEFORE_RECONNECT - 1):
+        app._next_verify_at = 0.0
+        await _drive(cls, app)
+    assert app._unanswered_streak == module._UNANSWERED_BEFORE_RECONNECT - 1
+
+    client.mode = "present"  # one healthy answer
+    app._next_verify_at = 0.0
+    await _drive(cls, app)
+    assert app._unanswered_streak == 0, "an answer did not reset the streak"
+
+    client.mode = "slow"
+    app._next_verify_at = 0.0
+    await _drive(cls, app)
+    assert (
+        calls == []
+    ), "the streak restarted from zero, so one more timeout must do nothing"
