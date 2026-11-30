@@ -4951,9 +4951,22 @@ class AppsManager:
                         # serving by the time it returns; returning the error is what keeps that
                         # true, and it does not depend on how long the window lasts.
                         #
-                        # Nothing has been torn down on this path and the tracked entry is only
-                        # replaced further below, so restoring the flag leaves the recorded state
-                        # matching what is actually running.
+                        # Restoring is_deployed. The tracked entry is only replaced further
+                        # below, so nothing else here has moved. How much of the application
+                        # survives, though, depends on HOW the delete failed, and this code
+                        # cannot tell:
+                        #   * the injected fault the tests use raises before Serve is asked to
+                        #     do anything, so nothing was torn down;
+                        #   * a real failure -- a timeout, say -- can land after Serve has begun
+                        #     tearing replicas down, leaving the application partly gone. That
+                        #     is why the raised error says it was NOT CONFIRMED deleted.
+                        # The flag is restored in BOTH cases deliberately. is_deployed means
+                        # "this entry is not mid-redeploy", not "this application is healthy":
+                        # with it set, the monitor evaluates the app and reports it UNHEALTHY or
+                        # missing from status if it is damaged, which is the honest outcome.
+                        # Leaving it clear would instead suppress that reporting and present a
+                        # half-deleted application as a redeploy still in progress, which is the
+                        # one state that is certainly false.
                         if was_deployed:
                             existing_app["is_deployed"].set()
                         self.logger.error(
