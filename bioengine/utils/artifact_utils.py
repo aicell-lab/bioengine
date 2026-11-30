@@ -162,7 +162,22 @@ def _git_ignored(directory_path: Path, relative_paths: List[Path]) -> Dict[Path,
         return {}
     try:
         proc = subprocess.run(
-            ["git", "-C", str(directory_path), "check-ignore", "-v", "--stdin"],
+            # `-c core.quotePath=false` is load-bearing, not tidiness. It defaults to TRUE,
+            # and with it git C-quotes any path outside plain ASCII -- `modèle.pt` comes back
+            # as `"mod\303\250le.pt"`, quotes and octal escapes included. That string never
+            # equals the `rglob` path, so the file is not recognised as ignored and is PACKED,
+            # which is the exact opposite of the protection. Measured on this packer before the
+            # flag: a git-ignored `od<TAB>d.secret` was packed by both this branch and main.
+            [
+                "git",
+                "-c",
+                "core.quotePath=false",
+                "-C",
+                str(directory_path),
+                "check-ignore",
+                "-v",
+                "--stdin",
+            ],
             input="\n".join(str(p) for p in relative_paths),
             capture_output=True,
             text=True,

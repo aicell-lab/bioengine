@@ -319,3 +319,27 @@ def test_pycache_only_directory_does_not_blame_git(tmp_path):
     (app / "__pycache__" / "x.pyc").write_bytes(b"\x00pyc")
 
     assert create_file_list_from_directory(app) == []
+
+
+def test_an_ignored_file_with_a_non_ascii_name_is_still_excluded(tmp_path):
+    """git C-quotes non-ASCII paths by default, and a quoted name matches nothing.
+
+    ``core.quotePath`` defaults to true, so ``check-ignore`` reports ``modèle.pt`` as
+    ``"mod\\303\\250le.pt"``. Compared against the real path from ``rglob`` that never matches,
+    so the file was not recognised as ignored and was PACKED -- the opposite of the protection,
+    for an entirely ordinary filename. Measured before the fix: packed by this branch and by
+    main alike.
+
+    This is the arm that makes "every git-ignored drop is reported" true rather than nearly true:
+    an unrecognised ignore is also an unreported one.
+    """
+    _git_init(tmp_path, "*.secret\n")
+    app = _app(tmp_path)
+    (app / "modèle.secret").write_text("ignored, and its name is not ASCII")
+
+    names = {f["name"] for f in create_file_list_from_directory(app)}
+
+    assert (
+        "modèle.secret" not in names
+    ), f"a git-ignored non-ASCII file was packed: {names}"
+    assert "manifest.yaml" in names
