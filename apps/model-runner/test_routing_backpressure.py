@@ -396,9 +396,9 @@ def test_a_job_on_the_gpu_counts_as_running_even_if_nobody_polled_it():
     """The orphaned-backlog case: `run_started_ts` is filled only by a POLL.
 
     `job["run_started_ts"]` is populated lazily, inside the `get_infer_status`
-    progress path. A job whose submitting session has stopped polling — which is
-    precisely the backlog this work is about — therefore keeps it None however
-    long the GPU has been busy with it. A snapshot keyed on that field reports
+    progress path. A job whose submitting session has stopped polling — the case
+    this whole change exists for — therefore keeps it None however long the GPU
+    has been busy with it. A snapshot keyed on that field reports
     `running_on_gpu == 0` during a backlog, which is worse than no number: an
     operator reads it as "nothing is running" and goes looking for the wrong
     fault. The runtime marker is the authority, and it is on disk whether or not

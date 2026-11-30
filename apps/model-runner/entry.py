@@ -3872,11 +3872,10 @@ class EntryDeployment:
         ``FileNotFoundError``. So it cannot resurrect a job this already failed,
         and it spends nothing finding that out.
 
-        Do not reason, as an earlier version of this docstring did, from "the
-        failure path removed the request dir": it removes the dir and then
-        re-creates it, because persisting the failed record calls
-        ``mkdir(parents=True)``. The directory existing again is why the input
-        check has to be explicit rather than implied.
+        The directory's absence is NOT the guarantee, and must not be reasoned
+        from: the failure path removes the request dir and then re-creates it,
+        because persisting the failed record calls ``mkdir(parents=True)``. That
+        is why the input check has to be explicit rather than implied.
         """
         try:
             from ray.serve.exceptions import BackPressureError
