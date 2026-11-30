@@ -4918,6 +4918,9 @@ class AppsManager:
                     )
                 )
                 if content_changed:
+                    # Remember whether this application was actually serving, so a failed delete
+                    # can put the flag back exactly as it found it rather than guessing.
+                    was_deployed = existing_app["is_deployed"].is_set()
                     existing_app["is_deployed"].clear()
                     try:
                         await self.ray_cluster.call_with_reconnect(
@@ -4929,10 +4932,32 @@ class AppsManager:
                             f"the new source."
                         )
                     except Exception as delete_err:
+                        # ABORT, do not continue. This used to only log, and the redeploy carried
+                        # on as though the old application were gone. Measured live with an
+                        # injected delete failure: `serve.run` then reused the surviving replica,
+                        # so the call RETURNED SUCCESS, `get_app_status` reported the new version
+                        # and RUNNING, and the application went on serving the OLD code. The
+                        # version field read the new version whether or not the delete had worked,
+                        # so no observable a caller or a dashboard reads was wrong -- the only way
+                        # to see it was to call the application. A deploy that reports the
+                        # requested version must mean that version is serving; returning the error
+                        # is what keeps that true.
+                        #
+                        # Nothing has been torn down on this path and the tracked entry is only
+                        # replaced further below, so restoring the flag leaves the recorded state
+                        # matching what is actually running.
+                        if was_deployed:
+                            existing_app["is_deployed"].set()
                         self.logger.error(
                             f"Error deleting Ray Serve application "
                             f"'{application_id}' before redeploy: {delete_err}"
                         )
+                        raise RuntimeError(
+                            f"Aborting update of application '{application_id}': the running "
+                            f"application could not be deleted, so the new version cannot be "
+                            f"guaranteed to replace it. The application is left untouched at "
+                            f"version '{existing_app['version']}'. Cause: {delete_err}"
+                        ) from delete_err
 
             # Derive static site URL from the manifest's frontend_entry field.
             # If frontend_entry is set, view_config was configured during upload_app.
