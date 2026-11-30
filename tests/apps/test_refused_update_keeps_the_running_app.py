@@ -484,9 +484,9 @@ async def test_after_an_aborted_update_the_TRACKED_STATE_matches_what_is_running
     # work in progress. (The previous assertion here was `"deployment_task" not in entry or
     # entry.get("version") == OLD_VERSION`, which the version assert above already guarantees --
     # it could not fail, so it tested nothing.)
-    assert entry.get("deployment_task") is None, (
-        f"the aborted update left a deployment_task on the entry: {entry.get('deployment_task')!r}"
-    )
+    assert (
+        entry.get("deployment_task") is None
+    ), f"the aborted update left a deployment_task on the entry: {entry.get('deployment_task')!r}"
 
 
 @pytest.mark.asyncio
