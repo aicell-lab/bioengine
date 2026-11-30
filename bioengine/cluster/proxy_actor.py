@@ -446,9 +446,36 @@ class BioEngineProxyActor:
     def _get_accelerator_type(self, resources: Dict[str, float]) -> Optional[str]:
         """Extract the GPU/accelerator type from a node's resource dictionary.
 
-        Ray derives this label from the NVML device name with a regex that keeps
-        only uppercase letters and digits, so consumer cards truncate ("NVIDIA
-        GeForce RTX 3090" becomes "G"). It is still the exact value
+        This returns whatever follows ``accelerator_type:`` in the node's
+        resources, verbatim and whatever produced it. It is NOT NVIDIA-specific:
+        each of Ray's accelerator managers builds its own label, so an AMD node
+        reports e.g. "AMD-Instinct-MI300A" and an Intel one "Intel-GPU-Max-1550"
+        -- vendor prefixes and all. Those pass through unchanged.
+
+        On NVIDIA nodes the label comes from the NVML device name via the regex
+        ``\\w+\\s+([A-Z0-9]+)``: skip the first word, keep the leading run of
+        capitals and digits of the SECOND. Measured on Ray 2.55.1::
+
+            "NVIDIA A40-16C"          -> "A40"
+            "Tesla T4"                -> "T4"
+            "NVIDIA GeForce RTX 3090" -> "G"
+
+        So a consumer card truncating to "G" is correct, and so is a datacentre
+        card reporting "A40" -- the rule is not "keep the uppercase letters",
+        which would predict "NVIDIAGEFORCERTX3090" and makes the A40 case look
+        like a bug. Note this NVIDIA rule produces no vendor prefix, which is
+        why an NVIDIA label looks unlike the AMD and Intel ones above.
+
+        That NVIDIA derivation CHANGES AT RAY 2.56.0, and ``pyproject.toml``
+        allows ``ray>=2.53,<3``. From 2.56.0, a name that does not match at all
+        OR matches only one character falls back to the name with a leading
+        "NVIDIA " stripped and spaces hyphenated, so the same card reports
+        "GeForce-RTX-3090" rather than "G"; 2.57.0 then replaces the pattern
+        outright. The datacentre cases above are unaffected. Read from Ray's
+        source at those tags, not from a running worker, so check against the Ray
+        the worker actually runs.
+
+        Whatever its origin, the value is the exact string
         ``@ray.remote(accelerator_type=...)`` matches on, so it is reported
         verbatim; the untruncated device name is reported separately as
         ``gpu_device_name``.
@@ -457,7 +484,10 @@ class BioEngineProxyActor:
             resources: Node resource dictionary with resource names as keys.
 
         Returns:
-            Accelerator type string if found (e.g., "NVIDIA-A100"), None otherwise.
+            The accelerator type the node advertises -- e.g. "A100" for an
+            "NVIDIA A100-SXM4-40GB" node -- or None when the node has no
+            ``accelerator_type:`` key, which is also what happens when Ray's own
+            derivation yielded nothing for the device.
         """
         for resource_name in resources:
             if resource_name.startswith("accelerator_type:"):
