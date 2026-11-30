@@ -67,14 +67,34 @@ async def test_a_non_list_says_what_it_got():
 
 @pytest.mark.asyncio
 async def test_a_valid_list_is_not_refused_by_this_check():
-    """The negative control: these arms mean nothing if everything refuses."""
+    """The negative control: these arms mean nothing if everything refuses.
+
+    It asserts POSITIVELY that execution got past the validation, by a side effect
+    the code performs immediately after it — ``self.server = server``. An earlier
+    version asserted instead that the raised message lacked the substring
+    "admin users", which does not control: the real message says "admin_users",
+    with an underscore, so a mutant refusing EVERY list — valid ones included —
+    left all 33 arms in these files green. A worker that refused every valid list
+    at startup would have shipped on that evidence.
+
+    The lesson generalises past this file: a control that checks what an error
+    does NOT say passes for every reason the text happens not to match, including
+    the reason you are guarding against.
+    """
     manager = object.__new__(AppsManager)
-    with pytest.raises(Exception) as excinfo:
+    server = _RemoteServiceLike()
+
+    with pytest.raises(Exception):
+        # It still fails later, on real initialisation work this stub cannot do.
         await AppsManager.complete_initialization(
             manager,
-            server=_RemoteServiceLike(),
+            server=server,
             admin_users=["ok@example.org"],
             worker_service_id="ws/client:bioengine-worker",
         )
-    # It fails later, on real initialisation work, NOT on the admin-list validation.
-    assert "admin users" not in str(excinfo.value).lower(), str(excinfo.value)
+
+    assert getattr(manager, "server", None) is server, (
+        "a VALID admin list was refused before `self.server = server` ran, so the "
+        "validation rejected something it must accept — the arms above would then "
+        "pass merely because everything is refused"
+    )
