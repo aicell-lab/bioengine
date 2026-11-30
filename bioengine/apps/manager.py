@@ -456,6 +456,12 @@ PUBLIC_APP_STATUS_FIELDS = (
     "static_site_url",
     "service_ids",
     "service_registered",
+    # `self_registration` is deliberately NOT here. This tuple is what an
+    # ANONYMOUS caller receives, and its own rule is that adding a name is the
+    # decision to publish it. The record carries a `note` built from a server
+    # error string, which is the "what its replicas printed" category this list
+    # holds back — unfiltered text from elsewhere, not a field somebody vetted.
+    # Authorized callers get it in the full status; nobody needs it anonymously.
     "start_time",
     "last_updated_at",
     "auto_redeploy",
@@ -2481,6 +2487,7 @@ class AppsManager:
         service_ids, service_registered = await self._get_application_service_ids(
             application_id
         )
+        self_registration = await self._reported_self_registration(application_id)
 
         token_issued_at = await self._reported_token_issued_at(
             application_id, application_info.get("proxy_service_token_issued_at")
@@ -2568,6 +2575,13 @@ class AppsManager:
             # None while the proxy has never reported, so a client can tell
             # "not registered yet" from "this worker cannot tell".
             "service_registered": service_registered,
+            # What the APP says about the registration IT owns, which is a
+            # different registration from `service_registered` above. None means
+            # NEVER REPORTED and is the normal answer for every app that does
+            # not register a service of its own — it is not a problem and must
+            # not be rendered as one. Purely diagnostic: nothing in the worker
+            # acts on it, deliberately.
+            "self_registration": self_registration,
             "start_time": application_info["started_at"],
             "last_updated_at": application_info["last_updated_at"],
             "last_updated_by": application_info["last_updated_by"],
@@ -2603,6 +2617,36 @@ class AppsManager:
                 application_info.get("proxy_service_token_ttl_seconds"),
             ),
         }
+
+    async def _reported_self_registration(
+        self, application_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """What the app last said about the registration IT owns, if it said anything.
+
+        Purely diagnostic. Nothing in the worker acts on it, and that is the
+        whole design: an app whose own Hypha registration has been reaped
+        server-side keeps serving its RPC surface, and the only lever Ray Serve
+        has is replica replacement, which does not recreate the record and does
+        remove the surface the fault is diagnosed with. So the app repairs it in
+        place and reports here, rather than failing its health check.
+
+        ``None`` means NEVER REPORTED, which is the normal and correct answer
+        for every app that does not register a service of its own — which today
+        is all of them but one. It is not evidence of a problem, and a reader
+        that renders a missing record as a fault will mark the whole fleet
+        broken. Any failure to read also answers ``None``: this is advisory, and
+        a status call must not fail because a diagnostic was unavailable.
+        """
+        try:
+            return await self.ray_cluster.proxy_actor_handle.get_app_self_registration.remote(
+                application_id
+            )
+        except Exception as exc:
+            self.logger.debug(
+                f"Could not read the self-reported registration for "
+                f"'{application_id}': {exc}"
+            )
+            return None
 
     async def _reported_token_issued_at(
         self, application_id: str, deployed_at: Optional[float]

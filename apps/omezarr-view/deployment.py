@@ -14,10 +14,16 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import bioengine
+from bioengine.utils.registration_verdict import (
+    RegistrationVerdict,
+    is_definitive_absence,
+    verify_registration,
+)
 from hypha_rpc import connect_to_server
 
 logger = bioengine.logger
@@ -32,6 +38,28 @@ _REGISTER_RETRY_SECONDS = 2.0
 # A disconnect is not instantaneous server-side, so the active-client refusal is waited out.
 _RECONNECT_ATTEMPTS = 3
 SERVICE_ID = "omezarr-view"
+
+# --- the POST-STARTUP self-check ---------------------------------------------------------------
+# Startup proves the registration existed once. Nothing re-asked afterwards, so a record the
+# server reaped later left this replica healthy, Serve RUNNING and every HTTP path 404 for hours.
+#
+# How often to re-ask. It rides the health check's own clock, so the effective interval is a
+# multiple of `health_check_period_s` (30 s here) -- this is a floor, not a schedule.
+_VERIFY_INTERVAL_S = 60.0
+# The bound on one ask. Same value the worker's proxy uses, and for the same reason: a definitive
+# absence comes back in ~0 s, so anything near this is a server that is not answering.
+_VERIFY_TIMEOUT_S = 5.0
+# CONSECUTIVE in-place recoveries before the replica stops trying and only reports. Without a cap
+# an endless reconnect loop simply replaces the endless restart loop that reporting through the
+# health check would have caused, which is not an improvement.
+_RECOVERY_ATTEMPT_CAP = 3
+# Wait between recoveries, so a server that is refusing for a reason of its own costs one attempt
+# per minute rather than one per health check.
+_RECOVERY_BACKOFF_S = 60.0
+# DETECTION BOUND, stated rather than implied: worst case a loss is noticed one
+# `_VERIFY_INTERVAL_S` plus one `health_check_period_s` after it happens (the interval can expire
+# just after a check), so <= 90 s at the current settings, and recovery is attempted on that same
+# pass. This is the number DONE WHEN 3 has to measure against a real server.
 
 
 def _read_pip(name: str) -> List[str]:
@@ -73,6 +101,15 @@ class OmeZarrViewApp:
         self._config = datasets_config or str(APP_DIR / "datasets.yaml")
         self._asgi = None
         self.service_url: Optional[str] = None
+        # Post-startup self-check state. `_next_verify_at` starts at 0 so the FIRST health check
+        # after startup asks immediately rather than waiting out an interval during which a
+        # registration lost at startup-plus-one-second would be invisible.
+        self._next_verify_at = 0.0
+        self._next_recovery_at = 0.0
+        self._consecutive_recoveries = 0
+        self._last_verdict: Optional[str] = None
+        self._last_verified_at: Optional[float] = None
+        self._verify_note: Optional[str] = None
 
     @bioengine.async_init
     async def _async_init(self) -> None:
@@ -185,9 +222,18 @@ class OmeZarrViewApp:
         ``get_service`` raises for an absent service, so absence and failure arrive the same way
         and have to be told apart: absence justifies reconnecting and re-registering, while a
         transport failure means ``cannot tell`` and must not trigger either.
+
+        DELEGATES to ``bioengine.utils.registration_verdict.is_definitive_absence``, which is the
+        same question the worker's proxy asks one layer down. This method used to carry its own
+        copy, and the copy had drifted WIDER: it also matched ``"keyerror"`` anywhere in the
+        exception's type name or message, so a ``KeyError`` raised by anything else on the call
+        path read as "the server says my service is gone" and earned a reconnect under the very
+        pinned identity whose collision is the suspected trigger. The narrow definition loses
+        nothing, because Hypha's real answer is a ``RemoteException`` whose message ENDS
+        ``KeyError: 'Service not found: <id>@*'`` -- the substring is already there without
+        matching on the class.
         """
-        text = f"{type(exc).__name__}: {exc}".lower()
-        return "service not found" in text or "keyerror" in text
+        return is_definitive_absence(exc)
 
     async def _confirm_registered(self) -> Tuple[bool, bool, Optional[str]]:
         """Ask the SERVER what it holds. -> (present, reads_as_absent, note).
@@ -311,6 +357,157 @@ class OmeZarrViewApp:
             "note": "zarr endpoints are at {service_url}/zarr/{dataset_id}",
         }
 
+    def _report_self_registration(self) -> None:
+        """Push the last self-check result to the proxy actor. Fire-and-forget.
+
+        This is the ONLY signal the self-check raises, and it deliberately makes nothing happen.
+        Reporting a lost registration through the health check instead would hand it to Ray Serve,
+        whose only lever is replica replacement -- which does not recreate a record the server
+        reaped, kills the RPC surface the fault is diagnosed with, and in the flapping case
+        produces a replacement every ~73-103 s at this deployment's settings while the app status
+        reads RUNNING in between. Measured on a live Serve: three consecutive health-check failures
+        condemn a replica, and a replacement that comes up and only then goes bad is never charged
+        to the startup budget, so the cycle does not terminate.
+
+        A failed report must never affect the replica, and the handle may be absent entirely --
+        a single-machine worker, or a framework version without it -- so everything here is
+        tolerant and silent on failure except for a debug line.
+        """
+        handle = getattr(self, "_bioengine_proxy_handle", None)
+        if handle is None:
+            return
+        try:
+            handle.report_app_self_registration.remote(
+                application_id=os.environ.get("BIOENGINE_APPLICATION_ID", SERVICE_ID),
+                verdict=self._last_verdict or RegistrationVerdict.UNANSWERED.value,
+                checked_at=self._last_verified_at or 0.0,
+                recoveries=self._consecutive_recoveries,
+                giving_up=self._consecutive_recoveries >= _RECOVERY_ATTEMPT_CAP,
+                replica_id=os.environ.get("BIOENGINE_REPLICA_ID"),
+                note=self._verify_note,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # Telemetry is not the job. If it cannot be delivered, the self-check still ran.
+            logger.debug(
+                "could not report the registration self-check: %s: %s",
+                type(exc).__name__,
+                exc,
+            )
+
+    async def _verify_and_recover(self) -> None:
+        """Re-ask the server whether it still holds our registration, and fix it if not.
+
+        NEVER RAISES, by construction: it is called from the health check, and raising there is
+        the rejected design. Every outcome is recorded and reported instead.
+
+        Acts on a CONFIRMED ABSENCE ONLY. The three other verdicts -- present, unanswered
+        (the server did not reply inside the bound) and unreachable (something replied fast and
+        badly) -- are all "no evidence the registration is gone", and reconnecting on them would
+        churn connections under the pinned identity whose collision is the suspected trigger.
+        That discrimination is not re-implemented here: it is
+        `bioengine.utils.registration_verdict`, the same code the worker's proxy uses one layer
+        down, which is why there is no second copy of it to drift.
+        """
+        now = time.monotonic()
+        if now < self._next_verify_at:
+            return
+        self._next_verify_at = now + _VERIFY_INTERVAL_S
+
+        scoped = f"{self.hypha_client.config.client_id}:{SERVICE_ID}"
+        verdict, error, _ = await verify_registration(
+            lambda: self.hypha_client.get_service(scoped),
+            timeout=_VERIFY_TIMEOUT_S,
+        )
+        self._last_verdict = verdict.value
+        self._last_verified_at = time.time()
+        self._verify_note = (
+            None if error is None else f"{type(error).__name__}: {error}"
+        )
+
+        if verdict is RegistrationVerdict.PRESENT:
+            # A confirmed presence is the only thing that clears the recovery budget. Clearing it
+            # on an unanswered check would make "consecutive" a lie and hand back an unlimited
+            # number of reconnects to a server that never answers.
+            self._consecutive_recoveries = 0
+            self._report_self_registration()
+            return
+
+        if verdict is not RegistrationVerdict.ABSENT:
+            logger.warning(
+                "registration self-check for %r could not be answered (%s): %s. NOT reconnecting "
+                "-- no answer is not an absence.",
+                SERVICE_ID,
+                verdict.value,
+                self._verify_note,
+            )
+            self._report_self_registration()
+            return
+
+        # --- confirmed absent from here on
+        if self._consecutive_recoveries >= _RECOVERY_ATTEMPT_CAP:
+            logger.error(
+                "registration self-check for %r reports the server does not hold it, and %d "
+                "consecutive in-place recoveries have not fixed it. NOT trying again: an endless "
+                "reconnect loop is no better than the replica restart loop this design avoids. "
+                "The surface is 404 and the condition is reported, not acted on.",
+                SERVICE_ID,
+                self._consecutive_recoveries,
+            )
+            self._report_self_registration()
+            return
+        if now < self._next_recovery_at:
+            self._report_self_registration()
+            return
+
+        self._next_recovery_at = now + _RECOVERY_BACKOFF_S
+        self._consecutive_recoveries += 1
+        logger.warning(
+            "registration self-check for %r: the server does not hold it under %r. Recovering in "
+            "place (attempt %d/%d).",
+            SERVICE_ID,
+            self.hypha_client.config.client_id,
+            self._consecutive_recoveries,
+            _RECOVERY_ATTEMPT_CAP,
+        )
+        try:
+            # The same recovery startup uses, and reusing it is the point: a confirmed absence
+            # under our own pinned client id means the client entry is the suspect, and only a new
+            # connection recreates it. `_register_and_confirm` reconnects on each confirmed
+            # absence and raises only if it never confirms.
+            await self._register_and_confirm(self.service_url or "")
+        except Exception as exc:  # noqa: BLE001 - the health check must not raise
+            logger.error(
+                "in-place registration recovery for %r failed: %s: %s",
+                SERVICE_ID,
+                type(exc).__name__,
+                exc,
+            )
+            self._verify_note = f"recovery failed: {type(exc).__name__}: {exc}"
+        else:
+            logger.info(
+                "in-place registration recovery for %r succeeded; the server holds it again.",
+                SERVICE_ID,
+            )
+            self._last_verdict = RegistrationVerdict.PRESENT.value
+            self._verify_note = None
+            self._consecutive_recoveries = 0
+        self._last_verified_at = time.time()
+        self._report_self_registration()
+
     @bioengine.health_check
     async def _health(self) -> Dict[str, Any]:
-        return {"status": "ok" if self._asgi is not None else "starting"}
+        """Liveness, plus the post-startup registration self-check.
+
+        The return value is NOT a channel: the framework invokes this hook and DISCARDS what it
+        returns (`bioengine/_app/mixin.py`), so raising is the only thing a health check can say to
+        Ray Serve -- and raising is the rejected alternative. The self-check therefore reports
+        through the proxy actor and this dict stays what it was, for a human reading a log.
+        """
+        if self._asgi is None:
+            return {"status": "starting"}
+        await self._verify_and_recover()
+        return {
+            "status": "ok",
+            "registration": self._last_verdict,
+            "registration_recoveries": self._consecutive_recoveries,
+        }

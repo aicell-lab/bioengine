@@ -22,6 +22,7 @@ from bioengine.apps.usage_ledger import (
     ledger_dir_for_app,
     read_usage,
 )
+from bioengine.utils.registration_verdict import is_definitive_absence
 
 # The Ray Serve controller imports this module to register the
 # deployment, but runs in the base Python env Ray was started with —
@@ -1763,8 +1764,15 @@ class ProxyDeployment:
         timeouts and exposes the count rather than only logging it. Matching a
         server-side message format will rot across Hypha versions, and when it
         does, it rots towards leaving a working service alone.
+
+        THE DEFINITION NOW LIVES IN ONE PLACE —
+        ``bioengine.utils.registration_verdict.is_definitive_absence``. An app
+        that registers its own service under a pinned client id asks exactly
+        this question and had its own copy, which had already drifted wider.
+        This method stays as the name its call sites and arms use, and delegates
+        so the two layers cannot diverge again.
         """
-        return "service not found" in str(exc).lower()
+        return is_definitive_absence(exc)
 
     async def _collect_renewed_token(self) -> None:
         """Adopt a replacement Hypha token the worker has left for us.
