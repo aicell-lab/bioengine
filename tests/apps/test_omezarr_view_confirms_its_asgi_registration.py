@@ -17,14 +17,16 @@ reports this implementation working when it is not:
 2. **A client id may have ONE live connection.** `check_client` pings the existing client and
    refuses a second with `Client already exists and is active`. A reconnect that does not disconnect
    first is therefore refused at the first attempt, for ever, and because ``async_init`` re-runs
-   from the health check the replica can never self-heal. An earlier version of this file let two
-   live clients share one id, and so reported the recovery path working where a real server
+   from the health check the replica can never self-heal. A double that lets two live clients
+   share one id cannot express this, and reports the recovery path working where a real server
    refuses it.
 3. **A torn-down client is NOT live.** In that state the reconnect is allowed, which is the state
    the production outage was in. The fix has to work in both, so both are armed.
 
-Arm 1 is a CONTROL over the fake itself: without it these arms can pass because the fake is too
-permissive in the implementation's favour, which is how behaviour (2) came to be missing.
+Arm 1 is a CONTROL over the fake itself. A double only ever models the behaviours someone
+thought to give it, so a double more permissive than the server makes every arm above vacuous
+while they all report green. Arm 1 asserts the double's fidelity directly, so that failure is
+visible here rather than in production.
 """
 
 import asyncio
