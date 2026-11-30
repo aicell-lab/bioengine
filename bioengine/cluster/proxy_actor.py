@@ -236,7 +236,8 @@ class BioEngineProxyActor:
         # acting record would reinstate exactly that.
         #
         # Structure: {app_id: {"verdict": str, "checked_at": float,
-        #                      "recoveries": int, "repairs_total": int, "giving_up": bool,
+        #                      "recoveries": int, "repairs_total": int,
+        #                      "last_absence_at": float|None, "giving_up": bool,
         #                      "replica_id": str|None, "note": str|None}}
         self.app_self_registrations: Dict[str, Dict[str, Any]] = {}
 
@@ -1071,6 +1072,7 @@ class BioEngineProxyActor:
         checked_at: float,
         recoveries: int = 0,
         repairs_total: int = 0,
+        last_absence_at: Optional[float] = None,
         giving_up: bool = False,
         replica_id: Optional[str] = None,
         note: Optional[str] = None,
@@ -1100,6 +1102,11 @@ class BioEngineProxyActor:
             # MONOTONIC across this replica's life. `recoveries` is the CONSECUTIVE count and a
             # success clears it, so a loss repaired inside one pass leaves no trace in it.
             "repairs_total": repairs_total,
+            # When an absence was last CONFIRMED. This record is last-write-wins, so the report
+            # made at the moment of the absence is overwritten by the one made after the repair in
+            # the same pass; without a field that survives that, the durable record would show a
+            # healthy app and no sign the loss ever happened.
+            "last_absence_at": last_absence_at,
             "giving_up": giving_up,
             "replica_id": replica_id,
             "note": note,

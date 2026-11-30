@@ -62,6 +62,24 @@ _RECOVERY_BACKOFF_S = 60.0
 # so an unbounded note is a status payload that grows with the length of somebody else's stack
 # trace. The head identifies the error; the rest is the server's own frames.
 _NOTE_MAX_CHARS = 300
+# R1-1: THE CAP HAS TO BOUND A FLAPPING LOSS, not only a failing repair. A successful recovery
+# clears `_consecutive_recoveries`, so a registration reaped again after every repair never reaches
+# `_RECOVERY_ATTEMPT_CAP` -- measured at about one reconnect per minute, for ever, every attempt
+# labelled "1/3", under the very pinned identity whose collision is the suspected trigger. That is
+# the endless reconnect loop the cap exists to prevent, arriving by the one route the consecutive
+# counter cannot see. So repairs are ALSO rate-limited: this many successful repairs inside the
+# window and the replica stops repairing and only reports.
+_REPAIR_FLAP_CAP = 3
+_REPAIR_FLAP_WINDOW_S = 600.0
+# R1-2: THE WHOLE RECOVERY IS BOUNDED, because it runs inside the health check and every call in it
+# was unbounded: register, read-back, disconnect, connect, plus two 2 s sleeps. Measured with every
+# Hypha call taking L seconds and the register never sticking: L=2 -> `_health` took 24.0 s;
+# L=3 -> 34.0 s, over this deployment's `health_check_timeout_s=30`. A slow Hypha -- the premise of
+# the proxy-side outage -- therefore made the self-check itself fail a Serve health check, which is
+# the rejected design arriving through the timeout. The verify is bounded at _VERIFY_TIMEOUT_S and
+# the recovery at _RECOVERY_BUDGET_S, so one pass costs at most 5 + 10 = 15 s against a 30 s
+# timeout.
+_RECOVERY_BUDGET_S = 10.0
 # DETECTION BOUND, stated rather than implied: worst case a loss is noticed one
 # `_VERIFY_INTERVAL_S` plus one `health_check_period_s` after it happens (the interval can expire
 # just after a check), so <= 90 s at the current settings, and recovery is attempted on that same
@@ -75,6 +93,35 @@ def _short_note(exc: BaseException) -> str:
     truncates. The type name is kept whole because it is the part that identifies the failure.
     """
     text = " ".join(f"{type(exc).__name__}: {exc}".split())
+    if len(text) <= _NOTE_MAX_CHARS:
+        return text
+    return text[: _NOTE_MAX_CHARS - 1] + "\u2026"
+
+
+def _replica_id() -> Optional[str]:
+    """This replica's Serve tag, or None outside a replica.
+
+    `BIOENGINE_REPLICA_ID` was read here before and NOTHING in the framework sets it, so the field
+    was always None -- a status field that looks like data and never is. Serve's own replica
+    context is the real source; it raises outside a replica, which is exactly where None is the
+    honest answer.
+    """
+    try:
+        from ray.serve import get_replica_context
+
+        ctx = get_replica_context()
+    except Exception:  # noqa: BLE001 - not in a replica, or Serve not importable
+        return None
+    return getattr(ctx, "replica_tag", None) or getattr(ctx, "replica_id", None)
+
+
+def _prefixed_note(prefix: str, body: str) -> str:
+    """Cap the WHOLE note, prefix included.
+
+    `_short_note` capped its own output and the caller then prefixed it, so the recovery-failure
+    note came out at 317 characters against a 300 cap -- a bound applied to the wrong string.
+    """
+    text = " ".join(f"{prefix}{body}".split())
     if len(text) <= _NOTE_MAX_CHARS:
         return text
     return text[: _NOTE_MAX_CHARS - 1] + "\u2026"
@@ -132,6 +179,12 @@ class OmeZarrViewApp:
         # trace left was a log line. A flapping registration that self-heals every minute
         # would have been invisible to the one signal this design has.
         self._repairs_total = 0
+        # Monotonic clock timestamps of successful repairs, pruned to the flap window.
+        self._repair_times: List[float] = []
+        # When an absence was last CONFIRMED. The proxy sink is last-write-wins, so the
+        # absence report is overwritten by the PRESENT report of the same pass; without a
+        # field that survives, the durable record would not show the loss at all.
+        self._last_absence_at: Optional[float] = None
         self._last_verdict: Optional[str] = None
         self._last_verified_at: Optional[float] = None
         self._verify_note: Optional[str] = None
@@ -382,6 +435,24 @@ class OmeZarrViewApp:
             "note": "zarr endpoints are at {service_url}/zarr/{dataset_id}",
         }
 
+    def _recent_repairs(self) -> int:
+        """Successful repairs inside the flap window, pruning as it counts."""
+        cutoff = time.monotonic() - _REPAIR_FLAP_WINDOW_S
+        self._repair_times = [t for t in self._repair_times if t >= cutoff]
+        return len(self._repair_times)
+
+    def _is_giving_up(self) -> bool:
+        """Has either cap been reached? Two different ways to churn, one answer.
+
+        `_consecutive_recoveries` bounds a repair that keeps FAILING. `_recent_repairs` bounds a
+        repair that keeps SUCCEEDING against a registration that keeps being lost -- which the
+        consecutive counter cannot see, because a success clears it.
+        """
+        return (
+            self._consecutive_recoveries >= _RECOVERY_ATTEMPT_CAP
+            or self._recent_repairs() >= _REPAIR_FLAP_CAP
+        )
+
     def _report_self_registration(self) -> None:
         """Push the last self-check result to the proxy actor. Fire-and-forget.
 
@@ -408,8 +479,9 @@ class OmeZarrViewApp:
                 checked_at=self._last_verified_at or 0.0,
                 recoveries=self._consecutive_recoveries,
                 repairs_total=self._repairs_total,
-                giving_up=self._consecutive_recoveries >= _RECOVERY_ATTEMPT_CAP,
-                replica_id=os.environ.get("BIOENGINE_REPLICA_ID"),
+                last_absence_at=self._last_absence_at,
+                giving_up=self._is_giving_up(),
+                replica_id=_replica_id(),
                 note=self._verify_note,
             )
         except Exception as exc:  # noqa: BLE001
@@ -468,6 +540,19 @@ class OmeZarrViewApp:
             return
 
         # --- confirmed absent from here on
+        self._last_absence_at = time.time()
+        if self._recent_repairs() >= _REPAIR_FLAP_CAP:
+            logger.error(
+                "registration self-check for %r: the server does not hold it, and %d repairs in "
+                "the last %.0fs have each been undone. NOT repairing again: the registration is "
+                "flapping, and reconnecting once a minute under the pinned id for ever is the "
+                "churn this cap exists to prevent. The condition is reported, not acted on.",
+                SERVICE_ID,
+                self._recent_repairs(),
+                _REPAIR_FLAP_WINDOW_S,
+            )
+            self._report_self_registration()
+            return
         if self._consecutive_recoveries >= _RECOVERY_ATTEMPT_CAP:
             logger.error(
                 "registration self-check for %r reports the server does not hold it, and %d "
@@ -503,7 +588,27 @@ class OmeZarrViewApp:
             # under our own pinned client id means the client entry is the suspect, and only a new
             # connection recreates it. `_register_and_confirm` reconnects on each confirmed
             # absence and raises only if it never confirms.
-            await self._register_and_confirm(self.service_url or "")
+            #
+            # BOUNDED, because this runs inside the health check: every call inside it is
+            # unbounded and two 2 s sleeps are built in, so against a slow server the pass ran
+            # past `health_check_timeout_s` and failed the health check -- handing the condition
+            # to Serve, which is the design this avoids.
+            await asyncio.wait_for(
+                self._register_and_confirm(self.service_url or ""),
+                timeout=_RECOVERY_BUDGET_S,
+            )
+        except asyncio.TimeoutError:
+            logger.error(
+                "in-place registration recovery for %r did not finish within %.0fs and was "
+                "abandoned for this pass, so the health check stays inside its own timeout. "
+                "It will be retried after the backoff.",
+                SERVICE_ID,
+                _RECOVERY_BUDGET_S,
+            )
+            self._verify_note = _prefixed_note(
+                "recovery abandoned at the budget: ",
+                f"{_RECOVERY_BUDGET_S:.0f}s elapsed",
+            )
         except Exception as exc:  # noqa: BLE001 - the health check must not raise
             logger.error(
                 "in-place registration recovery for %r failed: %s: %s",
@@ -511,7 +616,7 @@ class OmeZarrViewApp:
                 type(exc).__name__,
                 exc,
             )
-            self._verify_note = f"recovery failed: {_short_note(exc)}"
+            self._verify_note = _prefixed_note("recovery failed: ", _short_note(exc))
         else:
             logger.info(
                 "in-place registration recovery for %r succeeded; the server holds it again.",
@@ -521,6 +626,7 @@ class OmeZarrViewApp:
             self._verify_note = None
             self._consecutive_recoveries = 0
             self._repairs_total += 1
+            self._repair_times.append(time.monotonic())
         self._last_verified_at = time.time()
         self._report_self_registration()
 

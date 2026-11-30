@@ -129,6 +129,8 @@ def _instance(module, cls, client, handle=None, recover=None):
     app._next_recovery_at = 0.0
     app._consecutive_recoveries = 0
     app._repairs_total = 0
+    app._repair_times = []
+    app._last_absence_at = None
     app._last_verdict = None
     app._last_verified_at = None
     app._verify_note = None
@@ -490,3 +492,127 @@ async def test_the_reported_note_is_BOUNDED_and_one_line():
     ), "the fixture is not long enough for the truncation to be exercised"
     # the part that identifies the failure survives
     assert notes[0].startswith("Exception:")
+
+
+# ---------------------------------------------------------------------------- arm 15
+@pytest.mark.asyncio
+async def test_a_FLAPPING_loss_is_capped_too_not_just_a_failing_repair():
+    """Reap after EVERY successful repair, which the consecutive counter cannot see.
+
+    `_consecutive_recoveries` is cleared by a success, so a registration reaped again after each
+    repair never reaches `_RECOVERY_ATTEMPT_CAP`. Measured against the previous code: 20 reaped
+    checks gave 20 reconnects under the pinned id, every attempt labelled "1/3", counter ending at
+    0 — an endless reconnect loop at about one a minute, under the identity whose collision is the
+    suspected trigger. The earlier cap arm could not see it, because its recovery always FAILED.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+
+    async def repair_that_works(_url):
+        pass  # the repair succeeds every time; the server loses it again anyway
+
+    app, calls = _instance(
+        module, cls, FakeClient(mode="absent"), handle, recover=repair_that_works
+    )
+
+    for _ in range(20):
+        app._next_verify_at = 0.0
+        app._next_recovery_at = 0.0
+        out = await cls._health(app)
+        assert out["status"] == "ok", "the health check must never raise, even here"
+
+    assert len(calls) == module._REPAIR_FLAP_CAP, (
+        f"a flapping loss must stop at {module._REPAIR_FLAP_CAP} repairs; it ran {len(calls)} "
+        "times, which is the endless reconnect loop"
+    )
+    assert handle.reports[-1]["giving_up"] is True
+    assert handle.reports[-1]["repairs_total"] == module._REPAIR_FLAP_CAP
+
+
+# ---------------------------------------------------------------------------- arm 16
+@pytest.mark.asyncio
+async def test_the_health_check_stays_INSIDE_its_own_timeout_against_a_slow_server():
+    """The recovery runs inside the health check, so it must be bounded.
+
+    Measured against the previous code with every Hypha call taking L seconds and the register
+    never sticking: L=2 gave `_health` 24.0 s and L=3 gave 34.0 s, over this deployment's
+    `health_check_timeout_s=30`. A slow Hypha therefore made the self-check itself fail a Serve
+    health check — which hands the condition to Serve, the rejected alternative, arriving through
+    the timeout instead of through a raise.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    slow = 3.0
+
+    async def slow_repair(_url):
+        await asyncio.sleep(slow * 20)  # far beyond any budget
+
+    app, calls = _instance(
+        module, cls, FakeClient(mode="absent"), handle, recover=slow_repair
+    )
+
+    t0 = asyncio.get_running_loop().time()
+    out = await cls._health(app)
+    elapsed = asyncio.get_running_loop().time() - t0
+
+    assert out["status"] == "ok", "the health check must not raise"
+    assert calls, "premise: the recovery must have been attempted"
+    budget = module._RECOVERY_BUDGET_S + module._VERIFY_TIMEOUT_S
+    assert elapsed < budget + 1.0, f"_health took {elapsed:.1f}s, budget {budget:.0f}s"
+    # and the bound has to be comfortably under the deployment's own health check timeout, or the
+    # arm would pass while still being able to fail a real health check
+    assert (
+        budget < 30.0 * 0.6
+    ), f"the per-pass budget {budget:.0f}s is not comfortably inside health_check_timeout_s=30"
+    assert handle.reports[-1]["note"] and "budget" in handle.reports[-1]["note"]
+
+
+# ---------------------------------------------------------------------------- arm 17
+def test_the_prefixed_note_is_capped_INCLUDING_its_prefix():
+    """The cap was applied to the body and the prefix added after, giving 317 against a 300 cap."""
+    module, _ = _load_app_class()
+    body = "x" * 1000
+    out = module._prefixed_note("recovery failed: ", body)
+    assert len(out) <= module._NOTE_MAX_CHARS, len(out)
+    assert out.startswith("recovery failed: ")
+    # the bound must actually bite, or the arm proves nothing
+    assert len("recovery failed: " + body) > module._NOTE_MAX_CHARS
+
+
+# ---------------------------------------------------------------------------- arm 18
+@pytest.mark.asyncio
+async def test_the_absence_SURVIVES_the_last_write_wins_sink():
+    """The early absence report is overwritten by the PRESENT report of the same pass.
+
+    The sink is last-write-wins, so reporting the absence first adds no DURABLE record on its own —
+    which is more than the commit that introduced it claimed. `last_absence_at` is what survives.
+    """
+    module, cls = _load_app_class()
+    handle = FakeProxyHandle()
+    app, _ = _instance(module, cls, FakeClient(mode="absent"), handle)
+
+    await cls._health(app)
+
+    final = handle.reports[-1]
+    assert (
+        final["verdict"] == RegistrationVerdict.PRESENT.value
+    ), "premise: the repair succeeded, so the LAST report says present"
+    assert final[
+        "last_absence_at"
+    ], "the durable record shows a healthy app with no sign the loss happened"
+
+
+# ---------------------------------------------------------------------------- arm 19
+def test_the_reported_replica_id_is_not_a_field_that_is_always_None():
+    """It read `BIOENGINE_REPLICA_ID`, which nothing in the framework sets."""
+    module, _ = _load_app_class()
+    import pathlib as _p
+
+    src = _p.Path(module.__file__).read_text()
+    # The READ, not the name. A bare substring also matches the comment explaining why the
+    # variable is no longer read, so it would fail against a file that is correct.
+    assert (
+        'os.environ.get("BIOENGINE_REPLICA_ID")' not in src
+    ), "the report still reads an environment variable nothing sets, so the field is always None"
+    # outside a replica the honest answer is None, and it must not raise
+    assert module._replica_id() is None

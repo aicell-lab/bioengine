@@ -282,7 +282,25 @@ def test_the_probe_carries_its_own_bound() -> None:
     src = inspect.getsource(_ProxyCls._maintenance_tick)
     assert "get_service_info(self.websocket_service_id)" in src
     assert "_PROBE_TIMEOUT_S" in src, "the probe must not inherit the 30 s default"
-    assert "asyncio.wait_for(" in src
+    # The BOUND, not the call that applies it. `asyncio.wait_for(` used to sit in
+    # this method literally; the ask now goes through the shared registration
+    # classifier, so asserting the literal here would fail for a reason that has
+    # nothing to do with the property. Both halves are checked instead, which is
+    # STRICTER than the single string was: the tick must PASS a bound, and the
+    # helper it passes it to must APPLY one. A helper that accepted `timeout` and
+    # ignored it would have satisfied the old assertion and fails this one.
+    assert (
+        "timeout=_PROBE_TIMEOUT_S" in src
+    ), "the probe must hand its own bound to whatever performs the ask"
+    from bioengine.utils import registration_verdict as _rv
+
+    helper_src = inspect.getsource(_rv.verify_registration)
+    assert (
+        "asyncio.wait_for(" in helper_src
+    ), "the shared asker must actually apply the bound it is given"
+    assert (
+        "timeout=timeout" in helper_src
+    ), "the shared asker must apply the CALLER's bound, not one of its own"
     # Sized against the tick, because a blocking probe also stalls
     # _flush_usage and the sibling gate, which run ahead of it.
     assert pd_module._PROBE_TIMEOUT_S <= 2 * pd_module._MAINTENANCE_TICK_S
