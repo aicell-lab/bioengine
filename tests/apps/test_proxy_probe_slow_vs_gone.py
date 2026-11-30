@@ -30,10 +30,35 @@ through ``get_usage_stats`` and not only logged.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 
 import pytest
+
+
+@contextlib.contextmanager
+def _capture_proxy_logs(caplog):
+    """Capture the proxy's own logger whatever ray has done to it.
+
+    The proxy logs to ``logging.getLogger("ray.serve")``. Whether those records
+    reach ``caplog`` depends on ray's handler and ``propagate`` configuration,
+    which differs by ray version: on ray 2.33 nothing is captured, so the
+    NEGATIVE half of the guard arm below would pass VACUOUSLY — "no success
+    line" is indistinguishable from "no records at all". Attaching caplog's own
+    handler directly to that logger makes the arm independent of the ray
+    version, and the arm additionally asserts that something WAS captured.
+    """
+    proxy_logger = logging.getLogger("ray.serve")
+    previous_level = proxy_logger.level
+    proxy_logger.addHandler(caplog.handler)
+    proxy_logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        proxy_logger.removeHandler(caplog.handler)
+        proxy_logger.setLevel(previous_level)
+
 
 from bioengine.apps import proxy_deployment as pd_module
 from tests.apps._proxy_double import PROXY_CLS as _ProxyCls
@@ -471,11 +496,19 @@ async def test_the_success_line_is_never_logged_without_the_server_confirming(
     # NEGATIVE: the server never honours the re-assert -> no success line.
     never = _bare_proxy(server=_RecordingServer(absent), websocket_service_id="ws")
     never._register_services = _RecordingRegister()
-    with caplog.at_level(logging.INFO):
+    with _capture_proxy_logs(caplog):
         await never._maintenance_tick()
         never._next_register_at = 0.0
         await never._maintenance_tick()
     unconfirmed = caplog.text
+    # ANTI-VACUITY, asserted FIRST: "Re-asserted is absent" is also what a run
+    # that captured NOTHING AT ALL looks like. The warning below is emitted on
+    # this very path, so if it is missing the capture failed and the absence of
+    # the success line says nothing.
+    assert "not registered" in unconfirmed, (
+        "no proxy log records were captured at all, so this arm cannot speak "
+        "to whether the success line was logged. Fix the capture, not the code"
+    )
     assert "Re-asserted" not in unconfirmed, (
         "the success line was logged while the server still reported the "
         "service absent — that is exactly the outage log, and it is what made "
@@ -489,7 +522,7 @@ async def test_the_success_line_is_never_logged_without_the_server_confirming(
         server=_RecordingServer(absent, raise_times=1), websocket_service_id="ws"
     )
     healed._register_services = _RecordingRegister()
-    with caplog.at_level(logging.INFO):
+    with _capture_proxy_logs(caplog):
         await healed._maintenance_tick()
         healed._next_register_at = 0.0
         await healed._maintenance_tick()
@@ -497,3 +530,80 @@ async def test_the_success_line_is_never_logged_without_the_server_confirming(
         "a re-assert the server DID confirm must still say so, or the guard "
         "has simply removed the line"
     )
+
+
+# --------------------------------------------------------------------------
+# A SLOW verify is not an ABSENT registration.
+#
+# The verify added to the in-place path asks the server whether the re-assert
+# took. If that question times out, the honest answer is "no information" — the
+# probe's own rule, and the whole point of the slow-vs-gone work: a server that
+# does not answer has not told you the service is gone. Counting a timeout as a
+# failed re-assert would put back exactly the teardown that rule removed.
+#
+# It cannot be free either, so timeouts get their own looser counter. Both
+# halves are asserted: a timeout must NOT reach the re-assert threshold, and it
+# must still escalate eventually.
+# --------------------------------------------------------------------------
+
+
+class _SlowServer:
+    """Answers the probe, then never answers the verify."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.disconnects = 0
+
+    async def get_service_info(self, _sid):
+        self.calls += 1
+        if self.calls == 1:
+            raise KeyError("Service not found: ws@*")  # the probe: definitively gone
+        await asyncio.sleep(3600)  # the verify: never answers
+
+    async def disconnect(self):
+        self.disconnects += 1
+
+
+@pytest.mark.asyncio
+async def test_a_slow_verify_does_not_count_as_a_failed_reassert(monkeypatch) -> None:
+    monkeypatch.setattr(pd_module, "_PROBE_TIMEOUT_S", 0.01)
+    inst = _bare_proxy(server=_SlowServer(), websocket_service_id="ws")
+    inst._register_services = _RecordingRegister()
+
+    for _ in range(pd_module._INPLACE_FAILURES_BEFORE_REBUILD):
+        inst._probe_due_at = 0.0
+        await inst._maintenance_tick()
+        inst._next_register_at = 0.0
+        await inst._maintenance_tick()
+
+    assert inst._inplace_failures == 0, (
+        "a verify that TIMED OUT was counted as a failed re-assert. A server "
+        "that did not answer has not said the service is gone, and counting it "
+        "reinstates the teardown the probe bound exists to prevent"
+    )
+    assert (
+        inst._connection_lost is False
+    ), "a slow verify must not reach the re-assert threshold; it has its own"
+    assert inst._verify_timeouts == pd_module._INPLACE_FAILURES_BEFORE_REBUILD
+
+
+@pytest.mark.asyncio
+async def test_verifies_that_never_answer_do_eventually_escalate(monkeypatch) -> None:
+    """The other half: unconfirmable for ever is its own stuck state."""
+    monkeypatch.setattr(pd_module, "_PROBE_TIMEOUT_S", 0.01)
+    inst = _bare_proxy(server=_SlowServer(), websocket_service_id="ws")
+    inst._register_services = _RecordingRegister()
+
+    for _ in range(pd_module._VERIFY_TIMEOUTS_BEFORE_REBUILD):
+        inst._probe_due_at = 0.0
+        await inst._maintenance_tick()
+        inst._next_register_at = 0.0
+        await inst._maintenance_tick()
+
+    assert inst._connection_lost is True, (
+        "after _VERIFY_TIMEOUTS_BEFORE_REBUILD unanswered verifies the path "
+        "must hand over to the rebuild rather than insist for ever"
+    )
+    assert pd_module._VERIFY_TIMEOUTS_BEFORE_REBUILD > (
+        pd_module._INPLACE_FAILURES_BEFORE_REBUILD
+    ), "the timeout threshold must be LOOSER than the failed-re-assert one"

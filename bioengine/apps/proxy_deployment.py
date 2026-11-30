@@ -80,6 +80,15 @@ _PROBE_TIMEOUT_S = 5.0
 # is reached through _connection_lost, which this path deliberately does not
 # set. Three attempts at _REREGISTER_BACKOFF_S apart is ~90 s of insisting.
 _INPLACE_FAILURES_BEFORE_REBUILD = 3
+
+# How many CONSECUTIVE unanswered verifies before the in-place path gives up.
+# Deliberately looser than _INPLACE_FAILURES_BEFORE_REBUILD: a verify that times
+# out says nothing about the registration, so it must not be counted as a failed
+# re-assert -- that is the probe's own rule, and counting it here would reinstate
+# exactly the teardown that rule removed. But a verify that NEVER answers while
+# the service is believed absent is its own stuck state, so the path cannot
+# insist for ever either.
+_VERIFY_TIMEOUTS_BEFORE_REBUILD = 6
 # Backoff between re-registration attempts, so a Hypha outage costs a retry per
 # interval rather than a reconnect storm. It is NOT what clears a stale client:
 # Hypha's check_client pings the existing client and reaps it on the spot if it
@@ -421,6 +430,7 @@ class ProxyDeployment:
         self._probe_timeouts = 0
         self._probe_timeouts_consecutive = 0
         self._inplace_failures = 0
+        self._verify_timeouts = 0
         self._registration_failure: Optional[BaseException] = None
         self._probe_due_at = 0.0
         self._next_register_at = 0.0
@@ -1936,8 +1946,13 @@ class ProxyDeployment:
             # Same lock as the full rebuild: an in-flight rebuild and an
             # in-place re-assert must not interleave on ``self.server``.
             async with self._registration_lock:
+                # Which call failed changes how the line should be read, so
+                # the message names it rather than leaving a reader to infer
+                # it from the exception type alone.
+                stage = "the re-assert itself"
                 try:
                     await self._register_services(reuse_connection=True)
+                    stage = "the server's confirmation"
                     # A REGISTER THAT DID NOT RAISE IS NOT A REGISTER THAT
                     # WORKED, and treating it as one cost a 10-minute KTH
                     # outage of the public model runner. When Hypha has reaped this
@@ -1981,6 +1996,42 @@ class ProxyDeployment:
                         f"✅ Re-asserted Hypha services for '{self.application_id}' "
                         f"in place, without dropping the connection"
                     )
+                except asyncio.TimeoutError:
+                    # A SLOW VERIFY IS NOT A FAILED RE-ASSERT, and must not be
+                    # counted as one. The probe's whole rule is that a timeout
+                    # means the server did not answer, NOT that the service is
+                    # gone; counting it here would put back exactly what that
+                    # rule removed — a slow Hypha tearing down a connection
+                    # that was fine.
+                    #
+                    # It cannot be free either. We are in the believed-absent
+                    # state, so never being able to confirm is its own stuck
+                    # state, just a much less likely one. Hence a separate and
+                    # deliberately looser counter.
+                    self._verify_timeouts += 1
+                    if self._verify_timeouts >= _VERIFY_TIMEOUTS_BEFORE_REBUILD:
+                        logger.warning(
+                            f"⚠️ Hypha did not answer the re-assert verify for "
+                            f"'{self.application_id}' {self._verify_timeouts} "
+                            f"times running, so the re-assert can neither be "
+                            f"confirmed nor ruled out; escalating to a full "
+                            f"client rebuild"
+                        )
+                        self._registration_absent = False
+                        self._inplace_failures = 0
+                        self._verify_timeouts = 0
+                        self._connection_lost = True
+                    else:
+                        logger.warning(
+                            f"⚠️ Hypha did not answer the re-assert verify for "
+                            f"'{self.application_id}' within "
+                            f"{_PROBE_TIMEOUT_S}s "
+                            f"({self._verify_timeouts}/"
+                            f"{_VERIFY_TIMEOUTS_BEFORE_REBUILD}). NOT counting "
+                            f"it as a failed re-assert: a slow server is not an "
+                            f"absent registration. Retrying in "
+                            f"{_REREGISTER_BACKOFF_S}s"
+                        )
                 except Exception as e:
                     # Flag intentionally LEFT SET so the next tick retries —
                     # but NOT forever. If the cause is a connection Hypha has
@@ -1991,24 +2042,18 @@ class ProxyDeployment:
                     # we stop insisting the connection is fine and let the
                     # rebuild branch have it.
                     #
-                    # This now counts TWO different failures, and the message
-                    # says which, because they call for different reading:
-                    # the register itself raising, and the register returning
-                    # while the server goes on reporting the service absent.
-                    # The second is the one that caused the outage, and
-                    # counting it as a success is what let the loop sustain
-                    # itself. The exception type is named because
-                    # ``str(TimeoutError())`` is the empty string, which would
-                    # otherwise log a bare colon.
+                    # A confirmable failure resets the timeout counter: the
+                    # server is answering, so whatever it answered is the thing
+                    # to act on.
+                    self._verify_timeouts = 0
                     self._inplace_failures += 1
                     detail = f"{type(e).__name__}: {e}"
                     if self._inplace_failures >= _INPLACE_FAILURES_BEFORE_REBUILD:
                         logger.warning(
                             f"⚠️ In-place re-registration for "
                             f"'{self.application_id}' failed "
-                            f"{self._inplace_failures} times (the server did "
-                            f"not confirm the service); escalating to a "
-                            f"full client rebuild: {detail}"
+                            f"{self._inplace_failures} times ({stage}); "
+                            f"escalating to a full client rebuild: {detail}"
                         )
                         self._registration_absent = False
                         self._inplace_failures = 0
@@ -2018,8 +2063,8 @@ class ProxyDeployment:
                             f"⚠️ In-place re-registration for "
                             f"'{self.application_id}' failed "
                             f"({self._inplace_failures}/"
-                            f"{_INPLACE_FAILURES_BEFORE_REBUILD}); retrying in "
-                            f"{_REREGISTER_BACKOFF_S}s: {detail}"
+                            f"{_INPLACE_FAILURES_BEFORE_REBUILD}, {stage}); "
+                            f"retrying in {_REREGISTER_BACKOFF_S}s: {detail}"
                         )
             return
 
