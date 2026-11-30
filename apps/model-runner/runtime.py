@@ -778,6 +778,23 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
     # depth. Precedent: apps/cell-image-search/main.py uses the same
     # pattern with max_ongoing_requests=10 and target=3.
     max_ongoing_requests=10,
+    # Finite, deliberately. An absent ``max_queued_requests`` is
+    # Ray Serve's unbounded default: the router accepts every dispatch and
+    # retries placement for ever, logging "Failed to route request after 50
+    # attempts over 22.89s. Retrying." Measured on production KTH after the
+    # concurrent workload driving it was cut from 16 sessions to 2: the runtime
+    # kept rejecting 341-700 requests a minute for at least 8 minutes while
+    # completing 4-11, and no metric counted the waiting work. With a finite
+    # depth the router instead
+    # raises ``BackPressureError`` promptly once it is full, and the entry turns
+    # that into a "busy, retry later" refusal the caller can act on.
+    #
+    # 60 = 6x the ongoing cap, so a burst still queues rather than bouncing,
+    # but the depth is bounded by a number instead of by memory. The entry's own
+    # cap stays higher (200) deliberately: dropping at the entry loses the
+    # request id a caller is already holding, while a refusal here reaches the
+    # caller as a failed job with a reason.
+    max_queued_requests=60,
     autoscaling_config={
         "min_replicas": 1,
         "initial_replicas": 1,
@@ -1686,10 +1703,14 @@ class RuntimeDeployment:
         ``<inference_dir>/<request_id>/input/<key>.npy`` on the shared
         PVC. This method:
 
+        0. Writes ``state.json`` with ``runtime_received_at`` immediately,
+           before the venv build and before the lock, so the entry can
+           distinguish "still at the router" (no file) from "a replica has
+           it" (file present). The entry bounds only the former.
         1. Acquires ``self._gpu_lock`` so only one request runs on the
            GPU at a time — the extra RPCs sitting on the lock are what
            the Ray Serve autoscaler measures.
-        2. Writes ``state.json`` with ``runtime_started_at`` so the
+        2. Adds ``runtime_started_at`` to ``state.json`` so the
            entry can distinguish "still queued at runtime" from
            "actively running" when computing ``queue_position``.
         3. Runs the model in a resident child process (``_spawn_warm`` /
@@ -1708,6 +1729,20 @@ class RuntimeDeployment:
         output_dir = request_dir / "output"
         state_file = request_dir / "state.json"
 
+        # Stamp "a replica has this request" BEFORE anything slow — before the
+        # venv build and before the GPU lock. This is what lets the entry bound
+        # the one wait that is safe to bound: with no ``runtime_received_at``,
+        # the request is still at the ROUTER and no replica has begun any work
+        # on it, so abandoning it can destroy nothing. Once this exists the
+        # request is a replica's, and the entry must not time it out — it may be
+        # legitimately building a multi-gigabyte alternate venv below, or
+        # waiting on ``_gpu_lock`` behind another prediction.
+        #
+        # The same dict is carried through the two later writes so neither drops
+        # this key.
+        state: Dict[str, float] = {"runtime_received_at": time.time()}
+        await asyncio.to_thread(self._write_state_file, state_file, state)
+
         # Build the alternate venv BEFORE taking the lock. It touches no GPU,
         # and a multi-gigabyte pip install held under ``_gpu_lock`` would
         # stall every other request on this replica for its whole duration.
@@ -1724,8 +1759,11 @@ class RuntimeDeployment:
             # Signal to the entry that this request has left the
             # (Ray Serve replica-side) queue and is now on the GPU.
             # Written before any expensive work so the ``running``
-            # timestamp reflects the true start.
-            state: Dict[str, float] = {"runtime_started_at": time.time()}
+            # timestamp reflects the true start. Updates the dict stamped
+            # above rather than replacing it, so ``runtime_received_at``
+            # survives — the entry reads both to tell "still at the router"
+            # from "a replica has it but the GPU is busy".
+            state["runtime_started_at"] = time.time()
             await asyncio.to_thread(self._write_state_file, state_file, state)
 
             if not await asyncio.to_thread(input_dir.is_dir):

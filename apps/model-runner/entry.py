@@ -112,6 +112,45 @@ def _read_pip(name: str) -> List[str]:
 # refusal, and the run proceeds exactly as it did before.
 _PREFLIGHT_RDF_TIMEOUT_S = 5.0
 
+# How long a dispatched inference may sit at the RUNTIME ROUTER — not having
+# reached any replica — before the entry stops waiting and refuses it.
+#
+# This bounds the one wait that is safe to bound. ``predict_from_disk`` stamps
+# ``runtime_received_at`` before its venv build and before the GPU lock, so
+# while that marker is absent no replica has begun any work and abandoning the
+# call destroys nothing. Once the marker exists the wait is NOT bounded here:
+# the request may legitimately be building a multi-gigabyte alternate venv or
+# queued behind another prediction on ``_gpu_lock``, and 22-126 s per predict is
+# normal. Killing those would turn a slow queue into failed work.
+#
+# 10 minutes: long enough that an ordinary burst drains (the runtime takes up to
+# ~126 s per predict and queues 60), short enough that a caller learns the
+# service is saturated instead of polling a job that reports ``running``
+# indefinitely. Without this bound the router retries placement without limit,
+# and the job's own state reads ``running`` throughout.
+_ROUTING_DEADLINE_S = 600.0
+
+# How often the dispatch watchdog looks for the received marker.
+_ROUTING_POLL_S = 5.0
+
+
+def _busy_retry_later_error(request_id: str, waited_s: float) -> RuntimeError:
+    """The refusal a caller gets when a request never reached a replica.
+
+    Separate and named so the message is one string rather than one per call
+    site, and so a test can assert the caller-visible wording without driving
+    Ray. The wording has to say three things: that nothing ran, that the cause
+    is saturation rather than the model or the input, and that retrying is the
+    right response.
+    """
+    return RuntimeError(
+        f"Runtime busy, retry later: request {request_id!r} waited "
+        f"{waited_s:.0f}s for a free inference replica and never reached one, "
+        f"so no inference was attempted. The model and the input were not at "
+        f"fault. Retry when the service is less busy; "
+        f"get_status() reports the current queue depth."
+    )
+
 
 def _fixed_output_extents(output_spec):
     """Spatial axes of ONE RDF output entry that are declared at a FIXED size.
@@ -1512,11 +1551,17 @@ class EntryDeployment:
         """Read ``<request_id>/state.json`` and return the parsed dict,
         or None if the file doesn't exist yet.
 
-        Runtime writes ``state.json`` twice: once with just
-        ``runtime_started_at`` right after it acquires ``_gpu_lock``,
-        then again with both start and completion timestamps after the
-        outputs are written. Entry uses this to refine the reported
-        ``running`` timestamp to the moment GPU work actually started.
+        Runtime writes ``state.json`` three times, and which keys are present
+        is itself the signal:
+
+        * ``runtime_received_at`` only — a replica has the request but has not
+          started it (building a venv, or queued on ``_gpu_lock``). Written
+          before any slow work, so its ABSENCE means the request is still at
+          the router and no replica has touched it.
+        * plus ``runtime_started_at`` — the GPU lock is held and work has begun.
+          Entry uses this to refine the reported ``running`` timestamp to the
+          moment GPU work actually started.
+        * plus ``runtime_completed_at`` — outputs are written.
         """
         if self._inference_dir is None:
             return None
@@ -2274,8 +2319,9 @@ class EntryDeployment:
     # Note: Parameter type hints and docstrings will be used to generate the API documentation.
 
     @bioengine.method
-    async def get_status(self) -> Dict[str, Union[str, bool]]:
-        """Report which capabilities this deployment actually has.
+    async def get_status(self) -> Dict[str, Union[str, bool, Dict[str, int]]]:
+        """Report which capabilities this deployment actually has, and how
+        much work is in flight.
 
         The runner degrades gracefully by connected identity: a tokenless
         (anonymous) deploy can only read public models and run inference on
@@ -2284,12 +2330,22 @@ class EntryDeployment:
         workspace. Deployers verify a runner is fully functional by asserting
         ``test_reports_writable`` here. Artifact/version identity is NOT
         returned — read that from the worker's ``get_app_status`` instead.
+
+        ``queue`` is the service-level backlog, counted by what each unfinished
+        job is waiting on. Read it instead of the worker's ``get_load`` when
+        asking "is the runner busy": ``get_load`` reports the proxy's semaphore
+        occupancy, which stays near 0 through a full inference backlog because
+        every call to this service returns in milliseconds. In particular
+        ``queue["waiting_to_route"]`` counts jobs dispatched to the inference
+        runtime that no replica has taken yet — work that no metric counted,
+        while each job reported ``running`` regardless.
         """
         return {
             "workspace": self.hypha_client.config.workspace,
             "is_anonymous": self._is_anonymous,
             "s3_upload_available": not self._is_anonymous,
             "test_reports_writable": self._test_reports_writable,
+            "queue": self._queue_snapshot(),
         }
 
     async def _runnable_model_ids(self) -> Set[str]:
@@ -3788,6 +3844,138 @@ class EntryDeployment:
         )
         return request_id
 
+    async def _dispatch_predict(self, request_id: str, **call_kwargs) -> None:
+        """Call the runtime, bounding only the wait for a free replica.
+
+        Replaces a bare ``await self.runtime.predict_from_disk(...)``, which had
+        no deadline in front of a router that had no queue limit — so a request
+        the runtime could not place was retried for ever while the job's own
+        state said ``running``. Two different saturation signals are turned into
+        the same caller-visible refusal:
+
+        * ``BackPressureError`` — the router's queue is full (it now has a
+          finite ``max_queued_requests``), raised promptly on dispatch.
+        * no ``runtime_received_at`` within ``_ROUTING_DEADLINE_S`` — the
+          request was admitted to the queue but never assigned.
+
+        **Only the pre-assignment wait is bounded.** The runtime stamps
+        ``runtime_received_at`` before its venv build and before ``_gpu_lock``,
+        so while the marker is absent no replica has started work and giving up
+        cannot discard any. The moment the marker appears this stops watching
+        and waits as long as the prediction takes: a venv build or a queue
+        behind another predict is slow, not stuck, and failing it would convert
+        a slow queue into lost work.
+
+        If a call we abandoned were somehow assigned afterwards, the failure
+        path has already removed the request dir, so ``predict_from_disk``
+        raises ``FileNotFoundError`` on its missing input and writes nothing —
+        it cannot resurrect a job this already failed.
+        """
+        try:
+            from ray.serve.exceptions import BackPressureError
+        except ImportError:  # pragma: no cover - older Ray without the class
+
+            class BackPressureError(Exception):  # type: ignore[no-redef]
+                """Never raised; keeps the except clause well-typed."""
+
+        started = time.time()
+        call = asyncio.ensure_future(self.runtime.predict_from_disk(**call_kwargs))
+        try:
+            while True:
+                done, _ = await asyncio.wait({call}, timeout=_ROUTING_POLL_S)
+                if done:
+                    break
+                # A replica has it: stop bounding, however long it now takes.
+                if self._runtime_has_received(request_id):
+                    break
+                waited = time.time() - started
+                if waited > _ROUTING_DEADLINE_S:
+                    logger.warning(
+                        f"⏳ Request {request_id!r} never reached an inference "
+                        f"replica in {waited:.0f}s (runtime saturated); "
+                        f"refusing it instead of waiting indefinitely."
+                    )
+                    call.cancel()
+                    raise _busy_retry_later_error(request_id, waited)
+            return await call
+        except BackPressureError as exc:
+            raise _busy_retry_later_error(request_id, time.time() - started) from exc
+        finally:
+            if not call.done():
+                call.cancel()
+
+    def _queue_snapshot(self) -> Dict[str, int]:
+        """Service-level counts of unfinished work, split by what it waits on.
+
+        What this adds: per JOB, a caller can already tell waiting from
+        running (``queue_position`` is 0 iff a start timestamp exists). Per
+        SERVICE there was no number at all. ``get_load`` is not this app's — it
+        is the worker proxy's semaphore occupancy — and it reads ~0 while this
+        backlog grows, because ``infer`` returns a request id at once and
+        ``get_infer_status`` answers in milliseconds. So the proxy is genuinely
+        idle while the runtime is saturated, and nothing reported the latter.
+
+        ``waiting_to_route`` is the count a retry storm shows up in:
+        dispatched to the runtime, no replica has taken it yet.
+
+        Only infer jobs are classified by the runtime marker. Test jobs never
+        write ``state.json`` — they stamp their start in-process — so asking the
+        filesystem about one would read "absent" and miscount it as unrouted.
+        """
+        counts = {
+            "queued": 0,
+            "downloading_model": 0,
+            "building_env": 0,
+            "waiting_to_route": 0,
+            "waiting_for_gpu": 0,
+            "running_on_gpu": 0,
+        }
+        for registry, is_infer in ((self._infer_jobs, True), (self._test_jobs, False)):
+            for job in registry.values():
+                state = job["state"]
+                if state in ("completed", "failed", "cancelled"):
+                    continue
+                if state == "queued":
+                    counts["queued"] += 1
+                elif state == "model_download":
+                    counts["downloading_model"] += 1
+                elif state == "env_setup":
+                    counts["building_env"] += 1
+                elif state == "running":
+                    if job["run_started_ts"] is not None:
+                        counts["running_on_gpu"] += 1
+                    elif not is_infer:
+                        # No filesystem marker exists for a test job; it is
+                        # waiting on the GPU lock, not on the router.
+                        counts["waiting_for_gpu"] += 1
+                    elif self._runtime_has_received(job["job_id"]):
+                        counts["waiting_for_gpu"] += 1
+                    else:
+                        counts["waiting_to_route"] += 1
+        counts["unfinished"] = sum(
+            counts[k]
+            for k in (
+                "queued",
+                "downloading_model",
+                "building_env",
+                "waiting_to_route",
+                "waiting_for_gpu",
+                "running_on_gpu",
+            )
+        )
+        return counts
+
+    def _runtime_has_received(self, request_id: str) -> bool:
+        """True once a runtime replica has taken this request.
+
+        Reads the ``runtime_received_at`` marker ``predict_from_disk`` writes
+        before any slow work. Distinct from ``runtime_started_at``, which means
+        the GPU lock is held: between the two the request is a replica's but not
+        yet computing, and that gap is exactly what must NOT be timed out.
+        """
+        state = self._read_runtime_state_file(request_id)
+        return bool(state) and "runtime_received_at" in state
+
     async def _execute_infer(
         self,
         job: dict,
@@ -3837,10 +4025,11 @@ class EntryDeployment:
 
                 # Move to ``running`` before the RPC. The RPC itself
                 # may queue at the runtime router; the poll refines
-                # ``running_ts`` from the state.json marker.
+                # ``running_ts`` from the state.json marker, and
+                # ``_dispatch_predict`` bounds the time it may spend there.
                 self._update_infer_job(job, state="running")
                 await self._persist_infer_job(job)
-                await self.runtime.predict_from_disk(
+                await self._dispatch_predict(
                     request_id=request_id,
                     rdf_path=package.source,
                     weights_format=weights_format,
