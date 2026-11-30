@@ -1879,6 +1879,25 @@ class AppsManager:
             else:
                 if delete_failed and not build_cancel_unconfirmed:
                     application_info["stop_left_behind"] = True
+                    # A marked entry starts its tolerance from ZERO.
+                    #
+                    # The absence count is keyed by application id, and the entry it was
+                    # counting for is gone by the time a later stop marks a NEW dict under
+                    # that id. The reconcile cannot clear it in between: a replacement dict
+                    # carries no marker, so it is never a candidate there, and none of that
+                    # loop's four clearing exits runs for the id however long the
+                    # replacement lives healthily. So a leftover count survives any number
+                    # of healthy sweeps and is inherited by the next failed stop of the same
+                    # id — whose first absent report then reaches the tolerance at once.
+                    #
+                    # That is the dangerous direction: the delete has just FAILED, so the
+                    # application may well still be in Serve, and one incomplete status
+                    # report would drop a LIVE application's entry on the strength of
+                    # absences counted for a different, already-dead entry.
+                    #
+                    # Here is the one place a marked entry is born, so here is where the
+                    # count belongs to nobody yet.
+                    self._stop_left_behind_absences().pop(application_id, None)
                 self._deployed_applications[application_id] = application_info
             # "FAILED" is kept as the one greppable token for "this stop left something
             # behind", whichever of the two reasons it was: an operator and a log watcher
