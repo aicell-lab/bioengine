@@ -1,0 +1,232 @@
+"""A redeploy must not destroy the running application before it is admitted.
+
+``deploy_app`` used to call ``serve.delete`` on the old application and only THEN run
+``_check_resources``. An update that over-requested therefore raised with the old application
+already gone and no new one created — the worst shape an update can have: destructive, then
+unsuccessful. Reproduced on a live single-machine worker: the refused update raised, the old
+application reported ``NOT_STARTED``, and nothing restored it within three minutes.
+
+The ordering was justified in a comment as releasing the old application's reservation before free
+capacity was measured. That was stale: ``_check_resources`` already credits this application's own
+per-node reservation on an update. Measured live — one application holding 8 of 10 CPUs, updated to
+ask for 9, was ADMITTED, which is only possible if its own 8 were credited back. The delete was
+never what made an in-place update fit.
+
+So admission now runs first. These arms pin both halves, and both fail on the old order.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from ray import serve
+
+from bioengine.apps.manager import AppsManager
+
+WORKSPACE = "bioimage-io"
+ARTIFACT_ID = f"{WORKSPACE}/nuclei-seg"
+APP_ID = "nuclei-seg"
+CONTEXT = {"user": {"id": "u-1", "email": "u@lab.test"}}
+OLD_VERSION = "1.0.0"
+NEW_VERSION = "1.0.1"
+
+# What the running application reserves. The point of the fix is that this is still readable when
+# admission runs, because nothing has been torn down yet.
+OLD_RESOURCES = {"num_cpus": 8, "num_gpus": 0, "memory": 0}
+NEW_RESOURCES = {"num_cpus": 9, "num_gpus": 0, "memory": 0}
+
+
+def _fake_app(version, resources):
+    return SimpleNamespace(
+        metadata={
+            "name": "Nuclei Seg",
+            "description": "Segment nuclei.",
+            "version": version,
+            "application_kwargs": {},
+            "application_env_vars": {},
+            "resources": resources,
+            "authorized_users": {"*": ["*"]},
+            "available_methods": ["segment"],
+            "deployed_by_worker_client_id": "client-1",
+            "proxy_service_token_issued_at": 0.0,
+            "proxy_service_token_ttl_seconds": 3600,
+            # Differs from the running application's, so `content_changed` is True and the delete
+            # branch is the one under test. A config-only update takes the in-place serve.run path
+            # and never deletes, which would make these arms pass while testing nothing.
+            "source_signature": f"sig-{version}",
+        },
+        spec={"classes": {}},
+        scaling={},
+    )
+
+
+def _make_manager(timeline: list, *, refuse: bool):
+    """An ``AppsManager`` driven through the real ``deploy_app``.
+
+    ``timeline`` records the order of the two operations that matter, so the arms assert the
+    ORDER rather than merely that both happened.
+    """
+    manager = object.__new__(AppsManager)
+    manager.logger = logging.getLogger("test.refused_update")
+    manager.admin_users = ["*"]
+    manager._deployment_lock = asyncio.Lock()
+    manager._check_initialized = lambda: None
+    manager.server = MagicMock()
+    manager.server.config.workspace = WORKSPACE
+
+    manager.artifact_manager = MagicMock()
+    manager.artifact_manager.read = AsyncMock(
+        return_value={
+            "versions": [
+                {"version": OLD_VERSION, "created_at": 1},
+                {"version": NEW_VERSION, "created_at": 2},
+            ]
+        }
+    )
+
+    async def _call_with_reconnect(fn, *args, **kwargs):
+        if fn is serve.delete:
+            timeline.append(("delete", args[0] if args else None))
+        return None
+
+    manager.ray_cluster = MagicMock()
+    manager.ray_cluster.check_connection = AsyncMock()
+    manager.ray_cluster.call_with_reconnect = AsyncMock(
+        side_effect=_call_with_reconnect
+    )
+
+    async def _build(*, version, **_kwargs):
+        return _fake_app(version or NEW_VERSION, NEW_RESOURCES)
+
+    manager.app_builder = SimpleNamespace(build=_build)
+
+    async def _check(*, application_id, required_resources, proxy_memory_in_gb=None):
+        # Record what admission could SEE. The old reservation still being here is the whole
+        # reason the check does not need the delete to have happened first.
+        entry = manager._deployed_applications.get(application_id) or {}
+        timeline.append(("check", dict(entry.get("application_resources") or {})))
+        if refuse:
+            raise ValueError(
+                f"Insufficient resources for '{application_id}': {required_resources}"
+            )
+        return None
+
+    manager._check_resources = _check
+    manager._cancel_deployment_process = AsyncMock()
+    manager._deploy_application = AsyncMock()
+    manager._generate_application_id = AsyncMock(return_value="wandering-cloud-1234")
+
+    deployed_event = asyncio.Event()
+    deployed_event.set()
+    manager._deployed_applications = {
+        APP_ID: {
+            "started_at": 0.0,
+            "version": OLD_VERSION,
+            "artifact_id": ARTIFACT_ID,
+            "application_kwargs": {},
+            "application_env_vars": {},
+            "application_resources": OLD_RESOURCES,
+            "source_signature": f"sig-{OLD_VERSION}",
+            "hypha_token": "tok",
+            "disable_gpu": False,
+            "max_ongoing_requests": 10,
+            "proxy_memory_in_gb": 0.5,
+            "auto_redeploy": False,
+            "debug": False,
+            "scaling": {},
+            "is_deployed": deployed_event,
+        }
+    }
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_a_refused_update_does_not_delete_the_running_application() -> None:
+    timeline: list = []
+    manager = _make_manager(timeline, refuse=True)
+
+    with pytest.raises(ValueError):
+        await manager.deploy_app(
+            context=CONTEXT,
+            artifact_id=ARTIFACT_ID,
+            application_id=APP_ID,
+            version=NEW_VERSION,
+        )
+
+    deletes = [op for op in timeline if op[0] == "delete"]
+    assert not deletes, (
+        "The refused update deleted the running application before admission refused it: "
+        f"timeline={timeline}. That leaves the caller with no application at all, which is "
+        "strictly worse than a rejected update."
+    )
+
+    entry = manager._deployed_applications[APP_ID]
+    assert (
+        entry["version"] == OLD_VERSION
+    ), "the refused update moved the recorded version off the one still serving"
+    assert entry["is_deployed"].is_set(), (
+        "`is_deployed` was cleared for an application that was never torn down, so the monitor "
+        "loop is told a healthy application is not deployed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_admission_sees_the_old_reservation_so_an_in_place_GROWTH_is_still_admitted() -> (
+    None
+):
+    timeline: list = []
+    manager = _make_manager(timeline, refuse=False)
+
+    await manager.deploy_app(
+        context=CONTEXT,
+        artifact_id=ARTIFACT_ID,
+        application_id=APP_ID,
+        version=NEW_VERSION,
+    )
+    task = manager._deployed_applications[APP_ID].get("deployment_task")
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+
+    kinds = [op[0] for op in timeline]
+    assert "check" in kinds and "delete" in kinds, f"timeline={timeline}"
+    assert kinds.index("check") < kinds.index(
+        "delete"
+    ), f"admission must run before the delete; timeline={timeline}"
+
+    # The reason the order is safe: at admission time the old reservation is still recorded, so
+    # `_check_resources` can credit it and an update that only fits once the old replicas go is
+    # still admitted WITHOUT deleting them first. If this were empty, swapping the order would
+    # have broken in-place growth.
+    seen = next(op[1] for op in timeline if op[0] == "check")
+    assert seen == OLD_RESOURCES, (
+        "admission could not see the running application's own reservation, so crediting it back "
+        f"is impossible and in-place growth would be refused; saw {seen!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_ADMITTED_update_still_deletes_so_replicas_reload_the_new_source() -> (
+    None
+):
+    # The guard on the fix itself: moving admission earlier must not drop the delete, or a
+    # content change would quietly keep serving the old module on a reused replica.
+    timeline: list = []
+    manager = _make_manager(timeline, refuse=False)
+
+    await manager.deploy_app(
+        context=CONTEXT,
+        artifact_id=ARTIFACT_ID,
+        application_id=APP_ID,
+        version=NEW_VERSION,
+    )
+    task = manager._deployed_applications[APP_ID].get("deployment_task")
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert [op for op in timeline if op[0] == "delete"] == [
+        ("delete", APP_ID)
+    ], f"an admitted content change must still delete exactly once; timeline={timeline}"

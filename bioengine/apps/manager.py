@@ -1063,10 +1063,16 @@ class AppsManager:
         free_per_node = {}
         for node_id, node_resource in self.ray_cluster.status["nodes"].items():
             # Per-node is deliberate, not an unfinished aggregate check: an
-            # aggregate would loosen SLURM admission, the only mode that raises
-            # on this verdict, trading a clean rejection for a deployment that
-            # hangs with no failure state. The other modes gain nothing from it
-            # — one node on single-machine, and no gating on external-cluster.
+            # aggregate would loosen SLURM admission, trading a clean rejection
+            # for a deployment that hangs with no failure state. SLURM is where
+            # that matters most, because it is the mode that can still clear
+            # this verdict by scaling up — but it is NOT the only mode that
+            # raises: the refusal below is guarded by
+            # `mode != "external-cluster"`, so single-machine raises too. (An
+            # earlier version of this comment said SLURM was the only one,
+            # which is exactly the sentence that hid a single-machine defect.)
+            # Single-machine has one node, so per-node and aggregate coincide
+            # there; external-cluster is not gated at all.
             # For updates, add back the resources that will be freed
             used_cpu = max(0, node_resource["used_cpu"] - current_resources["num_cpus"])
             used_gpu = max(0, node_resource["used_gpu"] - current_resources["num_gpus"])
@@ -4857,6 +4863,19 @@ class AppsManager:
             )
             _validate_scaling_map(scaling, user_deployment_names, application_id)
 
+            # ADMISSION FIRST. This refuses with a ValueError when no node can
+            # hold the request, so nothing below it may have destroyed the
+            # running application: a refused update leaves the old one serving
+            # at its old version. For an update the check credits this
+            # application's own reservation back before comparing, so an update
+            # that only fits once the old replicas go is still admitted without
+            # deleting them first.
+            resource_shortfall = await self._check_resources(
+                application_id=application_id,
+                required_resources=app.metadata["resources"],
+                proxy_memory_in_gb=proxy_memory_in_gb,
+            )
+
             # A content change (new version, different artifact, or the same
             # version string re-staged with different files) must reach every
             # replica. serve.run's in-place update can silently reuse replicas —
@@ -4870,8 +4889,17 @@ class AppsManager:
             # files it actually synced. A version string cannot see content that
             # changed underneath it, so a re-staged version took the in-place
             # serve.run path while _ensure_source had already refreshed the
-            # source on disk. It stays BEFORE _check_resources so the old app's
-            # reservation is already released when free capacity is measured.
+            # source on disk.
+            #
+            # It runs AFTER _check_resources, which is admission: a refused
+            # update must not have deleted anything. This block used to run
+            # first, justified as releasing the old app's reservation before
+            # free capacity was measured — but _check_resources already credits
+            # that reservation itself, per node, for an update (see
+            # `current_resources` there), so the delete was never what made an
+            # in-place update fit. Deleting first only meant that an update
+            # which the check then refused left the caller with no running
+            # application and no new one.
             if is_update:
                 new_signature = app.metadata.get("source_signature")
                 old_signature = existing_app.get("source_signature")
@@ -4905,13 +4933,6 @@ class AppsManager:
                             f"Error deleting Ray Serve application "
                             f"'{application_id}' before redeploy: {delete_err}"
                         )
-
-            # Check resources before creating deployment task
-            resource_shortfall = await self._check_resources(
-                application_id=application_id,
-                required_resources=app.metadata["resources"],
-                proxy_memory_in_gb=proxy_memory_in_gb,
-            )
 
             # Derive static site URL from the manifest's frontend_entry field.
             # If frontend_entry is set, view_config was configured during upload_app.
