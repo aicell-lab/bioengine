@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import bioengine
 from hypha_rpc import connect_to_server
@@ -79,13 +79,7 @@ class OmeZarrViewApp:
                 "HYPHA_TOKEN is not set. Pass hypha_token= to deploy_app; the "
                 "replica needs it to register its own service."
             )
-        self.hypha_client = await connect_to_server(
-            {
-                "server_url": self.server_url,
-                "token": self._token,
-                "client_id": self.client_id,
-            }
-        )
+        await self._open_client()
         workspace = self.hypha_client.config.workspace
         client_id = self.hypha_client.config.client_id
 
@@ -104,29 +98,74 @@ class OmeZarrViewApp:
         self.service_url = public_url
         logger.info(f"OME-Zarr view app serving at {public_url}")
 
-    async def _register_and_confirm(self, public_url: str) -> None:
-        """Register the ASGI service and CONFIRM the server kept it.
+    async def _open_client(self) -> None:
+        """Open a FRESH connection under the pinned client id, replacing any previous one.
 
-        `register_service` returning is not evidence the service exists. Measured on this app on
-        2026-11-30: the call returned, this method's caller logged "serving at <url>", and the
-        workspace held no service at all under the client id — every HTTP path 404'd with
-        "Service not found" for hours while Ray Serve reported the application RUNNING. A
-        register against a client the server has already torn down is answered by a log line and
-        a plain return on the server side, not by an error, so a caller that judges success by
-        the absence of an exception cannot tell "registered" from "silently dropped".
+        This is the part a retry cannot do without. The server refuses a registration whose
+        client entry it has already torn down by LOGGING and RETURNING, and that refusal keys on
+        the absence of the client's own ``:built-in`` key -- which re-registering does not
+        recreate. So re-registering through the same connection is refused identically, for ever.
+        Only a new connection creates a new client entry.
 
-        The client id here is PINNED (see `self.client_id`), which is what exposes this app to it:
-        a replica inherits the previous replica's client identity, so a teardown keyed on that id
-        can delete the keys this replica just wrote. Every other app in this repository lets the
-        server assign a fresh id per connection and cannot reach the state.
-
-        So the registration is read back. A missing service raises, which fails `async_init` and
-        leaves the replica unhealthy -- loud and retried, instead of a healthy replica serving
-        nothing. Retried a few times first, because losing the race once is the expected failure
-        and re-registering is cheap.
+        The previous client is disconnected afterwards, not before: if the new connection fails we
+        still hold the old one. A torn-down client cannot always be disconnected cleanly, so that
+        failure is logged and swallowed -- it must not mask the registration outcome.
         """
-        last_seen: Optional[str] = None
-        for attempt in range(1, _REGISTER_ATTEMPTS + 1):
+        previous = getattr(self, "hypha_client", None)
+        self.hypha_client = await connect_to_server(
+            {
+                "server_url": self.server_url,
+                "token": self._token,
+                "client_id": self.client_id,
+            }
+        )
+        if previous is not None:
+            try:
+                await previous.disconnect()
+            except Exception as exc:  # noqa: BLE001 - never mask the registration outcome
+                logger.warning(
+                    "could not disconnect the previous Hypha client cleanly: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+
+    @staticmethod
+    def _reads_as_absent(exc: BaseException) -> bool:
+        """Is this exception the server saying the service is NOT THERE?
+
+        ``get_service`` raises for an absent service, so absence and failure arrive the same way
+        and have to be told apart: absence justifies reconnecting and re-registering, while a
+        transport failure means ``cannot tell`` and must not trigger either.
+        """
+        text = f"{type(exc).__name__}: {exc}".lower()
+        return "service not found" in text or "keyerror" in text
+
+    async def _confirm_registered(self) -> Tuple[bool, bool, Optional[str]]:
+        """Ask the SERVER what it holds. -> (present, reads_as_absent, note).
+
+        The query is CLIENT-SCOPED, and that is the whole point. A bare service id expands to
+        ``<workspace>/*:<name>@*``, i.e. ANY client's service of that name -- and the worker's
+        proxy registers ``<proxy-client>:omezarr-view`` in this same workspace. So a bare
+        read-back finds the proxy's service and reports success in exactly the state this guard
+        exists for, and once BOTH are present it matches two keys and asserts
+        ``Multiple services found``, failing the healthy case. Neither is a thing this method may
+        do.
+        """
+        scoped = f"{self.hypha_client.config.client_id}:{SERVICE_ID}"
+        try:
+            found = await self.hypha_client.get_service(scoped)
+        except Exception as exc:  # noqa: BLE001 - classified, not swallowed
+            return False, self._reads_as_absent(exc), f"{type(exc).__name__}: {exc}"
+        return found is not None, False, None
+
+    async def _register_once(self) -> None:
+        """Register the ASGI service, treating ``already exists`` as NOT an error.
+
+        The read-back is the authority on whether the service is there. A register that reports
+        the id is taken is reporting that the server HOLDS it, which is the outcome we want -- so
+        raising here would turn a success into a failed replica. Every other error propagates.
+        """
+        try:
             await self.hypha_client.register_service(
                 {
                     "id": SERVICE_ID,
@@ -137,37 +176,73 @@ class OmeZarrViewApp:
                     "serve": self._serve,
                 }
             )
-            # Ask the SERVER what it holds, rather than trusting the call that just returned.
-            try:
-                found = await self.hypha_client.get_service(SERVICE_ID)
-            except (
-                Exception
-            ) as exc:  # noqa: BLE001 - any failure here means "cannot confirm"
-                last_seen = f"{type(exc).__name__}: {exc}"
-                found = None
-            if found is not None:
+        except Exception as exc:  # noqa: BLE001 - one specific message is not a failure
+            if "already exists" in str(exc).lower():
+                logger.info(
+                    "register_service reports %r already exists; the read-back decides.",
+                    SERVICE_ID,
+                )
+                return
+            raise
+
+    async def _register_and_confirm(self, public_url: str) -> None:
+        """Register the ASGI service and CONFIRM the server kept it.
+
+        ``register_service`` returning is not evidence the service exists. Measured on this app on
+        2026-11-30: the call returned, the caller logged "serving at <url>", and the workspace held
+        nothing under the pinned client id -- every HTTP path 404'd with "Service not found" for
+        hours while Ray Serve reported the application RUNNING. A register against a client the
+        server has already torn down is answered with a log line and a plain return, not an error,
+        so a caller judging success by the absence of an exception cannot tell "registered" from
+        "silently dropped".
+
+        The client id here is PINNED, which is what exposes this app to it: a replica inherits the
+        previous replica's client identity, so a teardown keyed on that id can delete the keys this
+        replica just wrote. Every other app in this repository lets the server assign a fresh id
+        per connection and cannot reach the state.
+
+        So the registration is read back, CLIENT-SCOPED, and on a confirmed absence the client is
+        RECONNECTED before trying again -- retrying through the same connection is refused
+        identically however many times it is repeated. A reading that merely fails is treated as
+        "cannot tell" and only the read is retried: reconnecting on a transient error would churn
+        connections under the very identity whose collision is the suspected trigger.
+        """
+        note: Optional[str] = None
+        for attempt in range(1, _REGISTER_ATTEMPTS + 1):
+            await self._register_once()
+            present, reads_absent, note = await self._confirm_registered()
+            if present:
                 if attempt > 1:
                     logger.warning(
-                        "ASGI service for %r was confirmed only on attempt %d; the earlier "
-                        "register(s) returned without the server keeping the service.",
+                        "ASGI service for %r was confirmed only on attempt %d; an earlier "
+                        "register returned without the server keeping the service.",
                         SERVICE_ID,
                         attempt,
                     )
                 return
             logger.warning(
-                "register_service for %r returned but the server does not hold it "
-                "(attempt %d/%d). %s",
+                "register_service for %r returned but the server does not hold it under %r "
+                "(attempt %d/%d, %s). %s",
                 SERVICE_ID,
+                self.hypha_client.config.client_id,
                 attempt,
                 _REGISTER_ATTEMPTS,
-                last_seen or "get_service returned nothing.",
+                "absent" if reads_absent else "could not tell",
+                note or "get_service returned nothing.",
             )
-            await asyncio.sleep(_REGISTER_RETRY_SECONDS)
+            if attempt < _REGISTER_ATTEMPTS:
+                if reads_absent:
+                    # Confirmed absent under our own client id: the client entry is the suspect,
+                    # and only a new connection recreates it.
+                    await self._open_client()
+                await asyncio.sleep(_REGISTER_RETRY_SECONDS)
 
         raise RuntimeError(
-            f"Registered the ASGI service {SERVICE_ID!r} {_REGISTER_ATTEMPTS} times and the "
-            f"server does not hold it, so {public_url} would 404 while this replica reported "
-            f"healthy. Last confirmation error: {last_seen or 'get_service returned nothing.'}"
+            f"Registered the ASGI service {SERVICE_ID!r} {_REGISTER_ATTEMPTS} times, "
+            f"reconnecting on each confirmed absence, and the server does not hold it under "
+            f"client {self.hypha_client.config.client_id!r}; {public_url} would 404 while this "
+            f"replica reported healthy. Last confirmation result: "
+            f"{note or 'get_service returned nothing.'}"
         )
 
     async def _serve(self, args: Dict[str, Any]) -> None:
