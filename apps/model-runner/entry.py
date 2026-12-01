@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Literal, Optional, Set, Union
 
 import bioengine
 import httpx
+import math
 import numpy as np
 import yaml
 from hypha_rpc import connect_to_server
@@ -157,6 +158,46 @@ def _busy_retry_later_error(request_id: str, waited_s: float) -> RuntimeError:
         f"fault. Retry when the service is less busy; "
         f"get_status() reports the current queue depth."
     )
+
+
+def _nulled_non_finite(value: Any) -> Any:
+    """Replace non-finite floats with ``None``, keeping every field in place.
+
+    JSON has no representation for NaN or +/-Infinity, and the HTTP route's
+    encoder refuses them outright: a model whose RDF declares an unbounded
+    range came back as
+    ``500 ValueError: Out of range float values are not JSON compliant``,
+    while the same call over RPC succeeded because that transport carries the
+    value fine.
+
+    The value is legitimate and upstream. Measured 2026-12-01, the source
+    ``rdf.yaml`` of the failing models carries it literally::
+
+        data_range: [-.inf, .inf]
+
+    ``.inf`` is YAML's spelling of infinity, so nothing in this app introduces
+    or corrupts it: a model author writes an unbounded range, the app carries
+    it, and one of the two transports cannot encode it. Models that answer 200
+    over HTTP have no ``data_range`` field at all.
+
+    ``None`` is applied on EVERY transport rather than only on the HTTP route,
+    so the two transports return the same document for the same call --
+    diverging them would be the very class of defect this change is fixing.
+    The field survives, so a caller can still see that a range was declared;
+    what it loses is the distinction between "unbounded" and "unspecified",
+    which JSON cannot express either way.
+
+    A bool is not a float here (``isinstance(True, float)`` is False), and an
+    int is left alone, so only genuine non-finite floats are touched. A tuple
+    becomes a list, which is what YAML would have produced anyway.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _nulled_non_finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_nulled_non_finite(v) for v in value]
+    return value
 
 
 def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
@@ -2630,6 +2671,48 @@ class EntryDeployment:
         listed here straight to ``infer`` — there is no separate service to
         query and no second step.
         """
+        # A GET query string cannot express a list: ``?keywords=mitochondria`` arrives as
+        # the bare string ``"mitochondria"`` where ``List[str]`` is declared, because the
+        # HTTP route turns each query parameter into a function kwarg. Nothing is dropped
+        # in transit -- an unrecognised name raises TypeError, and scalar ``limit`` takes
+        # effect over HTTP -- so the string really does reach this method.
+        #
+        # The artifact manager does NOT refuse it. Measured 2026-12-01 against the live
+        # collection: ``list(..., keywords=["mitochondria"])`` returns a filtered set,
+        # while ``list(..., keywords="mitochondria")`` returns the UNFILTERED collection.
+        # So forwarding the string silently matched everything and the caller got a full
+        # list back with HTTP 200 and no error anywhere.
+        #
+        # Coerce rather than refuse: ``keywords=mitochondria`` is the natural thing to
+        # type in a URL, and refusing it would break the obvious call while fixing nothing
+        # a caller wants.
+        # Split on commas, do NOT wrap the whole string. The published curl
+        # examples showed ``?keywords=nuclei,segmentation`` as the way to filter,
+        # and wrapping that whole value produces the single tag
+        # ``"nuclei,segmentation"``, which matches NOTHING. Measured against the
+        # live collection, forwarding each form as a list:
+        #
+        #   ["nuclei", "segmentation"]   -> 5 models
+        #   ["nuclei,segmentation"]      -> 0 models
+        #   ["nuclei", " segmentation"]  -> 5 models   (so stripping is harmless)
+        #
+        # So wrapping would move the comma form from "silently unfiltered" to
+        # "silently EMPTY" -- the same silent wrong-pool failure this is meant to
+        # remove, pointing the other way.
+        #
+        # KNOWN LIMIT, not fixed here and not fixable in this method: a repeated
+        # parameter, ``?keywords=nuclei&keywords=segmentation``, delivers only ONE
+        # value to this function. The other is gone before the call, so the filter
+        # silently uses a single tag. Callers wanting several tags over HTTP should
+        # use the comma form, or POST/RPC with a real list.
+        if isinstance(keywords, str):
+            parsed = [k.strip() for k in keywords.split(",")]
+            parsed = [k for k in parsed if k]
+            logger.info(
+                f"🔍 Parsing keywords={keywords!r} into {parsed!r}: a GET query string "
+                f"delivers a bare string where a list is declared."
+            )
+            keywords = parsed or None
         logger.info(f"🔍 Searching models with keywords={keywords}, limit={limit}")
         collection_id = "bioimage-io/bioimage.io"
 
@@ -2732,6 +2815,10 @@ class EntryDeployment:
             raise RuntimeError(f"Failed to download RDF from {rdf_url}") from e
 
         model_rdf = await asyncio.to_thread(yaml.safe_load, response.text)
+        # Non-finite floats are valid RDF and valid YAML but not valid JSON, and
+        # the HTTP encoder rejects the whole response over them. Nulled here, in
+        # the app, so both transports return the same document.
+        model_rdf = _nulled_non_finite(model_rdf)
 
         logger.info(f"✅ Successfully downloaded RDF for model '{model_id}'.")
         return model_rdf
