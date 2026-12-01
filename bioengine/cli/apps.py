@@ -124,6 +124,31 @@ def _validate_manifest_or_exit(manifest_path: Path) -> dict:
     return manifest
 
 
+def _pack_app_directory_or_exit(app_path: Path) -> list:
+    """Build the upload file list for ``app_path`` using the shared artifact packer.
+
+    This used to be an inline walk in each command that skipped only ``__pycache__``.
+    That published everything else the directory happened to contain: files the
+    repository ignores, and the whole of ``.git`` -- including ``.git/config``, which
+    carries remote URLs and therefore any credential embedded in one. A committed
+    artifact version is immutable, so such a file cannot be withdrawn afterwards, only
+    superseded.
+
+    Deferring to ``create_file_list_from_directory`` is what keeps the two upload routes
+    -- this CLI and the worker's own API -- from disagreeing about what gets published.
+    The walk was duplicated verbatim in two commands, which is precisely how one of them
+    came to be overlooked; there is now a single implementation to reason about.
+    """
+    from bioengine.utils.artifact_utils import create_file_list_from_directory
+
+    try:
+        return create_file_list_from_directory(app_path)
+    except ValueError as exc:
+        # The packer refuses when git ignores every file in the directory, naming the
+        # paths and the deciding rule. Surfaced as a CLI error rather than a traceback.
+        error_exit(str(exc))
+
+
 # ── Group ─────────────────────────────────────────────────────────────────────
 
 
@@ -223,8 +248,11 @@ def upload(app_dir, public, worker_service_id, token, server_url):
     Upload a local BioEngine app directory to Hypha artifact storage.
 
     APP_DIR must contain a manifest.yaml and at least one Python deployment file.
-    Uploads all files in the directory (excluding __pycache__). The artifact ID
-    is printed on success — use it with `bioengine apps run`.
+    Uploads the files in the directory, skipping __pycache__, .git, and anything
+    git ignores. Each git-ignored file is logged with the rule that excluded it;
+    __pycache__ and .git are dropped without a log line. Filtering by git applies
+    only inside a work tree. The artifact ID is printed on success — use it with
+    `bioengine apps run`.
 
     \b
     Expected directory structure (v0.6.0 manifest format):
@@ -261,21 +289,7 @@ def upload(app_dir, public, worker_service_id, token, server_url):
 
     async def _run():
         # Build file list (name, content, type)
-        files = []
-        for file_path in sorted(app_path.rglob("*")):
-            if not file_path.is_file():
-                continue
-            if "__pycache__" in str(file_path):
-                continue
-            rel_name = str(file_path.relative_to(app_path))
-            try:
-                content = file_path.read_text(encoding="utf-8")
-                files.append({"name": rel_name, "content": content, "type": "text"})
-            except UnicodeDecodeError:
-                import base64
-
-                content = base64.b64encode(file_path.read_bytes()).decode("ascii")
-                files.append({"name": rel_name, "content": content, "type": "base64"})
+        files = _pack_app_directory_or_exit(app_path)
 
         click.echo(f"Uploading {len(files)} file(s) from '{app_path.name}'...")
 
@@ -888,21 +902,7 @@ def deploy(
 
     async def _run():
         # Upload
-        files = []
-        for file_path in sorted(app_path.rglob("*")):
-            if not file_path.is_file():
-                continue
-            if "__pycache__" in str(file_path):
-                continue
-            rel_name = str(file_path.relative_to(app_path))
-            try:
-                content = file_path.read_text(encoding="utf-8")
-                files.append({"name": rel_name, "content": content, "type": "text"})
-            except UnicodeDecodeError:
-                import base64
-
-                content = base64.b64encode(file_path.read_bytes()).decode("ascii")
-                files.append({"name": rel_name, "content": content, "type": "base64"})
+        files = _pack_app_directory_or_exit(app_path)
 
         click.echo(f"Uploading {len(files)} file(s) from '{app_path.name}'...")
         try:

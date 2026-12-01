@@ -1063,10 +1063,16 @@ class AppsManager:
         free_per_node = {}
         for node_id, node_resource in self.ray_cluster.status["nodes"].items():
             # Per-node is deliberate, not an unfinished aggregate check: an
-            # aggregate would loosen SLURM admission, the only mode that raises
-            # on this verdict, trading a clean rejection for a deployment that
-            # hangs with no failure state. The other modes gain nothing from it
-            # — one node on single-machine, and no gating on external-cluster.
+            # aggregate would loosen SLURM admission, trading a clean rejection
+            # for a deployment that hangs with no failure state. SLURM is where
+            # that matters most, because it is the mode that can still clear
+            # this verdict by scaling up — but it is NOT the only mode that
+            # raises: the refusal below is guarded by
+            # `mode != "external-cluster"`, so single-machine raises too. (An
+            # earlier version of this comment said SLURM was the only one,
+            # which is exactly the sentence that hid a single-machine defect.)
+            # Single-machine has one node, so per-node and aggregate coincide
+            # there; external-cluster is not gated at all.
             # For updates, add back the resources that will be freed
             used_cpu = max(0, node_resource["used_cpu"] - current_resources["num_cpus"])
             used_gpu = max(0, node_resource["used_gpu"] - current_resources["num_gpus"])
@@ -2774,10 +2780,24 @@ class AppsManager:
         """
         if not server or not isinstance(server, RemoteService):
             raise ValueError("Invalid server connection provided.")
-        if not isinstance(admin_users, list) or not all(
-            isinstance(user, str) for user in admin_users
-        ):
-            raise ValueError("Invalid admin_users list provided.")
+        if not isinstance(admin_users, list):
+            raise ValueError(
+                f"Invalid admin users: expected a list, got {type(admin_users).__name__}."
+            )
+        # Name the entries that are wrong. The bare "Invalid admin_users list provided."
+        # sent an operator looking at their own --admin-users, which was a valid list of
+        # strings -- the offending entry had been added by the worker itself, so no value
+        # of that flag could get past it, and each guess cost a full cluster start because
+        # this runs after Ray is up. A message that says WHICH entry is wrong turns that
+        # into one read.
+        not_strings = [user for user in admin_users if not isinstance(user, str)]
+        if not_strings:
+            raise ValueError(
+                f"Invalid admin users: {len(not_strings)} entr"
+                f"{'y is' if len(not_strings) == 1 else 'ies are'} not a string: "
+                f"{', '.join(repr(user) for user in not_strings)}. "
+                f"Full list: {admin_users!r}."
+            )
 
         # Store server connection and list of admin users
         self.server = server
@@ -4857,6 +4877,19 @@ class AppsManager:
             )
             _validate_scaling_map(scaling, user_deployment_names, application_id)
 
+            # ADMISSION FIRST. This refuses with a ValueError when no node can
+            # hold the request, so nothing below it may have destroyed the
+            # running application: a refused update leaves the old one serving
+            # at its old version. For an update the check credits this
+            # application's own reservation back before comparing, so an update
+            # that only fits once the old replicas go is still admitted without
+            # deleting them first.
+            resource_shortfall = await self._check_resources(
+                application_id=application_id,
+                required_resources=app.metadata["resources"],
+                proxy_memory_in_gb=proxy_memory_in_gb,
+            )
+
             # A content change (new version, different artifact, or the same
             # version string re-staged with different files) must reach every
             # replica. serve.run's in-place update can silently reuse replicas —
@@ -4870,8 +4903,17 @@ class AppsManager:
             # files it actually synced. A version string cannot see content that
             # changed underneath it, so a re-staged version took the in-place
             # serve.run path while _ensure_source had already refreshed the
-            # source on disk. It stays BEFORE _check_resources so the old app's
-            # reservation is already released when free capacity is measured.
+            # source on disk.
+            #
+            # It runs AFTER _check_resources, which is admission: a refused
+            # update must not have deleted anything. This block used to run
+            # first, justified as releasing the old app's reservation before
+            # free capacity was measured — but _check_resources already credits
+            # that reservation itself, per node, for an update (see
+            # `current_resources` there), so the delete was never what made an
+            # in-place update fit. Deleting first only meant that an update
+            # which the check then refused left the caller with no running
+            # application and no new one.
             if is_update:
                 new_signature = app.metadata.get("source_signature")
                 old_signature = existing_app.get("source_signature")
@@ -4890,6 +4932,9 @@ class AppsManager:
                     )
                 )
                 if content_changed:
+                    # Remember whether this application was actually serving, so a failed delete
+                    # can put the flag back exactly as it found it rather than guessing.
+                    was_deployed = existing_app["is_deployed"].is_set()
                     existing_app["is_deployed"].clear()
                     try:
                         await self.ray_cluster.call_with_reconnect(
@@ -4901,17 +4946,55 @@ class AppsManager:
                             f"the new source."
                         )
                     except Exception as delete_err:
+                        # ABORT, do not continue. This used to only log, and the redeploy carried
+                        # on as though the old application were gone. Measured live with an
+                        # injected delete failure: the call RETURNED SUCCESS and `get_app_status`
+                        # reported the new version and RUNNING while the OLD code was still
+                        # answering. On a cluster with surge headroom `serve.run` then replaced
+                        # the replica within seconds, so the stale answer is a WINDOW rather than
+                        # a permanent state -- but it is a window in which every observable a
+                        # caller or a dashboard reads already says the new version is live, and
+                        # only calling the application could tell otherwise.
+                        #
+                        # Whether it can last indefinitely is NOT measured. The case to suspect is
+                        # the one the comment above describes: `num_replicas=1` with nowhere to
+                        # put a surge replica, e.g. a single GPU, where there is no second slot to
+                        # roll into. That has not been reproduced either way.
+                        #
+                        # A deploy that reports the requested version must mean that version is
+                        # serving by the time it returns; returning the error is what keeps that
+                        # true, and it does not depend on how long the window lasts.
+                        #
+                        # Restoring is_deployed. The tracked entry is only replaced further
+                        # below, so nothing else here has moved. How much of the application
+                        # survives, though, depends on HOW the delete failed, and this code
+                        # cannot tell:
+                        #   * the injected fault the tests use raises before Serve is asked to
+                        #     do anything, so nothing was torn down;
+                        #   * a real failure -- a timeout, say -- can land after Serve has begun
+                        #     tearing replicas down, leaving the application partly gone. That
+                        #     is why the raised error says it was NOT CONFIRMED deleted.
+                        # The flag is restored in BOTH cases deliberately. is_deployed means
+                        # "this entry is not mid-redeploy", not "this application is healthy":
+                        # with it set, the monitor evaluates the app and reports it UNHEALTHY or
+                        # missing from status if it is damaged, which is the honest outcome.
+                        # Leaving it clear would instead suppress that reporting and present a
+                        # half-deleted application as a redeploy still in progress, which is the
+                        # one state that is certainly false.
+                        if was_deployed:
+                            existing_app["is_deployed"].set()
                         self.logger.error(
                             f"Error deleting Ray Serve application "
                             f"'{application_id}' before redeploy: {delete_err}"
                         )
-
-            # Check resources before creating deployment task
-            resource_shortfall = await self._check_resources(
-                application_id=application_id,
-                required_resources=app.metadata["resources"],
-                proxy_memory_in_gb=proxy_memory_in_gb,
-            )
+                        raise RuntimeError(
+                            f"Aborting update of application '{application_id}': the running "
+                            f"application could not be deleted, so the new version cannot be "
+                            f"guaranteed to replace it. No new version was deployed; the old "
+                            f"application was NOT CONFIRMED DELETED and may be partially torn "
+                            f"down, so check it before relying on it. Recorded version: "
+                            f"'{existing_app['version']}'. Cause: {delete_err}"
+                        ) from delete_err
 
             # Derive static site URL from the manifest's frontend_entry field.
             # If frontend_entry is set, view_config was configured during upload_app.

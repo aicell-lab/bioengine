@@ -360,3 +360,62 @@ def test_a_named_admin_list_is_left_alone_and_does_not_warn(tmp_path):
 
     assert worker.admin_users == ["admin@example.org"]
     assert worker.logger.warnings == []
+
+
+# ---------------------------------------------------------------- no email ----
+# Hypha's anonymous users carry ``email: None``. Seeding that into the admin list
+# put ``None`` in it, and the apps manager validates every entry is a string, so the
+# worker refused to start -- blaming the caller's --admin-users, which was a valid
+# list of strings. Measured on 0.16.149 before the fix:
+#     admin_users=[None, 'repro@example.invalid']  ->  "Invalid admin_users list provided."
+
+
+def test_an_identity_with_no_email_does_not_put_None_in_the_admin_list(tmp_path):
+    """The list must stay a list of strings, which is what its consumer requires."""
+    worker = _bare_worker(tmp_path, ["named@example.org"])
+
+    worker._seed_admin_users_from_identity("anon-user-1", None)
+
+    assert None not in worker.admin_users, (
+        "the worker seeded None into its own admin list, which the apps manager rejects "
+        "with 'Invalid admin_users list provided' -- naming the caller's --admin-users "
+        "when the offending entry is this one"
+    )
+    assert all(isinstance(u, str) for u in worker.admin_users), worker.admin_users
+    assert worker.admin_users == ["named@example.org"], worker.admin_users
+
+
+def test_the_no_email_case_says_so_rather_than_failing_silently(tmp_path):
+    worker = _bare_worker(tmp_path, ["named@example.org"])
+
+    worker._seed_admin_users_from_identity("anon-user-1", None)
+
+    assert any(
+        "no email address" in w for w in worker.logger.warnings
+    ), f"nothing warned that the starting account is not an admin: {worker.logger.warnings}"
+
+
+def test_no_email_and_no_named_admins_refuses_naming_the_real_condition(tmp_path):
+    """Starting unmanageable is worse than refusing, and the old message misled."""
+    worker = _bare_worker(tmp_path, [])
+
+    with pytest.raises(ValueError) as excinfo:
+        worker._seed_admin_users_from_identity("anon-user-1", None)
+
+    message = str(excinfo.value)
+    assert "no admin users" in message, message
+    assert "--admin-users" in message, message
+    # The defect this row is about: a message that blames the caller's list.
+    assert "Invalid admin_users list" not in message, message
+
+
+def test_an_identity_with_an_email_is_still_seeded_first(tmp_path):
+    """The behaviour that works today is unchanged -- including the re-insert at head."""
+    worker = _bare_worker(tmp_path, ["other@example.org", "starter@example.org"])
+
+    worker._seed_admin_users_from_identity("user-1", "starter@example.org")
+
+    assert worker.admin_users == [
+        "starter@example.org",
+        "other@example.org",
+    ], worker.admin_users

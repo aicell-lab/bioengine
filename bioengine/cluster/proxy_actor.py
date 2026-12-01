@@ -446,9 +446,36 @@ class BioEngineProxyActor:
     def _get_accelerator_type(self, resources: Dict[str, float]) -> Optional[str]:
         """Extract the GPU/accelerator type from a node's resource dictionary.
 
-        Ray derives this label from the NVML device name with a regex that keeps
-        only uppercase letters and digits, so consumer cards truncate ("NVIDIA
-        GeForce RTX 3090" becomes "G"). It is still the exact value
+        This returns whatever follows ``accelerator_type:`` in the node's
+        resources, verbatim and whatever produced it. It is NOT NVIDIA-specific:
+        each of Ray's accelerator managers builds its own label, so an AMD node
+        reports e.g. "AMD-Instinct-MI300A" and an Intel one "Intel-GPU-Max-1550"
+        -- vendor prefixes and all. Those pass through unchanged.
+
+        On NVIDIA nodes the label comes from the NVML device name via the regex
+        ``\\w+\\s+([A-Z0-9]+)``: skip the first word, keep the leading run of
+        capitals and digits of the SECOND. Measured on Ray 2.55.1::
+
+            "NVIDIA A40-16C"          -> "A40"
+            "Tesla T4"                -> "T4"
+            "NVIDIA GeForce RTX 3090" -> "G"
+
+        So a consumer card truncating to "G" is correct, and so is a datacentre
+        card reporting "A40" -- the rule is not "keep the uppercase letters",
+        which would predict "NVIDIAGEFORCERTX3090" and makes the A40 case look
+        like a bug. Note this NVIDIA rule produces no vendor prefix, which is
+        why an NVIDIA label looks unlike the AMD and Intel ones above.
+
+        That NVIDIA derivation CHANGES AT RAY 2.56.0, and ``pyproject.toml``
+        allows ``ray>=2.53,<3``. From 2.56.0, a name that does not match at all
+        OR matches only one character falls back to the name with a leading
+        "NVIDIA " stripped and spaces hyphenated, so the same card reports
+        "GeForce-RTX-3090" rather than "G"; 2.57.0 then replaces the pattern
+        outright. The datacentre cases above are unaffected. Read from Ray's
+        source at those tags, not from a running worker, so check against the Ray
+        the worker actually runs.
+
+        Whatever its origin, the value is the exact string
         ``@ray.remote(accelerator_type=...)`` matches on, so it is reported
         verbatim; the untruncated device name is reported separately as
         ``gpu_device_name``.
@@ -457,7 +484,10 @@ class BioEngineProxyActor:
             resources: Node resource dictionary with resource names as keys.
 
         Returns:
-            Accelerator type string if found (e.g., "NVIDIA-A100"), None otherwise.
+            The accelerator type the node advertises -- e.g. "A100" for an
+            "NVIDIA A100-SXM4-40GB" node -- or None when the node has no
+            ``accelerator_type:`` key, which is also what happens when Ray's own
+            derivation yielded nothing for the device.
         """
         for resource_name in resources:
             if resource_name.startswith("accelerator_type:"):
@@ -633,6 +663,10 @@ class BioEngineProxyActor:
                     "used_cpu": float,
                     "total_gpu": float,
                     "used_gpu": float,
+                    # Summed over the nodes. 0 means NO NODE ADVERTISED
+                    # VRAM_MB, not "this cluster has no GPU memory" -- read
+                    # total_gpu_memory for that. See the comment at the
+                    # assignment below for what advertises it.
                     "total_vram_mb": float,
                     "used_vram_mb": float,
                     "pending_resources": {  # if check_pending_resources=True
@@ -650,7 +684,10 @@ class BioEngineProxyActor:
                         "used_cpu": float,
                         "total_gpu": float,
                         "used_gpu": float,
-                        "total_vram_mb": float,  # VRAM_MB advertised, 0 if none
+                        # 0 means THIS NODE ADVERTISED NO VRAM_MB, not "this
+                        # node has no GPU memory" -- read total_gpu_memory for
+                        # that. See the comment at the assignment below.
+                        "total_vram_mb": float,
                         "used_vram_mb": float,   # VRAM_MB booked by the scheduler
                         "total_gpu_memory": Union[int, str],  # in bytes or "NA"
                         "used_gpu_memory": Union[int, str],  # in bytes or "NA"
@@ -724,6 +761,48 @@ class BioEngineProxyActor:
             # what bounds packing: the AppBuilder books a 0.01 GPU handle per
             # replica purely to bind a device, so used_gpu reads as near-idle on
             # a GPU whose VRAM is fully reserved.
+            # The 0 default is load-bearing and is NOT "no GPU memory". VRAM_MB
+            # exists only where a node DECLARED it at `ray start`, and BioEngine
+            # declares it from exactly two places, both on nodes it starts
+            # itself: the single-machine head (ray_cluster.py) and a SLURM worker
+            # job (slurm_workers.py). Both require the node to have exactly ONE
+            # GPU -- a node-level total on a multi-GPU node would be a sum Ray
+            # could satisfy across devices, letting a replica claim more memory
+            # than any one card has -- and both need nvidia-smi to answer. But
+            # THEY DIFFER ON WHICH CARD THEY BELIEVE, and the difference matters
+            # on a host whose cards are not all the same size:
+            #   * the head (_detect_gpu_vram_mb) asks nvidia-smi for the
+            #     CUDA_VISIBLE_DEVICES subset IF THAT IS SET, and otherwise for
+            #     every card on the host. It GIVES UP, returning None, when the
+            #     cards it asked about differ in size -- it cannot tell which one
+            #     Ray took. So what decides this is the VISIBLE set, not the
+            #     host: on a mixed-GPU host `--num-gpus=1` with
+            #     CUDA_VISIBLE_DEVICES unset advertises nothing, while the same
+            #     host pinned to one card advertises that card's VRAM.
+            #   * the SLURM job script has NO size check. It takes `nvidia-smi
+            #     ... | head -n 1`, i.e. the FIRST card listed, and advertises
+            #     that if it is a positive integer. On a node where nvidia-smi
+            #     is not confined to the allocated device, that need not be the
+            #     allocated card. Measured on a 2048/24576/24576 MiB host: the
+            #     head path returns None, the SLURM pipeline returns 2048.
+            # Anything else is 0: a multi-GPU node, a host without nvidia-smi,
+            # a HEAD whose visible GPUs disagree on size, and every
+            # external-cluster node -- KubeRay starts those pods, and BioEngine
+            # never puts VRAM_MB in their rayStartParams (an operator editing the
+            # chart could, which is the only way a 0 here becomes non-zero
+            # without the two paths above).
+            # Measured 2026-11-30 on both reachable modes (SLURM: NOT MEASURED,
+            # read from source only):
+            #   external cluster, two production workers: every GPU node 0 here
+            #     with a real total_gpu_memory beside it (3x A40-16C at
+            #     17179869184 bytes, 4x Tesla T4 at 16106127360); aggregate 0.
+            #   single machine, head_num_gpus=1 on a host whose visible GPUs are
+            #     2048 and 24576 MiB: 0, the mixed-size case above.
+            #   single machine, same worker with CUDA_VISIBLE_DEVICES pinned to
+            #     one 24576 MiB card: 24576. Only the visible set changed.
+            # Anything that wants a GPU size must divide total_gpu_memory; this
+            # field answers the narrower question of what Ray will schedule a
+            # VRAM_MB request against.
             total_vram_mb = total_resources.get("VRAM_MB", 0)
             available_vram_mb = available_resources.get("VRAM_MB", 0)
             accelerator_type = (

@@ -42,6 +42,7 @@ from pydantic import Field
 from bioengine import __version__
 
 from model_cache import BioimageioPackage, ModelCache
+from model_cache.cache import is_artifact_absent, unknown_model_error
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     SINGLE_INPUT_KEY,
@@ -117,6 +118,270 @@ def _read_pip(name: str) -> List[str]:
 # an optimisation over failing later, so abandoning it costs only the early
 # refusal, and the run proceeds exactly as it did before.
 _PREFLIGHT_RDF_TIMEOUT_S = 5.0
+
+# How long a dispatched inference may sit at the RUNTIME ROUTER — not having
+# reached any replica — before the entry stops waiting and refuses it.
+#
+# This bounds the one wait that is safe to bound. ``predict_from_disk`` stamps
+# ``runtime_received_at`` before its venv build and before the GPU lock, so
+# while that marker is absent no replica has begun any work and abandoning the
+# call destroys nothing. Once the marker exists the wait is NOT bounded here:
+# the request may legitimately be building a multi-gigabyte alternate venv or
+# queued behind another prediction on ``_gpu_lock``, and 22-126 s per predict is
+# normal. Killing those would turn a slow queue into failed work.
+#
+# 10 minutes: long enough that an ordinary burst drains (the runtime takes up to
+# ~126 s per predict and queues 60), short enough that a caller learns the
+# service is saturated instead of polling a job that reports ``running``
+# indefinitely. Without this bound the router retries placement without limit,
+# and the job's own state reads ``running`` throughout.
+_ROUTING_DEADLINE_S = 600.0
+
+# How often the dispatch watchdog looks for the received marker.
+_ROUTING_POLL_S = 5.0
+
+
+def _busy_retry_later_error(request_id: str, waited_s: float) -> RuntimeError:
+    """The refusal a caller gets when a request never reached a replica.
+
+    Separate and named so the message is one string rather than one per call
+    site, and so a test can assert the caller-visible wording without driving
+    Ray. The wording has to say three things: that nothing ran, that the cause
+    is saturation rather than the model or the input, and that retrying is the
+    right response.
+    """
+    return RuntimeError(
+        f"Runtime busy, retry later: request {request_id!r} waited "
+        f"{waited_s:.0f}s for a free inference replica and never reached one, "
+        f"so no inference was attempted. The model and the input were not at "
+        f"fault. Retry when the service is less busy; "
+        f"get_status() reports the current queue depth."
+    )
+
+
+def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """Normalise ONE RDF input entry into a per-axis size description.
+
+    Returns a list, one entry per declared axis, in axis order::
+
+        {"id": "y", "fixed": 512}            # must be exactly 512
+        {"id": "y", "min": 64, "step": 16}   # min + n*step, n >= 0
+        {"id": "b", "any": True}             # nothing declared, or not parseable
+
+    or ``None`` when the entry cannot be read at all — which is the signal to
+    check NOTHING rather than to guess.
+
+    Both spec formats are handled because the Zoo serves both, and reading one
+    through the other's shape is how a previous regression made six Zoo models
+    unreachable:
+
+    * **0.4** carries a STRING ``axes`` ("bcyx") plus a separate ``shape``, which
+      is either a fixed list ``[1, 1, 512, 512]`` or ``{"min": [...],
+      "step": [...]}``. A ``step`` of 0 means that axis is fixed at ``min``.
+    * **0.5** carries ``axes`` as a LIST of objects, each with its own ``size``:
+      an int (fixed), ``{"min":, "step":}``, or a REFERENCE to another tensor's
+      axis (``{"axis_id":, "tensor_id":}``), which this cannot resolve and
+      therefore reports as unconstrained.
+    """
+    axes = input_spec.get("axes")
+    if axes is None:
+        return None
+
+    # ---- 0.5: a list of axis objects, each carrying its own size ----
+    if isinstance(axes, list):
+        out: List[Dict[str, Any]] = []
+        for axis in axes:
+            if not isinstance(axis, dict):
+                return None
+            aid = str(axis.get("id") or axis.get("type") or "?")
+            aspace = axis.get("type") == "space"
+            size = axis.get("size")
+            if isinstance(size, bool):
+                return None
+            if isinstance(size, int):
+                out.append({"id": aid, "fixed": int(size), "space": aspace})
+            elif isinstance(size, dict) and "min" in size and "step" in size:
+                try:
+                    out.append(
+                        {
+                            "id": aid,
+                            "min": int(size["min"]),
+                            "step": int(size["step"]),
+                            "space": aspace,
+                        }
+                    )
+                except (TypeError, ValueError):
+                    return None
+            else:
+                # Absent, or a reference to another tensor's axis: unconstrained
+                # as far as this check is concerned.
+                out.append({"id": aid, "any": True, "space": aspace})
+        return out
+
+    # ---- 0.4: string axes + a separate shape ----
+    if isinstance(axes, str):
+        ids = list(axes)
+        shape = input_spec.get("shape")
+        if isinstance(shape, list):
+            if len(shape) != len(ids):
+                return None
+            try:
+                return [
+                    {"id": i, "fixed": int(sz), "space": i not in ("b", "c", "i")}
+                    for i, sz in zip(ids, shape)
+                ]
+            except (TypeError, ValueError):
+                return None
+        if isinstance(shape, dict) and "min" in shape:
+            mins = shape.get("min")
+            steps = shape.get("step")
+            if not isinstance(mins, list) or len(mins) != len(ids):
+                return None
+            if steps is not None and (
+                not isinstance(steps, list) or len(steps) != len(ids)
+            ):
+                return None
+            out = []
+            try:
+                for idx, aid in enumerate(ids):
+                    lo = int(mins[idx])
+                    st = int(steps[idx]) if steps is not None else 0
+                    # step 0 is how 0.4 spells "this axis is fixed at min".
+                    sp = aid not in ("b", "c", "i")
+                    out.append(
+                        {"id": aid, "fixed": lo, "space": sp}
+                        if st == 0
+                        else {"id": aid, "min": lo, "step": st, "space": sp}
+                    )
+            except (TypeError, ValueError):
+                return None
+            return out
+        # Axes are known but no shape is declared: axis COUNT is still checkable.
+        return [{"id": i, "any": True, "space": i not in ("b", "c", "i")} for i in ids]
+
+    return None
+
+
+def _nearest_valid_sizes(lo: int, step: int, n: int) -> List[int]:
+    """The valid sizes either side of ``n`` on the ``lo + k*step`` grid."""
+    if n <= lo:
+        return [lo]
+    k = (n - lo) // step
+    below = lo + k * step
+    return [below] if below == n else [below, below + step]
+
+
+def _rdf_is_cellpose(model_rdf):
+    """Mirror of runtime.py's ``_is_cellpose`` against the RAW RDF dict.
+
+    runtime.py reads a LOADED descriptor (`descr.outputs[*].postprocessing`);
+    `infer` only has the parsed YAML, so the same question is asked of the dict.
+    Used to FAIL OPEN, so a false negative merely restores the old behaviour for
+    one model while a false positive would refuse nothing — the safe direction.
+    """
+    for output in model_rdf.get("outputs") or []:
+        if not isinstance(output, dict):
+            continue
+        for op in output.get("postprocessing") or []:
+            if isinstance(op, dict):
+                ident = str(op.get("id") or op.get("name") or "")
+            else:
+                ident = str(op)
+            if "cellpose" in ident.lower():
+                return True
+    return False
+
+
+def _input_fit_error(
+    model_rdf: Dict[str, Any], arrays: Dict[str, "np.ndarray"]
+) -> Optional[str]:
+    """Why these arrays cannot fit this model, or ``None`` if they might.
+
+    ``infer`` used to queue any array it could decode and only discover a
+    shape mismatch after the model download and the queue wait — measured at
+    334 s for a 2-D ``.npy`` sent to a 4-axis model, which spends a screening
+    batch to learn something knowable up front. The model's declared input sizes
+    are in the RDF, which is a small YAML next to the weights, so the answer is
+    available before anything is enqueued.
+
+    FAILS OPEN, deliberately and in every unclear case: a missing RDF field, an
+    unrecognised spec layout, a size that is a reference to another tensor, a
+    name this cannot match to a declared input — all return ``None``, meaning
+    "queue it and let the runtime decide". A pre-check that guesses would refuse
+    work the model would in fact have accepted, which is strictly worse than the
+    slow failure it replaces. The only refusals are ones this can show.
+    """
+    inputs = model_rdf.get("inputs")
+    if not isinstance(inputs, list) or not inputs:
+        return None
+
+    # One unnamed array against a single-input model is the common case; match
+    # by position. Anything else matches by the input's declared id/name, and a
+    # key this cannot place is left alone.
+    def _spec_for(key: str, index: int) -> Optional[Dict[str, Any]]:
+        if len(inputs) == 1 and (len(arrays) == 1 or key == SINGLE_INPUT_KEY):
+            return inputs[0] if isinstance(inputs[0], dict) else None
+        for spec in inputs:
+            if not isinstance(spec, dict):
+                continue
+            if key in (spec.get("id"), spec.get("name")):
+                return spec
+        return None
+
+    for index, (key, array) in enumerate(arrays.items()):
+        shape = getattr(array, "shape", None)
+        if shape is None:
+            continue
+        spec = _spec_for(key, index)
+        if spec is None:
+            continue
+        declared = _declared_axis_sizes(spec)
+        if declared is None:
+            continue
+
+        label = spec.get("id") or spec.get("name") or key
+
+        if len(shape) != len(declared):
+            axis_ids = ",".join(str(a["id"]) for a in declared)
+            return (
+                f"Input {label!r} has {len(shape)} axes {tuple(shape)}, but the "
+                f"model declares {len(declared)} ({axis_ids}). Reshape the array "
+                f"to {len(declared)} axes before submitting — a singleton batch "
+                f"or channel axis is usually what is missing."
+            )
+
+        for extent, axis in zip(shape, declared):
+            if axis.get("any"):
+                continue
+            if "fixed" in axis:
+                # A fixed SPACE axis is only a problem when the input is too
+                # SMALL: core tiles a LARGER one correctly, which is why
+                # runtime.py's fixed-extent branch refuses only `too_small`.
+                # Round-1 review: refusing any mismatch here would reject every
+                # Cellpose-SAM image over 256 px — a regression that already has
+                # an arm named after it in test_halo_skip_path.py. Whether a
+                # larger input is nonetheless unreturnable is the OUTPUT's
+                # question, and is the output-representability check's, not
+                # this one's.
+                if axis.get("space") and int(extent) > int(axis["fixed"]):
+                    continue
+                if int(extent) != int(axis["fixed"]):
+                    return (
+                        f"Input {label!r} axis {axis['id']!r} is {int(extent)}, but "
+                        f"the model declares a fixed {int(axis['fixed'])}. Valid "
+                        f"size: {int(axis['fixed'])}."
+                    )
+                continue
+            lo, step = int(axis["min"]), int(axis["step"])
+            if int(extent) < lo or (int(extent) - lo) % step != 0:
+                options = _nearest_valid_sizes(lo, step, int(extent))
+                nearest = " or ".join(str(o) for o in options)
+                return (
+                    f"Input {label!r} axis {axis['id']!r} is {int(extent)}, which is "
+                    f"not on the model's grid (min {lo}, step {step}). Nearest "
+                    f"valid size: {nearest}."
+                )
+    return None
 
 
 def _fixed_output_extents(output_spec):
@@ -1518,11 +1783,17 @@ class EntryDeployment:
         """Read ``<request_id>/state.json`` and return the parsed dict,
         or None if the file doesn't exist yet.
 
-        Runtime writes ``state.json`` twice: once with just
-        ``runtime_started_at`` right after it acquires ``_gpu_lock``,
-        then again with both start and completion timestamps after the
-        outputs are written. Entry uses this to refine the reported
-        ``running`` timestamp to the moment GPU work actually started.
+        Runtime writes ``state.json`` three times, and which keys are present
+        is itself the signal:
+
+        * ``runtime_received_at`` only — a replica has the request but has not
+          started it (building a venv, or queued on ``_gpu_lock``). Written
+          before any slow work, so its ABSENCE means the request is still at
+          the router and no replica has touched it.
+        * plus ``runtime_started_at`` — the GPU lock is held and work has begun.
+          Entry uses this to refine the reported ``running`` timestamp to the
+          moment GPU work actually started.
+        * plus ``runtime_completed_at`` — outputs are written.
         """
         if self._inference_dir is None:
             return None
@@ -2280,8 +2551,9 @@ class EntryDeployment:
     # Note: Parameter type hints and docstrings will be used to generate the API documentation.
 
     @bioengine.method
-    async def get_status(self) -> Dict[str, Union[str, bool]]:
-        """Report which capabilities this deployment actually has.
+    async def get_status(self) -> Dict[str, Union[str, bool, Dict[str, int]]]:
+        """Report which capabilities this deployment actually has, and how
+        much work is in flight.
 
         The runner degrades gracefully by connected identity: a tokenless
         (anonymous) deploy can only read public models and run inference on
@@ -2290,12 +2562,22 @@ class EntryDeployment:
         workspace. Deployers verify a runner is fully functional by asserting
         ``test_reports_writable`` here. Artifact/version identity is NOT
         returned — read that from the worker's ``get_app_status`` instead.
+
+        ``queue`` is the service-level backlog, counted by what each unfinished
+        job is waiting on. Read it instead of the worker's ``get_load`` when
+        asking "is the runner busy": ``get_load`` reports the proxy's semaphore
+        occupancy, which stays near 0 through a full inference backlog because
+        every call to this service returns in milliseconds. In particular
+        ``queue["waiting_to_route"]`` counts jobs dispatched to the inference
+        runtime that no replica has taken yet — work that no metric counted,
+        while each job reported ``running`` regardless.
         """
         return {
             "workspace": self.hypha_client.config.workspace,
             "is_anonymous": self._is_anonymous,
             "s3_upload_available": not self._is_anonymous,
             "test_reports_writable": self._test_reports_writable,
+            "queue": self._queue_snapshot(),
         }
 
     async def _runnable_model_ids(self) -> Set[str]:
@@ -2431,9 +2713,22 @@ class EntryDeployment:
             if response.status_code != 404:
                 break
 
+        if self._is_artifact_absent(response):
+            # The docstring has always promised ValueError for a model that is
+            # not found; reporting it as a download failure sent readers to
+            # look at the network instead of at their own model id.
+            raise unknown_model_error(model_id)
+
         try:
             response.raise_for_status()
         except Exception as e:
+            if response.status_code == 404:
+                # The artifact exists, so this is a model published without an
+                # RDF under either name — distinct from both faults above.
+                raise FileNotFoundError(
+                    f"Model '{model_id}' exists but carries neither "
+                    "'bioimageio.yaml' nor 'rdf.yaml', so it has no RDF to read."
+                ) from e
             raise RuntimeError(f"Failed to download RDF from {rdf_url}") from e
 
         model_rdf = await asyncio.to_thread(yaml.safe_load, response.text)
@@ -2467,7 +2762,7 @@ class EntryDeployment:
         model_id = self._normalize_model_id(model_id)
         rdf = await self.get_model_rdf(model_id=model_id, stage=stage)
 
-        doc_path = rdf.get("documentation")
+        doc_path = self._rdf_file_source(rdf.get("documentation"))
         if not doc_path:
             logger.info(f"📄 No documentation field in RDF for model '{model_id}'.")
             return None
@@ -2546,6 +2841,37 @@ class EntryDeployment:
         """
         prefix = f"{self._MODELS_WORKSPACE}/"
         return model_id[len(prefix) :] if model_id.startswith(prefix) else model_id
+
+    @staticmethod
+    def _rdf_file_source(field: Any) -> Optional[str]:
+        """Resolve an RDF file-reference field to the path it points at.
+
+        RDF 0.5 writes a file reference either as a bare path string
+        (``documentation: README.md``) or as a mapping carrying a checksum
+        (``{"source": "README.md", "sha256": "..."}``). Both shapes are live in
+        the zoo today. A mapping is truthy and formats as a Python dict repr,
+        so reading the field directly passes an ``if not field`` guard and then
+        asks the artifact for a filename made out of that repr, which 404s.
+
+        Returns None when the field is absent, None, or neither shape.
+        """
+        if isinstance(field, dict):
+            source = field.get("source")
+            return source if isinstance(source, str) else None
+        return field if isinstance(field, str) else None
+
+    @staticmethod
+    def _is_artifact_absent(response: Optional[httpx.Response]) -> bool:
+        """Say whether a 404 means "no such model" rather than "no such file".
+
+        Delegates to ``model_cache.cache`` so this deployment and the cache
+        agree by construction. The cache needs the same question twice over,
+        because neither ``infer`` nor ``test`` goes through ``get_model_rdf``:
+        ``infer`` reaches a model via ``_check_model_published_status`` and
+        ``test`` via ``_fetch_file_list``. A second copy of the predicate here
+        is how those paths would drift apart.
+        """
+        return is_artifact_absent(response)
 
     @bioengine.method(context=True)
     async def test(
@@ -3728,14 +4054,20 @@ class EntryDeployment:
                     f"{type(value).__name__})."
                 )
 
-        # #1074: refuse an input this model cannot RETURN, before the GPU is
-        # spent on it. A fixed-output model still tiles and predicts the whole
-        # image — measured 12/12 blocks for 768x1024 against a fixed-256 model —
-        # and then discards all but one tile, reporting success.
+        # Two pre-checks, one RDF read. The first refuses an input that cannot FIT
+        # this model; the second refuses an input whose result this model cannot
+        # RETURN. The
+        # declared sizes live in the RDF, a small YAML beside the weights, so both
+        # share a single HTTP GET rather than the model download plus the queue wait
+        # that used to precede the same refusal - measured at 334 s for a 2-D array
+        # sent to a 4-axis model. Without the output half, a fixed-output model still
+        # tiles and predicts the whole image - 12/12 blocks for 768x1024 against a
+        # fixed-256 model - then discards all but one tile and reports success.
         #
-        # Fails OPEN on both halves, like every other pre-check here: an RDF we
-        # cannot fetch, or one whose layout we cannot read, queues the job
-        # exactly as before.
+        # EVERY half fails OPEN. An RDF this cannot fetch, and an RDF whose layout
+        # neither helper can read, queue the job exactly as before: a pre-check that
+        # refuses on a guess would reject work the model would have accepted, which
+        # is worse than the slow failure it replaces.
         try:
             model_rdf = await asyncio.wait_for(
                 self.get_model_rdf(model_id=model_id),
@@ -3744,9 +4076,25 @@ class EntryDeployment:
         except Exception as rdf_error:
             logger.warning(
                 f"⚠️ Could not read the RDF for '{model_id}' before queueing, so "
-                f"the output extent was not pre-checked: {type(rdf_error).__name__}: {rdf_error}"
+                f"neither the input fit nor the output extent was pre-checked: "
+                f"{type(rdf_error).__name__}: {rdf_error}"
             )
             model_rdf = None
+        if isinstance(model_rdf, dict) and not (
+            default_blocksize_parameter is not None or _rdf_is_cellpose(model_rdf)
+        ):
+            # Both of these route the run through BLOCKED prediction, where core
+            # builds on-grid blocks and pads, so an off-grid whole-image size is
+            # not a model error and must not be refused here. Round-1 review:
+            # without this, a Cellpose-DINO image of 1000x1000 - tiled at 384
+            # today - was refused with "Nearest valid size: 496 or 512".
+            fit_error = _input_fit_error(model_rdf, inputs)
+            if fit_error:
+                logger.info(
+                    f"⛔ Refusing inference for '{model_id}' before queueing: "
+                    f"{fit_error}"
+                )
+                raise ValueError(fit_error)
         if isinstance(model_rdf, dict):
             output_error = _unrepresentable_output_error(model_rdf, inputs)
             if output_error:
@@ -3798,6 +4146,178 @@ class EntryDeployment:
         )
         return request_id
 
+    async def _dispatch_predict(self, request_id: str, **call_kwargs) -> None:
+        """Call the runtime, bounding only the wait for a free replica.
+
+        Replaces a bare ``await self.runtime.predict_from_disk(...)``, which had
+        no deadline in front of a router that had no queue limit — so a request
+        the runtime could not place was retried for ever while the job's own
+        state said ``running``. Two different saturation signals are turned into
+        the same caller-visible refusal:
+
+        * ``BackPressureError`` — the router's queue is full (it now has a
+          finite ``max_queued_requests``), raised promptly on dispatch.
+        * no ``runtime_received_at`` within ``_ROUTING_DEADLINE_S`` — the
+          request was admitted to the queue but never assigned.
+
+        **Only the pre-assignment wait is bounded.** The runtime stamps
+        ``runtime_received_at`` before its venv build and before ``_gpu_lock``,
+        so while the marker is absent no replica has started work and giving up
+        cannot discard any. The moment the marker appears this stops watching
+        and waits as long as the prediction takes: a venv build or a queue
+        behind another predict is slow, not stuck, and failing it would convert
+        a slow queue into lost work.
+
+        If a call we abandoned were somehow assigned afterwards,
+        ``predict_from_disk`` checks the input directory FIRST — before it
+        stamps any marker, builds any venv or takes the GPU lock — and raises
+        ``FileNotFoundError``. So it cannot resurrect a job this already failed,
+        and it spends nothing finding that out.
+
+        The directory's absence is NOT the guarantee, and must not be reasoned
+        from: the failure path removes the request dir and then re-creates it,
+        because persisting the failed record calls ``mkdir(parents=True)``. That
+        is why the input check has to be explicit rather than implied.
+        """
+        try:
+            from ray.serve.exceptions import BackPressureError
+        except ImportError:  # pragma: no cover - older Ray without the class
+
+            class BackPressureError(Exception):  # type: ignore[no-redef]
+                """Never raised; keeps the except clause well-typed."""
+
+        started = time.time()
+        # ``request_id`` is a NAMED parameter of this method, so it is NOT in
+        # ``call_kwargs`` and must be forwarded explicitly. Omitting it called
+        # ``predict_from_disk`` without its required first argument — a
+        # TypeError on every inference. No arm caught that until one asked the
+        # runtime what it had RECEIVED, because the test double accepted
+        # ``**kwargs`` and inspected nothing.
+        call = asyncio.ensure_future(
+            self.runtime.predict_from_disk(request_id=request_id, **call_kwargs)
+        )
+        try:
+            while True:
+                done, _ = await asyncio.wait({call}, timeout=_ROUTING_POLL_S)
+                if done:
+                    break
+                # A replica has it: stop bounding, however long it now takes.
+                if self._runtime_has_received(request_id):
+                    break
+                waited = time.time() - started
+                if waited > _ROUTING_DEADLINE_S:
+                    logger.warning(
+                        f"⏳ Request {request_id!r} never reached an inference "
+                        f"replica in {waited:.0f}s (runtime saturated); "
+                        f"refusing it instead of waiting indefinitely."
+                    )
+                    call.cancel()
+                    raise _busy_retry_later_error(request_id, waited)
+            return await call
+        except BackPressureError as exc:
+            raise _busy_retry_later_error(request_id, time.time() - started) from exc
+        finally:
+            if not call.done():
+                call.cancel()
+
+    def _queue_snapshot(self) -> Dict[str, int]:
+        """Service-level counts of unfinished work, split by what it waits on.
+
+        What this adds: per JOB, a caller can already tell waiting from
+        running (``queue_position`` is 0 iff a start timestamp exists). Per
+        SERVICE there was no number at all. ``get_load`` is not this app's — it
+        is the worker proxy's semaphore occupancy — and it reads ~0 while this
+        backlog grows, because ``infer`` returns a request id at once and
+        ``get_infer_status`` answers in milliseconds. So the proxy is genuinely
+        idle while the runtime is saturated, and nothing reported the latter.
+
+        ``waiting_to_route`` is the count a retry storm shows up in:
+        dispatched to the runtime, no replica has taken it yet.
+
+        Only infer jobs are classified by the runtime marker. Test jobs never
+        write ``state.json`` — they stamp their start in-process — so asking the
+        filesystem about one would read "absent" and miscount it as unrouted.
+        """
+        counts = {
+            "queued": 0,
+            "downloading_model": 0,
+            "building_env": 0,
+            "waiting_to_route": 0,
+            "waiting_for_gpu": 0,
+            "running_on_gpu": 0,
+        }
+        for registry, is_infer in ((self._infer_jobs, True), (self._test_jobs, False)):
+            for job in registry.values():
+                state = job["state"]
+                if state in ("completed", "failed", "cancelled"):
+                    continue
+                if state == "queued":
+                    counts["queued"] += 1
+                elif state == "model_download":
+                    counts["downloading_model"] += 1
+                elif state == "env_setup":
+                    counts["building_env"] += 1
+                elif state == "running":
+                    if not is_infer:
+                        # A test job writes no state.json — it stamps its start
+                        # in-process — so the filesystem cannot answer for it and
+                        # its own lazily-filled field is all there is.
+                        if job["run_started_ts"] is not None:
+                            counts["running_on_gpu"] += 1
+                        else:
+                            counts["waiting_for_gpu"] += 1
+                    else:
+                        phase = self._runtime_phase(job["job_id"])
+                        if phase == "started":
+                            counts["running_on_gpu"] += 1
+                        elif phase == "received":
+                            counts["waiting_for_gpu"] += 1
+                        else:
+                            counts["waiting_to_route"] += 1
+        counts["unfinished"] = sum(
+            counts[k]
+            for k in (
+                "queued",
+                "downloading_model",
+                "building_env",
+                "waiting_to_route",
+                "waiting_for_gpu",
+                "running_on_gpu",
+            )
+        )
+        return counts
+
+    def _runtime_phase(self, request_id: str) -> str:
+        """Where this request is, from ONE read of its ``state.json``.
+
+        ``"unrouted"`` — no marker: still at the router, no replica has it.
+        ``"received"``  — a replica has it but the GPU lock is not held yet
+                          (it may be building an alternate venv, or queued).
+        ``"started"``   — ``runtime_started_at`` is written: GPU work has begun.
+
+        Read here rather than from ``job["run_started_ts"]`` because that field
+        is filled LAZILY, only when a caller polls ``get_infer_status``. A job
+        nobody is polling — which is exactly the orphaned-backlog case this work
+        is about — keeps ``run_started_ts is None`` however long it has been
+        running, so a snapshot keyed on it reports ``running_on_gpu == 0`` while
+        the GPU is busy. One state-file read answers all three phases, so this
+        costs no more than the previous two-way check.
+        """
+        state = self._read_runtime_state_file(request_id) or {}
+        if "runtime_started_at" in state:
+            return "started"
+        if "runtime_received_at" in state:
+            return "received"
+        return "unrouted"
+
+    def _runtime_has_received(self, request_id: str) -> bool:
+        """True once a runtime replica has taken this request.
+
+        Kept as the name ``_dispatch_predict`` asks with, and now derived from
+        ``_runtime_phase`` so there is a single reader of the marker file.
+        """
+        return self._runtime_phase(request_id) != "unrouted"
+
     async def _execute_infer(
         self,
         job: dict,
@@ -3847,10 +4367,11 @@ class EntryDeployment:
 
                 # Move to ``running`` before the RPC. The RPC itself
                 # may queue at the runtime router; the poll refines
-                # ``running_ts`` from the state.json marker.
+                # ``running_ts`` from the state.json marker, and
+                # ``_dispatch_predict`` bounds the time it may spend there.
                 self._update_infer_job(job, state="running")
                 await self._persist_infer_job(job)
-                await self.runtime.predict_from_disk(
+                await self._dispatch_predict(
                     request_id=request_id,
                     rdf_path=package.source,
                     weights_format=weights_format,
