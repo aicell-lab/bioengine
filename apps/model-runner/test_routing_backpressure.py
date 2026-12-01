@@ -106,9 +106,15 @@ class _FakeRuntime:
         self.exc = exc
         self.calls = 0
         self.cancelled = False
+        self.received = None  # the kwargs the runtime actually got
 
-    async def predict_from_disk(self, **kwargs):
+    async def predict_from_disk(self, request_id, **kwargs):
+        # ``request_id`` is REQUIRED here because it is required on the real
+        # ``RuntimeDeployment.predict_from_disk``. A double that accepts
+        # ``**kwargs`` alone cannot refuse a call missing a required argument,
+        # and that is precisely how a dropped ``request_id`` stayed invisible.
         self.calls += 1
+        self.received = dict(kwargs, request_id=request_id)
         if self.behaviour == "raise":
             raise self.exc
         if self.behaviour == "ok":
@@ -552,3 +558,69 @@ def test_the_router_queue_is_shallower_than_the_entrys():
         f"which exceeds the {entry._ROUTING_DEADLINE_S:.0f}s deadline — admission "
         "would routinely be followed by a refusal"
     )
+
+
+def test_the_venv_actually_ARRIVES_at_the_runtime(monkeypatch):
+    """The env must REACH `predict_from_disk`, not merely be forwarded-looking.
+
+    A syntactic check of the wrapper cannot answer this. Asserting that the
+    wrapper splats `**call_kwargs` into the runtime proves only that a splat
+    exists — it says nothing about what is IN it. Measured on this head: a
+    wrapper that does `call_kwargs.pop("python_env", None)`, or forwards a
+    filtered comprehension, or sets `call_kwargs["python_env"] = None` before
+    the splat, passes every syntactic form of the check and all 135 tests across
+    both suites.
+
+    So this arm is behavioural: drive the real `_dispatch_predict` and ask the
+    RUNTIME what it received. A sentinel is used rather than a realistic value
+    so a default, a None or an empty string cannot be mistaken for success.
+    """
+    monkeypatch.setattr(entry, "_ROUTING_DEADLINE_S", 0.25, raising=False)
+    monkeypatch.setattr(entry, "_ROUTING_POLL_S", 0.05, raising=False)
+    rt = _FakeRuntime("ok")
+    e = _Entry(received=False, runtime_=rt)
+
+    asyncio.run(e._dispatch_predict(request_id="r1", python_env="SENTINEL-VENV"))
+
+    assert rt.received is not None, "the runtime was never called at all"
+    assert "python_env" in rt.received, (
+        "predict_from_disk received no python_env: the dispatch wrapper dropped it "
+        f"on the way through. It got: {sorted(rt.received)}"
+    )
+    assert rt.received["python_env"] == "SENTINEL-VENV", (
+        "predict_from_disk received python_env="
+        f"{rt.received['python_env']!r}, not the value the caller passed — the "
+        "wrapper altered it in transit"
+    )
+
+
+def test_the_dispatch_wrapper_forwards_every_kwarg_it_is_given(monkeypatch):
+    """The companion: nothing else is silently dropped either.
+
+    `_dispatch_predict` exists to add a deadline, not to filter arguments. If it
+    ever starts choosing which kwargs to pass on, that is a behaviour change the
+    previous arm would catch only for `python_env`.
+    """
+    monkeypatch.setattr(entry, "_ROUTING_DEADLINE_S", 0.25, raising=False)
+    monkeypatch.setattr(entry, "_ROUTING_POLL_S", 0.05, raising=False)
+    rt = _FakeRuntime("ok")
+    e = _Entry(received=False, runtime_=rt)
+
+    sent = {
+        "request_id": "r1",
+        "rdf_path": "/tmp/x/rdf.yaml",
+        "weights_format": "torchscript",
+        "default_blocksize_parameter": 7,
+        "sample_id": "s",
+        "remote_modified": "tok",
+        "force_reload": True,
+        "overrides": {"preprocessing": {}},
+        "python_env": "SENTINEL-VENV",
+    }
+    asyncio.run(e._dispatch_predict(**sent))
+
+    assert rt.received is not None, "the runtime was never called"
+    missing = sorted(k for k in sent if k not in rt.received)
+    altered = sorted(k for k in sent if k in rt.received and rt.received[k] != sent[k])
+    assert not missing, f"the wrapper dropped these kwargs: {missing}"
+    assert not altered, f"the wrapper altered these kwargs in transit: {altered}"

@@ -4132,7 +4132,15 @@ class EntryDeployment:
                 """Never raised; keeps the except clause well-typed."""
 
         started = time.time()
-        call = asyncio.ensure_future(self.runtime.predict_from_disk(**call_kwargs))
+        # ``request_id`` is a NAMED parameter of this method, so it is NOT in
+        # ``call_kwargs`` and must be forwarded explicitly. Omitting it called
+        # ``predict_from_disk`` without its required first argument — a
+        # TypeError on every inference. No arm caught that until one asked the
+        # runtime what it had RECEIVED, because the test double accepted
+        # ``**kwargs`` and inspected nothing.
+        call = asyncio.ensure_future(
+            self.runtime.predict_from_disk(request_id=request_id, **call_kwargs)
+        )
         try:
             while True:
                 done, _ = await asyncio.wait({call}, timeout=_ROUTING_POLL_S)
