@@ -36,6 +36,66 @@ from .package import BioimageioPackage
 logger = logging.getLogger("ray.serve")
 
 
+def is_artifact_absent(response) -> bool:
+    """Say whether a 404 means "no such model" rather than "no such file".
+
+    Defined here rather than on the entry deployment because THREE paths into a
+    model need it and they do not share a class:
+
+    * ``get_model_rdf`` asks for a file inside the artifact;
+    * ``_check_model_published_status`` asks for the artifact itself, and that
+      is the one ``infer`` takes;
+    * ``_fetch_file_list`` asks for the artifact's file listing, and that is the
+      one ``test`` takes — it calls ``get_model_package`` with
+      ``allow_unpublished=True``, which skips the published-status check
+      entirely.
+
+    Fixing only the first left a mistyped model id still reported as a download
+    failure on both of the paths callers actually use.
+
+    The artifact endpoint answers both faults with 404 and separates them only
+    in the body: a missing artifact yields ``{"detail": "Artifact not found"}``,
+    while a missing file inside a real artifact yields ``File not found`` plus
+    the storage backend's NoSuchKey detail. The distinction matters because an
+    existing model legitimately 404s on the first RDF name tried —
+    ``affable-shark`` is served from ``rdf.yaml`` and has no
+    ``bioimageio.yaml`` — so "any 404" must not be read as "unknown model".
+    """
+    if response is None or getattr(response, "status_code", None) != 404:
+        return False
+    try:
+        body = response.text or ""
+    except Exception:  # pragma: no cover - a body we cannot read tells us nothing
+        return False
+    return "artifact not found" in body.lower()
+
+
+class UnknownModelError(ValueError):
+    """The model id is not in the collection.
+
+    A ``ValueError`` subclass so the documented contract (``ValueError`` for an
+    invalid or absent model id) still holds for every caller, and its OWN type
+    so the generic ``except Exception`` wrappers further up the package path can
+    re-raise it instead of relabelling it as a failed fetch or download.
+
+    That relabelling is why this type exists rather than a bare ValueError:
+    guarding ``_fetch_file_list`` alone left ``test()`` reporting
+    "Failed to fetch file list for model 1: Unknown model '1': ... Nothing
+    failed to download" — a message that blames the network in its first clause
+    and denies it in its last.
+    """
+
+
+def unknown_model_error(model_id: str) -> "UnknownModelError":
+    """One wording for an unknown model id, wherever it is detected."""
+    return UnknownModelError(
+        f"Unknown model '{model_id}': the bioimage.io collection has no such "
+        "entry. Give the model's bare alias ('affable-shark') or its fully "
+        "qualified id ('bioimage-io/affable-shark'), and use search_models() to "
+        "find one. Nothing failed to download."
+    )
+
+
 class ModelCache:
     def __init__(
         self,
@@ -209,6 +269,14 @@ class ModelCache:
             response = await self._get_url_with_retry(
                 url=artifact_url, params={"stage": "false"}
             )
+
+        if is_artifact_absent(response):
+            # This is the path infer() takes, so it is one of the two a
+            # caller with a mistyped model id actually hits (test() takes
+            # _fetch_file_list instead, guarded the same way). Reporting it as
+            # a failed manifest download sent them to look at the network
+            # instead of at their own string.
+            raise unknown_model_error(model_id)
 
         try:
             response.raise_for_status()
@@ -555,6 +623,13 @@ class ModelCache:
                 url=files_url, params={"stage": "false"}
             )
 
+        if is_artifact_absent(response):
+            # The third way into a model, and the one ``test()`` takes: it calls
+            # get_model_package with allow_unpublished=True, which SKIPS the
+            # published-status check, so it never reaches the guard there and
+            # would otherwise still report a mistyped id as a failed fetch.
+            raise unknown_model_error(model_id)
+
         try:
             response.raise_for_status()
         except Exception as e:
@@ -698,6 +773,10 @@ class ModelCache:
         file_list = None
         try:
             file_list = await self._fetch_file_list(model_id, stage=stage)
+        except UnknownModelError:
+            # Pass straight through. Wrapping it produced a self-contradicting
+            # message and put the download-type exception back on test()'s path.
+            raise
         except Exception as e:
             logger.error(f"❌ Failed to fetch file list for model '{model_id}': {e}")
             raise RuntimeError(f"Failed to fetch file list for model {model_id}: {e}")
@@ -921,6 +1000,8 @@ class ModelCache:
             except (OSError, IOError) as e:
                 logger.warning(f"⚠️ Failed to create access file for new model: {e}")
 
+        except UnknownModelError:
+            raise
         except Exception as e:
             logger.error(f"❌ Failed to download model '{model_id}': {e}")
             # Clean up temporary directory

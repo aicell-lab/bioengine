@@ -42,6 +42,7 @@ from pydantic import Field
 from bioengine import __version__
 
 from model_cache import BioimageioPackage, ModelCache
+from model_cache.cache import is_artifact_absent, unknown_model_error
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     SINGLE_INPUT_KEY,
@@ -2705,9 +2706,22 @@ class EntryDeployment:
             if response.status_code != 404:
                 break
 
+        if self._is_artifact_absent(response):
+            # The docstring has always promised ValueError for a model that is
+            # not found; reporting it as a download failure sent readers to
+            # look at the network instead of at their own model id.
+            raise unknown_model_error(model_id)
+
         try:
             response.raise_for_status()
         except Exception as e:
+            if response.status_code == 404:
+                # The artifact exists, so this is a model published without an
+                # RDF under either name — distinct from both faults above.
+                raise FileNotFoundError(
+                    f"Model '{model_id}' exists but carries neither "
+                    "'bioimageio.yaml' nor 'rdf.yaml', so it has no RDF to read."
+                ) from e
             raise RuntimeError(f"Failed to download RDF from {rdf_url}") from e
 
         model_rdf = await asyncio.to_thread(yaml.safe_load, response.text)
@@ -2741,7 +2755,7 @@ class EntryDeployment:
         model_id = self._normalize_model_id(model_id)
         rdf = await self.get_model_rdf(model_id=model_id, stage=stage)
 
-        doc_path = rdf.get("documentation")
+        doc_path = self._rdf_file_source(rdf.get("documentation"))
         if not doc_path:
             logger.info(f"📄 No documentation field in RDF for model '{model_id}'.")
             return None
@@ -2820,6 +2834,37 @@ class EntryDeployment:
         """
         prefix = f"{self._MODELS_WORKSPACE}/"
         return model_id[len(prefix) :] if model_id.startswith(prefix) else model_id
+
+    @staticmethod
+    def _rdf_file_source(field: Any) -> Optional[str]:
+        """Resolve an RDF file-reference field to the path it points at.
+
+        RDF 0.5 writes a file reference either as a bare path string
+        (``documentation: README.md``) or as a mapping carrying a checksum
+        (``{"source": "README.md", "sha256": "..."}``). Both shapes are live in
+        the zoo today. A mapping is truthy and formats as a Python dict repr,
+        so reading the field directly passes an ``if not field`` guard and then
+        asks the artifact for a filename made out of that repr, which 404s.
+
+        Returns None when the field is absent, None, or neither shape.
+        """
+        if isinstance(field, dict):
+            source = field.get("source")
+            return source if isinstance(source, str) else None
+        return field if isinstance(field, str) else None
+
+    @staticmethod
+    def _is_artifact_absent(response: Optional[httpx.Response]) -> bool:
+        """Say whether a 404 means "no such model" rather than "no such file".
+
+        Delegates to ``model_cache.cache`` so this deployment and the cache
+        agree by construction. The cache needs the same question twice over,
+        because neither ``infer`` nor ``test`` goes through ``get_model_rdf``:
+        ``infer`` reaches a model via ``_check_model_published_status`` and
+        ``test`` via ``_fetch_file_list``. A second copy of the predicate here
+        is how those paths would drift apart.
+        """
+        return is_artifact_absent(response)
 
     @bioengine.method(context=True)
     async def test(
