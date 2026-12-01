@@ -105,6 +105,8 @@ class _Entry:
     # be read off the wrong object.
     _as_bytes = staticmethod(_ENTRY_CLS._as_bytes)
     _fits_here = staticmethod(_ENTRY_CLS._fits_here)
+    # already bound to the real class; wrap so it is not rebound again
+    _fit_reason = staticmethod(_ENTRY_CLS._fit_reason)
 
 
 def _bind(name, instance):
@@ -193,6 +195,83 @@ async def test_the_fit_test_uses_one_device_not_the_cluster_total(monkeypatch):
     # "False" above would be true for every input and prove nothing
     ten_gib = {"mode": "cuda", "peak_mb": 10 * 1024}
     assert _ENTRY_CLS._fits_here(ten_gib, head) is True
+
+
+@pytest.mark.asyncio
+async def test_three_cards_on_ONE_node_are_not_one_big_card(monkeypatch):
+    """The arm above passed while the rule was broken WITHIN a node.
+
+    ``total_gpu_memory`` is a per-NODE sum over that node's cards, so three
+    16 GiB cards on one node report 48 GiB. Reading that as a device size does
+    exactly what the cluster-total rule forbids, one level down. Every other
+    fixture here has ``total_gpu: 1.0``, which is why nothing caught it.
+
+    Dividing by the count is not the fix: a live single-machine node reports
+    cards of 2048 and 24576 MiB, so the average is a size no card has, and
+    ``used`` is summed too — one card's free memory is not derivable. Unknown
+    is the honest answer.
+    """
+    monkeypatch.setenv("BIOENGINE_WORKER_SERVICE_ID", "ws/w:bioengine-worker")
+    one_node_three_cards = {
+        "n0": {
+            "total_gpu": 3.0,
+            "total_gpu_memory": 48 * _GIB,
+            "used_gpu_memory": 0,
+            "total_vram_mb": 0,
+            "used_vram_mb": 0,
+        }
+    }
+    e = _entry_with_status(one_node_three_cards)
+    head = await _bind("_worker_gpu_headroom", e)()
+    assert head["free_bytes"] != 48 * _GIB, "48 GiB is three cards, not one"
+    assert head["free_bytes"] is None
+    assert head["unknown_nodes"] is True
+    # and a 20 GiB model must NOT be told it fits
+    assert _ENTRY_CLS._fits_here({"mode": "cuda", "peak_mb": 20 * 1024}, head) is None
+
+    # control: the SAME memory on a SINGLE-card node is usable, so this arm
+    # fails for the multi-card shape and not because the reader gave up
+    one_card = {
+        "n0": {
+            "total_gpu": 1.0,
+            "total_gpu_memory": 48 * _GIB,
+            "used_gpu_memory": 0,
+            "total_vram_mb": 0,
+            "used_vram_mb": 0,
+        }
+    }
+    head2 = await _bind("_worker_gpu_headroom", _entry_with_status(one_card))()
+    assert head2["free_bytes"] == 48 * _GIB
+    assert head2["unknown_nodes"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_node_with_no_gpu_count_is_unknown_not_assumed_single(monkeypatch):
+    """Absent ``total_gpu`` means the device count is unknown, so the node is
+    not read as one card."""
+    monkeypatch.setenv("BIOENGINE_WORKER_SERVICE_ID", "ws/w:bioengine-worker")
+    no_count = {
+        "n0": {"total_gpu_memory": 16 * _GIB, "used_gpu_memory": 0},
+    }
+    head = await _bind("_worker_gpu_headroom", _entry_with_status(no_count))()
+    assert head["free_bytes"] is None
+    assert head["unknown_nodes"] is True
+
+
+def test_a_flagged_model_says_why():
+    """The request asked the runner to say why, and a bare bool does not."""
+    head = {"free_bytes": 4 * _GIB, "unknown_nodes": False}
+    too_big = _ENTRY_CLS._fit_reason({"mode": "cuda", "peak_mb": 12 * 1024}, head)
+    assert "12288 MB" in too_big and "4096 MB" in too_big
+    assert "only" in too_big
+    # every other verdict carries a reason too, and none is empty
+    for gm in (
+        None,
+        {},
+        {"mode": "cpu", "peak_mb": None},
+        {"mode": "cuda", "peak_mb": 10},
+    ):
+        assert _ENTRY_CLS._fit_reason(gm, head).strip()
 
 
 # === binding point 4: unknown stays unknown, and is never False or 0 ========

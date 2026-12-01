@@ -2712,8 +2712,14 @@ class EntryDeployment:
             self._gpu_headroom_cache = (now, result)
             return result
         try:
-            worker = await self.hypha_client.get_service(service_id)
-            status = await asyncio.wait_for(worker.get_status(), timeout=20)
+            # ONE budget over both calls. ``get_service`` was previously
+            # unbounded, so a browse call could stall on a worker RPC before
+            # even reaching the status timeout.
+            async def _read():
+                worker = await self.hypha_client.get_service(service_id)
+                return await worker.get_status()
+
+            status = await asyncio.wait_for(_read(), timeout=20)
             nodes = ((status or {}).get("ray_cluster") or {}).get("nodes") or {}
             items = nodes.values() if isinstance(nodes, dict) else nodes
             best = None
@@ -2724,6 +2730,29 @@ class EntryDeployment:
                 if not total:
                     # The head node legitimately reports 0 GPUs; it is not a
                     # GPU node with nothing free.
+                    continue
+                # ``total_gpu_memory`` is a per-NODE SUM over that node's cards
+                # (``proxy_actor`` adds ``memoryTotal`` across ``node["gpus"]``,
+                # and says so: "Anything that wants a GPU size must divide
+                # total_gpu_memory"). So on a multi-GPU node it is NOT a device
+                # size, and reading it as one would do exactly what the
+                # cluster-total rule forbids — three 16 GiB cards would look
+                # like one 48 GiB card and a 20 GiB model would "fit".
+                #
+                # Dividing by the count is not a fix either: the cards may be
+                # different sizes (a live single-machine case reports 2048 and
+                # 24576 MiB on one node), and the average is a size no card
+                # has. ``used`` is summed the same way, so one card's free
+                # memory is genuinely not derivable from this payload. Unknown
+                # is the only honest answer.
+                gpu_count = node.get("total_gpu")
+                if not isinstance(gpu_count, (int, float)) or isinstance(
+                    gpu_count, bool
+                ):
+                    result["unknown_nodes"] = True
+                    continue
+                if gpu_count > 1:
+                    result["unknown_nodes"] = True
                     continue
                 used = self._as_bytes(node.get("used_gpu_memory"))
                 if used is None:
@@ -2766,6 +2795,43 @@ class EntryDeployment:
         if free is None:
             return None
         return False
+
+    @classmethod
+    def _fit_reason(cls, gpu_memory, headroom: Dict[str, Any]) -> str:
+        """Why a result is flagged the way it is.
+
+        The request asked the runner to *say why* when a model is flagged, and
+        a bare boolean does not. Phrased for a human reading a search result.
+        """
+        verdict = cls._fits_here(gpu_memory, headroom)
+        free = headroom.get("free_bytes")
+        free_mb = round(free / (1024 * 1024)) if free is not None else None
+        if not isinstance(gpu_memory, dict) or not gpu_memory:
+            return "no GPU memory has been measured for this model yet"
+        if gpu_memory.get("mode") == "cpu":
+            return "this model's last test ran on CPU, so it records no GPU requirement"
+        peak = gpu_memory.get("peak_mb")
+        if not isinstance(peak, (int, float)) or isinstance(peak, bool):
+            return "this model's GPU measurement is incomplete"
+        if verdict is True:
+            return (
+                f"needs about {round(peak)} MB and the largest single GPU here "
+                f"has about {free_mb} MB free"
+            )
+        if verdict is False:
+            return (
+                f"needs about {round(peak)} MB but the largest single GPU here "
+                f"has only about {free_mb} MB free"
+            )
+        if headroom.get("unknown_nodes"):
+            return (
+                f"needs about {round(peak)} MB; some GPUs here report an "
+                "unknown size or occupancy, so this cannot be decided"
+            )
+        return (
+            f"needs about {round(peak)} MB; this worker's free GPU memory "
+            "could not be read"
+        )
 
     @bioengine.method
     async def search_models(
@@ -2900,6 +2966,7 @@ class EntryDeployment:
                             gpu_memory if isinstance(gpu_memory, dict) else None
                         ),
                         "fits_here": self._fits_here(gpu_memory, headroom),
+                        "fits_here_reason": self._fit_reason(gpu_memory, headroom),
                     }
                 )
 

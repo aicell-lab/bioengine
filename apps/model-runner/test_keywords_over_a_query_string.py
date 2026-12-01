@@ -120,6 +120,8 @@ class _Entry:
     # from a staticmethod descriptor would be rebound as an INSTANCE method,
     # so ``self`` would arrive where the annotation expects a report.
     _fits_here = staticmethod(_ENTRY_CLS._fits_here)
+    # already bound to the real class; wrap so it is not rebound again
+    _fit_reason = staticmethod(_ENTRY_CLS._fit_reason)
 
     def __init__(self):
         self.artifact_manager = _FakeArtifactManager()
