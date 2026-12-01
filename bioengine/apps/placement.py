@@ -140,6 +140,20 @@ _CAPACITY_KEY_BY_RESOURCE = {
     "VRAM_MB": "total_vram_mb",
 }
 
+# The booked half of the same four. Used ONLY by the "can anything hold it right now"
+# question, never by the structural one: `unschedulable` has to stay a statement about
+# what the cluster could EVER do, or a health check flaps every time a node gets busy.
+#
+# There is no `used_vram_mb`. A node's VRAM booking is not reported per node, so free
+# VRAM is unknowable here and a VRAM requirement is simply not considered by the
+# now-question -- absent, not assumed free. Treating an unknown as free would be the
+# one direction that turns silence into a false "it fits".
+_USED_KEY_BY_RESOURCE = {
+    "CPU": "used_cpu",
+    "GPU": "used_gpu",
+    "memory": "used_memory",
+}
+
 
 def largest_node_capacity(
     nodes: Optional[Dict[str, Dict[str, Any]]],
@@ -166,6 +180,75 @@ def largest_node_capacity(
             if total > capacity.get(resource, -1.0):
                 capacity[resource] = total
     return capacity
+
+
+def _node_resources(node: Dict[str, Any], free: bool) -> Dict[str, float]:
+    """One node's comparable capacity: totals, or total-minus-used when ``free``.
+
+    A resource whose booking this node does not report is OMITTED from the free view
+    rather than assumed idle. Assuming idle is the one error direction that turns a
+    missing number into a false "it fits".
+    """
+    out: Dict[str, float] = {}
+    for resource, total_key in _CAPACITY_KEY_BY_RESOURCE.items():
+        try:
+            total = float(node[total_key])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not free:
+            out[resource] = total
+            continue
+        used_key = _USED_KEY_BY_RESOURCE.get(resource)
+        if used_key is None:
+            continue
+        try:
+            used = float(node[used_key])
+        except (KeyError, TypeError, ValueError):
+            continue
+        out[resource] = max(total - used, 0.0)
+    return out
+
+
+def _fits_on_any_node(
+    required: Dict[str, Any],
+    nodes: Optional[Dict[str, Dict[str, Any]]],
+    free: bool,
+) -> Tuple[bool, bool]:
+    """``(fits, comparable)`` -- does ONE node satisfy EVERY comparable requirement?
+
+    This is the question ``largest_node_capacity`` cannot answer. That function takes
+    the maximum of each resource independently, so a cluster whose only free GPU is on
+    one node and whose largest CPU count is on another reports a combination no single
+    node has. A replica is one actor on one node, so the resources have to be ANDed
+    per node, which is what this does.
+
+    ``comparable`` is False when nothing could be compared on any node at all. As
+    everywhere else in this module, "we could not look" is reported as no finding
+    rather than as a shortfall.
+    """
+    any_comparable = False
+    for node in (nodes or {}).values():
+        if not isinstance(node, dict):
+            continue
+        caps = _node_resources(node, free=free)
+        ok = True
+        compared_here = False
+        for name, needed in required.items():
+            if name not in caps:
+                continue
+            try:
+                needed_f = float(needed)
+            except (TypeError, ValueError):
+                continue
+            compared_here = True
+            if needed_f > caps[name] + _EPSILON:
+                ok = False
+                break
+        if compared_here:
+            any_comparable = True
+            if ok:
+                return True, True
+    return False, any_comparable
 
 
 def placement_shortfall(
@@ -215,9 +298,58 @@ def describe_placement(
 ) -> Dict[str, Any]:
     """The projection ``get_app_status`` adds per deployment.
 
-    ``unschedulable`` is true only when a requirement was read AND no single node
-    could ever hold it, so a caller never has to tell an absent key from a false one,
-    and never has to parse ``replica_states`` or the message itself.
+    Two separate questions, deliberately not merged into one field:
+
+    ``unschedulable`` is STRUCTURAL -- true only when a requirement was read AND no
+    single node could EVER hold it, whatever the cluster is doing right now. It is
+    compared against node TOTALS so that a health check reading it does not flap every
+    time a node gets busy, which is this module's design intent.
+
+    ``waiting_for_capacity`` answers the other question -- nothing can hold it *now* --
+    by comparing against FREE capacity (total minus used) per node. It is only ever
+    true when ``unschedulable`` is false: a request that fits no node structurally is
+    already fully described by the first field, and reporting both would say the same
+    thing twice.
+
+    Both are ANDed per node. Taking each resource's maximum independently, which
+    ``largest_node_capacity`` does, reports combinations no single node has.
+
+    ``capacity_by_node`` is the per-node free-vs-total breakdown that turns "it is
+    pending and every field says the cluster is fine" into one readable answer. It is
+    populated only when ``waiting_for_capacity`` is true, but the key is ALWAYS
+    present -- empty otherwise -- because an absent key and an empty one read the same
+    through ``.get()`` and no consumer should have to tell them apart. That is the same
+    rule the other three keys follow.
     """
     shortfall = placement_shortfall(message, nodes)
-    return {"unschedulable": bool(shortfall), "placement_shortfall": shortfall}
+    structural = bool(shortfall)
+    waiting = False
+    detail: Dict[str, Any] = {}
+
+    pair = parse_resource_pair(message)
+    required = pair[0] if pair else {}
+    if required:
+        fits_total, comparable_total = _fits_on_any_node(required, nodes, free=False)
+        if comparable_total and not fits_total:
+            # Every comparable resource fits SOME node, or `shortfall` would already
+            # say otherwise -- but no ONE node holds the combination.
+            structural = True
+        if not structural:
+            fits_free, comparable_free = _fits_on_any_node(required, nodes, free=True)
+            waiting = bool(comparable_free and not fits_free)
+            if waiting:
+                detail = {
+                    node_id: {
+                        "total": _node_resources(node, free=False),
+                        "free": _node_resources(node, free=True),
+                    }
+                    for node_id, node in (nodes or {}).items()
+                    if isinstance(node, dict)
+                }
+
+    return {
+        "unschedulable": structural,
+        "placement_shortfall": shortfall,
+        "waiting_for_capacity": waiting,
+        "capacity_by_node": detail,
+    }

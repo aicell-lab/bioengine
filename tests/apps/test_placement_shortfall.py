@@ -299,7 +299,12 @@ class TestProjection:
         # must never have to tell them apart.
         for message in (None, TINY_WAKE_UP, TOO_BIG_FOR_ANY_NODE):
             projection = describe_placement(message, ONE_SMALL_NODE)
-            assert set(projection) == {"unschedulable", "placement_shortfall"}
+            assert set(projection) == {
+                "unschedulable",
+                "placement_shortfall",
+                "waiting_for_capacity",
+                "capacity_by_node",
+            }
 
     def test_it_does_not_reuse_the_application_level_field_name(self):
         # `resource_shortfall` already means the deploy-time check's report, at the
@@ -336,3 +341,95 @@ def test_the_literals_this_parses_are_the_ones_serve_writes():
     assert (
         "{required}" + placement._AVAILABLE_PREFIX + "{available}" in joined
     ), "Serve no longer writes availability under this label, or not right after it"
+
+
+# ---------------------------------------------------------------------------
+# Two separate questions: "could any node EVER hold this" and "can one hold it NOW".
+#
+# `largest_node_capacity` takes each resource's maximum INDEPENDENTLY, so a cluster
+# whose only GPU is on one node and whose largest CPU count is on another reports a
+# combination no single node has. A replica is one actor on one node, so the resources
+# have to be ANDed per node.
+#
+# The two arms below were measured as live defects before the fix:
+#   A  gpu on one node, cpu on another  -> read as placeable, pended forever
+#   B  one node, gpu free, cpu fully booked -> read as placeable; THIS is the incident
+#      that was reported ("the only node with a free GPU had used_cpu == total_cpu == 10")
+# They need different fixes, which is why they are different fields: A is structural and
+# belongs in `unschedulable`; B is transient and must NOT flip it, or every health check
+# reading that field flaps whenever the cluster gets busy.
+# ---------------------------------------------------------------------------
+
+
+def _busy_node(cpu=4.0, used_cpu=0.0, gpu=0.0, used_gpu=0.0, memory=16 * GIB, used_memory=0.0):
+    """A node that reports its bookings as well as its totals."""
+    return {
+        "total_cpu": cpu,
+        "used_cpu": used_cpu,
+        "total_gpu": gpu,
+        "used_gpu": used_gpu,
+        "total_memory": memory,
+        "used_memory": used_memory,
+        "total_vram_mb": 0.0,
+    }
+
+
+NEEDS_CPU_AND_GPU = _slow_allocation({"CPU": 5.0, "GPU": 1.0}, {"CPU": 5.0, "GPU": 1.0})
+
+
+class TestResourcesAreAndedPerNode:
+    def test_a_genuinely_placeable_request_stays_false_on_both(self):
+        """The control. Without it, a fix that marked everything unschedulable would
+        satisfy every other arm in this class."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0, used_gpu=0.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert p["unschedulable"] is False
+        assert p["waiting_for_capacity"] is False
+
+    def test_a_requirement_split_across_two_nodes_is_unschedulable(self):
+        """CASE A. Each resource fits SOME node; no node holds both."""
+        nodes = {
+            "gpu_node": _busy_node(cpu=2.0, gpu=1.0),
+            "cpu_node": _busy_node(cpu=10.0, gpu=0.0),
+        }
+        assert largest_node_capacity(nodes)["CPU"] == 10.0
+        assert largest_node_capacity(nodes)["GPU"] == 1.0
+        assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is True
+
+    def test_a_fully_booked_node_sets_waiting_for_capacity(self):
+        """CASE B, the reported incident: the only GPU node has every CPU booked."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=0.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert p["waiting_for_capacity"] is True
+
+    def test_a_busy_node_does_not_flip_unschedulable(self):
+        """The whole reason these are two fields. `unschedulable` is a statement about
+        what the cluster could EVER do; a health check reading it must not flap when a
+        node is merely busy."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=0.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert p["unschedulable"] is False, "a transiently busy node is not a structural fault"
+        assert p["placement_shortfall"] == {}
+
+    def test_capacity_by_node_is_populated_only_when_waiting_but_always_present(self):
+        # Always present, so a consumer never has to tell an absent key from an empty
+        # one through .get() -- the same rule the other three keys follow.
+        idle = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0)}
+        busy = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
+        assert describe_placement(NEEDS_CPU_AND_GPU, idle)["capacity_by_node"] == {}
+        detail = describe_placement(NEEDS_CPU_AND_GPU, busy)["capacity_by_node"]
+        assert detail["n1"]["total"]["CPU"] == 10.0
+        assert detail["n1"]["free"]["CPU"] == 0.0
+
+    def test_a_node_that_does_not_report_bookings_is_not_assumed_idle(self):
+        """A node with no `used_*` keys says nothing about what is free. Treating the
+        absence as "idle" is the one error direction that invents a false "it fits"."""
+        nodes = {"n1": _node(cpu=10.0, gpu=1.0)}  # totals only, as the older fixtures are
+        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert p["waiting_for_capacity"] is False
+        assert p["unschedulable"] is False
+
+    def test_the_structural_question_still_ignores_bookings(self):
+        """Same node, booked to the hilt, still structurally capable."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=1.0)}
+        assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is False
