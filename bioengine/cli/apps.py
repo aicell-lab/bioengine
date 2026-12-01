@@ -845,7 +845,13 @@ def stop(app_id, yes, wait, timeout, worker_service_id, token, server_url):
         last_status = None
         while True:
             try:
-                result = await worker.get_app_status(application_ids=[app_id])
+                # logs_tail=0: this poll only ever reads `status`, and the default of 30
+                # makes the worker collect thirty log lines per replica per poll. At the
+                # 180s default that is up to ninety such reads for one stop, none of which
+                # anything looks at.
+                result = await worker.get_app_status(
+                    application_ids=[app_id], logs_tail=0
+                )
             except Exception as exc:
                 error_exit(
                     f"Stop was requested for '{app_id}', but its status could not be read "

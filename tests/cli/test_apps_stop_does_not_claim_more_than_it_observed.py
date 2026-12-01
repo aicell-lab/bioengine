@@ -34,6 +34,7 @@ class _StubWorker:
         self.settles_after = settles_after
         self.stop_calls = []
         self.status_polls = 0
+        self.status_kwargs = []
 
     async def stop_app(self, **kwargs):
         self.stop_calls.append(kwargs)
@@ -41,6 +42,7 @@ class _StubWorker:
 
     async def get_app_status(self, **kwargs):
         self.status_polls += 1
+        self.status_kwargs.append(kwargs)
         gone = self.settles_after is not None and self.status_polls > self.settles_after
         if gone:
             return {
@@ -166,6 +168,27 @@ def test_a_stop_that_never_settles_fails_the_command_rather_than_passing_silentl
     assert result.exit_code != 0, (
         "the stop was never confirmed, so a `stop && next-step` chain would proceed against an "
         f"app that is still deployed. output={result.output!r}"
+    )
+
+
+def test_the_poll_does_not_ask_the_worker_for_logs_it_will_not_read(stub, fast_clock):
+    """The wait reads one key, `status`, so it must not pay for thirty log lines per poll.
+
+    `get_app_status` defaults to `logs_tail=30`, collected per replica per call. Raising the
+    default timeout to 180s made that up to ninety log collections for a single stop, none of
+    which this command looks at. Asserted on EVERY poll, not just the first: a loop that sends
+    the flag once and then falls back to a bare call would otherwise pass.
+    """
+    w = stub(_StubWorker(settles_after=None))
+    _run(["stop", APP, "--yes"])
+
+    assert w.status_polls > 1, (
+        f"premise: this arm needs several polls to be meaningful, got {w.status_polls}"
+    )
+    offenders = [k for k in w.status_kwargs if k.get("logs_tail") != 0]
+    assert not offenders, (
+        f"{len(offenders)} of {len(w.status_kwargs)} status polls asked the worker to collect "
+        f"logs this command never reads: {offenders[:3]}"
     )
 
 
