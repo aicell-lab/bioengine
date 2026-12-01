@@ -2686,12 +2686,33 @@ class EntryDeployment:
         # Coerce rather than refuse: ``keywords=mitochondria`` is the natural thing to
         # type in a URL, and refusing it would break the obvious call while fixing nothing
         # a caller wants.
+        # Split on commas, do NOT wrap the whole string. The published curl
+        # examples showed ``?keywords=nuclei,segmentation`` as the way to filter,
+        # and wrapping that whole value produces the single tag
+        # ``"nuclei,segmentation"``, which matches NOTHING. Measured against the
+        # live collection, forwarding each form as a list:
+        #
+        #   ["nuclei", "segmentation"]   -> 5 models
+        #   ["nuclei,segmentation"]      -> 0 models
+        #   ["nuclei", " segmentation"]  -> 5 models   (so stripping is harmless)
+        #
+        # So wrapping would move the comma form from "silently unfiltered" to
+        # "silently EMPTY" -- the same silent wrong-pool failure this is meant to
+        # remove, pointing the other way.
+        #
+        # KNOWN LIMIT, not fixed here and not fixable in this method: a repeated
+        # parameter, ``?keywords=nuclei&keywords=segmentation``, delivers only ONE
+        # value to this function. The other is gone before the call, so the filter
+        # silently uses a single tag. Callers wanting several tags over HTTP should
+        # use the comma form, or POST/RPC with a real list.
         if isinstance(keywords, str):
+            parsed = [k.strip() for k in keywords.split(",")]
+            parsed = [k for k in parsed if k]
             logger.info(
-                f"🔍 Coercing keywords={keywords!r} to a one-element list: a GET query "
-                f"string delivers a bare string where a list is declared."
+                f"🔍 Parsing keywords={keywords!r} into {parsed!r}: a GET query string "
+                f"delivers a bare string where a list is declared."
             )
-            keywords = [keywords]
+            keywords = parsed or None
         logger.info(f"🔍 Searching models with keywords={keywords}, limit={limit}")
         collection_id = "bioimage-io/bioimage.io"
 

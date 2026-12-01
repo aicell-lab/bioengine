@@ -56,8 +56,20 @@ def _method_of(cls, name: str, instance):
 
 # The live collection's answer to keywords=["mitochondria"], limit=5, and to the
 # unfiltered call. Copied from the measurement in the docstring, not invented.
-_MATCHING = ["hiding-blowfish", "kind-seashell", "shivering-raccoon"]
-_EVERYTHING = ["affable-shark", "impartial-shrimp", "hiding-blowfish"]
+# Tag sets, so the double matches a keyword against a model's TAGS exactly, the
+# way the real collection does. Substring matching would make a comma-joined
+# value like "nuclei,segmentation" fail for the wrong reason -- it has to fail
+# because no model carries that as a single tag, which is what was measured
+# live: ["nuclei","segmentation"] returns 5 models and ["nuclei,segmentation"]
+# returns 0.
+_TAGS = {
+    "affable-shark": ["nuclei", "segmentation", "unet"],
+    "chatty-frog": ["nuclei", "segmentation"],
+    "kind-seashell": ["mitochondria", "seashell"],
+    "hiding-blowfish": ["mitochondria", "em"],
+    "impartial-shrimp": ["cells", "segmentation"],
+}
+_EVERYTHING = sorted(_TAGS)
 
 
 class _FakeArtifactManager:
@@ -74,8 +86,11 @@ class _FakeArtifactManager:
     async def list(self, parent_id=None, filters=None, keywords=None, limit=None, **kw):
         self.received = keywords
         if isinstance(keywords, list):
-            names = [n for n in _EVERYTHING + _MATCHING if any(k in n for k in keywords)]
+            # a model matches if it carries ANY of the requested tags, exactly
+            names = [n for n in _EVERYTHING
+                     if any(k in _TAGS[n] for k in keywords)]
         else:
+            # a str (or None) is ignored: the measured no-op that hid this bug
             names = list(_EVERYTHING)
         return [{"alias": n, "id": f"bioimage-io/{n}", "manifest": {"description": n}}
                 for n in names[: (limit or 10)]]
@@ -94,7 +109,7 @@ class _Entry:
         self.artifact_manager = _FakeArtifactManager()
 
     async def _runnable_model_ids(self):
-        return set(_EVERYTHING + _MATCHING)
+        return set(_EVERYTHING)
 
 
 def _search(instance):
@@ -119,9 +134,9 @@ async def test_an_impossible_keyword_returns_nothing_over_the_http_shape():
 async def test_a_real_keyword_filters_over_the_http_shape():
     """And a keyword that does match must not return the unfiltered set."""
     e = _Entry()
-    out = await _search(e)(keywords="seashell", limit=5)
-    ids = [m.get("model_id") for m in out]
-    assert ids == ["kind-seashell"], ids
+    out = await _search(e)(keywords="mitochondria", limit=5)
+    ids = sorted(m.get("model_id") for m in out)
+    assert ids == ["hiding-blowfish", "kind-seashell"], ids
 
 
 @pytest.mark.asyncio
@@ -163,3 +178,51 @@ async def test_the_fake_manager_really_ignores_a_string():
     assert [x["alias"] for x in ignored] == _EVERYTHING  # the fake's own shape
     honoured = await m.list(keywords=["zzzznotathing"], limit=5)
     assert honoured == []
+    # and a comma-joined value is NOT a tag anyone carries
+    joined = await m.list(keywords=["nuclei,segmentation"], limit=5)
+    assert joined == [], "a comma-joined tag must match nothing, as measured live"
+
+
+@pytest.mark.asyncio
+async def test_a_comma_separated_value_becomes_several_tags():
+    """The form the published examples recommended, and the one a naive
+    coercion breaks.
+
+    Wrapping the whole string yields the single tag ``"nuclei,segmentation"``,
+    which matches NOTHING: measured live, ``["nuclei","segmentation"]`` returns
+    5 models and ``["nuclei,segmentation"]`` returns 0. So a wrapping fix moves
+    this query from silently unfiltered to silently EMPTY, which is the same
+    silent wrong-pool failure pointing the other way.
+    """
+    e = _Entry()
+    out = await _search(e)(keywords="nuclei,segmentation", limit=5)
+    assert e.artifact_manager.received == ["nuclei", "segmentation"], (
+        e.artifact_manager.received
+    )
+    ids = sorted(m.get("model_id") for m in out)
+    assert ids == ["affable-shark", "chatty-frog", "impartial-shrimp"], ids
+
+
+@pytest.mark.asyncio
+async def test_whitespace_around_a_comma_is_stripped():
+    """``?keywords=nuclei, segmentation`` is the natural thing to type.
+
+    Measured live that stripping changes nothing: POST ``["nuclei"," segmentation"]``
+    returns the same 5 models as the clean list, so the strip is safe rather
+    than merely tidy.
+    """
+    e = _Entry()
+    await _search(e)(keywords="nuclei, segmentation", limit=5)
+    assert e.artifact_manager.received == ["nuclei", "segmentation"]
+
+
+@pytest.mark.asyncio
+async def test_an_all_separator_value_is_treated_as_no_filter():
+    """``?keywords=`` or ``?keywords=,`` must not become a list of empties.
+
+    ``[""]`` is not the same as no filter, and it is not what a caller means.
+    """
+    e = _Entry()
+    out = await _search(e)(keywords=",", limit=5)
+    assert e.artifact_manager.received is None
+    assert len(out) == len(_EVERYTHING)
