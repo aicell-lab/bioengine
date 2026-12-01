@@ -362,7 +362,7 @@ def describe_placement(
             "total is what each node could ever hold; used is what the cluster status reports as "
             "already taken. used may ALREADY INCLUDE this deployment's own replica lease -- Ray "
             "counts a granted lease against a node while the replica is still pending -- so a node "
-            "whose free figure looks short by about one replica's worth may be the node this "
+            "whose total minus used looks short by about one replica's worth may be the node this "
             "replica is already being placed on. unschedulable is computed from total only and is "
             "never affected by these used figures."
         )

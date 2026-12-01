@@ -334,9 +334,29 @@ class TestProjection:
         lowered = note.lower()
         assert "used" in lowered
         assert "lease" in lowered, "the note must name the own-lease mechanism"
+        # `lease` alone is satisfied by "used and lease figures as reported", which warns
+        # nobody: the whole point is that the lease may be the READER'S OWN, and that it is
+        # charged while the replica is still PENDING. Both words were measured to be
+        # droppable without reddening this arm, so both are asserted.
+        assert "own" in lowered, (
+            "the note must say the lease may be THIS replica's own, not merely that "
+            "leases exist -- a reader who thinks the lease is someone else's draws the "
+            "opposite conclusion from the same number"
+        )
+        assert "pending" in lowered, (
+            "the note must name WHEN the lease is charged, or a reader cannot tell which "
+            "of their own deployments the figure could be counting"
+        )
         assert "unschedulable is computed from total" in lowered, (
             "the note must say unschedulable does NOT depend on used, or a reader may "
             "distrust the boolean because the used figures look wrong"
+        )
+        # The payload carries `total` and `used`; there is no `free` key anywhere in it.
+        # A note that tells the reader to look at a "free figure" names a field they will
+        # not find, which is the same defect as the note itself warns about.
+        assert "free" not in lowered, (
+            "the note must describe the figures the payload actually carries "
+            f"(total, used) and not invent a free one: {note!r}"
         )
 
     def test_it_does_not_reuse_the_application_level_field_name(self):
