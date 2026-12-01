@@ -171,13 +171,30 @@ def test_a_stop_that_never_settles_fails_the_command_rather_than_passing_silentl
     )
 
 
-def test_the_poll_does_not_ask_the_worker_for_logs_it_will_not_read(stub, fast_clock):
-    """The wait reads one key, `status`, so it must not pay for thirty log lines per poll.
+#: The largest log tail the settle poll may ask for. The wait reads one key, `status`, and
+#: `get_app_status` defaults to 30 lines per stream per replica; at the 180s default that is up
+#: to ninety such collections for one stop.
+#:
+#: The lower bound is the part worth stating. **0 does not mean "none" on this path.** Ray's log
+#: agent computes `lines = request.lines if request.lines else 1000`, so a falsy tail becomes a
+#: THOUSAND lines -- about 33x the default the smaller tail is meant to avoid. An earlier version
+#: of this arm asserted `logs_tail == 0` and so pinned that regression in place while reading as a
+#: reduction. A negative value is worse still: -1 is "all available logs".
+_MAX_POLL_LOG_TAIL = 1
 
-    `get_app_status` defaults to `logs_tail=30`, collected per replica per call. Raising the
-    default timeout to 180s made that up to ninety log collections for a single stop, none of
-    which this command looks at. Asserted on EVERY poll, not just the first: a loop that sends
-    the flag once and then falls back to a bare call would otherwise pass.
+
+def test_the_settle_poll_asks_for_a_minimal_log_tail_and_never_a_falsy_one(stub, fast_clock):
+    """Bounds, not a literal, and the lower bound is as load-bearing as the upper one.
+
+    Asserted on EVERY poll, not just the first: a loop that sends the flag once and then falls
+    back to a bare call would otherwise pass.
+
+    **What this arm cannot do**, stated rather than implied: it drives a stub, so it observes the
+    ARGUMENT and not what Ray does with it. The claim that 0 means a thousand lines is measured
+    elsewhere — against ray 2.55.1, `tail=30` returned 30 lines, `tail=0` returned 1000, `tail=-1`
+    returned everything, and `ray/dashboard/modules/log/log_agent.py` contains
+    `lines = request.lines if request.lines else 1000`. This arm's job is only to keep the
+    argument inside the range that measurement justifies.
     """
     w = stub(_StubWorker(settles_after=None))
     _run(["stop", APP, "--yes"])
@@ -185,10 +202,26 @@ def test_the_poll_does_not_ask_the_worker_for_logs_it_will_not_read(stub, fast_c
     assert w.status_polls > 1, (
         f"premise: this arm needs several polls to be meaningful, got {w.status_polls}"
     )
-    offenders = [k for k in w.status_kwargs if k.get("logs_tail") != 0]
+
+    def _bad(kwargs):
+        tail = kwargs.get("logs_tail", "<ABSENT>")
+        if tail == "<ABSENT>":
+            return "did not bound the log tail at all (worker default 30 applies)"
+        if not isinstance(tail, int) or isinstance(tail, bool):
+            return f"logs_tail is not an int: {tail!r}"
+        if tail < 1:
+            return (
+                f"logs_tail={tail} is falsy or negative, which on this path means MORE logs, "
+                "not fewer: Ray turns a falsy tail into 1000 lines and -1 into all of them"
+            )
+        if tail > _MAX_POLL_LOG_TAIL:
+            return f"logs_tail={tail} exceeds the minimal tail this poll needs"
+        return None
+
+    offenders = [(k, why) for k in w.status_kwargs if (why := _bad(k))]
     assert not offenders, (
-        f"{len(offenders)} of {len(w.status_kwargs)} status polls asked the worker to collect "
-        f"logs this command never reads: {offenders[:3]}"
+        f"{len(offenders)} of {len(w.status_kwargs)} status polls asked for a log tail this "
+        f"command neither reads nor should pay for: {offenders[:3]}"
     )
 
 

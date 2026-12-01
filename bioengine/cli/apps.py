@@ -845,12 +845,18 @@ def stop(app_id, yes, wait, timeout, worker_service_id, token, server_url):
         last_status = None
         while True:
             try:
-                # logs_tail=0: this poll only ever reads `status`, and the default of 30
-                # makes the worker collect thirty log lines per replica per poll. At the
-                # 180s default that is up to ninety such reads for one stop, none of which
-                # anything looks at.
+                # This poll reads one key, `status`, so it asks for the smallest log tail it
+                # can rather than the default 30 per stream per replica. At the 180s default
+                # that is up to ninety reads for one stop, none of which anything looks at.
+                #
+                # **1, NOT 0.** Zero does not mean "no logs" anywhere on this path: Ray's log
+                # agent computes `lines = request.lines if request.lines else 1000`, so a
+                # falsy value becomes ONE THOUSAND lines -- about 33x the default this is
+                # trying to reduce. Measured against ray 2.55.1: tail=30 -> 30 lines,
+                # tail=0 -> 1000, tail=-1 -> everything. Skipping log collection outright
+                # would need a worker-side change and belongs in its own PR.
                 result = await worker.get_app_status(
-                    application_ids=[app_id], logs_tail=0
+                    application_ids=[app_id], logs_tail=1
                 )
             except Exception as exc:
                 error_exit(
@@ -878,9 +884,10 @@ def stop(app_id, yes, wait, timeout, worker_service_id, token, server_url):
             f"{timeout:g}s the worker still reports it as "
             f"{last_status or 'present'}. It may still be shutting down. This command is NOT "
             "reporting it as stopped, because it was not observed to stop. Check with "
-            f"`bioengine apps status {app_id}`: once the worker no longer has the application, "
-            "the stop finished. Running `apps stop` again is not a way to keep waiting — the "
-            "worker refuses a stop for an application it no longer has."
+            f"`bioengine apps status {app_id}`: if the worker no longer has the application, "
+            "the stop finished. Re-running `apps stop` does not extend this wait — it either "
+            "schedules a second undeployment of an application that is already shutting down, "
+            "or is refused outright once the worker no longer has it."
         )
 
     asyncio.run(_run())
