@@ -140,6 +140,27 @@ _CAPACITY_KEY_BY_RESOURCE = {
     "VRAM_MB": "total_vram_mb",
 }
 
+# The booked half of the same four. These feed the REPORTED numbers only; they are never
+# compared against a requirement here. `unschedulable` reads totals alone, so it stays a
+# statement about what the cluster could EVER do rather than one that flaps whenever a
+# node gets busy -- and no verdict is derived from what is booked, because this payload
+# cannot tell a replica's own granted lease from anyone else's (see describe_placement).
+#
+# VRAM_MB is here and MUST be: `proxy_actor.get_cluster_state` writes `used_vram_mb`
+# per node ("VRAM_MB booked by the scheduler"), and on a node that advertises VRAM_MB
+# it is VRAM and not GPU that bounds packing, because each replica books only a 0.01
+# GPU handle. Leaving it out made a VRAM-full, GPU-idle node read as having room.
+#
+# A resource a node does not report at all is still OMITTED rather than assumed free:
+# treating an unknown as free is the one direction that turns silence into a false
+# "it fits".
+_USED_KEY_BY_RESOURCE = {
+    "CPU": "used_cpu",
+    "GPU": "used_gpu",
+    "memory": "used_memory",
+    "VRAM_MB": "used_vram_mb",
+}
+
 
 def largest_node_capacity(
     nodes: Optional[Dict[str, Dict[str, Any]]],
@@ -166,6 +187,69 @@ def largest_node_capacity(
             if total > capacity.get(resource, -1.0):
                 capacity[resource] = total
     return capacity
+
+
+def _node_capacity(node: Dict[str, Any], keys: Dict[str, str]) -> Dict[str, float]:
+    """One node's figures for the comparable resources, under ``keys``.
+
+    A resource the node does not report is OMITTED rather than defaulted. Defaulting
+    a total to zero would invent a shortfall; defaulting a booking to zero would
+    invent room. Silence stays silence.
+    """
+    out: Dict[str, float] = {}
+    for resource, key in keys.items():
+        try:
+            out[resource] = float(node[key])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _fits_on_any_node(
+    required: Dict[str, Any],
+    nodes: Optional[Dict[str, Dict[str, Any]]],
+) -> Tuple[bool, bool]:
+    """``(fits, comparable)`` -- does ONE node have the TOTAL capacity for EVERY
+    comparable requirement?
+
+    This is the question ``largest_node_capacity`` cannot answer. That function takes
+    the maximum of each resource independently, so a cluster whose only GPU is on one
+    node and whose largest CPU count is on another reports a combination no single
+    node has. A replica is one actor on one node, so the resources have to be ANDed
+    per node.
+
+    Totals, never bookings: this answers "could any node EVER hold it", which must not
+    move when a node gets busy. What is booked right now is reported as numbers in
+    ``capacity_by_node`` and judged by the reader, because the status cannot tell a
+    replica's own granted lease from anyone else's.
+
+    ``comparable`` is False when nothing could be compared on any node at all. As
+    everywhere else in this module, "we could not look" is reported as no finding
+    rather than as a shortfall.
+    """
+    any_comparable = False
+    for node in (nodes or {}).values():
+        if not isinstance(node, dict):
+            continue
+        caps = _node_capacity(node, _CAPACITY_KEY_BY_RESOURCE)
+        ok = True
+        compared_here = False
+        for name, needed in required.items():
+            if name not in caps:
+                continue
+            try:
+                needed_f = float(needed)
+            except (TypeError, ValueError):
+                continue
+            compared_here = True
+            if needed_f > caps[name] + _EPSILON:
+                ok = False
+                break
+        if compared_here:
+            any_comparable = True
+            if ok:
+                return True, True
+    return False, any_comparable
 
 
 def placement_shortfall(
@@ -215,9 +299,78 @@ def describe_placement(
 ) -> Dict[str, Any]:
     """The projection ``get_app_status`` adds per deployment.
 
-    ``unschedulable`` is true only when a requirement was read AND no single node
-    could ever hold it, so a caller never has to tell an absent key from a false one,
-    and never has to parse ``replica_states`` or the message itself.
+    ``unschedulable`` is STRUCTURAL -- true only when a requirement was read AND no
+    single node could EVER hold it, whatever the cluster is doing right now. It is
+    ANDed per node over node TOTALS: a replica is one actor on one node, so taking
+    each resource's maximum independently (which ``largest_node_capacity`` does)
+    reports combinations no single node has. Totals and not bookings, so a health
+    check reading this does not flap every time a node gets busy.
+
+    ``required`` and ``capacity_by_node`` are the NUMBERS, reported whenever a
+    requirement could be read, and deliberately NOT turned into a verdict about
+    whether the cluster has room right now.
+
+    **That verdict is not computable here, which is why it is absent.** Serve writes
+    this message with the replica's own lease already granted, so ``used_*`` can
+    already contain the requirement being asked about -- and nothing in this payload
+    separates a replica's own lease from anyone else's. ``node_id`` does not: it is
+    still ``None`` through ``PENDING_ALLOCATION``, which is where a healthy
+    ``runtime_env`` build sits. A boolean built on that would read "no room" on every
+    ordinary cold start of a replica needing more than half its node, which is the
+    same self-reservation trap this module's own docstring refutes for the message's
+    ``available`` figure.
+
+    So the reader gets ``total`` and ``used`` per node and subtracts for itself,
+    knowing what the numbers do and do not mean. **``used_*`` may include this
+    replica's own lease.** A reader comparing them should treat a shortfall of
+    roughly its own requirement as "mine, already placed" rather than "no room".
+
+    ``capacity_note`` carries that same warning IN BAND, because a caller reads the
+    payload and not this docstring, and it is the ``used`` figures they subtract with.
+
+    Every key is always present -- empty rather than absent when there is nothing to
+    say -- because an absent key and an empty one read the same through ``.get()``.
     """
     shortfall = placement_shortfall(message, nodes)
-    return {"unschedulable": bool(shortfall), "placement_shortfall": shortfall}
+    structural = bool(shortfall)
+    detail: Dict[str, Any] = {}
+
+    pair = parse_resource_pair(message)
+    required = pair[0] if pair else {}
+    if required:
+        fits, comparable = _fits_on_any_node(required, nodes)
+        if comparable and not fits:
+            # Every comparable resource fits SOME node, or `shortfall` would already
+            # say otherwise -- but no ONE node holds the combination.
+            structural = True
+        detail = {
+            node_id: {
+                "total": _node_capacity(node, _CAPACITY_KEY_BY_RESOURCE),
+                "used": _node_capacity(node, _USED_KEY_BY_RESOURCE),
+            }
+            for node_id, node in (nodes or {}).items()
+            if isinstance(node, dict)
+        }
+
+    # The caveat travels IN BAND, not only in this docstring: a `get_app_status` caller sees the
+    # payload and never the source, and `used` is exactly the figure they will subtract with. Empty
+    # rather than absent when there is no requirement to caveat, for the same reason every other key
+    # here is always present.
+    note = ""
+    if required:
+        note = (
+            "total is what each node could ever hold; used is what the cluster status reports as "
+            "already taken. used may ALREADY INCLUDE this deployment's own replica lease -- Ray "
+            "counts a granted lease against a node while the replica is still pending -- so a node "
+            "whose total minus used looks short by about one replica's worth may be the node this "
+            "replica is already being placed on. unschedulable is computed from total only and is "
+            "never affected by these used figures."
+        )
+
+    return {
+        "unschedulable": structural,
+        "placement_shortfall": shortfall,
+        "required": dict(required),
+        "capacity_by_node": detail,
+        "capacity_note": note,
+    }

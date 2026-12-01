@@ -294,12 +294,81 @@ class TestNoVerdictWithoutEvidence:
 
 
 class TestProjection:
-    def test_both_keys_are_always_present(self):
+    def test_every_key_is_always_present(self):
         # An absent key and a false one read the same through .get(), so a consumer
-        # must never have to tell them apart.
+        # must never have to tell them apart. This asserts the EXACT set, so adding a
+        # key without deciding its empty value fails here rather than in a caller.
         for message in (None, TINY_WAKE_UP, TOO_BIG_FOR_ANY_NODE):
             projection = describe_placement(message, ONE_SMALL_NODE)
-            assert set(projection) == {"unschedulable", "placement_shortfall"}
+            assert set(projection) == {
+                "unschedulable",
+                "placement_shortfall",
+                "required",
+                "capacity_by_node",
+                "capacity_note",
+            }
+
+    def test_capacity_note_is_present_even_with_nothing_to_caveat(self):
+        """The note is EMPTY, never absent, when no requirement was read.
+
+        It caveats `used`, so it has nothing to say when there is no requirement and
+        `capacity_by_node` is empty. Making it conditional instead would hand a
+        consumer the absent-versus-empty distinction this projection exists to avoid.
+        """
+        projection = describe_placement(None, ONE_SMALL_NODE)
+        assert projection["required"] == {}
+        assert projection["capacity_note"] == ""
+
+    def test_capacity_note_warns_that_used_may_hold_this_replicas_own_lease(self):
+        """The caveat has to travel IN BAND: a caller reads the payload, not the source.
+
+        `used` is the figure a reader subtracts with, and it can already contain the
+        lease of the very replica being asked about -- so a shortfall of roughly one
+        replica's worth may mean "mine, already placed" rather than "no room". A
+        reader who never sees this warning draws the opposite conclusion.
+        """
+        projection = describe_placement(TOO_BIG_FOR_ANY_NODE, ONE_SMALL_NODE)
+        note = projection["capacity_note"]
+        assert projection["required"], "precondition: a requirement must have been read"
+        assert isinstance(note, str) and note, "the note must be populated here"
+        lowered = note.lower()
+
+        # WHOLE WORDS, not substrings, and the difference is not pedantry: every one of
+        # these words is a substring of a common English word that carries the opposite
+        # weight. "own" hides inside "known", "pending" inside "depending", "lease"
+        # inside "please" and "release", "used" inside "unused" and "caused". A note
+        # reading "used and lease figures as known while pending" passed the substring
+        # form of this arm while telling the reader nothing -- measured, in review.
+        def says(word, why):
+            assert re.search(rf"\b{word}\b", lowered), f"{why}: {note!r}"
+
+        says("used", "the note must name the figure it is caveating")
+        says(
+            "lease",
+            "the note must name the own-lease mechanism, not merely gesture at capacity",
+        )
+        says(
+            "own",
+            "the note must say the lease may be THIS replica's own, not merely that "
+            "leases exist -- a reader who thinks the lease is someone else's draws the "
+            "opposite conclusion from the same number",
+        )
+        says(
+            "pending",
+            "the note must name WHEN the lease is charged, or a reader cannot tell which "
+            "of their own deployments the figure could be counting",
+        )
+        assert "unschedulable is computed from total" in lowered, (
+            "the note must say unschedulable does NOT depend on used, or a reader may "
+            "distrust the boolean because the used figures look wrong"
+        )
+        # The payload carries `total` and `used`; there is no `free` key anywhere in it.
+        # A note that tells the reader to look at a "free figure" names a field they will
+        # not find, which is the same defect as the note itself warns about.
+        assert "free" not in lowered, (
+            "the note must describe the figures the payload actually carries "
+            f"(total, used) and not invent a free one: {note!r}"
+        )
 
     def test_it_does_not_reuse_the_application_level_field_name(self):
         # `resource_shortfall` already means the deploy-time check's report, at the
@@ -336,3 +405,213 @@ def test_the_literals_this_parses_are_the_ones_serve_writes():
     assert (
         "{required}" + placement._AVAILABLE_PREFIX + "{available}" in joined
     ), "Serve no longer writes availability under this label, or not right after it"
+
+
+# ---------------------------------------------------------------------------
+# Two separate questions: "could any node EVER hold this" and "can one hold it NOW".
+#
+# `largest_node_capacity` takes each resource's maximum INDEPENDENTLY, so a cluster
+# whose only GPU is on one node and whose largest CPU count is on another reports a
+# combination no single node has. A replica is one actor on one node, so the resources
+# have to be ANDed per node.
+#
+# The two cases below were measured as live defects before the fix:
+#   A  gpu on one node, cpu on another  -> read as placeable, pended forever
+#   B  one node, gpu free, cpu fully booked -> read as placeable; THIS is the incident
+#      that was reported ("the only node with a free GPU had used_cpu == total_cpu == 10")
+#
+# They get DIFFERENT TREATMENT, not different fields. A is structural and `unschedulable`
+# now catches it. B gets no verdict at all, only numbers: this payload cannot tell a
+# replica's own granted lease from anyone else's, so a "no room right now" boolean would
+# read true on every healthy cold start of a replica needing more than half its node.
+# The arms for B therefore assert what the reader is SHOWN, not what the worker concluded.
+# ---------------------------------------------------------------------------
+
+
+def _busy_node(
+    cpu=4.0, used_cpu=0.0, gpu=0.0, used_gpu=0.0, memory=16 * GIB, used_memory=0.0
+):
+    """A node that reports its bookings as well as its totals."""
+    return {
+        "total_cpu": cpu,
+        "used_cpu": used_cpu,
+        "total_gpu": gpu,
+        "used_gpu": used_gpu,
+        "total_memory": memory,
+        "used_memory": used_memory,
+        "total_vram_mb": 0.0,
+    }
+
+
+NEEDS_CPU_AND_GPU = _slow_allocation({"CPU": 5.0, "GPU": 1.0}, {"CPU": 5.0, "GPU": 1.0})
+
+
+class TestResourcesAreAndedPerNode:
+    def test_a_genuinely_placeable_request_fits(self):
+        """The control. Without it, a change that marked everything unschedulable
+        would satisfy every other arm in this class."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0, used_gpu=0.0)}
+        assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is False
+
+    def test_a_requirement_split_across_two_nodes_is_unschedulable(self):
+        """CASE A. Each resource fits SOME node; no node holds both."""
+        nodes = {
+            "gpu_node": _busy_node(cpu=2.0, gpu=1.0),
+            "cpu_node": _busy_node(cpu=10.0, gpu=0.0),
+        }
+        assert largest_node_capacity(nodes)["CPU"] == 10.0
+        assert largest_node_capacity(nodes)["GPU"] == 1.0
+        assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is True
+
+    def test_a_busy_node_does_not_flip_unschedulable(self):
+        """CASE B's node. `unschedulable` is a statement about what the cluster could
+        EVER do, so a health check reading it must not flap when a node is merely
+        busy. The contention is reported as numbers instead."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=0.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert p["unschedulable"] is False
+        assert p["placement_shortfall"] == {}
+
+    def test_case_b_is_visible_in_the_numbers(self):
+        """The reported incident, as the reader sees it: one query shows the node that
+        holds the GPU has every CPU booked. No verdict is offered, because the status
+        cannot tell this replica's own lease from anyone else's."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=0.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert p["required"] == {"CPU": 5.0, "GPU": 1.0}
+        n1 = p["capacity_by_node"]["n1"]
+        assert n1["total"]["CPU"] == 10.0 and n1["used"]["CPU"] == 10.0
+        assert n1["total"]["GPU"] == 1.0 and n1["used"]["GPU"] == 0.0
+        # free CPU is 0 against a requirement of 5 -- the reader subtracts.
+        assert n1["total"]["CPU"] - n1["used"]["CPU"] < p["required"]["CPU"]
+
+    def test_no_boolean_verdict_about_current_room_is_published(self):
+        """Pinned because the first implementation shipped one and it was wrong on
+        every healthy cold start: `used_*` can already hold this replica's own lease."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
+        projection = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert set(projection) == {
+            "unschedulable",
+            "placement_shortfall",
+            "required",
+            "capacity_by_node",
+            "capacity_note",
+        }
+        # The exact set above is the pin, and `capacity_note` is a STRING caveat, not a
+        # verdict. Asserting the types as well means the pin cannot be defeated by
+        # publishing the same wrong boolean under a different name: `unschedulable` is
+        # the only bool this projection may contain, and it is structural.
+        booleans = [k for k, v in projection.items() if isinstance(v, bool)]
+        assert booleans == [
+            "unschedulable"
+        ], f"only the structural verdict may be boolean, found {booleans}"
+        assert isinstance(projection["capacity_note"], str)
+
+    def test_the_numbers_are_reported_whenever_a_requirement_was_read(self):
+        idle = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, idle)
+        assert (
+            p["capacity_by_node"]["n1"]["used"]["CPU"] == 0.0
+        ), "the numbers are not conditional on something being wrong"
+
+    def test_an_unreadable_message_reports_no_numbers_rather_than_guessing(self):
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
+        p = describe_placement(None, nodes)
+        assert p["required"] == {}
+        assert p["capacity_by_node"] == {}
+
+    def test_a_node_that_does_not_report_bookings_omits_them(self):
+        """A node with no `used_*` keys says nothing about what is booked. Reporting
+        zero would invent room that may not be there."""
+        nodes = {
+            "n1": _node(cpu=10.0, gpu=1.0)
+        }  # totals only, as the older fixtures are
+        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert p["capacity_by_node"]["n1"]["total"]["CPU"] == 10.0
+        assert "CPU" not in p["capacity_by_node"]["n1"]["used"]
+
+    def test_the_structural_question_still_ignores_bookings(self):
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=1.0)}
+        assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is False
+
+
+class TestVramBoundsPackingWhereItIsAdvertised:
+    """`used_vram_mb` is written per node by `proxy_actor.get_cluster_state` and is
+    documented there as "VRAM_MB booked by the scheduler". On a node that advertises
+    VRAM_MB it is VRAM, not GPU, that bounds packing: each replica books only a 0.01
+    GPU handle, so the GPU column stays near-idle while the node is full. Omitting it
+    from the reported numbers would hide that from the reader entirely."""
+
+    MESSAGE = _slow_allocation(
+        {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+        {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+    )
+
+    @staticmethod
+    def _node(used_vram):
+        return {
+            "total_cpu": 10.0,
+            "used_cpu": 1.0,
+            "total_gpu": 1.0,
+            "used_gpu": 0.01,
+            "total_memory": 64 * GIB,
+            "used_memory": 1 * GIB,
+            "total_vram_mb": 16000.0,
+            "used_vram_mb": used_vram,
+        }
+
+    def test_booked_vram_is_reported(self):
+        p = describe_placement(self.MESSAGE, {"n1": self._node(16000.0)})
+        n1 = p["capacity_by_node"]["n1"]
+        assert (
+            n1["used"]["VRAM_MB"] == 16000.0
+        ), "reading only CPU and GPU makes a VRAM-full node look idle"
+        assert n1["total"]["VRAM_MB"] - n1["used"]["VRAM_MB"] < p["required"]["VRAM_MB"]
+        assert p["unschedulable"] is False, "structurally the node is big enough"
+
+    def test_the_same_node_with_vram_free_shows_the_room(self):
+        """The control: identical node, VRAM unbooked."""
+        p = describe_placement(self.MESSAGE, {"n1": self._node(0.0)})
+        n1 = p["capacity_by_node"]["n1"]
+        assert (
+            n1["total"]["VRAM_MB"] - n1["used"]["VRAM_MB"] >= p["required"]["VRAM_MB"]
+        )
+
+
+class TestTrueWithNoShortfallIsAReadableState:
+    """Before per-node ANDing, `unschedulable == bool(placement_shortfall)` always held,
+    so a reader could key on the dict and never miss a true. Case A breaks that: every
+    resource fits SOME node, so no per-resource shortfall is produced, yet no single
+    node holds the combination.
+
+    That combination is now a real reading and is pinned here, because a consumer
+    keyed on the shortfall dict — the published skill's readings table is one — would
+    otherwise get a `true` with no "why" and no test saying it was intended.
+    """
+
+    SPLIT = {
+        "gpu_node": _busy_node(cpu=2.0, gpu=1.0),
+        "cpu_node": _busy_node(cpu=10.0, gpu=0.0),
+    }
+
+    def test_case_a_is_true_with_an_empty_shortfall(self):
+        p = describe_placement(NEEDS_CPU_AND_GPU, self.SPLIT)
+        assert p["unschedulable"] is True
+        assert (
+            p["placement_shortfall"] == {}
+        ), "no single resource exceeds every node, so there is no per-resource shortfall"
+
+    def test_the_old_invariant_no_longer_holds_and_that_is_deliberate(self):
+        """Stated as its own arm so the change is visible rather than incidental:
+        a reader must not infer `unschedulable` from the shortfall dict."""
+        p = describe_placement(NEEDS_CPU_AND_GPU, self.SPLIT)
+        assert p["unschedulable"] is not bool(p["placement_shortfall"])
+
+    def test_a_single_resource_shortfall_still_fills_the_dict(self):
+        """The control: the pre-existing path is untouched, so a reader that keys on
+        the dict still gets its explanation whenever one resource is the whole story."""
+        one_small = {"n1": _busy_node(cpu=1.0, gpu=0.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, one_small)
+        assert p["unschedulable"] is True
+        assert "CPU" in p["placement_shortfall"]
+        assert p["placement_shortfall"]["CPU"]["largest_node"] == 1.0
