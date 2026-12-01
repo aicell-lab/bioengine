@@ -170,7 +170,7 @@ def test_a_stop_that_never_settles_fails_the_command_rather_than_passing_silentl
 
 
 def test_the_wait_can_be_declined_and_then_the_message_promises_nothing(stub):
-    """--no-wait keeps the old fire-and-forget speed without the false claim."""
+    """--no-wait keeps the old return-immediately speed, without the false claim."""
     w = stub(_StubWorker(settles_after=None))
     result = _run(["stop", APP, "--yes", "--no-wait"])
 
