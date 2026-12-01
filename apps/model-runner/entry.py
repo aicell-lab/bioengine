@@ -2630,6 +2630,27 @@ class EntryDeployment:
         listed here straight to ``infer`` — there is no separate service to
         query and no second step.
         """
+        # A GET query string cannot express a list: ``?keywords=mitochondria`` arrives as
+        # the bare string ``"mitochondria"`` where ``List[str]`` is declared, because the
+        # HTTP route turns each query parameter into a function kwarg. Nothing is dropped
+        # in transit -- an unrecognised name raises TypeError, and scalar ``limit`` takes
+        # effect over HTTP -- so the string really does reach this method.
+        #
+        # The artifact manager does NOT refuse it. Measured 2026-12-01 against the live
+        # collection: ``list(..., keywords=["mitochondria"])`` returns a filtered set,
+        # while ``list(..., keywords="mitochondria")`` returns the UNFILTERED collection.
+        # So forwarding the string silently matched everything and the caller got a full
+        # list back with HTTP 200 and no error anywhere.
+        #
+        # Coerce rather than refuse: ``keywords=mitochondria`` is the natural thing to
+        # type in a URL, and refusing it would break the obvious call while fixing nothing
+        # a caller wants.
+        if isinstance(keywords, str):
+            logger.info(
+                f"🔍 Coercing keywords={keywords!r} to a one-element list: a GET query "
+                f"string delivers a bare string where a list is declared."
+            )
+            keywords = [keywords]
         logger.info(f"🔍 Searching models with keywords={keywords}, limit={limit}")
         collection_id = "bioimage-io/bioimage.io"
 
