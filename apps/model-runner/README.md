@@ -117,8 +117,11 @@ Notes:
   * Cellpose-4 workflows (Cellpose-SAM, Cellpose-DINO)
   * CAREamics-based workflows
 
-  Cellpose-3 models are **not** supported — the runtime ships Cellpose 4.
-  Use the `bioimage-io/cellpose3-runner` app for those.
+  Cellpose-3 models (`CELLPOSE3_MODELS`) are supported too, and run **here**: the
+  default runtime ships Cellpose 4, whose API those architectures do not survive,
+  so `infer` runs them in a second venv built from `requirements-cellpose3.txt`.
+  The choice is automatic and per model id — callers pass the same arguments
+  either way and need no separate service.
 * All versions are **strictly pinned** to ensure reproducibility and avoid runtime incompatibilities.
 
 ## Using the Service

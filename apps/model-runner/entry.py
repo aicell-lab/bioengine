@@ -58,9 +58,15 @@ SUPPORTED_FILES_TYPES = Literal[".npy", ".png", ".tiff", ".tif", ".jpeg", ".jpg"
 
 # Cellpose-3 zoo models. The runtime ships Cellpose 4, whose API these models'
 # architectures do not survive, so ``infer`` runs them under a separate venv
-# built from ``requirements-cellpose3.txt``. Mirrors cellpose3-runner's
-# ``SUPPORTED_MODELS``; ``test`` needs no special handling because it already
-# runs in each model's own conda environment.
+# built from ``requirements-cellpose3.txt``. ``test`` needs no special handling
+# because it already runs in each model's own conda environment.
+#
+# The list was copied from cellpose3-runner's ``SUPPORTED_MODELS``. That is
+# PROVENANCE, not a route: this runner serves these aliases itself, and
+# ``bioimage-io/cellpose3-runner`` does not answer on the public instance
+# (`KeyError: 'Service not found: bioimage-io/*:cellpose3-runner@*'`, measured
+# anonymously). Nothing a caller reads may send them there —
+# ``test_cellpose3_route_in_served_docs.py`` fails if a served docstring does.
 CELLPOSE3_MODELS = (
     "famous-fish",
     "happy-elephant",
@@ -2617,11 +2623,12 @@ class EntryDeployment:
 
         Returns a list of model identifiers with their descriptions that match the search query.
 
-        Results span every Cellpose generation: the Cellpose-4 family
-        (Cellpose-SAM, Cellpose-DINO) runs in this runner's default
-        environment, while Cellpose models older than Cellpose 4 are served by
-        the ``bioimage-io/cellpose3-runner`` app — query that app's
-        ``list_supported_models()`` for its current accepted ids.
+        Results span every Cellpose generation, and all of them are served by
+        THIS runner: the Cellpose-4 family (Cellpose-SAM, Cellpose-DINO) in the
+        default environment, and Cellpose models older than Cellpose 4 in a
+        second venv built from ``requirements-cellpose3.txt``. Pass any id
+        listed here straight to ``infer`` — there is no separate service to
+        query and no second step.
         """
         logger.info(f"🔍 Searching models with keywords={keywords}, limit={limit}")
         collection_id = "bioimage-io/bioimage.io"
@@ -2884,8 +2891,8 @@ class EntryDeployment:
         ),
         cache: Literal["skip", "check", "reuse"] = Field(
             "check",
-            description="Model-cache policy (same meaning on ``infer`` and on "
-            "cellpose3-runner): 'check' (default) verifies the cached package "
+            description="Model-cache policy (same meaning on ``infer``): "
+            "'check' (default) verifies the cached package "
             "against upstream and re-downloads if stale, also re-checking "
             "cached test-report currency; 'skip' forces a complete re-download "
             "and bypasses cached test results; 'reuse' trusts the local cache "
@@ -3935,8 +3942,8 @@ class EntryDeployment:
         ),
         cache: Literal["skip", "check", "reuse"] = Field(
             "check",
-            description="Model-cache policy (same meaning on ``test`` and on "
-            "cellpose3-runner): 'check' (default) verifies the cached package "
+            description="Model-cache policy (same meaning on ``test``): "
+            "'check' (default) verifies the cached package "
             "against upstream and re-downloads if stale, re-checking a warm "
             "model too; 'skip' forces a complete re-download and reload even if "
             "the model is warm; 'reuse' trusts the local cache and any warm "
@@ -3968,11 +3975,14 @@ class EntryDeployment:
         """
         Submit an inference request and return a ``request_id`` immediately.
 
-        Cellpose-4 (Cellpose-SAM / Cellpose-DINO) models run natively here.
-        Cellpose models older than Cellpose 4 are not
-        supported — this runner's runtime ships Cellpose 4, whose API is
-        incompatible. Run them via the ``bioimage-io/cellpose3-runner`` app
-        instead.
+        Every Cellpose generation runs here. Cellpose-4 (Cellpose-SAM /
+        Cellpose-DINO) models run in this runner's default environment.
+        Cellpose models older than Cellpose 4 — the aliases in
+        ``CELLPOSE3_MODELS`` — run in a second venv built from
+        ``requirements-cellpose3.txt``, because the default runtime ships
+        Cellpose 4, whose API those architectures do not survive. The choice is
+        automatic and per model id (``_python_env_for``); callers pass the same
+        arguments either way and need no separate service.
 
         The call resolves URL / S3-path inputs to numpy arrays, spills
         them to disk under ``$HOME/.model-runner-inference/<request_id>/input/``
