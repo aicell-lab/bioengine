@@ -30,7 +30,7 @@ import traceback
 import uuid
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Set, Union
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
 import bioengine
 import httpx
@@ -670,6 +670,16 @@ class EntryDeployment:
     # Bounds both the in-memory record and the on-disk request dir that
     # backs it, whether or not the caller ever polls.
     _INFER_JOBS_TTL_SEC = 3600
+    # How long a presigned result URL lives. MEASURED 2026-12-01 against
+    # ``public/s3-storage``: ``get_file(file_path=..., use_proxy=True)`` returns a
+    # SigV4 link with ``X-Amz-Expires=3600``. It is NOT a default this app can
+    # override -- passing ``ttl`` to ``get_file`` is REJECTED by the service, unlike
+    # ``put_file`` which does take one. So this number mirrors the service and must
+    # not be read as a setting.
+    _RESULT_URL_TTL_SEC = 3600
+    # Re-mint this long before expiry rather than exactly at it, so a caller that
+    # fetches a URL it has just been handed does not race the deadline.
+    _RESULT_URL_RESIGN_MARGIN_SEC = 300
 
     # Per-request scratch on the app's shared PVC-backed HOME. EntryDeployment
     # writes ``input/<key>.npy`` here on ``infer()`` receipt so large
@@ -1637,6 +1647,14 @@ class EntryDeployment:
             # poll on THIS replica has read the outputs into ``result``.
             # Not persisted — a fresh replica re-reads them off disk.
             "_result_materialized": False,
+            # ``{output_key: s3 file_path}`` once the outputs have been
+            # materialised as download URLs. Kept so a later poll can RE-MINT an
+            # expired URL without re-uploading the array: minting is a pure
+            # signature over a path (``_get_download_url``).
+            "_result_url_paths": None,
+            # When the URLs currently in ``result`` were minted, so staleness is a
+            # subtraction rather than a guess.
+            "_result_urls_minted_at": None,
             # Background asyncio.Task handle for ``cancel_request``. Never
             # surfaced in the progress dict.
             "_task": None,
@@ -2551,6 +2569,56 @@ class EntryDeployment:
         )
         return array
 
+    async def _upload_array_for_result(self, array: np.ndarray) -> Tuple[str, str]:
+        """Upload one array and return ``(download_url, file_path)``.
+
+        ``_save_array_to_temp_file`` returns only the URL and discards the path,
+        which is fine for a one-shot conversion but makes re-minting impossible.
+        The path is what lets a later poll hand out a fresh URL for the SAME
+        object instead of re-uploading it.
+        """
+        upload_info = await self.get_upload_url(file_type=".npy")
+        file_path = upload_info["file_path"]
+        buffer = BytesIO()
+        np.save(buffer, array)
+        await self.model_cache.client.put(
+            upload_info["upload_url"], data=buffer.getvalue()
+        )
+        url = await self._get_download_url(file_path)
+        return url, file_path
+
+    async def _resign_result_urls_if_stale(self, job: dict) -> None:
+        """Re-mint the result's download URLs when they are at or near expiry.
+
+        Materialising once is not enough on its own: a presigned URL dies after
+        ``_RESULT_URL_TTL_SEC`` and a job polled later would otherwise be handed a
+        URL that 403s, with nothing in the payload saying why.
+
+        **This guards a TTL change, not a state production can reach today.**
+        Measured 2026-12-01: the URL lives 3600s from minting and the job record is
+        swept at ``completed_at + 3600`` (``_sweep_expired_infer_jobs``), and the
+        mint happens at or after completion. So the job always disappears first and
+        a live poll cannot see an expired URL. It becomes reachable the moment
+        either number moves, which is exactly when a missing re-mint would be
+        invisible, so the code is here and its test injects the expiry.
+        """
+        paths = job.get("_result_url_paths")
+        minted = job.get("_result_urls_minted_at")
+        if not paths or minted is None:
+            return
+        age = time.time() - minted
+        if age < (self._RESULT_URL_TTL_SEC - self._RESULT_URL_RESIGN_MARGIN_SEC):
+            return
+        logger.info(
+            f"🔁 Re-minting {len(paths)} result URL(s) for request "
+            f"{job['job_id']!r}: the previous set is {age:.0f}s old against a "
+            f"{self._RESULT_URL_TTL_SEC}s lifetime."
+        )
+        refreshed = {k: await self._get_download_url(fp) for k, fp in paths.items()}
+        job["result"] = refreshed
+        job["_result_urls_minted_at"] = time.time()
+        await self._persist_infer_job(job)
+
     async def _save_array_to_temp_file(self, array: np.ndarray) -> str:
         """
         Save a NumPy array to a temporary ``.npy`` file in S3 and return a presigned download URL.
@@ -2702,9 +2770,16 @@ class EntryDeployment:
         #
         # KNOWN LIMIT, not fixed here and not fixable in this method: a repeated
         # parameter, ``?keywords=nuclei&keywords=segmentation``, delivers only ONE
-        # value to this function. The other is gone before the call, so the filter
-        # silently uses a single tag. Callers wanting several tags over HTTP should
-        # use the comma form, or POST/RPC with a real list.
+        # value to this function -- the LAST one, measured live 2026-12-01: that
+        # query returns exactly the ``segmentation`` result, not the ``nuclei``
+        # one. The other value is gone before the call, so the filter silently
+        # uses a single tag. Callers wanting several tags over HTTP should use the
+        # comma form, or POST/RPC with a real list.
+        #
+        # Also measured the same day, and worth knowing before reading the filter
+        # as a widening one: the comma form is an AND. ``nuclei`` matches 36
+        # models, ``segmentation`` 130, and ``nuclei,segmentation`` 31 -- exactly
+        # the intersection, where the union is 135.
         if isinstance(keywords, str):
             parsed = [k.strip() for k in keywords.split(",")]
             parsed = [k for k in parsed if k]
@@ -4091,9 +4166,21 @@ class EntryDeployment:
         including across a replica replacement, so scaling the app to
         zero between submit and collect does not lose the result.
 
-        When ``return_download_url=True`` the ``result`` maps output
-        keys to presigned S3 URLs instead of raw arrays; the S3 upload
-        happens on the poll that materialises the result.
+        **Array outputs always come back as presigned download URLs, never as
+        raw arrays.** ``result`` maps each output key to a URL, and the upload
+        happens on the poll that materialises the result. A raw ndarray cannot
+        cross either transport -- the HTTP route cannot encode it and the RPC
+        route stalls on its size -- so returning one made a completed inference
+        unreadable through the documented poll loop.
+
+        ``return_download_url`` therefore no longer decides the SHAPE of
+        ``result``; it decides whether the arrays are also kept on disk. Left
+        False (the default) they are kept, so the URL is a convenience over a
+        result that still exists. Set True they are deleted and the presigned
+        files are the only copy.
+
+        A URL lives one hour from minting. Poll again to get a fresh one: a poll
+        at or near expiry re-mints without re-uploading.
 
         Raises:
             ValueError: if ``model_id`` is a URL, or the resolved
@@ -4536,19 +4623,32 @@ class EntryDeployment:
             await self._persist_infer_job(job)
             return
 
+        # Arrays are returned as download URLs on BOTH paths, because a raw
+        # ndarray cannot cross either transport: the HTTP route refuses to encode
+        # it (``TypeError: Object of type bytes is not JSON serializable``) and the
+        # RPC route stalls on the payload size. Before this, a completed
+        # array-output inference was unreadable through the documented poll loop by
+        # either route, so no working caller is changed by converting here.
+        #
+        # ``return_download_url`` still decides ONE thing: whether the arrays stay
+        # on disk. With it set the caller asked for URLs and the files are the
+        # durable copy, as before. Without it the arrays are KEPT, so the URLs are
+        # a convenience over a result that still exists rather than the only copy
+        # with an hour to live.
+        converted: Dict[str, str] = {}
+        url_paths: Dict[str, str] = {}
+        for key, array in outputs.items():
+            url, file_path = await self._upload_array_for_result(array)
+            converted[key] = url
+            url_paths[key] = file_path
+        job["result"] = converted
+        job["_result_url_paths"] = url_paths
+        job["_result_urls_minted_at"] = time.time()
+        job["_result_materialized"] = True
+        await self._persist_infer_job(job)
         if job["return_download_url"]:
-            converted: Dict[str, str] = {}
-            for key, array in outputs.items():
-                converted[key] = await self._save_array_to_temp_file(array)
-            job["result"] = converted
-            job["_result_materialized"] = True
-            await self._persist_infer_job(job)
-            # The presigned URLs are the durable copy now.
+            # The caller asked for URLs; the presigned files are the durable copy.
             await asyncio.to_thread(shutil.rmtree, str(output_dir), ignore_errors=True)
-        else:
-            job["result"] = outputs
-            job["_result_materialized"] = True
-            await self._persist_infer_job(job)
 
         logger.info(
             f"📤 Materialized {len(outputs)} output(s) for request " f"{request_id!r}."
@@ -4583,9 +4683,18 @@ class EntryDeployment:
             }
 
         On the FIRST poll after ``result`` becomes available the
-        outputs are read off ``<request_id>/output/*.npy`` and cached in
-        memory, converted to presigned S3 URLs if
-        ``return_download_url=True`` was set on submit. Subsequent polls
+        outputs are read off ``<request_id>/output/*.npy``, uploaded, and
+        ``result`` is returned as ``{output_key: presigned download URL}`` --
+        ALWAYS, not only when ``return_download_url=True`` was set on submit.
+        That flag now controls only whether the ``.npy`` files are also kept on
+        disk. Raw arrays are never returned, because neither transport can carry
+        them: the HTTP route cannot encode an ndarray and the RPC route stalls on
+        the payload.
+
+        Each URL is valid for one hour from minting. A poll at or near expiry
+        re-mints the URLs for the same objects, so a later poll is handed a
+        working URL rather than an expired one, and no array is uploaded twice.
+        Subsequent polls
         return the cached result until the TTL (1 hour after completion)
         sweeps it.
 
@@ -4608,5 +4717,9 @@ class EntryDeployment:
         # error stored via ``_execute_infer``, so nothing to materialise.
         if job["state"] == "completed" and not job["_result_materialized"]:
             await self._materialize_infer_result(job)
+
+        # A result materialised on an earlier poll carries URLs with a finite
+        # lifetime. Hand out fresh ones rather than expired ones.
+        await self._resign_result_urls_if_stale(job)
 
         return self._infer_job_progress(job)

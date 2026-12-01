@@ -30,7 +30,8 @@ impossible keyword means the parameter never reached the filter.
 
 **How these arms discriminate.** ``_FakeArtifactManager`` reproduces the
 measured behaviour above rather than an idealised one: handed a list it
-filters, handed a string it returns everything. That is what makes
+filters -- as an AND over tags, which is what the live collection
+does -- and handed a string it returns everything. That is what makes
 ``test_an_impossible_keyword_returns_nothing_over_the_http_shape`` fail on a
 tree without the fix for the SAME reason production did, instead of failing
 merely because a helper is missing. The two arms that assert the manager's
@@ -86,8 +87,13 @@ class _FakeArtifactManager:
     async def list(self, parent_id=None, filters=None, keywords=None, limit=None, **kw):
         self.received = keywords
         if isinstance(keywords, list):
-            # a model matches if it carries ANY of the requested tags, exactly
-            names = [n for n in _EVERYTHING if any(k in _TAGS[n] for k in keywords)]
+            # A model matches if it carries ALL of the requested tags. This is an
+            # AND, measured live 2026-12-01 against the collection: ``nuclei``
+            # returns 36 models, ``segmentation`` 130, and ``nuclei,segmentation``
+            # 31 -- exactly the intersection, where the union is 135. An earlier
+            # version of this double used ANY, which made the filter look wider
+            # than it is and would have let a widening regression pass.
+            names = [n for n in _EVERYTHING if all(k in _TAGS[n] for k in keywords)]
         else:
             # a str (or None) is ignored: the measured no-op that hid this bug
             names = list(_EVERYTHING)
@@ -202,7 +208,10 @@ async def test_a_comma_separated_value_becomes_several_tags():
         "segmentation",
     ], e.artifact_manager.received
     ids = sorted(m.get("model_id") for m in out)
-    assert ids == ["affable-shark", "chatty-frog", "impartial-shrimp"], ids
+    # AND, not OR: impartial-shrimp carries ``segmentation`` but not ``nuclei``,
+    # so it is excluded. Under the ANY semantics this double used to implement it
+    # would have been included, which is the inaccuracy this corrects.
+    assert ids == ["affable-shark", "chatty-frog"], ids
 
 
 @pytest.mark.asyncio
