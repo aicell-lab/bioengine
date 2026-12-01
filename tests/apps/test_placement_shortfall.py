@@ -351,13 +351,16 @@ def test_the_literals_this_parses_are_the_ones_serve_writes():
 # combination no single node has. A replica is one actor on one node, so the resources
 # have to be ANDed per node.
 #
-# The two arms below were measured as live defects before the fix:
+# The two cases below were measured as live defects before the fix:
 #   A  gpu on one node, cpu on another  -> read as placeable, pended forever
 #   B  one node, gpu free, cpu fully booked -> read as placeable; THIS is the incident
 #      that was reported ("the only node with a free GPU had used_cpu == total_cpu == 10")
-# They need different fixes, which is why they are different fields: A is structural and
-# belongs in `unschedulable`; B is transient and must NOT flip it, or every health check
-# reading that field flaps whenever the cluster gets busy.
+#
+# They get DIFFERENT TREATMENT, not different fields. A is structural and `unschedulable`
+# now catches it. B gets no verdict at all, only numbers: this payload cannot tell a
+# replica's own granted lease from anyone else's, so a "no room right now" boolean would
+# read true on every healthy cold start of a replica needing more than half its node.
+# The arms for B therefore assert what the reader is SHOWN, not what the worker concluded.
 # ---------------------------------------------------------------------------
 
 

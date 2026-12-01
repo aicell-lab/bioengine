@@ -140,9 +140,11 @@ _CAPACITY_KEY_BY_RESOURCE = {
     "VRAM_MB": "total_vram_mb",
 }
 
-# The booked half of the same four. Used ONLY by the "can anything hold it right now"
-# question, never by the structural one: `unschedulable` has to stay a statement about
-# what the cluster could EVER do, or a health check flaps every time a node gets busy.
+# The booked half of the same four. These feed the REPORTED numbers only; they are never
+# compared against a requirement here. `unschedulable` reads totals alone, so it stays a
+# statement about what the cluster could EVER do rather than one that flaps whenever a
+# node gets busy -- and no verdict is derived from what is booked, because this payload
+# cannot tell a replica's own granted lease from anyone else's (see describe_placement).
 #
 # VRAM_MB is here and MUST be: `proxy_actor.get_cluster_state` writes `used_vram_mb`
 # per node ("VRAM_MB booked by the scheduler"), and on a node that advertises VRAM_MB
