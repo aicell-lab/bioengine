@@ -87,13 +87,14 @@ class _FakeArtifactManager:
         self.received = keywords
         if isinstance(keywords, list):
             # a model matches if it carries ANY of the requested tags, exactly
-            names = [n for n in _EVERYTHING
-                     if any(k in _TAGS[n] for k in keywords)]
+            names = [n for n in _EVERYTHING if any(k in _TAGS[n] for k in keywords)]
         else:
             # a str (or None) is ignored: the measured no-op that hid this bug
             names = list(_EVERYTHING)
-        return [{"alias": n, "id": f"bioimage-io/{n}", "manifest": {"description": n}}
-                for n in names[: (limit or 10)]]
+        return [
+            {"alias": n, "id": f"bioimage-io/{n}", "manifest": {"description": n}}
+            for n in names[: (limit or 10)]
+        ]
 
 
 class _Entry:
@@ -196,9 +197,10 @@ async def test_a_comma_separated_value_becomes_several_tags():
     """
     e = _Entry()
     out = await _search(e)(keywords="nuclei,segmentation", limit=5)
-    assert e.artifact_manager.received == ["nuclei", "segmentation"], (
-        e.artifact_manager.received
-    )
+    assert e.artifact_manager.received == [
+        "nuclei",
+        "segmentation",
+    ], e.artifact_manager.received
     ids = sorted(m.get("model_id") for m in out)
     assert ids == ["affable-shark", "chatty-frog", "impartial-shrimp"], ids
 
