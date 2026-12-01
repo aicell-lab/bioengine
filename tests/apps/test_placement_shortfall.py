@@ -332,20 +332,31 @@ class TestProjection:
         assert projection["required"], "precondition: a requirement must have been read"
         assert isinstance(note, str) and note, "the note must be populated here"
         lowered = note.lower()
-        assert "used" in lowered
-        assert "lease" in lowered, "the note must name the own-lease mechanism"
-        # `lease` alone is satisfied by "used and lease figures as reported", which warns
-        # nobody: the whole point is that the lease may be the READER'S OWN, and that it is
-        # charged while the replica is still PENDING. Both words were measured to be
-        # droppable without reddening this arm, so both are asserted.
-        assert "own" in lowered, (
+
+        # WHOLE WORDS, not substrings, and the difference is not pedantry: every one of
+        # these words is a substring of a common English word that carries the opposite
+        # weight. "own" hides inside "known", "pending" inside "depending", "lease"
+        # inside "please" and "release", "used" inside "unused" and "caused". A note
+        # reading "used and lease figures as known while pending" passed the substring
+        # form of this arm while telling the reader nothing -- measured, in review.
+        def says(word, why):
+            assert re.search(rf"\b{word}\b", lowered), f"{why}: {note!r}"
+
+        says("used", "the note must name the figure it is caveating")
+        says(
+            "lease",
+            "the note must name the own-lease mechanism, not merely gesture at capacity",
+        )
+        says(
+            "own",
             "the note must say the lease may be THIS replica's own, not merely that "
             "leases exist -- a reader who thinks the lease is someone else's draws the "
-            "opposite conclusion from the same number"
+            "opposite conclusion from the same number",
         )
-        assert "pending" in lowered, (
+        says(
+            "pending",
             "the note must name WHEN the lease is charged, or a reader cannot tell which "
-            "of their own deployments the figure could be counting"
+            "of their own deployments the figure could be counting",
         )
         assert "unschedulable is computed from total" in lowered, (
             "the note must say unschedulable does NOT depend on used, or a reader may "
