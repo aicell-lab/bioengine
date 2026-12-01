@@ -302,7 +302,7 @@ class TestProjection:
             assert set(projection) == {
                 "unschedulable",
                 "placement_shortfall",
-                "waiting_for_capacity",
+                "required",
                 "capacity_by_node",
             }
 
@@ -378,13 +378,11 @@ NEEDS_CPU_AND_GPU = _slow_allocation({"CPU": 5.0, "GPU": 1.0}, {"CPU": 5.0, "GPU
 
 
 class TestResourcesAreAndedPerNode:
-    def test_a_genuinely_placeable_request_stays_false_on_both(self):
-        """The control. Without it, a fix that marked everything unschedulable would
-        satisfy every other arm in this class."""
+    def test_a_genuinely_placeable_request_fits(self):
+        """The control. Without it, a change that marked everything unschedulable
+        would satisfy every other arm in this class."""
         nodes = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0, used_gpu=0.0)}
-        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
-        assert p["unschedulable"] is False
-        assert p["waiting_for_capacity"] is False
+        assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is False
 
     def test_a_requirement_split_across_two_nodes_is_unschedulable(self):
         """CASE A. Each resource fits SOME node; no node holds both."""
@@ -396,41 +394,59 @@ class TestResourcesAreAndedPerNode:
         assert largest_node_capacity(nodes)["GPU"] == 1.0
         assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is True
 
-    def test_a_fully_booked_node_sets_waiting_for_capacity(self):
-        """CASE B, the reported incident: the only GPU node has every CPU booked."""
-        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=0.0)}
-        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
-        assert p["waiting_for_capacity"] is True
-
     def test_a_busy_node_does_not_flip_unschedulable(self):
-        """The whole reason these are two fields. `unschedulable` is a statement about
-        what the cluster could EVER do; a health check reading it must not flap when a
-        node is merely busy."""
+        """CASE B's node. `unschedulable` is a statement about what the cluster could
+        EVER do, so a health check reading it must not flap when a node is merely
+        busy. The contention is reported as numbers instead."""
         nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=0.0)}
         p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
-        assert p["unschedulable"] is False, "a transiently busy node is not a structural fault"
+        assert p["unschedulable"] is False
         assert p["placement_shortfall"] == {}
 
-    def test_capacity_by_node_is_populated_only_when_waiting_but_always_present(self):
-        # Always present, so a consumer never has to tell an absent key from an empty
-        # one through .get() -- the same rule the other three keys follow.
-        idle = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0)}
-        busy = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
-        assert describe_placement(NEEDS_CPU_AND_GPU, idle)["capacity_by_node"] == {}
-        detail = describe_placement(NEEDS_CPU_AND_GPU, busy)["capacity_by_node"]
-        assert detail["n1"]["total"]["CPU"] == 10.0
-        assert detail["n1"]["free"]["CPU"] == 0.0
+    def test_case_b_is_visible_in_the_numbers(self):
+        """The reported incident, as the reader sees it: one query shows the node that
+        holds the GPU has every CPU booked. No verdict is offered, because the status
+        cannot tell this replica's own lease from anyone else's."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=0.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert p["required"] == {"CPU": 5.0, "GPU": 1.0}
+        n1 = p["capacity_by_node"]["n1"]
+        assert n1["total"]["CPU"] == 10.0 and n1["used"]["CPU"] == 10.0
+        assert n1["total"]["GPU"] == 1.0 and n1["used"]["GPU"] == 0.0
+        # free CPU is 0 against a requirement of 5 -- the reader subtracts.
+        assert n1["total"]["CPU"] - n1["used"]["CPU"] < p["required"]["CPU"]
 
-    def test_a_node_that_does_not_report_bookings_is_not_assumed_idle(self):
-        """A node with no `used_*` keys says nothing about what is free. Treating the
-        absence as "idle" is the one error direction that invents a false "it fits"."""
+    def test_no_boolean_verdict_about_current_room_is_published(self):
+        """Pinned because the first implementation shipped one and it was wrong on
+        every healthy cold start: `used_*` can already hold this replica's own lease."""
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
+        keys = set(describe_placement(NEEDS_CPU_AND_GPU, nodes))
+        assert keys == {
+            "unschedulable", "placement_shortfall", "required", "capacity_by_node",
+        }
+
+    def test_the_numbers_are_reported_whenever_a_requirement_was_read(self):
+        idle = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, idle)
+        assert p["capacity_by_node"]["n1"]["used"]["CPU"] == 0.0, (
+            "the numbers are not conditional on something being wrong"
+        )
+
+    def test_an_unreadable_message_reports_no_numbers_rather_than_guessing(self):
+        nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
+        p = describe_placement(None, nodes)
+        assert p["required"] == {}
+        assert p["capacity_by_node"] == {}
+
+    def test_a_node_that_does_not_report_bookings_omits_them(self):
+        """A node with no `used_*` keys says nothing about what is booked. Reporting
+        zero would invent room that may not be there."""
         nodes = {"n1": _node(cpu=10.0, gpu=1.0)}  # totals only, as the older fixtures are
         p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
-        assert p["waiting_for_capacity"] is False
-        assert p["unschedulable"] is False
+        assert p["capacity_by_node"]["n1"]["total"]["CPU"] == 10.0
+        assert "CPU" not in p["capacity_by_node"]["n1"]["used"]
 
     def test_the_structural_question_still_ignores_bookings(self):
-        """Same node, booked to the hilt, still structurally capable."""
         nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=1.0)}
         assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is False
 
@@ -439,50 +455,37 @@ class TestVramBoundsPackingWhereItIsAdvertised:
     """`used_vram_mb` is written per node by `proxy_actor.get_cluster_state` and is
     documented there as "VRAM_MB booked by the scheduler". On a node that advertises
     VRAM_MB it is VRAM, not GPU, that bounds packing: each replica books only a 0.01
-    GPU handle, so the GPU column stays near-idle while the node is full."""
+    GPU handle, so the GPU column stays near-idle while the node is full. Omitting it
+    from the reported numbers would hide that from the reader entirely."""
 
-    def test_a_vram_full_gpu_idle_node_has_no_room(self):
-        nodes = {
-            "n1": {
-                "total_cpu": 10.0,
-                "used_cpu": 1.0,
-                "total_gpu": 1.0,
-                "used_gpu": 0.01,
-                "total_memory": 64 * GIB,
-                "used_memory": 1 * GIB,
-                "total_vram_mb": 16000.0,
-                "used_vram_mb": 16000.0,
-            }
+    MESSAGE = _slow_allocation(
+        {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+        {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+    )
+
+    @staticmethod
+    def _node(used_vram):
+        return {
+            "total_cpu": 10.0, "used_cpu": 1.0,
+            "total_gpu": 1.0, "used_gpu": 0.01,
+            "total_memory": 64 * GIB, "used_memory": 1 * GIB,
+            "total_vram_mb": 16000.0, "used_vram_mb": used_vram,
         }
-        message = _slow_allocation(
-            {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
-            {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+
+    def test_booked_vram_is_reported(self):
+        p = describe_placement(self.MESSAGE, {"n1": self._node(16000.0)})
+        n1 = p["capacity_by_node"]["n1"]
+        assert n1["used"]["VRAM_MB"] == 16000.0, (
+            "reading only CPU and GPU makes a VRAM-full node look idle"
         )
-        p = describe_placement(message, nodes)
-        assert p["waiting_for_capacity"] is True, (
-            "the node's VRAM is fully booked; reading only CPU and GPU makes it look idle"
-        )
+        assert n1["total"]["VRAM_MB"] - n1["used"]["VRAM_MB"] < p["required"]["VRAM_MB"]
         assert p["unschedulable"] is False, "structurally the node is big enough"
 
-    def test_the_same_node_with_vram_free_has_room(self):
+    def test_the_same_node_with_vram_free_shows_the_room(self):
         """The control: identical node, VRAM unbooked."""
-        nodes = {
-            "n1": {
-                "total_cpu": 10.0,
-                "used_cpu": 1.0,
-                "total_gpu": 1.0,
-                "used_gpu": 0.01,
-                "total_memory": 64 * GIB,
-                "used_memory": 1 * GIB,
-                "total_vram_mb": 16000.0,
-                "used_vram_mb": 0.0,
-            }
-        }
-        message = _slow_allocation(
-            {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
-            {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
-        )
-        assert describe_placement(message, nodes)["waiting_for_capacity"] is False
+        p = describe_placement(self.MESSAGE, {"n1": self._node(0.0)})
+        n1 = p["capacity_by_node"]["n1"]
+        assert n1["total"]["VRAM_MB"] - n1["used"]["VRAM_MB"] >= p["required"]["VRAM_MB"]
 
 
 class TestTrueWithNoShortfallIsAReadableState:

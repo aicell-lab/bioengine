@@ -187,45 +187,39 @@ def largest_node_capacity(
     return capacity
 
 
-def _node_resources(node: Dict[str, Any], free: bool) -> Dict[str, float]:
-    """One node's comparable capacity: totals, or total-minus-used when ``free``.
+def _node_capacity(node: Dict[str, Any], keys: Dict[str, str]) -> Dict[str, float]:
+    """One node's figures for the comparable resources, under ``keys``.
 
-    A resource whose booking this node does not report is OMITTED from the free view
-    rather than assumed idle. Assuming idle is the one error direction that turns a
-    missing number into a false "it fits".
+    A resource the node does not report is OMITTED rather than defaulted. Defaulting
+    a total to zero would invent a shortfall; defaulting a booking to zero would
+    invent room. Silence stays silence.
     """
     out: Dict[str, float] = {}
-    for resource, total_key in _CAPACITY_KEY_BY_RESOURCE.items():
+    for resource, key in keys.items():
         try:
-            total = float(node[total_key])
+            out[resource] = float(node[key])
         except (KeyError, TypeError, ValueError):
             continue
-        if not free:
-            out[resource] = total
-            continue
-        used_key = _USED_KEY_BY_RESOURCE.get(resource)
-        if used_key is None:
-            continue
-        try:
-            used = float(node[used_key])
-        except (KeyError, TypeError, ValueError):
-            continue
-        out[resource] = max(total - used, 0.0)
     return out
 
 
 def _fits_on_any_node(
     required: Dict[str, Any],
     nodes: Optional[Dict[str, Dict[str, Any]]],
-    free: bool,
 ) -> Tuple[bool, bool]:
-    """``(fits, comparable)`` -- does ONE node satisfy EVERY comparable requirement?
+    """``(fits, comparable)`` -- does ONE node have the TOTAL capacity for EVERY
+    comparable requirement?
 
     This is the question ``largest_node_capacity`` cannot answer. That function takes
-    the maximum of each resource independently, so a cluster whose only free GPU is on
-    one node and whose largest CPU count is on another reports a combination no single
+    the maximum of each resource independently, so a cluster whose only GPU is on one
+    node and whose largest CPU count is on another reports a combination no single
     node has. A replica is one actor on one node, so the resources have to be ANDed
-    per node, which is what this does.
+    per node.
+
+    Totals, never bookings: this answers "could any node EVER hold it", which must not
+    move when a node gets busy. What is booked right now is reported as numbers in
+    ``capacity_by_node`` and judged by the reader, because the status cannot tell a
+    replica's own granted lease from anyone else's.
 
     ``comparable`` is False when nothing could be compared on any node at all. As
     everywhere else in this module, "we could not look" is reported as no finding
@@ -235,7 +229,7 @@ def _fits_on_any_node(
     for node in (nodes or {}).values():
         if not isinstance(node, dict):
             continue
-        caps = _node_resources(node, free=free)
+        caps = _node_capacity(node, _CAPACITY_KEY_BY_RESOURCE)
         ok = True
         compared_here = False
         for name, needed in required.items():
@@ -303,58 +297,59 @@ def describe_placement(
 ) -> Dict[str, Any]:
     """The projection ``get_app_status`` adds per deployment.
 
-    Two separate questions, deliberately not merged into one field:
-
     ``unschedulable`` is STRUCTURAL -- true only when a requirement was read AND no
     single node could EVER hold it, whatever the cluster is doing right now. It is
-    compared against node TOTALS so that a health check reading it does not flap every
-    time a node gets busy, which is this module's design intent.
+    ANDed per node over node TOTALS: a replica is one actor on one node, so taking
+    each resource's maximum independently (which ``largest_node_capacity`` does)
+    reports combinations no single node has. Totals and not bookings, so a health
+    check reading this does not flap every time a node gets busy.
 
-    ``waiting_for_capacity`` answers the other question -- nothing can hold it *now* --
-    by comparing against FREE capacity (total minus used) per node. It is only ever
-    true when ``unschedulable`` is false: a request that fits no node structurally is
-    already fully described by the first field, and reporting both would say the same
-    thing twice.
+    ``required`` and ``capacity_by_node`` are the NUMBERS, reported whenever a
+    requirement could be read, and deliberately NOT turned into a verdict about
+    whether the cluster has room right now.
 
-    Both are ANDed per node. Taking each resource's maximum independently, which
-    ``largest_node_capacity`` does, reports combinations no single node has.
+    **That verdict is not computable here, which is why it is absent.** Serve writes
+    this message with the replica's own lease already granted, so ``used_*`` can
+    already contain the requirement being asked about -- and nothing in this payload
+    separates a replica's own lease from anyone else's. ``node_id`` does not: it is
+    still ``None`` through ``PENDING_ALLOCATION``, which is where a healthy
+    ``runtime_env`` build sits. A boolean built on that would read "no room" on every
+    ordinary cold start of a replica needing more than half its node, which is the
+    same self-reservation trap this module's own docstring refutes for the message's
+    ``available`` figure.
 
-    ``capacity_by_node`` is the per-node free-vs-total breakdown that turns "it is
-    pending and every field says the cluster is fine" into one readable answer. It is
-    populated only when ``waiting_for_capacity`` is true, but the key is ALWAYS
-    present -- empty otherwise -- because an absent key and an empty one read the same
-    through ``.get()`` and no consumer should have to tell them apart. That is the same
-    rule the other three keys follow.
+    So the reader gets ``total`` and ``used`` per node and subtracts for itself,
+    knowing what the numbers do and do not mean. **``used_*`` may include this
+    replica's own lease.** A reader comparing them should treat a shortfall of
+    roughly its own requirement as "mine, already placed" rather than "no room".
+
+    Every key is always present -- empty rather than absent when there is nothing to
+    say -- because an absent key and an empty one read the same through ``.get()``.
     """
     shortfall = placement_shortfall(message, nodes)
     structural = bool(shortfall)
-    waiting = False
     detail: Dict[str, Any] = {}
 
     pair = parse_resource_pair(message)
     required = pair[0] if pair else {}
     if required:
-        fits_total, comparable_total = _fits_on_any_node(required, nodes, free=False)
-        if comparable_total and not fits_total:
+        fits, comparable = _fits_on_any_node(required, nodes)
+        if comparable and not fits:
             # Every comparable resource fits SOME node, or `shortfall` would already
             # say otherwise -- but no ONE node holds the combination.
             structural = True
-        if not structural:
-            fits_free, comparable_free = _fits_on_any_node(required, nodes, free=True)
-            waiting = bool(comparable_free and not fits_free)
-            if waiting:
-                detail = {
-                    node_id: {
-                        "total": _node_resources(node, free=False),
-                        "free": _node_resources(node, free=True),
-                    }
-                    for node_id, node in (nodes or {}).items()
-                    if isinstance(node, dict)
-                }
+        detail = {
+            node_id: {
+                "total": _node_capacity(node, _CAPACITY_KEY_BY_RESOURCE),
+                "used": _node_capacity(node, _USED_KEY_BY_RESOURCE),
+            }
+            for node_id, node in (nodes or {}).items()
+            if isinstance(node, dict)
+        }
 
     return {
         "unschedulable": structural,
         "placement_shortfall": shortfall,
-        "waiting_for_capacity": waiting,
+        "required": dict(required),
         "capacity_by_node": detail,
     }
