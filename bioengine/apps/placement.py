@@ -140,8 +140,16 @@ _CAPACITY_KEY_BY_RESOURCE = {
     "VRAM_MB": "total_vram_mb",
 }
 
-#: What the same node reports as already taken. Used for the "can anything fit RIGHT NOW"
-#: question, which is a different question from "could any node EVER hold this".
+#: What the same node reports as already taken.
+#:
+#: These figures are REPORTED, never turned into a verdict. ``get_app_status`` cannot separate a
+#: replica's own granted lease from anyone else's: Ray counts a lease in ``used_*`` while the
+#: replica is still ``PENDING_ALLOCATION`` with ``node_id`` unset (``deployment_state.py``), so a
+#: "no room right now" boolean computed from them would fire on every healthy cold start that
+#: needs more than half of its node. Adding the requirement back per node does not fix it either,
+#: because that hides the case where the node really is full. A verdict that is wrong in the
+#: normal case is worse than no verdict, so the numbers go out with that caveat attached and the
+#: reader decides.
 _USED_KEY_BY_RESOURCE = {
     "CPU": "used_cpu",
     "GPU": "used_gpu",
@@ -182,16 +190,15 @@ def largest_node_capacity(
 
 def node_capacities(
     nodes: Optional[Dict[str, Dict[str, Any]]],
-    free: bool = False,
 ) -> Dict[str, Dict[str, float]]:
-    """Per-node comparable capacities, keyed by node id.
+    """Each node's TOTAL comparable capacity, keyed by node id.
 
-    ``free=False`` gives each node's TOTAL for a resource -- what it could ever hold, which does
-    not move when the cluster is busy. ``free=True`` gives total minus used, which does.
+    Totals and not free capacity, because the only verdict this module publishes --
+    ``unschedulable`` -- is structural: "could any single node EVER hold this". Using totals is
+    what keeps it from flapping while the cluster is merely busy, which matters because health
+    checks consume it.
 
-    Keeping both behind one function is deliberate: the two questions differ only in this
-    subtraction, and letting them drift apart is how a structural signal starts flapping on load.
-    A resource is omitted for a node when either figure is missing or unreadable, so a partially
+    A resource is omitted for a node when its figure is missing or unreadable, so a partially
     reported node contributes what it can rather than nothing.
     """
     out: Dict[str, Dict[str, float]] = {}
@@ -201,22 +208,40 @@ def node_capacities(
         per: Dict[str, float] = {}
         for resource, total_key in _CAPACITY_KEY_BY_RESOURCE.items():
             try:
-                total = float(node[total_key])
+                per[resource] = float(node[total_key])
             except (KeyError, TypeError, ValueError):
                 continue
-            if not free:
-                per[resource] = total
-                continue
-            try:
-                used = float(node[_USED_KEY_BY_RESOURCE[resource]])
-            except (KeyError, TypeError, ValueError):
-                # Total is readable but usage is not. Reporting the total here would claim the
-                # node is idle, which is exactly the overstatement this field exists to remove,
-                # so the resource is omitted and the node reads as indeterminate instead.
-                continue
-            per[resource] = max(0.0, total - used)
         if per:
             out[node_id] = per
+    return out
+
+
+def capacity_by_node(
+    nodes: Optional[Dict[str, Dict[str, Any]]],
+) -> Dict[str, Dict[str, Dict[str, float]]]:
+    """Per node, what it HAS and what is already taken: ``{node: {"total": ..., "used": ...}}``.
+
+    Numbers, not a verdict -- see ``_USED_KEY_BY_RESOURCE`` for why the obvious boolean cannot be
+    computed correctly from them. The reporter's ask was to turn twenty minutes of waiting on a
+    pending deployment into one query, and a reader comparing the requirement against these rows
+    can answer that; what nothing here can answer is whether a given node's ``used`` already
+    includes the pending replica's own lease.
+
+    ``used`` carries only the resources whose usage figure was readable, and a resource missing
+    from ``used`` while present in ``total`` is reported as missing rather than as zero: claiming
+    a node is idle because its usage could not be read is the overstatement this is meant to
+    avoid. A node contributes a row whenever any total was readable.
+    """
+    out: Dict[str, Dict[str, Dict[str, float]]] = {}
+    for node_id, totals in node_capacities(nodes).items():
+        node = (nodes or {}).get(node_id) or {}
+        used: Dict[str, float] = {}
+        for resource in totals:
+            try:
+                used[resource] = float(node[_USED_KEY_BY_RESOURCE[resource]])
+            except (KeyError, TypeError, ValueError):
+                continue
+        out[node_id] = {"total": totals, "used": used}
     return out
 
 
@@ -245,9 +270,12 @@ def _node_verdict(required: Dict[str, Any], capacity: Dict[str, float]) -> str:
 def fits_on_any_node(
     required: Optional[Dict[str, Any]],
     nodes: Optional[Dict[str, Dict[str, Any]]],
-    free: bool = False,
 ) -> Optional[bool]:
-    """Can a single node hold the whole requirement? ``None`` when it cannot be determined.
+    """Could a single node EVER hold the whole requirement? ``None`` when undeterminable.
+
+    Against TOTAL capacity, deliberately: this answers the structural question only. "Is there
+    room right now" is not answerable from the status (see ``_USED_KEY_BY_RESOURCE``) and is not
+    asked here.
 
     ``None`` is not ``False``. An unreadable cluster must not read as "nothing can be placed",
     which would turn one bad status read into an unschedulable verdict for every deployment at
@@ -256,8 +284,7 @@ def fits_on_any_node(
     if not required:
         return None
     verdicts = [
-        _node_verdict(required, cap)
-        for cap in node_capacities(nodes, free=free).values()
+        _node_verdict(required, cap) for cap in node_capacities(nodes).values()
     ]
     if any(v == _FITS for v in verdicts):
         return True
@@ -313,9 +340,24 @@ def describe_placement(
 ) -> Dict[str, Any]:
     """The projection ``get_app_status`` adds per deployment.
 
-    ``unschedulable`` is true only when a requirement was read AND no single node
-    could ever hold it, so a caller never has to tell an absent key from a false one,
-    and never has to parse ``replica_states`` or the message itself.
+    Always present:
+
+    * ``unschedulable`` -- true only when a requirement was read AND no single node could ever
+      hold it, so a caller never has to tell an absent key from a false one, and never has to
+      parse ``replica_states`` or the message itself.
+    * ``placement_shortfall`` -- per resource, which ones no node could supply. Note that
+      ``unschedulable`` can now be true with an EMPTY shortfall: a request split across nodes is
+      short of nothing individually. The old ``unschedulable == bool(placement_shortfall)``
+      invariant does not hold.
+
+    Present only when a requirement was read out of the message:
+
+    * ``required_resources`` -- the requirement itself, so the rows below mean something.
+    * ``capacity_by_node`` -- per node, ``total`` and ``used``.
+    * ``capacity_note`` -- the caveat on ``used``, which is not optional reading: it can include
+      this deployment's own pending replica's lease.
+
+    There is deliberately NO "no room right now" boolean; the status cannot support one.
     """
     shortfall = placement_shortfall(message, nodes)
     pair = parse_resource_pair(message)
@@ -325,26 +367,28 @@ def describe_placement(
     # capacity. It previously maximised each resource independently across nodes, so a request
     # needing cpu from one node and a gpu from another read as placeable. Health checks consume
     # this, and the whole point of using totals is that it does not flap when the cluster is busy.
-    structurally_fits = fits_on_any_node(required, nodes, free=False)
+    structurally_fits = fits_on_any_node(required, nodes)
     unschedulable = structurally_fits is False or bool(shortfall)
-
-    # ...and a SEPARATE, additive field answers the different question the incident actually
-    # asked: "can anything fit right NOW", per node and over FREE capacity. Folding this into
-    # unschedulable would make a structural signal contention-sensitive.
-    currently_fits = fits_on_any_node(required, nodes, free=True)
-    waiting_for_capacity = currently_fits is False
 
     result: Dict[str, Any] = {
         "unschedulable": unschedulable,
         "placement_shortfall": shortfall,
-        "waiting_for_capacity": waiting_for_capacity,
     }
     if required:
-        # The per-node numbers, so a reader never has to take the verdict on trust. Both views
-        # are given because the two verdicts above are computed against different ones.
-        result["node_capacity"] = {
-            "required": {k: v for k, v in required.items()},
-            "total": node_capacities(nodes, free=False),
-            "free": node_capacities(nodes, free=True),
-        }
+        # The incident this came from was a node whose CPU was entirely consumed while the
+        # status said nothing was wrong, and the ask was to turn twenty minutes of waiting into
+        # one query. That is answered with NUMBERS rather than a second boolean: the "no room
+        # right now" verdict cannot be computed correctly from a status that counts the pending
+        # replica's own lease in used_* (see _USED_KEY_BY_RESOURCE), and a verdict that is wrong
+        # on every healthy cold start is worse than none. These rows are never wrong.
+        result["required_resources"] = {k: v for k, v in required.items()}
+        result["capacity_by_node"] = capacity_by_node(nodes)
+        result["capacity_note"] = (
+            "total is what each node could ever hold; used is what the cluster status reports "
+            "as already taken. used may ALREADY INCLUDE this deployment's own replica lease -- "
+            "Ray counts a granted lease against a node while the replica is still pending -- so "
+            "a node whose free figure looks too small by about one replica's worth may be the "
+            "node this replica is already being placed on. unschedulable is computed from total "
+            "only, and is never affected by these used figures."
+        )
     return result

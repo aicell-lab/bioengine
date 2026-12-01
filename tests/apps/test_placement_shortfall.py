@@ -301,19 +301,44 @@ class TestProjection:
         # Asserted as a SUBSET, not as the whole key set. The stated intent above is that these
         # keys are always PRESENT; an exact-set assertion additionally forbids the projection
         # from ever growing, which is a different and stronger claim than the comment makes, and
-        # one this test's name does not promise. `waiting_for_capacity` is additive and is
-        # covered by its own always-present assertion below.
+        # one this test's name does not promise. The additive capacity fields are conditional by
+        # design and are covered by their own assertion below.
         for message in (None, TINY_WAKE_UP, TOO_BIG_FOR_ANY_NODE):
             projection = describe_placement(message, ONE_SMALL_NODE)
             assert {"unschedulable", "placement_shortfall"} <= set(projection)
 
-    def test_the_capacity_key_is_always_present_too(self):
-        # Same reasoning as above, for the field added alongside: a consumer reading it with
-        # .get() must not have to tell "no shortage" from "this worker is too old to say".
+    def test_the_capacity_fields_appear_exactly_when_a_requirement_was_read(self):
+        # These three are CONDITIONAL, unlike the two above, and the condition is "we read a
+        # requirement out of the message". Reporting node rows with no requirement beside them
+        # would be numbers a reader cannot act on; omitting them when there IS a requirement is
+        # the incident this row came from. So the rule is an iff, and it is asserted as one.
+        CAPACITY_KEYS = {"required_resources", "capacity_by_node", "capacity_note"}
+
+        no_requirement = describe_placement(None, ONE_SMALL_NODE)
+        assert not (CAPACITY_KEYS & set(no_requirement)), (
+            "per-node numbers were reported for a status with no requirement in it, so there is "
+            f"nothing to compare them against: {no_requirement!r}"
+        )
+
+        for message in (TINY_WAKE_UP, TOO_BIG_FOR_ANY_NODE):
+            projection = describe_placement(message, ONE_SMALL_NODE)
+            assert CAPACITY_KEYS <= set(projection), (
+                f"a requirement was read but the numbers were not reported: {projection!r}"
+            )
+            assert isinstance(projection["capacity_by_node"], dict)
+
+    def test_no_second_boolean_was_added_to_the_projection(self):
+        # Pinned here as well as in the per-node file, because this is the class a reader adding
+        # a field will look at. `unschedulable` is the only verdict this projection publishes:
+        # "no room right now" cannot be computed from a status that counts a pending replica's
+        # own lease in used_*, so it is reported as numbers instead.
         for message in (None, TINY_WAKE_UP, TOO_BIG_FOR_ANY_NODE):
             projection = describe_placement(message, ONE_SMALL_NODE)
-            assert "waiting_for_capacity" in projection
-            assert isinstance(projection["waiting_for_capacity"], bool)
+            booleans = {k for k, v in projection.items() if isinstance(v, bool)}
+            assert booleans == {"unschedulable"}, (
+                f"unexpected boolean(s) in the placement projection: {booleans}. "
+                f"message={message!r} got={projection!r}"
+            )
 
     def test_it_does_not_reuse_the_application_level_field_name(self):
         # `resource_shortfall` already means the deploy-time check's report, at the
