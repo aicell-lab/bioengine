@@ -763,6 +763,245 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
     return BioimageioCondaEnv.model_validate(data)
 
 
+#: How often the peak-GPU-memory sampler polls NVML while a test runs. A spike
+#: shorter than this is invisible to it, which is why ``peak_mb`` is published
+#: as a LOWER BOUND with this interval beside it in the same field.
+_GPU_SAMPLE_INTERVAL_MS = 250
+
+#: Recorded in the field so a later, better measurement can be told apart from
+#: this one without a schema version negotiation.
+_GPU_MEASUREMENT_METHOD = "nvml-per-process-peak"
+
+
+def _declared_weight_formats(rdf_path: str) -> Optional[str]:
+    """The weight formats the tested RDF declares, comma-joined.
+
+    ``test_description`` loops over every declared weight format, so a
+    multi-format model legitimately exercises several and a single-valued
+    answer would be a guess about which one produced the peak. Returns
+    ``None`` rather than inventing a value when the RDF cannot be read.
+    """
+    try:
+        import yaml
+
+        with open(rdf_path, "r") as f:
+            data = yaml.safe_load(f)
+        weights = (data or {}).get("weights") or {}
+        names = sorted(str(k) for k in weights.keys())
+        return ",".join(names) or None
+    except Exception:
+        return None
+
+
+class _PeakGpuMemorySampler:
+    """Peak GPU memory used by THIS process's DESCENDANTS, read from NVML.
+
+    **Descendants, not this process.** The model under test always runs in a
+    child process — both ``_test`` paths and the inference smoke test spawn one
+    for CUDA-context isolation — while the replica itself may hold VRAM from
+    unrelated work. Billing the replica's own context to the model would
+    inflate every number.
+
+    **Not ``_get_memory_usage``.** That sums ``nvmlDeviceGetMemoryInfo().used``
+    over every device, which is whole-device usage *including other tenants*.
+    KTH holds one card for another app by standing ruling, so reusing it would
+    attribute a co-tenant's VRAM to the model under test.
+
+    **Not ``torch.cuda.max_memory_allocated``.** Blind to TensorFlow and ONNX,
+    and it excludes the CUDA context — several hundred MB that anyone sizing a
+    card has to include.
+
+    **The number is a LOWER BOUND.** Sampling cannot see a spike shorter than
+    its interval, so the interval travels with the number rather than living in
+    a comment here.
+
+    **A GPU run is never reported as CPU.** If NVML is missing, or per-process
+    accounting is unsupported (a real possibility on the vGPU profiles KTH
+    runs), ``result()`` returns ``None`` and the caller writes no field at all —
+    absent, which reads as *unknown*. ``mode="cpu"`` is claimed only when NVML
+    answered a per-process query and our descendants were on no device.
+    """
+
+    def __init__(self, interval_ms: int = _GPU_SAMPLE_INTERVAL_MS):
+        self.interval_ms = int(interval_ms)
+        self._stop = None
+        self._thread = None
+        self._root_pid = os.getpid()
+        self._peak_bytes = 0
+        self._device_name = None
+        self._device_total = None
+        self._exclusive = None
+        self._saw_gpu = False
+        # True once NVML answered a per-process query on any device. Without
+        # this, "no processes found" and "the query is unsupported" would be
+        # indistinguishable and the second would be mislabelled as a CPU run.
+        self._per_process_usable = False
+        self._error = None
+
+    def start(self) -> "_PeakGpuMemorySampler":
+        import threading
+
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._loop, name="gpu-peak-sampler", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        """Idempotent, so a ``finally`` may call it after a normal stop."""
+        if self._stop is not None:
+            self._stop.set()
+        if self._thread is not None:
+            # Bounded: a wedged NVML call must not hold the GPU lock open.
+            self._thread.join(timeout=10)
+            self._thread = None
+
+    def __enter__(self) -> "_PeakGpuMemorySampler":
+        return self.start()
+
+    def __exit__(self, *exc) -> bool:
+        self.stop()
+        return False
+
+    @staticmethod
+    def _compute_processes(pynvml, handle):
+        """Running compute processes on one device, or ``None`` if the driver
+        will not answer — which is NOT the same as "no processes"."""
+        for name in (
+            "nvmlDeviceGetComputeRunningProcesses_v3",
+            "nvmlDeviceGetComputeRunningProcesses_v2",
+            "nvmlDeviceGetComputeRunningProcesses",
+        ):
+            fn = getattr(pynvml, name, None)
+            if fn is None:
+                continue
+            try:
+                return fn(handle)
+            except Exception:
+                continue
+        return None
+
+    def _descendant_pids(self):
+        import psutil
+
+        try:
+            return {
+                child.pid
+                for child in psutil.Process(self._root_pid).children(recursive=True)
+            }
+        except Exception:
+            return set()
+
+    def _sample(self, pynvml, handles) -> None:
+        pids = self._descendant_pids()
+        for handle in handles:
+            procs = self._compute_processes(pynvml, handle)
+            if procs is None:
+                continue
+            self._per_process_usable = True
+            if not pids:
+                continue
+            ours = [
+                p
+                for p in procs
+                if p.pid in pids and isinstance(getattr(p, "usedGpuMemory", None), int)
+            ]
+            if not ours:
+                continue
+            used = sum(p.usedGpuMemory for p in ours)
+            if used <= self._peak_bytes:
+                continue
+            # A model runs on ONE device, so the peak is the largest single
+            # device total, never a sum across devices.
+            self._peak_bytes = used
+            self._saw_gpu = True
+            self._exclusive = len(ours) == len(procs)
+            try:
+                self._device_total = int(pynvml.nvmlDeviceGetMemoryInfo(handle).total)
+            except Exception:
+                self._device_total = None
+            try:
+                raw = pynvml.nvmlDeviceGetName(handle)
+                self._device_name = raw.decode() if isinstance(raw, bytes) else str(raw)
+            except Exception:
+                self._device_name = None
+
+    def _loop(self) -> None:
+        try:
+            import pynvml
+        except Exception as e:
+            self._error = f"pynvml unavailable: {e}"
+            return
+        try:
+            pynvml.nvmlInit()
+        except Exception as e:
+            self._error = f"nvmlInit failed: {e}"
+            return
+        try:
+            handles = [
+                pynvml.nvmlDeviceGetHandleByIndex(i)
+                for i in range(pynvml.nvmlDeviceGetCount())
+            ]
+            # Sample first, wait second, so a test shorter than one interval
+            # still gets one look rather than none.
+            while True:
+                self._sample(pynvml, handles)
+                if self._stop.wait(self.interval_ms / 1000.0):
+                    break
+        except Exception as e:
+            self._error = f"sampling failed: {e}"
+        finally:
+            try:
+                pynvml.nvmlShutdown()
+            except Exception:
+                pass
+
+    def result(self, framework: Optional[str] = None) -> Optional[dict]:
+        """The ``gpu_memory`` field, or ``None`` to write no field at all.
+
+        ``None`` means *not measured* and must be written as an ABSENT key, not
+        as zero and not as ``mode="cpu"``.
+        """
+        if not self._per_process_usable:
+            logger.info(
+                "ℹ️ [test] GPU memory not measured "
+                f"({self._error or 'per-process accounting unavailable'}); "
+                "the report will carry no gpu_memory field."
+            )
+            return None
+        measured_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if not self._saw_gpu:
+            # Never 0: zero would read as "needs no GPU memory" and let a fit
+            # check recommend the model onto a card it never touched.
+            return {
+                "mode": "cpu",
+                "peak_mb": None,
+                "device_name": None,
+                "device_total_mb": None,
+                "measured_at": measured_at,
+                "framework": framework,
+                "method": _GPU_MEASUREMENT_METHOD,
+                "sample_interval_ms": self.interval_ms,
+                "exclusive": None,
+            }
+        return {
+            "mode": "cuda",
+            "peak_mb": round(self._peak_bytes / (1024 * 1024), 1),
+            "device_name": self._device_name,
+            "device_total_mb": (
+                round(self._device_total / (1024 * 1024), 1)
+                if self._device_total
+                else None
+            ),
+            "measured_at": measured_at,
+            "framework": framework,
+            "method": _GPU_MEASUREMENT_METHOD,
+            "sample_interval_ms": self.interval_ms,
+            "exclusive": self._exclusive,
+        }
+
+
 @bioengine.app(
     num_cpus=1,
     gpu_memory_mb=-1,
@@ -1333,52 +1572,78 @@ class RuntimeDeployment:
                 logger.info("🔄 [test] Evicting warm inference child before test")
             await asyncio.to_thread(self._evict_warm)
 
-            # Run the sync ``_test`` in a thread so it doesn't block
-            # this replica's asyncio loop. ``_test`` blocks on
-            # ``subprocess.run`` / ``check_call`` (bioimageio subprocess
-            # for the standard path, mamba env-create + ``bioimageio
-            # test`` inside the env for the custom path). A multi-minute
-            # mamba env build would otherwise starve Ray Serve's health
-            # probes on this replica. ``asyncio.to_thread`` keeps
-            # ``ping()`` responsive for the duration of the subprocess
-            # wait (ping isn't guarded by the lock).
-            test_report = await asyncio.to_thread(
-                self._test, rdf_path, custom_environment
-            )
+            # Peak GPU memory is sampled across BOTH child runs below — the
+            # test subprocess and the default-env inference smoke test. The
+            # smoke test is the one that mirrors what ``infer()`` serves, so
+            # excluding it would under-report the number a user needs to size a
+            # card. The warm child was evicted just above, so the descendant
+            # set is quiet before sampling starts. ``finally`` rather than a
+            # ``with`` over this whole block only because the block is large;
+            # either way the thread must not outlive a raising test.
+            gpu_sampler = _PeakGpuMemorySampler().start()
+            try:
+                # Run the sync ``_test`` in a thread so it doesn't block
+                # this replica's asyncio loop. ``_test`` blocks on
+                # ``subprocess.run`` / ``check_call`` (bioimageio subprocess
+                # for the standard path, mamba env-create + ``bioimageio
+                # test`` inside the env for the custom path). A multi-minute
+                # mamba env build would otherwise starve Ray Serve's health
+                # probes on this replica. ``asyncio.to_thread`` keeps
+                # ``ping()`` responsive for the duration of the subprocess
+                # wait (ping isn't guarded by the lock).
+                test_report = await asyncio.to_thread(
+                    self._test, rdf_path, custom_environment
+                )
 
-            # Extend the report with a default-environment inference
-            # smoke test: run the model on its own example input in THIS
-            # replica's active venv (not the model's declared conda env)
-            # to confirm it actually runs where infer() will serve it.
-            # Fully guarded — any failure is recorded as a report field,
-            # never propagated, so it cannot fail the test itself.
-            # A model that declares its own environment does so because the
-            # runner venv lacks its dependencies, so this check would fail on an
-            # import every time and report nothing about the model (#0079).
-            if custom_environment:
-                # ``error`` rather than a new key because that is the field the
-                # website renders in its failure dialog; leaving it null blanks
-                # the message the user sees.
-                inference_check = {
-                    "status": "skipped",
-                    "error": (
-                        "model declares its own environment; the "
-                        "default-environment check does not apply"
-                    ),
-                }
-            else:
-                try:
-                    inference_check = await asyncio.to_thread(
-                        self._run_inference_smoke_test, rdf_path
-                    )
-                except Exception as e:  # pragma: no cover - defensive backstop
+                # Extend the report with a default-environment inference
+                # smoke test: run the model on its own example input in THIS
+                # replica's active venv (not the model's declared conda env)
+                # to confirm it actually runs where infer() will serve it.
+                # Fully guarded — any failure is recorded as a report field,
+                # never propagated, so it cannot fail the test itself.
+                # A model that declares its own environment does so because the
+                # runner venv lacks its dependencies, so this check would fail on an
+                # import every time and report nothing about the model (#0079).
+                if custom_environment:
+                    # ``error`` rather than a new key because that is the field the
+                    # website renders in its failure dialog; leaving it null blanks
+                    # the message the user sees.
                     inference_check = {
-                        "status": "failed",
-                        "error": f"inference smoke-test harness error: {e}",
+                        "status": "skipped",
+                        "error": (
+                            "model declares its own environment; the "
+                            "default-environment check does not apply"
+                        ),
                     }
+                else:
+                    try:
+                        inference_check = await asyncio.to_thread(
+                            self._run_inference_smoke_test, rdf_path
+                        )
+                    except Exception as e:  # pragma: no cover - defensive backstop
+                        inference_check = {
+                            "status": "failed",
+                            "error": f"inference smoke-test harness error: {e}",
+                        }
+            finally:
+                gpu_sampler.stop()
+
             if isinstance(test_report, dict):
                 test_report["inference_check"] = inference_check
                 test_report["replica_accelerator"] = self._get_accelerator_name()
+                # Absent when it could not be measured — never 0, which would
+                # read as "needs no GPU memory", and never "cpu", which would
+                # claim a measurement that did not happen.
+                gpu_memory = gpu_sampler.result(
+                    framework=_declared_weight_formats(rdf_path)
+                )
+                if gpu_memory is not None:
+                    test_report["gpu_memory"] = gpu_memory
+                    logger.info(
+                        f"📊 [test] Peak GPU memory ({gpu_memory['mode']}): "
+                        f"{gpu_memory['peak_mb']} MB on "
+                        f"{gpu_memory['device_name'] or 'no device'}"
+                    )
 
             cpu_after, gpu_after = self._get_memory_usage()
             logger.info(
