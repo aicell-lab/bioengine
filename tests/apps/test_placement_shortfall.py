@@ -417,7 +417,9 @@ def test_the_literals_this_parses_are_the_ones_serve_writes():
 # ---------------------------------------------------------------------------
 
 
-def _busy_node(cpu=4.0, used_cpu=0.0, gpu=0.0, used_gpu=0.0, memory=16 * GIB, used_memory=0.0):
+def _busy_node(
+    cpu=4.0, used_cpu=0.0, gpu=0.0, used_gpu=0.0, memory=16 * GIB, used_memory=0.0
+):
     """A node that reports its bookings as well as its totals."""
     return {
         "total_cpu": cpu,
@@ -478,7 +480,10 @@ class TestResourcesAreAndedPerNode:
         nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
         projection = describe_placement(NEEDS_CPU_AND_GPU, nodes)
         assert set(projection) == {
-            "unschedulable", "placement_shortfall", "required", "capacity_by_node",
+            "unschedulable",
+            "placement_shortfall",
+            "required",
+            "capacity_by_node",
             "capacity_note",
         }
         # The exact set above is the pin, and `capacity_note` is a STRING caveat, not a
@@ -486,17 +491,17 @@ class TestResourcesAreAndedPerNode:
         # publishing the same wrong boolean under a different name: `unschedulable` is
         # the only bool this projection may contain, and it is structural.
         booleans = [k for k, v in projection.items() if isinstance(v, bool)]
-        assert booleans == ["unschedulable"], (
-            f"only the structural verdict may be boolean, found {booleans}"
-        )
+        assert booleans == [
+            "unschedulable"
+        ], f"only the structural verdict may be boolean, found {booleans}"
         assert isinstance(projection["capacity_note"], str)
 
     def test_the_numbers_are_reported_whenever_a_requirement_was_read(self):
         idle = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0)}
         p = describe_placement(NEEDS_CPU_AND_GPU, idle)
-        assert p["capacity_by_node"]["n1"]["used"]["CPU"] == 0.0, (
-            "the numbers are not conditional on something being wrong"
-        )
+        assert (
+            p["capacity_by_node"]["n1"]["used"]["CPU"] == 0.0
+        ), "the numbers are not conditional on something being wrong"
 
     def test_an_unreadable_message_reports_no_numbers_rather_than_guessing(self):
         nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
@@ -507,7 +512,9 @@ class TestResourcesAreAndedPerNode:
     def test_a_node_that_does_not_report_bookings_omits_them(self):
         """A node with no `used_*` keys says nothing about what is booked. Reporting
         zero would invent room that may not be there."""
-        nodes = {"n1": _node(cpu=10.0, gpu=1.0)}  # totals only, as the older fixtures are
+        nodes = {
+            "n1": _node(cpu=10.0, gpu=1.0)
+        }  # totals only, as the older fixtures are
         p = describe_placement(NEEDS_CPU_AND_GPU, nodes)
         assert p["capacity_by_node"]["n1"]["total"]["CPU"] == 10.0
         assert "CPU" not in p["capacity_by_node"]["n1"]["used"]
@@ -532,18 +539,22 @@ class TestVramBoundsPackingWhereItIsAdvertised:
     @staticmethod
     def _node(used_vram):
         return {
-            "total_cpu": 10.0, "used_cpu": 1.0,
-            "total_gpu": 1.0, "used_gpu": 0.01,
-            "total_memory": 64 * GIB, "used_memory": 1 * GIB,
-            "total_vram_mb": 16000.0, "used_vram_mb": used_vram,
+            "total_cpu": 10.0,
+            "used_cpu": 1.0,
+            "total_gpu": 1.0,
+            "used_gpu": 0.01,
+            "total_memory": 64 * GIB,
+            "used_memory": 1 * GIB,
+            "total_vram_mb": 16000.0,
+            "used_vram_mb": used_vram,
         }
 
     def test_booked_vram_is_reported(self):
         p = describe_placement(self.MESSAGE, {"n1": self._node(16000.0)})
         n1 = p["capacity_by_node"]["n1"]
-        assert n1["used"]["VRAM_MB"] == 16000.0, (
-            "reading only CPU and GPU makes a VRAM-full node look idle"
-        )
+        assert (
+            n1["used"]["VRAM_MB"] == 16000.0
+        ), "reading only CPU and GPU makes a VRAM-full node look idle"
         assert n1["total"]["VRAM_MB"] - n1["used"]["VRAM_MB"] < p["required"]["VRAM_MB"]
         assert p["unschedulable"] is False, "structurally the node is big enough"
 
@@ -551,7 +562,9 @@ class TestVramBoundsPackingWhereItIsAdvertised:
         """The control: identical node, VRAM unbooked."""
         p = describe_placement(self.MESSAGE, {"n1": self._node(0.0)})
         n1 = p["capacity_by_node"]["n1"]
-        assert n1["total"]["VRAM_MB"] - n1["used"]["VRAM_MB"] >= p["required"]["VRAM_MB"]
+        assert (
+            n1["total"]["VRAM_MB"] - n1["used"]["VRAM_MB"] >= p["required"]["VRAM_MB"]
+        )
 
 
 class TestTrueWithNoShortfallIsAReadableState:
@@ -573,9 +586,9 @@ class TestTrueWithNoShortfallIsAReadableState:
     def test_case_a_is_true_with_an_empty_shortfall(self):
         p = describe_placement(NEEDS_CPU_AND_GPU, self.SPLIT)
         assert p["unschedulable"] is True
-        assert p["placement_shortfall"] == {}, (
-            "no single resource exceeds every node, so there is no per-resource shortfall"
-        )
+        assert (
+            p["placement_shortfall"] == {}
+        ), "no single resource exceeds every node, so there is no per-resource shortfall"
 
     def test_the_old_invariant_no_longer_holds_and_that_is_deliberate(self):
         """Stated as its own arm so the change is visible rather than incidental:
