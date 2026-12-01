@@ -294,9 +294,10 @@ class TestNoVerdictWithoutEvidence:
 
 
 class TestProjection:
-    def test_both_keys_are_always_present(self):
+    def test_every_key_is_always_present(self):
         # An absent key and a false one read the same through .get(), so a consumer
-        # must never have to tell them apart.
+        # must never have to tell them apart. This asserts the EXACT set, so adding a
+        # key without deciding its empty value fails here rather than in a caller.
         for message in (None, TINY_WAKE_UP, TOO_BIG_FOR_ANY_NODE):
             projection = describe_placement(message, ONE_SMALL_NODE)
             assert set(projection) == {
@@ -304,7 +305,39 @@ class TestProjection:
                 "placement_shortfall",
                 "required",
                 "capacity_by_node",
+                "capacity_note",
             }
+
+    def test_capacity_note_is_present_even_with_nothing_to_caveat(self):
+        """The note is EMPTY, never absent, when no requirement was read.
+
+        It caveats `used`, so it has nothing to say when there is no requirement and
+        `capacity_by_node` is empty. Making it conditional instead would hand a
+        consumer the absent-versus-empty distinction this projection exists to avoid.
+        """
+        projection = describe_placement(None, ONE_SMALL_NODE)
+        assert projection["required"] == {}
+        assert projection["capacity_note"] == ""
+
+    def test_capacity_note_warns_that_used_may_hold_this_replicas_own_lease(self):
+        """The caveat has to travel IN BAND: a caller reads the payload, not the source.
+
+        `used` is the figure a reader subtracts with, and it can already contain the
+        lease of the very replica being asked about -- so a shortfall of roughly one
+        replica's worth may mean "mine, already placed" rather than "no room". A
+        reader who never sees this warning draws the opposite conclusion.
+        """
+        projection = describe_placement(TOO_BIG_FOR_ANY_NODE, ONE_SMALL_NODE)
+        note = projection["capacity_note"]
+        assert projection["required"], "precondition: a requirement must have been read"
+        assert isinstance(note, str) and note, "the note must be populated here"
+        lowered = note.lower()
+        assert "used" in lowered
+        assert "lease" in lowered, "the note must name the own-lease mechanism"
+        assert "unschedulable is computed from total" in lowered, (
+            "the note must say unschedulable does NOT depend on used, or a reader may "
+            "distrust the boolean because the used figures look wrong"
+        )
 
     def test_it_does_not_reuse_the_application_level_field_name(self):
         # `resource_shortfall` already means the deploy-time check's report, at the
@@ -423,10 +456,20 @@ class TestResourcesAreAndedPerNode:
         """Pinned because the first implementation shipped one and it was wrong on
         every healthy cold start: `used_*` can already hold this replica's own lease."""
         nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0)}
-        keys = set(describe_placement(NEEDS_CPU_AND_GPU, nodes))
-        assert keys == {
+        projection = describe_placement(NEEDS_CPU_AND_GPU, nodes)
+        assert set(projection) == {
             "unschedulable", "placement_shortfall", "required", "capacity_by_node",
+            "capacity_note",
         }
+        # The exact set above is the pin, and `capacity_note` is a STRING caveat, not a
+        # verdict. Asserting the types as well means the pin cannot be defeated by
+        # publishing the same wrong boolean under a different name: `unschedulable` is
+        # the only bool this projection may contain, and it is structural.
+        booleans = [k for k, v in projection.items() if isinstance(v, bool)]
+        assert booleans == ["unschedulable"], (
+            f"only the structural verdict may be boolean, found {booleans}"
+        )
+        assert isinstance(projection["capacity_note"], str)
 
     def test_the_numbers_are_reported_whenever_a_requirement_was_read(self):
         idle = {"n1": _busy_node(cpu=10.0, used_cpu=0.0, gpu=1.0)}

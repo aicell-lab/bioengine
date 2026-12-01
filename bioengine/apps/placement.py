@@ -325,6 +325,9 @@ def describe_placement(
     replica's own lease.** A reader comparing them should treat a shortfall of
     roughly its own requirement as "mine, already placed" rather than "no room".
 
+    ``capacity_note`` carries that same warning IN BAND, because a caller reads the
+    payload and not this docstring, and it is the ``used`` figures they subtract with.
+
     Every key is always present -- empty rather than absent when there is nothing to
     say -- because an absent key and an empty one read the same through ``.get()``.
     """
@@ -349,9 +352,25 @@ def describe_placement(
             if isinstance(node, dict)
         }
 
+    # The caveat travels IN BAND, not only in this docstring: a `get_app_status` caller sees the
+    # payload and never the source, and `used` is exactly the figure they will subtract with. Empty
+    # rather than absent when there is no requirement to caveat, for the same reason every other key
+    # here is always present.
+    note = ""
+    if required:
+        note = (
+            "total is what each node could ever hold; used is what the cluster status reports as "
+            "already taken. used may ALREADY INCLUDE this deployment's own replica lease -- Ray "
+            "counts a granted lease against a node while the replica is still pending -- so a node "
+            "whose free figure looks short by about one replica's worth may be the node this "
+            "replica is already being placed on. unschedulable is computed from total only and is "
+            "never affected by these used figures."
+        )
+
     return {
         "unschedulable": structural,
         "placement_shortfall": shortfall,
         "required": dict(required),
         "capacity_by_node": detail,
+        "capacity_note": note,
     }
