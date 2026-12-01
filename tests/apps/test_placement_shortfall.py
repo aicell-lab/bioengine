@@ -483,3 +483,42 @@ class TestVramBoundsPackingWhereItIsAdvertised:
             {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
         )
         assert describe_placement(message, nodes)["waiting_for_capacity"] is False
+
+
+class TestTrueWithNoShortfallIsAReadableState:
+    """Before per-node ANDing, `unschedulable == bool(placement_shortfall)` always held,
+    so a reader could key on the dict and never miss a true. Case A breaks that: every
+    resource fits SOME node, so no per-resource shortfall is produced, yet no single
+    node holds the combination.
+
+    That combination is now a real reading and is pinned here, because a consumer
+    keyed on the shortfall dict — the published skill's readings table is one — would
+    otherwise get a `true` with no "why" and no test saying it was intended.
+    """
+
+    SPLIT = {
+        "gpu_node": _busy_node(cpu=2.0, gpu=1.0),
+        "cpu_node": _busy_node(cpu=10.0, gpu=0.0),
+    }
+
+    def test_case_a_is_true_with_an_empty_shortfall(self):
+        p = describe_placement(NEEDS_CPU_AND_GPU, self.SPLIT)
+        assert p["unschedulable"] is True
+        assert p["placement_shortfall"] == {}, (
+            "no single resource exceeds every node, so there is no per-resource shortfall"
+        )
+
+    def test_the_old_invariant_no_longer_holds_and_that_is_deliberate(self):
+        """Stated as its own arm so the change is visible rather than incidental:
+        a reader must not infer `unschedulable` from the shortfall dict."""
+        p = describe_placement(NEEDS_CPU_AND_GPU, self.SPLIT)
+        assert p["unschedulable"] is not bool(p["placement_shortfall"])
+
+    def test_a_single_resource_shortfall_still_fills_the_dict(self):
+        """The control: the pre-existing path is untouched, so a reader that keys on
+        the dict still gets its explanation whenever one resource is the whole story."""
+        one_small = {"n1": _busy_node(cpu=1.0, gpu=0.0)}
+        p = describe_placement(NEEDS_CPU_AND_GPU, one_small)
+        assert p["unschedulable"] is True
+        assert "CPU" in p["placement_shortfall"]
+        assert p["placement_shortfall"]["CPU"]["largest_node"] == 1.0
