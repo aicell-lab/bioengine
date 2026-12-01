@@ -1647,14 +1647,20 @@ class EntryDeployment:
             # poll on THIS replica has read the outputs into ``result``.
             # Not persisted — a fresh replica re-reads them off disk.
             "_result_materialized": False,
+            # NOT underscore-prefixed, deliberately: ``_write_infer_job_file`` strips
+            # every key starting with ``_``, and these two must SURVIVE a replica
+            # replacement. The underscore marks per-replica state (``_task``,
+            # ``_result_materialized``); these describe durable S3 objects. They do
+            # not leak to callers because ``_infer_job_progress`` builds an explicit
+            # dict rather than returning the record.
             # ``{output_key: s3 file_path}`` once the outputs have been
             # materialised as download URLs. Kept so a later poll can RE-MINT an
             # expired URL without re-uploading the array: minting is a pure
             # signature over a path (``_get_download_url``).
-            "_result_url_paths": None,
+            "result_url_paths": None,
             # When the URLs currently in ``result`` were minted, so staleness is a
             # subtraction rather than a guess.
-            "_result_urls_minted_at": None,
+            "result_urls_minted_at": None,
             # Background asyncio.Task handle for ``cancel_request``. Never
             # surfaced in the progress dict.
             "_task": None,
@@ -2594,16 +2600,21 @@ class EntryDeployment:
         ``_RESULT_URL_TTL_SEC`` and a job polled later would otherwise be handed a
         URL that 403s, with nothing in the payload saying why.
 
-        **This guards a TTL change, not a state production can reach today.**
-        Measured 2026-12-01: the URL lives 3600s from minting and the job record is
-        swept at ``completed_at + 3600`` (``_sweep_expired_infer_jobs``), and the
-        mint happens at or after completion. So the job always disappears first and
-        a live poll cannot see an expired URL. It becomes reachable the moment
-        either number moves, which is exactly when a missing re-mint would be
-        invisible, so the code is here and its test injects the expiry.
+        **This is a LIVE production state, not a hypothetical.** An earlier version
+        of this docstring claimed the opposite, reasoning that the job is swept at
+        ``completed_at + _INFER_JOBS_TTL_SEC`` before its URL expires. That is
+        wrong: ``_sweep_expired_infer_jobs`` is called ONLY from
+        ``_new_infer_job``, and ``get_infer_status`` checks no TTL at all. So on an
+        idle service -- no further ``infer()`` calls -- a completed job stays
+        pollable indefinitely while its URL dies an hour after minting. Without
+        this re-mint such a poll hands back a URL that 403s, with nothing in the
+        payload saying why.
+
+        The margin window, ``mint + TTL - margin`` onwards, is reachable even when
+        a new submit does sweep.
         """
-        paths = job.get("_result_url_paths")
-        minted = job.get("_result_urls_minted_at")
+        paths = job.get("result_url_paths")
+        minted = job.get("result_urls_minted_at")
         if not paths or minted is None:
             return
         age = time.time() - minted
@@ -2616,7 +2627,7 @@ class EntryDeployment:
         )
         refreshed = {k: await self._get_download_url(fp) for k, fp in paths.items()}
         job["result"] = refreshed
-        job["_result_urls_minted_at"] = time.time()
+        job["result_urls_minted_at"] = time.time()
         await self._persist_infer_job(job)
 
     async def _save_array_to_temp_file(self, array: np.ndarray) -> str:
@@ -4642,8 +4653,8 @@ class EntryDeployment:
             converted[key] = url
             url_paths[key] = file_path
         job["result"] = converted
-        job["_result_url_paths"] = url_paths
-        job["_result_urls_minted_at"] = time.time()
+        job["result_url_paths"] = url_paths
+        job["result_urls_minted_at"] = time.time()
         job["_result_materialized"] = True
         await self._persist_infer_job(job)
         if job["return_download_url"]:

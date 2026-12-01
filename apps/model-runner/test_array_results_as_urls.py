@@ -11,21 +11,20 @@ The outputs are now materialised as presigned download URLs on BOTH paths.
 only whether the ``.npy`` files are also kept on disk. Converting changes no
 working caller, because the array case worked over neither transport.
 
-**On the re-sign, and why one of these arms is labelled rather than live.**
+**On the re-sign, and why its arm is driven by the clock.**
 A presigned URL dies after an hour. Measured 2026-12-01 against
 ``public/s3-storage``: ``get_file(file_path=..., use_proxy=True)`` returns
 ``X-Amz-Expires=3600``, and passing ``ttl`` to it is REJECTED, so the lifetime
-is the service's and not ours to shorten. The job record is swept at
-``completed_at + _INFER_JOBS_TTL_SEC`` (also 3600), and a URL is minted at or
-after completion. So the job always disappears at or before its URL expires, and
-a poll CANNOT today see a live job with a dead URL.
+is the service's and not ours to shorten.
 
-``test_a_poll_past_expiry_re_mints_the_urls`` therefore INJECTS the expiry by
-ageing the stored mint timestamp. It guards a TTL change -- the moment either
-number moves, a missing re-mint becomes a silent 403 for the caller -- and it
-does not reproduce a state production can currently reach. That is stated here
-rather than implied, because an arm that manufactures an impossible state is
-not evidence about today's behaviour.
+An earlier version of this module claimed the expired-URL poll was unreachable,
+reasoning that the job is swept at ``completed_at + _INFER_JOBS_TTL_SEC`` before
+its URL expires. **That was wrong.** ``_sweep_expired_infer_jobs`` is called
+ONLY from ``_new_infer_job``, and ``get_infer_status`` checks no TTL at all. On
+an idle service a completed job stays pollable indefinitely while its URL dies,
+so the state is LIVE and these arms reproduce production by moving the clock
+rather than by injecting a stored timestamp.
+
 """
 
 import json
@@ -45,6 +44,13 @@ _ENTRY_CLS = entry.EntryDeployment.func_or_class
 
 def _m(name, instance):
     return getattr(_ENTRY_CLS, name).__get__(instance)
+
+
+# Module-level, NOT per instance. A per-instance counter made a re-mint on a fresh
+# replica produce the SAME url string, so the reload arm could not distinguish a
+# re-mint from a no-op -- it read as "the fix does not work" when the fix was fine.
+# Real presigning never repeats a URL: each carries a fresh X-Amz-Date and signature.
+_SIG = iter(range(1, 10_000))
 
 
 class _Entry:
@@ -69,7 +75,7 @@ class _Entry:
         self.uploads += 1
         self.mints += 1
         fp = f"temp/upload-{self.uploads}.npy"
-        return f"https://example.invalid/{fp}?sig=mint{self.mints}", fp
+        return f"https://example.invalid/{fp}?sig={next(_SIG)}", fp
 
     async def _save_array_to_temp_file(self, array):
         """The OLD helper, kept so a pre-fix tree exercises its real behaviour.
@@ -85,10 +91,20 @@ class _Entry:
 
     async def _get_download_url(self, file_path):
         self.mints += 1
-        return f"https://example.invalid/{file_path}?sig=mint{self.mints}"
+        return f"https://example.invalid/{file_path}?sig={next(_SIG)}"
+
+    _JOB_FILE_NAME = _ENTRY_CLS._JOB_FILE_NAME
+    # the loader calls self._blank_infer_job, so the stand-in must carry the real one
+    _blank_infer_job = _ENTRY_CLS._blank_infer_job
 
     async def _persist_infer_job(self, job):
+        """Writes for real, through the shipped writer.
+
+        A counter here is what hid the persistence defect: the re-sign fields
+        were dropped by ``_write_infer_job_file`` and no arm could see it.
+        """
         self.persisted += 1
+        _m("_write_infer_job_file", self)(job)
 
 
 def _job(request_id="req-1", return_download_url=False):
@@ -151,8 +167,8 @@ async def test_the_file_paths_are_stored_so_a_url_can_be_re_minted(tmp_path):
     job = _job()
     _write_outputs(tmp_path, job["job_id"])
     await _m("_materialize_infer_result", e)(job)
-    assert set(job["_result_url_paths"]) == {"mask", "prob"}
-    assert job["_result_urls_minted_at"] is not None
+    assert set(job["result_url_paths"]) == {"mask", "prob"}
+    assert job["result_urls_minted_at"] is not None
 
 
 @pytest.mark.asyncio
@@ -173,13 +189,13 @@ async def test_a_fresh_poll_does_not_re_mint(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_poll_past_expiry_re_mints_the_urls(tmp_path):
-    """GUARDS A TTL CHANGE — not a state production can reach today.
+async def test_a_poll_past_expiry_re_mints_the_urls(tmp_path, monkeypatch):
+    """A LIVE state: an idle service holds a completed job past its URL's life.
 
-    The expiry is INJECTED by ageing the stored mint timestamp, because the
-    window cannot occur while the job TTL and the URL lifetime are both 3600s
-    (see the module docstring). If either number moves, a missing re-mint turns
-    into a silent 403 for the caller, which is what this arm exists to catch.
+    Driven by the CLOCK, not by rewriting the stored mint time, because the
+    window is real. ``_sweep_expired_infer_jobs`` runs only from
+    ``_new_infer_job`` and ``get_infer_status`` checks no TTL, so with no further
+    submits the job stays pollable while its URL expires an hour after minting.
     """
     e = _Entry(tmp_path)
     job = _job()
@@ -187,27 +203,31 @@ async def test_a_poll_past_expiry_re_mints_the_urls(tmp_path):
     await _m("_materialize_infer_result", e)(job)
     before, uploads_before = dict(job["result"]), e.uploads
 
-    # inject: pretend the URLs were minted a full lifetime ago
-    job["_result_urls_minted_at"] = time.time() - e._RESULT_URL_TTL_SEC - 1
+    # move time forward past the URL's life, touching nothing on the job
+    real = time.time
+    monkeypatch.setattr(entry.time, "time", lambda: real() + e._RESULT_URL_TTL_SEC + 60)
     await _m("_resign_result_urls_if_stale", e)(job)
 
     assert job["result"] != before, "an expired URL set must be replaced"
     assert set(job["result"]) == {"mask", "prob"}, job["result"]
     assert e.uploads == uploads_before, "re-minting must NOT re-upload the array"
-    assert job["_result_urls_minted_at"] > time.time() - 10
 
 
 @pytest.mark.asyncio
-async def test_the_margin_re_mints_before_expiry_not_at_it(tmp_path):
+async def test_the_margin_re_mints_before_expiry_not_at_it(tmp_path, monkeypatch):
     """A URL handed out at the very last second is useless to the caller."""
     e = _Entry(tmp_path)
     job = _job()
     _write_outputs(tmp_path, job["job_id"])
     await _m("_materialize_infer_result", e)(job)
     before = dict(job["result"])
-    # inside the margin, but NOT yet expired
-    job["_result_urls_minted_at"] = (
-        time.time() - e._RESULT_URL_TTL_SEC + e._RESULT_URL_RESIGN_MARGIN_SEC - 5
+    # inside the margin but NOT yet expired, by the clock rather than by
+    # rewriting the job
+    real = time.time
+    monkeypatch.setattr(
+        entry.time,
+        "time",
+        lambda: real() + e._RESULT_URL_TTL_SEC - e._RESULT_URL_RESIGN_MARGIN_SEC + 5,
     )
     await _m("_resign_result_urls_if_stale", e)(job)
     assert job["result"] != before, "the margin must trigger a re-mint before expiry"
@@ -238,3 +258,50 @@ async def test_no_outputs_still_reports_an_error_rather_than_an_empty_success(tm
     await _m("_materialize_infer_result", e)(job)
     assert "error" in job["result"], job["result"]
     assert e.uploads == 0
+
+
+@pytest.mark.asyncio
+async def test_the_re_sign_survives_a_replica_replacement(tmp_path, monkeypatch):
+    """The arm whose absence hid a real defect.
+
+    ``_write_infer_job_file`` keeps only keys that do NOT start with ``_``. While
+    the re-sign fields were underscore-prefixed they were dropped on persist, so
+    after an autoscale to zero and back the reloaded job carried the URL dict as
+    ``result`` with no paths and no mint time -- and ``_resign_result_urls_if_stale``
+    returned early on every later poll, serving a URL that 403s once it is an hour
+    old. The earlier arms could not see it because the stand-in stubbed
+    ``_persist_infer_job`` to a counter instead of writing.
+
+    This goes through the SHIPPED writer and loader, on a fresh instance, which is
+    what a replica replacement actually does.
+
+    Worth noting from the writer: it persists ``result`` only when it is a dict
+    of all strings, and nulls it otherwise. So the raw-array result was NEVER
+    persistable, while a URL dict is -- which is a second, independent reason the
+    conversion makes a completed inference survive a replica replacement.
+    """
+    e = _Entry(tmp_path)
+    job = _job()
+    _write_outputs(tmp_path, job["job_id"])
+    await _m("_materialize_infer_result", e)(job)
+    assert e.persisted >= 1, "the fixture must have written for real"
+
+    # a different replica: a fresh instance reading the record off disk
+    fresh = _Entry(tmp_path)
+    reloaded = _m("_load_infer_job_file", fresh)(tmp_path / job["job_id"])
+    assert reloaded is not None, "the record must be readable"
+    assert reloaded["result"] == job["result"], "the URLs must come back"
+    assert (
+        reloaded["result_url_paths"] == job["result_url_paths"]
+    ), "the file paths must SURVIVE the reload, or no later poll can re-mint"
+    assert reloaded["result_urls_minted_at"] is not None
+
+    # and a stale poll on the reloaded job must re-mint
+    before = dict(reloaded["result"])
+    real = time.time
+    monkeypatch.setattr(
+        entry.time, "time", lambda: real() + fresh._RESULT_URL_TTL_SEC + 60
+    )
+    await _m("_resign_result_urls_if_stale", fresh)(reloaded)
+    assert reloaded["result"] != before, "a reloaded job must still be re-mintable"
+    assert fresh.uploads == 0, "re-minting after a reload must not re-upload"
