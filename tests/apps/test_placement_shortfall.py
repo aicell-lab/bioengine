@@ -433,3 +433,53 @@ class TestResourcesAreAndedPerNode:
         """Same node, booked to the hilt, still structurally capable."""
         nodes = {"n1": _busy_node(cpu=10.0, used_cpu=10.0, gpu=1.0, used_gpu=1.0)}
         assert describe_placement(NEEDS_CPU_AND_GPU, nodes)["unschedulable"] is False
+
+
+class TestVramBoundsPackingWhereItIsAdvertised:
+    """`used_vram_mb` is written per node by `proxy_actor.get_cluster_state` and is
+    documented there as "VRAM_MB booked by the scheduler". On a node that advertises
+    VRAM_MB it is VRAM, not GPU, that bounds packing: each replica books only a 0.01
+    GPU handle, so the GPU column stays near-idle while the node is full."""
+
+    def test_a_vram_full_gpu_idle_node_has_no_room(self):
+        nodes = {
+            "n1": {
+                "total_cpu": 10.0,
+                "used_cpu": 1.0,
+                "total_gpu": 1.0,
+                "used_gpu": 0.01,
+                "total_memory": 64 * GIB,
+                "used_memory": 1 * GIB,
+                "total_vram_mb": 16000.0,
+                "used_vram_mb": 16000.0,
+            }
+        }
+        message = _slow_allocation(
+            {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+            {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+        )
+        p = describe_placement(message, nodes)
+        assert p["waiting_for_capacity"] is True, (
+            "the node's VRAM is fully booked; reading only CPU and GPU makes it look idle"
+        )
+        assert p["unschedulable"] is False, "structurally the node is big enough"
+
+    def test_the_same_node_with_vram_free_has_room(self):
+        """The control: identical node, VRAM unbooked."""
+        nodes = {
+            "n1": {
+                "total_cpu": 10.0,
+                "used_cpu": 1.0,
+                "total_gpu": 1.0,
+                "used_gpu": 0.01,
+                "total_memory": 64 * GIB,
+                "used_memory": 1 * GIB,
+                "total_vram_mb": 16000.0,
+                "used_vram_mb": 0.0,
+            }
+        }
+        message = _slow_allocation(
+            {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+            {"CPU": 1.0, "GPU": 0.01, "VRAM_MB": 8000.0},
+        )
+        assert describe_placement(message, nodes)["waiting_for_capacity"] is False

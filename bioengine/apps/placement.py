@@ -144,14 +144,19 @@ _CAPACITY_KEY_BY_RESOURCE = {
 # question, never by the structural one: `unschedulable` has to stay a statement about
 # what the cluster could EVER do, or a health check flaps every time a node gets busy.
 #
-# There is no `used_vram_mb`. A node's VRAM booking is not reported per node, so free
-# VRAM is unknowable here and a VRAM requirement is simply not considered by the
-# now-question -- absent, not assumed free. Treating an unknown as free would be the
-# one direction that turns silence into a false "it fits".
+# VRAM_MB is here and MUST be: `proxy_actor.get_cluster_state` writes `used_vram_mb`
+# per node ("VRAM_MB booked by the scheduler"), and on a node that advertises VRAM_MB
+# it is VRAM and not GPU that bounds packing, because each replica books only a 0.01
+# GPU handle. Leaving it out made a VRAM-full, GPU-idle node read as having room.
+#
+# A resource a node does not report at all is still OMITTED rather than assumed free:
+# treating an unknown as free is the one direction that turns silence into a false
+# "it fits".
 _USED_KEY_BY_RESOURCE = {
     "CPU": "used_cpu",
     "GPU": "used_gpu",
     "memory": "used_memory",
+    "VRAM_MB": "used_vram_mb",
 }
 
 
