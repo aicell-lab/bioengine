@@ -183,7 +183,9 @@ def test_a_stop_that_never_settles_fails_the_command_rather_than_passing_silentl
 _MAX_POLL_LOG_TAIL = 1
 
 
-def test_the_settle_poll_asks_for_a_minimal_log_tail_and_never_a_falsy_one(stub, fast_clock):
+def test_the_settle_poll_asks_for_a_minimal_log_tail_and_never_a_falsy_one(
+    stub, fast_clock
+):
     """Bounds, not a literal, and the lower bound is as load-bearing as the upper one.
 
     Asserted on EVERY poll, not just the first: a loop that sends the flag once and then falls
@@ -199,9 +201,9 @@ def test_the_settle_poll_asks_for_a_minimal_log_tail_and_never_a_falsy_one(stub,
     w = stub(_StubWorker(settles_after=None))
     _run(["stop", APP, "--yes"])
 
-    assert w.status_polls > 1, (
-        f"premise: this arm needs several polls to be meaningful, got {w.status_polls}"
-    )
+    assert (
+        w.status_polls > 1
+    ), f"premise: this arm needs several polls to be meaningful, got {w.status_polls}"
 
     def _bad(kwargs):
         tail = kwargs.get("logs_tail", "<ABSENT>")
@@ -254,7 +256,11 @@ def test_the_default_wait_is_at_least_the_workers_own_teardown_budget():
 
     from bioengine.apps.manager import AppsManager
 
-    field = inspect.signature(AppsManager.stop_all_apps).parameters["timeout_seconds"].default
+    field = (
+        inspect.signature(AppsManager.stop_all_apps)
+        .parameters["timeout_seconds"]
+        .default
+    )
     # pydantic hands back a FieldInfo, not the number.
     worker_budget = getattr(field, "default", field)
     assert isinstance(worker_budget, (int, float)), (
@@ -271,7 +277,9 @@ def test_the_default_wait_is_at_least_the_workers_own_teardown_budget():
     )
 
 
-def test_the_timeout_message_does_not_send_the_user_back_into_a_refusal(stub, fast_clock):
+def test_the_timeout_message_does_not_send_the_user_back_into_a_refusal(
+    stub, fast_clock
+):
     """The advice printed on timeout has to work when it is followed.
 
     "retry with a longer --timeout" does not: by then the app has usually gone, and `stop_app`
@@ -283,7 +291,9 @@ def test_the_timeout_message_does_not_send_the_user_back_into_a_refusal(stub, fa
     result = _run(["stop", APP, "--yes", "--timeout", "1"])
 
     assert w.stop_calls, f"stop_app was never called. output={result.output!r}"
-    assert result.exit_code != 0, f"premise: this arm needs the timeout path. {result.output!r}"
+    assert (
+        result.exit_code != 0
+    ), f"premise: this arm needs the timeout path. {result.output!r}"
     assert "longer --timeout" not in result.output, (
         "the timeout message still tells the user to retry the stop with a longer timeout, "
         f"which the worker refuses once the application has gone. output={result.output!r}"
