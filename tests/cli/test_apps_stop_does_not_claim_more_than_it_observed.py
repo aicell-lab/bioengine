@@ -169,6 +169,75 @@ def test_a_stop_that_never_settles_fails_the_command_rather_than_passing_silentl
     )
 
 
+def _stop_option(name):
+    """The live click.Option object for `apps stop --<name>`, read off the real command."""
+    stop_cmd = apps_group.commands["stop"]
+    for param in stop_cmd.params:
+        if param.name == name:
+            return param
+    raise AssertionError(
+        f"`apps stop` has no --{name} option; params={[p.name for p in stop_cmd.params]}"
+    )
+
+
+def test_the_default_wait_is_at_least_the_workers_own_teardown_budget():
+    """A CLI that gives up before the worker is required to inverts the verdict it reports.
+
+    The first draft of this command defaulted to 60s while the worker allows 180 for a single
+    teardown -- and the manager records a MEASURED `serve.delete` of 60.09s on a Kubernetes site
+    with a confirmation window after it. So on exactly the slow path this wait exists for, the
+    command would have exited 1 saying "NOT reporting it as stopped" a few seconds before the
+    app went. That turns a false "stopped." into a false failure, which is not an improvement.
+
+    The worker's figure is read from `stop_all_apps`'s own signature rather than from the shared
+    constant, deliberately: if someone raises the worker's budget and leaves a literal behind,
+    comparing the constant against itself would still pass. This arm is here to notice drift,
+    and it can only do that by asking the other side.
+    """
+    import inspect
+
+    from bioengine.apps.manager import AppsManager
+
+    field = inspect.signature(AppsManager.stop_all_apps).parameters["timeout_seconds"].default
+    # pydantic hands back a FieldInfo, not the number.
+    worker_budget = getattr(field, "default", field)
+    assert isinstance(worker_budget, (int, float)), (
+        "could not read the worker's own teardown budget, so this arm proves nothing -- it must "
+        f"fail rather than pass vacuously. got={field!r}"
+    )
+
+    cli_default = _stop_option("timeout").default
+    assert cli_default >= worker_budget, (
+        f"`apps stop --timeout` defaults to {cli_default}s while the worker allows "
+        f"{worker_budget}s for one application to finish undeploying. The command would report "
+        "a stop as unconfirmed, and exit non-zero, while the worker was still inside its own "
+        "budget."
+    )
+
+
+def test_the_timeout_message_does_not_send_the_user_back_into_a_refusal(stub, fast_clock):
+    """The advice printed on timeout has to work when it is followed.
+
+    "retry with a longer --timeout" does not: by then the app has usually gone, and `stop_app`
+    refuses an application the worker no longer has ("is not currently deployed"). The user
+    would read a refusal as the stop having failed -- the same misreading this whole row is
+    about, moved one step later. The read-only status command answers in both cases.
+    """
+    w = stub(_StubWorker(settles_after=None))
+    result = _run(["stop", APP, "--yes", "--timeout", "1"])
+
+    assert w.stop_calls, f"stop_app was never called. output={result.output!r}"
+    assert result.exit_code != 0, f"premise: this arm needs the timeout path. {result.output!r}"
+    assert "longer --timeout" not in result.output, (
+        "the timeout message still tells the user to retry the stop with a longer timeout, "
+        f"which the worker refuses once the application has gone. output={result.output!r}"
+    )
+    assert f"apps status {APP}" in result.output, (
+        "the timeout message must point at the read-only command that can actually answer "
+        f"whether the stop finished. output={result.output!r}"
+    )
+
+
 def test_the_wait_can_be_declined_and_then_the_message_promises_nothing(stub):
     """--no-wait keeps the old return-immediately speed, without the false claim."""
     w = stub(_StubWorker(settles_after=None))

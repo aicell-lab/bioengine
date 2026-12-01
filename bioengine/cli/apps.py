@@ -23,6 +23,7 @@ from typing import Optional
 
 import click
 
+from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
 from bioengine.cli.utils import (
     connect_worker,
     error_exit,
@@ -790,7 +791,12 @@ async def _sleep(seconds: float) -> None:
 @click.option(
     "--timeout",
     type=float,
-    default=60.0,
+    # The worker's own budget, not a round number chosen here. A CLI that gives up before the
+    # worker is required to is worse than the bug this command fixes: the manager records a
+    # MEASURED 60.09 s `serve.delete` on a Kubernetes site plus a confirmation window after it,
+    # so a 60 s default would turn an ordinary slow teardown into a reported failure on exactly
+    # the slow path this wait exists for. Imported rather than copied so the two cannot drift.
+    default=float(APP_TEARDOWN_BUDGET_SECONDS),
     show_default=True,
     help="Seconds to wait for the application to disappear when --wait is set.",
 )
@@ -857,12 +863,18 @@ def stop(app_id, yes, wait, timeout, worker_service_id, token, server_url):
                 break
             await _sleep(min(2.0, max(0.1, timeout / 20)))
 
+        # Deliberately NOT "retry with a longer --timeout": by the time the user reads this the
+        # app has usually gone, and `stop_app` refuses an application the worker no longer has
+        # ("is not currently deployed"). The advice would therefore fail precisely when the stop
+        # had in fact succeeded. Point at the read-only command, which answers in both cases.
         error_exit(
             f"Stop was requested for application '{app_id}' and accepted, but after "
             f"{timeout:g}s the worker still reports it as "
             f"{last_status or 'present'}. It may still be shutting down. This command is NOT "
-            "reporting it as stopped, because it was not observed to stop. Re-check with "
-            f"`bioengine apps status {app_id}`, or retry with a longer --timeout."
+            "reporting it as stopped, because it was not observed to stop. Check with "
+            f"`bioengine apps status {app_id}`: once the worker no longer has the application, "
+            "the stop finished. Running `apps stop` again is not a way to keep waiting — the "
+            "worker refuses a stop for an application it no longer has."
         )
 
     asyncio.run(_run())
