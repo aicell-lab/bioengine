@@ -15,6 +15,7 @@ API signatures verified against:
 from __future__ import annotations
 
 import asyncio
+import time
 import json
 import sys
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Optional
 
 import click
 
+from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
 from bioengine.cli.utils import (
     connect_worker,
     error_exit,
@@ -760,6 +762,17 @@ def _echo_deployment_logs(dep_info: dict, indent: str = "") -> None:
 # ── stop ──────────────────────────────────────────────────────────────────────
 
 
+#: Indirection so a test can advance the clock without waiting. Named rather than patching the
+#: `time` module globally, which would reach every other user of it in the same process.
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+async def _sleep(seconds: float) -> None:
+    """Seam beside _monotonic: patching the clock alone still leaves the real sleeps."""
+    await asyncio.sleep(seconds)
+
+
 @apps_group.command("stop")
 @click.argument("app_id")
 @click.option(
@@ -769,8 +782,26 @@ def _echo_deployment_logs(dep_info: dict, indent: str = "") -> None:
     default=False,
     help="Skip confirmation prompt.",
 )
+@click.option(
+    "--wait/--no-wait",
+    default=True,
+    show_default=True,
+    help="Wait until the worker reports the application gone before returning.",
+)
+@click.option(
+    "--timeout",
+    type=float,
+    # The worker's own budget, not a round number chosen here. A CLI that gives up before the
+    # worker is required to is worse than the bug this command fixes: the manager records a
+    # MEASURED 60.09 s `serve.delete` on a Kubernetes site plus a confirmation window after it,
+    # so a 60 s default would turn an ordinary slow teardown into a reported failure on exactly
+    # the slow path this wait exists for. Imported rather than copied so the two cannot drift.
+    default=float(APP_TEARDOWN_BUDGET_SECONDS),
+    show_default=True,
+    help="Seconds to wait for the application to disappear when --wait is set.",
+)
 @add_worker_options
-def stop(app_id, yes, worker_service_id, token, server_url):
+def stop(app_id, yes, wait, timeout, worker_service_id, token, server_url):
     """
     Stop and remove a deployed BioEngine application.
 
@@ -797,7 +828,67 @@ def stop(app_id, yes, worker_service_id, token, server_url):
         except Exception as exc:
             error_exit(f"Failed to stop application '{app_id}': {exc}")
 
-        click.echo(f"Application '{app_id}' stopped.")
+        # stop_app returns as soon as the undeployment is SCHEDULED -- it creates a task and
+        # returns, as its own docstring says. Printing "stopped." here would be a claim the
+        # command never checked, and the next call a caller makes (delete_app_version) refuses
+        # with "currently deployed", which reads as the stop having failed.
+        if not wait:
+            click.echo(
+                f"Stop requested for application '{app_id}'. The worker undeploys "
+                "asynchronously, so it may still be shutting down; this command did not wait "
+                "and is not reporting whether it finished. Check with "
+                f"`bioengine apps status {app_id}`."
+            )
+            return
+
+        deadline = _monotonic() + timeout
+        last_status = None
+        while True:
+            try:
+                # This poll reads one key, `status`, so it asks for the smallest log tail it
+                # can rather than the default 30 per stream per replica. At the 180s default
+                # that is up to ninety reads for one stop, none of which anything looks at.
+                #
+                # **1, NOT 0.** Zero does not mean "no logs" anywhere on this path: Ray's log
+                # agent computes `lines = request.lines if request.lines else 1000`, so a
+                # falsy value becomes ONE THOUSAND lines -- about 33x the default this is
+                # trying to reduce. Measured against ray 2.55.1: tail=30 -> 30 lines,
+                # tail=0 -> 1000, tail=-1 -> everything. Skipping log collection outright
+                # would need a worker-side change and belongs in its own PR.
+                result = await worker.get_app_status(
+                    application_ids=[app_id], logs_tail=1
+                )
+            except Exception as exc:
+                error_exit(
+                    f"Stop was requested for '{app_id}', but its status could not be read "
+                    f"afterwards, so whether it finished is unknown: {exc}"
+                )
+            entry = (result or {}).get(app_id)
+            # The worker returns a simplified {"status": "NOT_RUNNING", ...} for an application
+            # it no longer has, rather than omitting the key -- so absence and NOT_RUNNING both
+            # mean gone, and anything else means it is still there.
+            last_status = (entry or {}).get("status")
+            if entry is None or last_status == "NOT_RUNNING":
+                click.echo(f"Application '{app_id}' stopped.")
+                return
+            if _monotonic() >= deadline:
+                break
+            await _sleep(min(2.0, max(0.1, timeout / 20)))
+
+        # Deliberately NOT "retry with a longer --timeout": by the time the user reads this the
+        # app has usually gone, and `stop_app` refuses an application the worker no longer has
+        # ("is not currently deployed"). The advice would therefore fail precisely when the stop
+        # had in fact succeeded. Point at the read-only command, which answers in both cases.
+        error_exit(
+            f"Stop was requested for application '{app_id}' and accepted, but after "
+            f"{timeout:g}s the worker still reports it as "
+            f"{last_status or 'present'}. It may still be shutting down. This command is NOT "
+            "reporting it as stopped, because it was not observed to stop. Check with "
+            f"`bioengine apps status {app_id}`: if the worker no longer has the application, "
+            "the stop finished. Re-running `apps stop` does not extend this wait — it either "
+            "schedules a second undeployment of an application that is already shutting down, "
+            "or is refused outright once the worker no longer has it."
+        )
 
     asyncio.run(_run())
 

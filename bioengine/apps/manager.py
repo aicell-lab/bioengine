@@ -25,6 +25,7 @@ from ray.serve.config import AutoscalingConfig
 from bioengine import __version__
 from bioengine.apps.builder import AppBuilder
 from bioengine.apps.placement import describe_placement
+from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
 from bioengine.cluster.ray_cluster import RayCluster
 from bioengine.utils import (
     check_permissions,
@@ -5153,7 +5154,7 @@ class AppsManager:
     async def stop_all_apps(
         self,
         timeout_seconds: int = Field(
-            180,
+            APP_TEARDOWN_BUDGET_SECONDS,
             description="Timeout in seconds to wait for each application to undeploy gracefully.",
         ),
         context: Dict[str, Any] = Field(
