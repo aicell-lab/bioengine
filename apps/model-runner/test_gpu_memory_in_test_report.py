@@ -422,13 +422,49 @@ def test_a_driver_that_refuses_per_process_accounting_is_not_a_cpu_run():
     assert _sampler_over(devices, our_pids=[5], supported=True).result() is not None
 
 
-def test_a_cpu_only_run_records_null_never_zero():
-    """0 would read as "needs no GPU memory" and let the filter recommend it."""
+def test_a_cpu_only_run_records_null_never_zero(monkeypatch):
+    """A GENUINE CPU run: no GPU assigned to this replica at all.
+
+    This arm previously built "cpu" from a replica that HAD a GPU whose pids
+    simply did not match, and asserted that was correct — enshrining the bug
+    below. "cpu" is now claimed only from the absence of a GPU.
+    """
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     devices = [("A40", 16 * _GIB, [_FakeProc(777, 9 * _GIB)])]  # only a co-tenant
     out = _sampler_over(devices, our_pids=[4242]).result()
     assert out["mode"] == "cpu"
     assert out["peak_mb"] is None, "null, not 0"
     assert out["device_name"] is None
+
+
+def test_a_gpu_replica_whose_pids_do_not_match_is_not_a_cpu_run(monkeypatch):
+    """THE arm that was missing, and the one the live KTH test failed.
+
+    NVML reports HOST pids; a container has its own pid namespace, so our
+    descendants never appear in the device's process list however much VRAM
+    the model uses. Measured twice — a container probe on europa and a live
+    test on KTH that returned "cpu" from a replica holding an A40.
+
+    Writing "cpu" there is a confident FALSE value in the manifest the website
+    reads. Unknown (no field) is the only honest answer.
+    """
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    devices = [("NVIDIA A40-16C", 16 * _GIB, [_FakeProc(2903737, 9 * _GIB)])]
+    out = _sampler_over(devices, our_pids=[1]).result()  # our pid 1, NVML's 2903737
+    assert (
+        out is None
+    ), f"a GPU replica with unmatched pids must write NO field, got {out}"
+
+    # CONTROL 1: with NO GPU assigned, the same unmatched state IS a cpu run,
+    # so this arm fails for the GPU-assigned-ness and not for the mismatch.
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert _sampler_over(devices, our_pids=[1]).result()["mode"] == "cpu"
+
+    # CONTROL 2: with a GPU assigned AND a matching pid, a real number is
+    # still produced — the guard must not suppress a good measurement.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    ok = _sampler_over(devices, our_pids=[2903737]).result()
+    assert ok["mode"] == "cuda" and ok["peak_mb"] == pytest.approx(9 * 1024)
 
 
 def test_the_field_carries_what_makes_the_number_interpretable():

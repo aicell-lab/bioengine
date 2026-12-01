@@ -972,8 +972,33 @@ class _PeakGpuMemorySampler:
             return None
         measured_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if not self._saw_gpu:
-            # Never 0: zero would read as "needs no GPU memory" and let a fit
-            # check recommend the model onto a card it never touched.
+            # WHY A FAILED MATCH IS NOT A CPU RUN.
+            #
+            # NVML reports HOST pids. Inside a container with its own pid
+            # namespace — which is every Ray pod here — our descendants carry
+            # namespace pids, so the match can never succeed however much VRAM
+            # the model uses. Measured both ways: a container probe on europa,
+            # and a live test on KTH that returned "cpu" from a replica holding
+            # an A40. Reporting that as a CPU run writes a confident FALSE
+            # value into the manifest the website reads, which is worse than
+            # writing nothing.
+            #
+            # So "cpu" is claimed only from the replica having no GPU AT ALL,
+            # read the same way ``_get_accelerator_name`` reads it: Ray writes
+            # ``CUDA_VISIBLE_DEVICES``, and NVML enumerating devices injected
+            # into the container cannot stand in for it.
+            if os.environ.get("CUDA_VISIBLE_DEVICES", "").strip():
+                logger.info(
+                    "ℹ️ [test] GPU memory not attributed: this replica HAS a GPU "
+                    "but none of our descendants appeared in NVML's process "
+                    "list (NVML reports host pids; this container has its own "
+                    "pid namespace). Writing no gpu_memory field rather than "
+                    "claiming a CPU run."
+                )
+                return None
+            # A genuine CPU run. Never 0: zero would read as "needs no GPU
+            # memory" and let a fit check recommend the model onto a card it
+            # never touched.
             return {
                 "mode": "cpu",
                 "peak_mb": None,
