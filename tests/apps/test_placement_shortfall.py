@@ -297,9 +297,23 @@ class TestProjection:
     def test_both_keys_are_always_present(self):
         # An absent key and a false one read the same through .get(), so a consumer
         # must never have to tell them apart.
+        #
+        # Asserted as a SUBSET, not as the whole key set. The stated intent above is that these
+        # keys are always PRESENT; an exact-set assertion additionally forbids the projection
+        # from ever growing, which is a different and stronger claim than the comment makes, and
+        # one this test's name does not promise. `waiting_for_capacity` is additive and is
+        # covered by its own always-present assertion below.
         for message in (None, TINY_WAKE_UP, TOO_BIG_FOR_ANY_NODE):
             projection = describe_placement(message, ONE_SMALL_NODE)
-            assert set(projection) == {"unschedulable", "placement_shortfall"}
+            assert {"unschedulable", "placement_shortfall"} <= set(projection)
+
+    def test_the_capacity_key_is_always_present_too(self):
+        # Same reasoning as above, for the field added alongside: a consumer reading it with
+        # .get() must not have to tell "no shortage" from "this worker is too old to say".
+        for message in (None, TINY_WAKE_UP, TOO_BIG_FOR_ANY_NODE):
+            projection = describe_placement(message, ONE_SMALL_NODE)
+            assert "waiting_for_capacity" in projection
+            assert isinstance(projection["waiting_for_capacity"], bool)
 
     def test_it_does_not_reuse_the_application_level_field_name(self):
         # `resource_shortfall` already means the deploy-time check's report, at the

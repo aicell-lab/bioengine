@@ -140,6 +140,18 @@ _CAPACITY_KEY_BY_RESOURCE = {
     "VRAM_MB": "total_vram_mb",
 }
 
+#: What the same node reports as already taken. Used for the "can anything fit RIGHT NOW"
+#: question, which is a different question from "could any node EVER hold this".
+_USED_KEY_BY_RESOURCE = {
+    "CPU": "used_cpu",
+    "GPU": "used_gpu",
+    "memory": "used_memory",
+    "VRAM_MB": "used_vram_mb",
+}
+
+#: One node's verdict about one requirement set.
+_FITS, _TOO_SMALL, _UNKNOWN = "fits", "too_small", "unknown"
+
 
 def largest_node_capacity(
     nodes: Optional[Dict[str, Dict[str, Any]]],
@@ -166,6 +178,92 @@ def largest_node_capacity(
             if total > capacity.get(resource, -1.0):
                 capacity[resource] = total
     return capacity
+
+
+def node_capacities(
+    nodes: Optional[Dict[str, Dict[str, Any]]],
+    free: bool = False,
+) -> Dict[str, Dict[str, float]]:
+    """Per-node comparable capacities, keyed by node id.
+
+    ``free=False`` gives each node's TOTAL for a resource -- what it could ever hold, which does
+    not move when the cluster is busy. ``free=True`` gives total minus used, which does.
+
+    Keeping both behind one function is deliberate: the two questions differ only in this
+    subtraction, and letting them drift apart is how a structural signal starts flapping on load.
+    A resource is omitted for a node when either figure is missing or unreadable, so a partially
+    reported node contributes what it can rather than nothing.
+    """
+    out: Dict[str, Dict[str, float]] = {}
+    for node_id, node in (nodes or {}).items():
+        if not isinstance(node, dict):
+            continue
+        per: Dict[str, float] = {}
+        for resource, total_key in _CAPACITY_KEY_BY_RESOURCE.items():
+            try:
+                total = float(node[total_key])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not free:
+                per[resource] = total
+                continue
+            try:
+                used = float(node[_USED_KEY_BY_RESOURCE[resource]])
+            except (KeyError, TypeError, ValueError):
+                # Total is readable but usage is not. Reporting the total here would claim the
+                # node is idle, which is exactly the overstatement this field exists to remove,
+                # so the resource is omitted and the node reads as indeterminate instead.
+                continue
+            per[resource] = max(0.0, total - used)
+        if per:
+            out[node_id] = per
+    return out
+
+
+def _node_verdict(required: Dict[str, Any], capacity: Dict[str, float]) -> str:
+    """Whether ONE node can hold ALL of ``required`` -- the AND this module used to miss."""
+    comparable = 0
+    for name, needed in required.items():
+        if name not in capacity:
+            continue
+        try:
+            needed_f = float(needed)
+        except (TypeError, ValueError):
+            continue
+        comparable += 1
+        if needed_f > capacity[name] + _EPSILON:
+            return _TOO_SMALL
+    if comparable == 0:
+        return _UNKNOWN
+    # Every requirement this node could be compared against is satisfied. If some requirement had
+    # no counterpart here, the node has not been shown to fit -- saying otherwise is how a
+    # half-read node becomes a false "placeable".
+    readable = sum(1 for n in required if n in capacity)
+    return _FITS if readable == len(required) else _UNKNOWN
+
+
+def fits_on_any_node(
+    required: Optional[Dict[str, Any]],
+    nodes: Optional[Dict[str, Dict[str, Any]]],
+    free: bool = False,
+) -> Optional[bool]:
+    """Can a single node hold the whole requirement? ``None`` when it cannot be determined.
+
+    ``None`` is not ``False``. An unreadable cluster must not read as "nothing can be placed",
+    which would turn one bad status read into an unschedulable verdict for every deployment at
+    once -- the same reasoning placement_shortfall already applies.
+    """
+    if not required:
+        return None
+    verdicts = [
+        _node_verdict(required, cap)
+        for cap in node_capacities(nodes, free=free).values()
+    ]
+    if any(v == _FITS for v in verdicts):
+        return True
+    if any(v == _UNKNOWN for v in verdicts) or not verdicts:
+        return None
+    return False
 
 
 def placement_shortfall(
@@ -220,4 +318,33 @@ def describe_placement(
     and never has to parse ``replica_states`` or the message itself.
     """
     shortfall = placement_shortfall(message, nodes)
-    return {"unschedulable": bool(shortfall), "placement_shortfall": shortfall}
+    pair = parse_resource_pair(message)
+    required = pair[0] if pair else None
+
+    # unschedulable stays STRUCTURAL: "no node could EVER hold this", per node and over TOTAL
+    # capacity. It previously maximised each resource independently across nodes, so a request
+    # needing cpu from one node and a gpu from another read as placeable. Health checks consume
+    # this, and the whole point of using totals is that it does not flap when the cluster is busy.
+    structurally_fits = fits_on_any_node(required, nodes, free=False)
+    unschedulable = structurally_fits is False or bool(shortfall)
+
+    # ...and a SEPARATE, additive field answers the different question the incident actually
+    # asked: "can anything fit right NOW", per node and over FREE capacity. Folding this into
+    # unschedulable would make a structural signal contention-sensitive.
+    currently_fits = fits_on_any_node(required, nodes, free=True)
+    waiting_for_capacity = currently_fits is False
+
+    result: Dict[str, Any] = {
+        "unschedulable": unschedulable,
+        "placement_shortfall": shortfall,
+        "waiting_for_capacity": waiting_for_capacity,
+    }
+    if required:
+        # The per-node numbers, so a reader never has to take the verdict on trust. Both views
+        # are given because the two verdicts above are computed against different ones.
+        result["node_capacity"] = {
+            "required": {k: v for k, v in required.items()},
+            "total": node_capacities(nodes, free=False),
+            "free": node_capacities(nodes, free=True),
+        }
+    return result
