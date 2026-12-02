@@ -77,6 +77,29 @@ def _install_stubs(monkeypatch, ckpt: Path, sdir: Path):
     Mirrors `bench_soup_concurrency.py:_load_runtime`, which is the single-flight change's own harness, rather
     than inventing a second way to do the same thing.
     """
+    # THE REAL MODULES ARE IMPORTED FIRST, BEFORE ANY FAKE IS INSTALLED, and the
+    # order is load-bearing rather than tidy. `training.py` does `import numpy as
+    # np` at module scope. Imported after the fake numpy is in `sys.modules`, the
+    # real `training` binds `np` to a module with three empty classes on it --
+    # and because this function imports it before monkeypatching the key,
+    # teardown RESTORES that poisoned module rather than removing it, so it
+    # outlives the test for every later file in the same pytest process. Measured
+    # by a review: after this file ran, `training.np` was the fake, and a
+    # one-line probe asserting `hasattr(training.np, "array")` FAILED where it
+    # passes on main.
+    import pool as _real_pool
+    import training as _real_training
+
+    # Asserted here rather than left to the ordering above, because moving those
+    # two lines back down is a one-character edit whose only symptom is in a
+    # DIFFERENT test file, several files later. `array` is on the real numpy and
+    # not on the fake built below.
+    assert hasattr(_real_training.np, "array"), (
+        "the real `training` was imported against the fake numpy, so the module "
+        "this test leaves in sys.modules is broken for every later file in this "
+        "process; import the real modules BEFORE installing any fake"
+    )
+
     fake_be = types.ModuleType("bioengine")
     fake_be.app = lambda **kw: (lambda cls: cls)
     fake_be.async_init = lambda f: f
@@ -96,6 +119,7 @@ def _install_stubs(monkeypatch, ckpt: Path, sdir: Path):
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
     fake_pool = types.ModuleType("pool")
+    fake_pool.__dict__.update(_real_pool.__dict__)
     fake_pool.architecture_signature = lambda sd: "sig-under-test"
     fake_pool.state_dict_l2_from_base = lambda a, b: 0.5
     fake_pool.sha256_file = lambda p: "0" * 64
@@ -114,6 +138,7 @@ def _install_stubs(monkeypatch, ckpt: Path, sdir: Path):
     monkeypatch.setitem(sys.modules, "pool", fake_pool)
 
     fake_training = types.ModuleType("training")
+    fake_training.__dict__.update(_real_training.__dict__)
     fake_training.checkpoint_path = lambda sid: ckpt
     fake_training.session_dir = lambda sid: sdir
     fake_training.cellpose_base_model = lambda mt: "cpsam_v2"
