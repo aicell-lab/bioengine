@@ -95,7 +95,10 @@ def _install_stubs(monkeypatch, ckpt: Path, sdir: Path):
     fake_torch.save = lambda obj, path: Path(path).write_bytes(b"x")
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
+    import pool as _real_pool
+
     fake_pool = types.ModuleType("pool")
+    fake_pool.__dict__.update(_real_pool.__dict__)
     fake_pool.architecture_signature = lambda sd: "sig-under-test"
     fake_pool.state_dict_l2_from_base = lambda a, b: 0.5
     fake_pool.sha256_file = lambda p: "0" * 64
@@ -113,7 +116,10 @@ def _install_stubs(monkeypatch, ckpt: Path, sdir: Path):
     }
     monkeypatch.setitem(sys.modules, "pool", fake_pool)
 
+    import training as _real_training
+
     fake_training = types.ModuleType("training")
+    fake_training.__dict__.update(_real_training.__dict__)
     fake_training.checkpoint_path = lambda sid: ckpt
     fake_training.session_dir = lambda sid: sdir
     fake_training.cellpose_base_model = lambda mt: "cpsam_v2"
