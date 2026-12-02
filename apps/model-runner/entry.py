@@ -675,36 +675,47 @@ class EntryDeployment:
     # Bounds both the in-memory record and the on-disk request dir that
     # backs it, whether or not the caller ever polls.
     _INFER_JOBS_TTL_SEC = 3600
+    #: WHERE THE RPC TRANSPORT STOPS SENDING A MESSAGE WHOLE.
+    #:
+    #: Read out of ``hypha_rpc`` 0.21.40, the version this app pins:
+    #: ``CHUNK_SIZE = 1024 * 256`` and a message is sent in one piece only
+    #: while the package is ``<= CHUNK_SIZE + 1024``. The package itself is
+    #: ``msgpack.packb(main_message) + msgpack.packb(extra_data)``.
+    #:
+    #: The rule agrees with the measurement, taken through
+    #: ``get_infer_status`` on a CPU-only instance:
+    #:
+    #:     encoded ~262,467 bytes -> returns in 0.04 s
+    #:     encoded ~263,486 bytes -> never returns (>60 s)
+    #:     the same bytes over HTTP            -> 0.09 s
+    _RPC_WHOLE_MESSAGE_MAX_BYTES = 1024 * 256 + 1024  # CHUNK_SIZE + 1024 = 263,168
+
+    #: Headroom for the two framings ``_encoded_progress_size`` cannot see.
+    #: It packs the progress dict; the wire also carries
+    #: ``msgpack.packb(main_message)`` and the ``{"args": [...]}`` wrapper
+    #: around the return, and ``main_message`` holds the workspace, client and
+    #: callback ids, whose lengths vary per connection.
+    #:
+    #: MEASURED 2026-12-02 against ``hypha_rpc`` 0.21.40:
+    #:
+    #:     observed ids on the live instance -> 182 + 20 = 202 bytes
+    #:     long workspace, session callback
+    #:       and a ``parent`` field           -> 355 + 20 = 375 bytes
+    #:
+    #: This is bounded from BOTH sides, so it is not free to round up:
+    #: below ~375 a long-id connection stalls, and above ~753 the documented
+    #: tutorial result (262,415 encoded) stops being sent inline. 512 sits in
+    #: that window with slack either way, and
+    #: ``test_the_frame_margin_covers_the_real_frame_without_evicting_the_tutorial``
+    #: fails if it is moved out of it.
+    _RPC_OUTER_FRAME_MARGIN_BYTES = 512
+
     # How long a presigned result URL lives. MEASURED 2026-12-01 against
     # ``public/s3-storage``: ``get_file(file_path=..., use_proxy=True)`` returns a
     # SigV4 link with ``X-Amz-Expires=3600``. It is NOT a default this app can
     # override -- passing ``ttl`` to ``get_file`` is REJECTED by the service, unlike
     # ``put_file`` which does take one. So this number mirrors the service and must
     # not be read as a setting.
-    #: WHERE THE RPC TRANSPORT STOPS SENDING A MESSAGE WHOLE.
-    #:
-    #: ``hypha_rpc`` 0.21.40 — the version this app pins — sends a message in
-    #: one piece only while the encoded package is
-    #: ``<= CHUNK_SIZE + 1024``, and its ``CHUNK_SIZE`` is 262144. So the cut
-    #: is 263,168 bytes of ENCODED message, and above it the status read does
-    #: not come back at all.
-    #:
-    #: That sourced rule agrees with the measurement, taken through
-    #: ``get_infer_status`` on a CPU-only instance with a payload of known size:
-    #:
-    #:     encoded ~262,467 bytes -> returns in 0.04 s
-    #:     encoded ~263,486 bytes -> never returns (>60 s)
-    #:     the same bytes over HTTP            -> 0.09 s
-    _RPC_WHOLE_MESSAGE_MAX_BYTES = 262_144 + 1024  # CHUNK_SIZE + 1024 = 263,168
-
-    #: What one ndarray output costs on top of its raw bytes once encoded: the
-    #: ndarray header (rtype, dtype, shape) plus the output's key. Calibrated
-    #: against hypha_rpc's own encoder, not guessed.
-    _RPC_NDARRAY_OVERHEAD_BYTES = 60
-
-    #: The outer status-dict envelope (state, timestamps, stages), once.
-    _RPC_ENVELOPE_BYTES = 110
-
     _RESULT_URL_TTL_SEC = 3600
     # Re-mint this long before expiry rather than exactly at it, so a caller that
     # fetches a URL it has just been handed does not race the deadline.
@@ -4411,7 +4422,7 @@ class EntryDeployment:
             False,
             description="If True, each array in the output is saved to a .npy file in S3 and the output value is a presigned download URL (str) instead of the raw np.ndarray. The URL is valid for 1 hour and is RE-SIGNED automatically if you poll after it expires, so a long-lived poll loop keeps working. "
             "RECOMMENDED FOR HTTP CALLERS: a raw ndarray cannot be JSON-encoded, so over the HTTP route an inline array result fails to encode; this flag is the documented way to get a result you can fetch. The service cannot tell an HTTP caller from an RPC one, so it cannot do this for you. "
-            "Leaving it False returns small arrays inline, unchanged. A result whose estimated ENCODED size exceeds 263,168 bytes (hypha_rpc's CHUNK_SIZE + 1024, above which a message is not sent whole) is returned as URLs regardless of this flag, because an inline result above that does not come back over the RPC transport at all.",
+            "Leaving it False returns small arrays inline, unchanged. A result that would not fit in ONE RPC message is returned as URLs regardless of this flag, because an inline result that large does not come back over the RPC transport at all. The limit is hypha_rpc's: a message is sent whole only up to CHUNK_SIZE + 1024 = 263,168 bytes, and the encoded result has to fit inside that along with the message frame.",
         ),
     ) -> str:
         """
@@ -4446,11 +4457,14 @@ class EntryDeployment:
         including across a replica replacement, so scaling the app to
         zero between submit and collect does not lose the result.
 
-        **How array outputs come back depends on their size.** A result whose
-        ESTIMATED ENCODED size is at or under 263,168 bytes is returned INLINE as
-        ``{output_key: np.ndarray}`` -- unchanged behaviour. A larger result is
-        returned as ``{output_key: presigned download URL}``, because an inline
-        result that large does not come back over the RPC transport at all.
+        **How array outputs come back depends on their size.** A result that
+        fits in ONE RPC message is returned INLINE as ``{output_key: np.ndarray}``
+        -- unchanged behaviour. A larger one is returned as
+        ``{output_key: presigned download URL}``, because an inline result that
+        large does not come back over the RPC transport at all. The size is the
+        result's real msgpack encoding, not a guess, and it is measured against
+        hypha_rpc's whole-message limit of 263,168 bytes less the frame the
+        transport wraps around it.
 
         ``return_download_url=True`` returns URLs at ANY size, and is the
         documented path for an HTTP caller: over HTTP an inline ndarray cannot
@@ -4866,6 +4880,42 @@ class EntryDeployment:
             # instead of a bare "unknown request_id".
             await self._persist_infer_job(job)
 
+    def _encoded_progress_size(self, job: dict) -> int:
+        """Bytes the status response actually packs to, for THIS job.
+
+        Measured, not estimated. Earlier versions of this compared raw
+        ``nbytes`` and then a hand-calibrated estimate; both were wrong in a
+        direction that left a band of results sitting inline and never coming
+        back, which is the failure this conversion exists to prevent. Every
+        calibration constant removed here is one that cannot be wrong.
+
+        ``hypha_rpc`` packs the payload with msgpack, and an ndarray crosses as
+        ``{_rtype, _rvalue, _rshape, _rdtype}`` -- the shape the app's own
+        frontend decodes. Packing the real progress dict with those
+        substitutions therefore measures what the caller will receive, leaving
+        only the outer frame (``_RPC_OUTER_FRAME_MARGIN_BYTES``) unmeasured
+        because its ids vary per connection.
+        """
+        import msgpack
+
+        def _wire(obj):
+            if isinstance(obj, np.ndarray):
+                return {
+                    "_rtype": "ndarray",
+                    "_rvalue": obj.tobytes(),
+                    "_rshape": list(obj.shape),
+                    "_rdtype": str(obj.dtype),
+                }
+            if isinstance(obj, dict):
+                return {k: _wire(v) for k, v in obj.items()}
+            if isinstance(obj, (list, tuple)):
+                return [_wire(v) for v in obj]
+            return obj
+
+        return len(
+            msgpack.packb(_wire(self._infer_job_progress(job)), use_bin_type=True)
+        )
+
     async def _materialize_infer_result(self, job: dict) -> None:
         """Read outputs off disk, apply ``return_download_url`` conversion
         if requested, and cache the result on the job. Called at most once
@@ -4932,23 +4982,21 @@ class EntryDeployment:
         # HTTP caller, which cannot be detected from inside the service (the
         # transport is not reported: ``connection_type`` reads "websocket" for
         # both routes).
-        # Estimate the ENCODED message, not the raw array bytes. Comparing raw
-        # bytes let a MULTI-OUTPUT result slip through: each output adds its
-        # ndarray header and key, so sixteen outputs summing to 262,144 raw
-        # bytes encode to ~263,479 — over the cut, kept inline, and then never
-        # answered. That is the very stall this conversion exists to avoid, so
-        # the comparison has to be against what the transport actually carries.
+        # MEASURE the inline candidate rather than estimating it. Pack the
+        # progress dict the caller would receive and compare it against the
+        # transport's own cut. A calibrated estimate was wrong twice: first by
+        # ignoring the per-output header, then by undercounting the envelope by
+        # ~207 bytes, and each time a band of results stayed inline and then
+        # never came back. One msgpack of a few hundred kB, once per job on the
+        # first poll, removes the whole class of error.
         raw_bytes = sum(int(a.nbytes) for a in outputs.values())
-        encoded_estimate = (
-            raw_bytes
-            + sum(
-                self._RPC_NDARRAY_OVERHEAD_BYTES + len(str(key).encode())
-                for key in outputs
-            )
-            + self._RPC_ENVELOPE_BYTES
+        job["result"] = outputs  # the candidate, as a caller would see it
+        encoded_whole = self._encoded_progress_size(job)
+        inline_bytes = encoded_whole
+        over_threshold = (
+            encoded_whole + self._RPC_OUTER_FRAME_MARGIN_BYTES
+            > self._RPC_WHOLE_MESSAGE_MAX_BYTES
         )
-        inline_bytes = encoded_estimate
-        over_threshold = encoded_estimate > self._RPC_WHOLE_MESSAGE_MAX_BYTES
         if not job["return_download_url"] and not over_threshold:
             # Today's behaviour, byte for byte: the arrays go back inline.
             job["result"] = outputs
@@ -5021,10 +5069,12 @@ class EntryDeployment:
 
         ``result`` holds EITHER the arrays or download URLs, decided by size:
 
-        * **small enough to encode whole** (its estimated encoded size is at or under 263,168 bytes, which includes a per-output header and the envelope) -- the arrays are
+        * **small enough to be sent in one RPC message** (its real msgpack
+          encoding, plus the frame the transport adds, fits in 263,168 bytes)
+          -- the arrays are
           returned inline, as ``{output_key: np.ndarray}``. This is unchanged
           behaviour and what the app's own frontend and the tutorial decode.
-        * **estimated to encode above 263,168 bytes** -- ``{output_key: presigned download URL}``.
+        * **too large for one RPC message** -- ``{output_key: presigned download URL}``.
           Not a preference: an inline result that large does not come back over
           the RPC transport at all. Measured through this method, an RPC
           response of 262,467 bytes returns in 0.04 s and one of 263,486 bytes

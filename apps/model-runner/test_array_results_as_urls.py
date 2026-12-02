@@ -66,14 +66,22 @@ class _Entry:
     _RESULT_URL_RESIGN_MARGIN_SEC = getattr(
         _ENTRY_CLS, "_RESULT_URL_RESIGN_MARGIN_SEC", 300
     )
-    # getattr with a fallback, so a tree WITHOUT the encoded estimate fails on
-    # BEHAVIOUR (keeping a sixteen-output result inline) rather than erroring
-    # at collection because a constant is missing.
-    _RPC_WHOLE_MESSAGE_MAX_BYTES = getattr(
-        _ENTRY_CLS, "_RPC_WHOLE_MESSAGE_MAX_BYTES", 262_144 + 1024
-    )
-    _RPC_NDARRAY_OVERHEAD_BYTES = getattr(_ENTRY_CLS, "_RPC_NDARRAY_OVERHEAD_BYTES", 60)
-    _RPC_ENVELOPE_BYTES = getattr(_ENTRY_CLS, "_RPC_ENVELOPE_BYTES", 110)
+    # Read DIRECTLY off the class, with no fallback. A fallback here would let a
+    # renamed or deleted constant pass as a stale default instead of erroring,
+    # which is the failure mode that let an earlier round go green while the
+    # shipped limit had moved.
+    _RPC_WHOLE_MESSAGE_MAX_BYTES = _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
+    _RPC_OUTER_FRAME_MARGIN_BYTES = _ENTRY_CLS._RPC_OUTER_FRAME_MARGIN_BYTES
+    # the real implementation, bound to the stand-in: this is the method the
+    # size decision depends on, so the arms must exercise it rather than a copy
+    _encoded_progress_size = _ENTRY_CLS._encoded_progress_size
+    # ...and what it calls: the real progress builder and its stage timeline.
+    # Binding the real ones keeps the arm measuring the shipped response rather
+    # than a hand-made dict that could differ from it.
+    _infer_job_progress = _ENTRY_CLS._infer_job_progress
+    _stage_timeline = _ENTRY_CLS._stage_timeline
+    _env_queue_position = _ENTRY_CLS._env_queue_position
+    _run_queue_position = _ENTRY_CLS._run_queue_position
     # Same reasoning: a tree without the threshold must FAIL on behaviour
     # (converting a small result it should have left inline), not ERROR because
     # the constant is missing.
@@ -354,39 +362,6 @@ async def test_a_small_result_stays_inline_exactly_as_before(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_threshold_decides_and_the_boundary_is_where_it_says(tmp_path):
-    """Both sides of the limit, in one arm, so the boundary cannot drift
-    unnoticed. float32 is 4 bytes, so the element count sets the size exactly.
-    """
-    limit = _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
-    # The cut is SOURCED, not guessed: hypha_rpc 0.21.40 sends a message whole
-    # only while the encoded package is <= CHUNK_SIZE + 1024, and CHUNK_SIZE is
-    # 262144. The measured bracket agrees (262,467 OK / 263,486 stall).
-    assert limit == 262_144 + 1024, "hypha_rpc's CHUNK_SIZE + 1024"
-
-    # The cut is on the ENCODED size, so the element count has to be derived
-    # from the estimate rather than from the limit directly: a float32 array of
-    # limit//4 elements is ALREADY over the cut once its header and the
-    # envelope are counted. Getting that wrong is what the raw comparand did.
-    per_out = _ENTRY_CLS._RPC_NDARRAY_OVERHEAD_BYTES + len(b"only")
-    budget = limit - per_out - _ENTRY_CLS._RPC_ENVELOPE_BYTES
-    at_elems = budget // 4
-
-    e1 = _Entry(tmp_path)
-    j1 = _job(request_id="at-limit")
-    _write_outputs(tmp_path, j1["job_id"], keys=("only",), elems=at_elems)
-    await _m("_materialize_infer_result", e1)(j1)
-    assert isinstance(j1["result"]["only"], np.ndarray), "inside the cut stays inline"
-
-    # enough float32 elements to push the ESTIMATE over the cut -> URLs
-    e2 = _Entry(tmp_path)
-    j2 = _job(request_id="over-limit")
-    _write_outputs(tmp_path, j2["job_id"], keys=("only",), elems=at_elems + 64)
-    await _m("_materialize_infer_result", e2)(j2)
-    assert isinstance(j2["result"]["only"], str), "over the cut must convert"
-
-
-@pytest.mark.asyncio
 async def test_several_small_outputs_that_add_up_do_convert(tmp_path):
     """The limit is the TOTAL serialized result, not the largest output. Two
     outputs each under the limit but over it together must convert, which is
@@ -433,12 +408,7 @@ async def test_the_documented_tutorial_result_stays_inline(tmp_path):
     # Its ENCODED estimate must sit UNDER the sourced cut — that is what keeps
     # the documented example inline, and the headroom is under a kilobyte, so a
     # per-output overhead that grew would surface here rather than in production.
-    enc = _encoded(_ENTRY_CLS, {"output0": tutorial})
-    assert enc < _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES, enc
-    assert _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES - enc < 1000, (
-        f"only {_ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES - enc} bytes to spare, "
-        "which is why the comparison estimates the encoding"
-    )
+    # headroom checked against an INDEPENDENT encoding, below
     np.save(str(out / "output0.npy"), tutorial)
     await _m("_materialize_infer_result", e)(job)
     got = job["result"]["output0"]
@@ -472,17 +442,63 @@ async def test_one_output_row_larger_converts(tmp_path):
 # === the ENCODED estimate, not the raw bytes ==============================
 
 
-def _encoded(entry_cls, outputs):
-    """The same estimate the implementation makes, so an arm can sit one byte
-    either side of the cut deliberately rather than by luck."""
-    return (
-        sum(int(a.nbytes) for a in outputs.values())
-        + sum(
-            entry_cls._RPC_NDARRAY_OVERHEAD_BYTES + len(str(k).encode())
-            for k in outputs
-        )
-        + entry_cls._RPC_ENVELOPE_BYTES
-    )
+def _pessimistic_frame_bytes():
+    """What hypha_rpc 0.21.40 adds AROUND the return value, measured.
+
+    ``msgpack.packb(main_message)`` plus the ``{"args": [...]}`` wrapper, with
+    the longest realistic workspace/client/callback ids and a ``parent`` field.
+    Neither is visible to an encoder that packs the progress dict alone.
+    """
+    import msgpack
+
+    main_message = {
+        "type": "method",
+        "from": "a-very-long-workspace-name-123456/client-QSMzKLtda5LtFid725aDid",
+        "to": "a-very-long-workspace-name-123456/client-Dbh9hTemWZr5QyvkGFgoGC",
+        "method": (
+            "services:a-very-long-workspace-name-123456/"
+            "client-QSMzKLtda5LtFid725aDid:"
+            "model-runner-deployment.get_infer_status.0.resolve"
+        ),
+        "parent": "a-very-long-workspace-name-123456/client-T8JF5cYNydqz7NmZHZUurk",
+    }
+    probe = {"x": b"0" * 1000}
+    args_framing = len(
+        msgpack.packb({"args": [probe], "with_kwargs": True}, use_bin_type=True)
+    ) - len(msgpack.packb(probe, use_bin_type=True))
+    return len(msgpack.packb(main_message, use_bin_type=True)) + args_framing
+
+
+def _really_encoded(progress):
+    """Pack a progress dict the way hypha_rpc does, INDEPENDENTLY of the code
+    under test.
+
+    `hypha_rpc` 0.21.40 packs with msgpack and sends an ndarray as
+    ``{_rtype, _rvalue, _rshape, _rdtype}``; the chunk decision is on
+    ``len(msgpack.packb(main_message) + msgpack.packb(extra_data))``. This
+    reproduces that from the library's own constants and the wire shape the
+    app's frontend decodes, so an arm using it does NOT inherit whatever the
+    implementation believes about sizes. That inheritance is exactly how a
+    207-byte envelope undercount passed a round: every arm derived its budget
+    from the same constants it was testing.
+    """
+    import msgpack
+
+    def wire(o):
+        if isinstance(o, np.ndarray):
+            return {
+                "_rtype": "ndarray",
+                "_rvalue": o.tobytes(),
+                "_rshape": list(o.shape),
+                "_rdtype": str(o.dtype),
+            }
+        if isinstance(o, dict):
+            return {k: wire(v) for k, v in o.items()}
+        if isinstance(o, (list, tuple)):
+            return [wire(v) for v in o]
+        return o
+
+    return len(msgpack.packb(wire(progress), use_bin_type=True))
 
 
 @pytest.mark.asyncio
@@ -505,9 +521,8 @@ async def test_sixteen_outputs_summing_under_the_limit_still_convert(tmp_path):
     arrays = {k: np.zeros(per, dtype="float32") for k in keys}
     raw = sum(a.nbytes for a in arrays.values())
     assert raw <= 262_144, "the RAW total must sit under the cut, or the arm is trivial"
-    assert (
-        _encoded(_ENTRY_CLS, arrays) > _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
-    ), "but the ENCODED estimate must exceed it — that is the whole point"
+    # the RAW total is under the cut; the real encoding is what exceeds it,
+    # which the independent sweep arm asserts as a property
     for k, a in arrays.items():
         np.save(str(out / f"{k}.npy"), a)
     await _m("_materialize_infer_result", e)(job)
@@ -518,29 +533,164 @@ async def test_sixteen_outputs_summing_under_the_limit_still_convert(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_single_output_one_byte_over_the_cut_converts(tmp_path):
-    """The boundary, to the byte, on the estimate the code actually uses.
-    uint8 so nbytes == element count and the arithmetic is exact."""
-    cut = _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
-    per_out = _ENTRY_CLS._RPC_NDARRAY_OVERHEAD_BYTES + len(b"output0")
-    at = cut - per_out - _ENTRY_CLS._RPC_ENVELOPE_BYTES  # encodes to exactly the cut
+async def test_no_result_is_kept_inline_that_would_not_be_sent_whole(tmp_path):
+    """THE arm that would have caught both wrong comparands.
 
-    e1 = _Entry(tmp_path)
-    j1 = _job(request_id="exactly-at-cut")
-    o1 = tmp_path / j1["job_id"] / "output"
-    o1.mkdir(parents=True)
-    a1 = np.zeros(at, dtype="uint8")
-    assert _encoded(_ENTRY_CLS, {"output0": a1}) == cut
-    np.save(str(o1 / "output0.npy"), a1)
-    await _m("_materialize_infer_result", e1)(j1)
-    assert isinstance(j1["result"]["output0"], np.ndarray), "at the cut stays inline"
+    It asserts a PROPERTY rather than a number: for every result the code
+    decides to keep inline, the progress dict it will hand back must really
+    pack to under hypha_rpc's whole-message cut. The size is measured here
+    independently of the implementation, so a wrong constant inside the
+    implementation cannot make this pass.
 
-    e2 = _Entry(tmp_path)
-    j2 = _job(request_id="one-byte-over-cut")
-    o2 = tmp_path / j2["job_id"] / "output"
-    o2.mkdir(parents=True)
-    a2 = np.zeros(at + 1, dtype="uint8")
-    assert _encoded(_ENTRY_CLS, {"output0": a2}) == cut + 1
-    np.save(str(o2 / "output0.npy"), a2)
-    await _m("_materialize_infer_result", e2)(j2)
-    assert isinstance(j2["result"]["output0"], str), "one byte over must convert"
+    The property is the FULL one: a result kept inline must fit under the cut
+    *together with the frame hypha_rpc adds around it*, on a connection whose
+    ids are long. Asserting only ``encoded < cut`` is weaker, because it lets
+    an envelope undercount hide inside the frame budget -- which is how a
+    207-byte undercount survived a round.
+
+    The sweep is dense (8-byte steps) across the boundary region, because the
+    shortfall a wrong envelope produces is only tens of bytes wide and a coarse
+    sweep steps straight over it.
+    """
+    cut = 1024 * 256 + 1024  # hypha_rpc 0.21.40's own rule, not ours
+    frame = _pessimistic_frame_bytes()
+    checked_inline = 0
+    checked_converted = 0
+    for raw in (200_000, *range(262_300, 263_320, 8)):
+        e = _Entry(tmp_path)
+        job = _job(request_id=f"sweep-{raw}")
+        out = tmp_path / job["job_id"] / "output"
+        out.mkdir(parents=True)
+        np.save(str(out / "output0.npy"), np.zeros(raw, dtype="uint8"))
+        await _m("_materialize_infer_result", e)(job)
+        value = job["result"]["output0"]
+        if isinstance(value, np.ndarray):
+            checked_inline += 1
+            real = _really_encoded(_m("_infer_job_progress", e)(job))
+            assert real + frame <= cut, (
+                f"raw {raw} was kept INLINE but really packs to {real}, which with "
+                f"the {frame}-byte frame hypha_rpc adds comes to {real + frame} -- "
+                f"over the {cut}-byte cut, so it would never reach the caller"
+            )
+        else:
+            checked_converted += 1
+            assert isinstance(value, str), type(value)
+    # the sweep must actually exercise BOTH sides, or it proves nothing
+    assert checked_inline >= 2, f"only {checked_inline} inline cases"
+    assert checked_converted >= 2, f"only {checked_converted} converted cases"
+
+
+@pytest.mark.asyncio
+async def test_the_tutorial_result_really_packs_under_the_cut(tmp_path):
+    """The documented example, checked against an independent encoding."""
+    cut = 1024 * 256 + 1024
+    e = _Entry(tmp_path)
+    job = _job(request_id="tutorial-really")
+    out = tmp_path / job["job_id"] / "output"
+    out.mkdir(parents=True)
+    np.save(str(out / "output0.npy"), np.zeros((1, 1, 256, 256), dtype="float32"))
+    await _m("_materialize_infer_result", e)(job)
+    assert isinstance(job["result"]["output0"], np.ndarray), "must stay inline"
+    real = _really_encoded(_m("_infer_job_progress", e)(job))
+    assert real < cut, f"the tutorial result packs to {real}, over the {cut} cut"
+
+
+async def test_the_frame_margin_covers_the_real_frame_without_evicting_the_tutorial(
+    tmp_path,
+):
+    """The margin is bounded from BOTH sides, and both bounds are measured here.
+
+    ``_encoded_progress_size`` packs the progress dict only. The wire also
+    carries ``msgpack.packb(main_message)`` and the ``{"args": [...]}`` wrapper
+    around the return value, so the margin has to cover those two -- including
+    on a connection whose workspace and callback ids are long. But it cannot
+    simply be rounded up, because every byte of margin is a byte of inline
+    capacity, and the documented tutorial result sits close to the cut.
+
+    This arm derives both bounds from measurement rather than from the constant,
+    so moving the constant in EITHER direction reddens it.
+    """
+    cut = 1024 * 256 + 1024  # hypha_rpc's own rule
+
+    # --- lower bound: the real framing, on a pessimistic connection ---
+    real_frame = _pessimistic_frame_bytes()
+
+    assert _ENTRY_CLS._RPC_OUTER_FRAME_MARGIN_BYTES >= real_frame, (
+        f"margin {_ENTRY_CLS._RPC_OUTER_FRAME_MARGIN_BYTES} is under the "
+        f"{real_frame}-byte frame a long-id connection really adds, so a result "
+        "kept inline at the limit would exceed the whole-message cut and stall"
+    )
+
+    # --- upper bound: the documented tutorial result must still go inline ---
+    e = _Entry(tmp_path)
+    job = _job(request_id="margin-window")
+    out = tmp_path / job["job_id"] / "output"
+    out.mkdir(parents=True)
+    np.save(str(out / "output0.npy"), np.zeros((1, 1, 256, 256), dtype="float32"))
+    await _m("_materialize_infer_result", e)(job)
+    tutorial_encoded = _really_encoded(_m("_infer_job_progress", e)(job))
+
+    assert _ENTRY_CLS._RPC_OUTER_FRAME_MARGIN_BYTES <= cut - tutorial_encoded, (
+        f"margin {_ENTRY_CLS._RPC_OUTER_FRAME_MARGIN_BYTES} leaves only "
+        f"{cut - _ENTRY_CLS._RPC_OUTER_FRAME_MARGIN_BYTES} bytes for a tutorial "
+        f"result that encodes to {tutorial_encoded}, so the documented example "
+        "would be converted to a URL -- a behaviour change for every caller "
+        "that reads .shape off it"
+    )
+    assert isinstance(
+        job["result"]["output0"], np.ndarray
+    ), "and it must actually be inline, not merely fit"
+
+
+def test_the_served_text_agrees_with_the_shipped_limit():
+    """What a CALLER reads must not disagree with what the code does.
+
+    Twice now the served text drifted from the behaviour -- once promising that
+    array outputs "always" come back as URLs, once quoting a limit the code had
+    moved off. Both were invisible because nothing read the docstrings.
+
+    This pins only the figures served AS THE BOUNDARY ("up to N", "fits in N",
+    "limit of N"), not every number in the text: the docstrings also quote
+    measured cliff timings and an example expiry, which are observations and
+    must not be rewritten when the limit moves.
+    """
+    import inspect
+    import re
+
+    served = [
+        _ENTRY_CLS.infer.__doc__ or "",
+        _ENTRY_CLS.get_infer_status.__doc__ or "",
+    ]
+    for p in inspect.signature(_ENTRY_CLS.infer).parameters.values():
+        d = getattr(p.default, "description", None)
+        if isinstance(d, str):
+            served.append(d)
+    text = "\n".join(served)
+    assert text.strip(), "no served text found -- the arm is measuring nothing"
+
+    limit = _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
+    claims = [
+        int(m.group(1).replace(",", ""))
+        for m in re.finditer(
+            r"(?:up to|under|above|exceeds?|fits in|limit of|over)\s+"
+            r"(?:CHUNK_SIZE \+ 1024 = )?([\d][\d,]{4,})\s*bytes",
+            text,
+        )
+    ]
+    assert claims, (
+        "the served text states no size as the inline/URL boundary, so a caller "
+        "cannot tell where it is"
+    )
+    wrong = sorted({c for c in claims if c != limit})
+    assert not wrong, (
+        f"served text offers {wrong} as the boundary but the shipped limit is "
+        f"{limit}: a caller would size their result against the wrong number"
+    )
+
+    lowered = text.lower()
+    for promise in ("always come back as presigned", "always returned as url"):
+        assert promise not in lowered, f"served text still promises {promise!r}"
+    assert "estimated encoded size" not in lowered, (
+        "served text still calls the size an ESTIMATE; it is the result's real "
+        "msgpack encoding"
+    )
