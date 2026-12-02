@@ -15,9 +15,19 @@ reminded it exists.
 
 THE RULE. A double of a module that lives in THIS directory must copy the real
 module's namespace first and override only what it needs to fake. Then a new
-attribute is present with its real implementation, and if that implementation
-cannot run in the test's world it fails loudly at its own call site rather than
-vanishing.
+attribute is present with its real implementation instead of being absent.
+
+WHAT THAT DOES AND DOES NOT BUY, because the difference was raised in review and
+it is real. A copied function keeps the REAL module's globals, so its own
+internal calls reach the real module, not the overrides installed beside it. So
+this rule removes one failure mode -- ``AttributeError`` far from the cause --
+and does not promise the replacement is always a loud one. It can be a real
+implementation doing real work. Measured for the guard that prompted this file:
+the copied ``require_caller_may_mutate`` raises
+``training.InvalidSessionId: session_id is not a valid session identifier``
+naming the fixture's own ``"sess"``, at the guard's call site. That is one
+instance, not a general guarantee; a double whose copied function must not run
+for real still needs it overridden explicitly.
 
 WHAT IS DELIBERATELY EXEMPT. Doubles of third-party modules -- ``torch``,
 ``ray``, ``numpy``, ``micro_sam``, ``bioengine`` -- are untouched. They exist
