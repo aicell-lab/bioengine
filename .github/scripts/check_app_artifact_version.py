@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Gate PRs that touch a published BioEngine app on its manifest version.
+"""Gate PRs that touch an app under ``apps/`` on its manifest version.
 
-For each app in ``GATED_APPS`` whose files the PR touches, require BOTH:
+For each app the PR touches, require:
 
-1. ``version`` in ``manifest.yaml`` is strictly greater (PEP 440) than the
-   same field on ``main``.
-2. That exact version is already present in the published Hypha artifact's
-   version list.
+1. ``version`` in ``apps/<app>/manifest.yaml`` is strictly greater (PEP 440) than the same field
+   on the base branch; and
+2. unless the app is listed in ``UNPUBLISHED_REFERENCE_APPS``, that exact version already exists
+   in the published Hypha artifact's version list.
 
-Leg 2 is a *membership* test, not "greater than published", and that is the
-reverse of the GHCR rule in ``version-check.yml``. The app workflow uploads
-the real ``X.Y.Z`` to Hypha while the PR is still a draft and only then marks
-it ready, so by gate time the manifest version equals the newest published
-one. A "strictly greater than published" rule here would reject every
-correctly prepared PR.
+Leg 2 is a *membership* test, not "greater than published", and that is the reverse of the GHCR
+rule in ``version-check.yml``. The app workflow uploads the new version while the PR is a draft
+and marks it ready afterwards, so by gate time the manifest version equals the newest published
+one; a "strictly greater" rule here would reject every correctly prepared PR.
+
+**Both legs apply to every app**, and the apps are discovered from the manifests on BOTH refs.
+
+Two deliberate choices, each with a defect behind it:
+
+* Not a hardcoded list. PR #466 changed ``apps/omezarr-view/deployment.py`` with no bump, the app
+  was not in the list, the gate skipped it, the artifact never received the change, and the live
+  app answered 404 for twenty minutes weeks later while reporting itself healthy.
+* Not the head ref alone. A PR that DELETES a manifest would otherwise make its app invisible
+  here, and the gate would pass -- green, while removing a published app -- with a message
+  contradicting the changed-files list printed above it.
 """
 
 from __future__ import annotations
@@ -28,11 +37,28 @@ import urllib.request
 import yaml
 from packaging.version import InvalidVersion, Version
 
-# app directory under apps/ -> published Hypha artifact id
-GATED_APPS = {
-    "model-runner": "bioimage-io/model-runner",
-    "model-finetune": "bioimage-io/model-finetune",
+# Apps deliberately exempt from the membership leg because they are REFERENCE material that is
+# not published at all. Named explicitly, one per line, so exempting an app is a visible edit
+# rather than a silent consequence of it happening to 404 today -- "it is not published" must not
+# be its own excuse for not checking that it is published.
+UNPUBLISHED_REFERENCE_APPS = {
+    "demo-app",
+    "composition-demo",
 }
+
+# Artifact id overrides for apps whose published id is not `bioimage-io/<dir>`.
+ARTIFACT_ID_OVERRIDES = {
+    "composition-demo": "bioimage-io/bioengine-composition-demo",
+    "fibsem-mito-analysis": "bioimage-io/em-mito-analyzer",
+}
+
+
+def artifact_id_for(app: str) -> str | None:
+    """The published artifact this app's version must exist in, or None if it is exempt."""
+    if app in UNPUBLISHED_REFERENCE_APPS:
+        return None
+    return ARTIFACT_ID_OVERRIDES.get(app, f"bioimage-io/{app}")
+
 
 # Not read from HYPHA_SERVER_URL: that variable is set to a different server on
 # developer machines, and an ambient value silently pointing the gate at a host
@@ -43,6 +69,29 @@ HTTP_TIMEOUT = 30
 
 class GateError(Exception):
     """A condition the gate must never resolve as pass."""
+
+
+def discover_apps(*refs: str) -> list[str]:
+    """Every app directory that has a manifest at ANY of ``refs``.
+
+    The union, not the head alone. A PR that deletes ``apps/<x>/manifest.yaml`` would otherwise
+    remove that app from this list entirely, and the gate would print "No app changed" and exit 0
+    while the diff it had just printed removed a published app.
+
+    Read from the tree rather than hardcoded, so an app added later is gated the day it lands
+    without anyone remembering this file.
+    """
+    out: set[str] = set()
+    for ref in refs:
+        for line in git("ls-tree", "--name-only", "-d", ref, "apps/").splitlines():
+            # NOT str.removeprefix: that is Python 3.9+, and this script is also run by hand on
+            # machines whose system python is older. CI pins 3.11, so the failure would only ever
+            # appear locally -- which is where someone checks a gate before trusting it.
+            entry = line.strip().rstrip("/")
+            app = entry[len("apps/") :] if entry.startswith("apps/") else entry
+            if app and manifest_version(ref, app) is not None:
+                out.add(app)
+    return sorted(out)
 
 
 def git(*args: str) -> str:
@@ -127,13 +176,36 @@ def newest(published: list[str]) -> str:
 
 
 def check_app(
-    app: str, artifact_id: str, main_ref: str, head_ref: str, server_url: str
+    app: str,
+    artifact_id: str | None,
+    main_ref: str,
+    head_ref: str,
+    server_url: str,
 ) -> list[str]:
-    """Run both legs for one app; return the failure messages (empty = pass)."""
+    """Run the applicable legs for one app; return failure messages (empty = pass).
+
+    Leg 1 (the manifest version increased) runs for EVERY app. Leg 2 (that version is already
+    published) runs only when ``artifact_id`` is given — i.e. when ``artifact_id_for(app)``
+    returned one, which it does for every app except ``UNPUBLISHED_REFERENCE_APPS``.
+    """
     new_version = manifest_version(head_ref, app)
-    if new_version is None:
-        raise GateError(f"apps/{app}/manifest.yaml is missing at {head_ref}")
     old_version = manifest_version(main_ref, app)
+
+    if new_version is None:
+        # The manifest is gone at the head. Because apps are discovered from BOTH refs, this is
+        # reachable now, and it is a REMOVAL rather than a mystery: the app existed on the base.
+        # It fails rather than passing quietly. Deleting a published app is a deliberate act and
+        # should need a deliberate override, not a green check whose message contradicts the
+        # changed-files list printed above it.
+        if old_version is not None:
+            return [
+                f"apps/{app}/manifest.yaml was REMOVED (it is {old_version} on {main_ref}). "
+                f"Removing a published app is not something this gate can wave through: say so "
+                f"explicitly in the PR and have a maintainer override it."
+            ]
+        raise GateError(
+            f"apps/{app}/manifest.yaml is missing at {head_ref} and {main_ref}"
+        )
 
     failures = []
     if old_version is None:
@@ -150,6 +222,16 @@ def check_app(
                 f"apps/{app}/manifest.yaml version ({new_version}) is not greater "
                 f"than {main_ref}'s ({old_version}). Bump it."
             )
+
+    if artifact_id is None:
+        # Leg 1 only. Said out loud so a reader of the log can tell "this app is not
+        # membership-gated" from "leg 2 ran and passed" -- silence between those two is how a
+        # check stops checking without anyone noticing.
+        print(
+            f"ℹ️  apps/{app}: bump leg only — listed in UNPUBLISHED_REFERENCE_APPS, "
+            f"so its version is not required to be published"
+        )
+        return failures
 
     published = published_versions(artifact_id, server_url)
     if published is None:
@@ -191,13 +273,17 @@ def main() -> int:
         for path in changed:
             print(f" - {path}")
 
+        # EVERY app with a manifest, not just the two that are membership-gated. PR #466
+        # changed apps/omezarr-view/deployment.py with no bump, nothing stopped it, and the
+        # published artifact never received the change -- which surfaced weeks later as a
+        # twenty-minute public outage.
         gated = {
-            app: artifact_id
-            for app, artifact_id in GATED_APPS.items()
+            app: artifact_id_for(app)
+            for app in discover_apps(args.main_ref, args.head_ref)
             if any(path.startswith(f"apps/{app}/") for path in changed)
         }
         if not gated:
-            print("✅ No gated app changed. Skipping app version check.")
+            print("✅ No app changed. Skipping app version check.")
             return 0
 
         failures = []

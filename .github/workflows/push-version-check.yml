@@ -90,7 +90,7 @@ jobs:
             --base-ref "${{ steps.range.outputs.base }}" \
             --head-ref "${{ steps.range.outputs.head }}"
 
-      - name: App manifest versions (model-runner, model-finetune)
+      - name: App manifest versions (every app; published-version leg skips the reference apps)
         if: steps.range.outputs.skip == 'false'
         # --main-ref is the base of this push: the manifest version must exceed
         # what main held before the push, which on this path is the same ref the
