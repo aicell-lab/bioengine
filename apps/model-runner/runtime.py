@@ -763,6 +763,255 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
     return BioimageioCondaEnv.model_validate(data)
 
 
+#: How often the peak-GPU-memory sampler polls NVML while a test runs. A spike
+#: shorter than this is invisible to it, which is why ``peak_mb`` is published
+#: as a LOWER BOUND with this interval beside it in the same field.
+_GPU_SAMPLE_INTERVAL_MS = 250
+
+#: Recorded in the field so a later, better measurement can be told apart from
+#: this one without a schema version negotiation.
+_GPU_MEASUREMENT_METHOD = "device-delta"
+
+
+def _cuda_device_name() -> Optional[str]:
+    """Name of CUDA device 0 — the card a child process inherits — or None.
+
+    Read through ``libcuda`` rather than NVML on purpose. NVML enumerates in
+    its own order, and ``CUDA_VISIBLE_DEVICES`` is interpreted by CUDA in
+    CUDA's order (FASTEST_FIRST unless ``CUDA_DEVICE_ORDER=PCI_BUS_ID``, which
+    nothing in Ray or this repo sets), so an NVML index names a different card
+    from the one the model runs on whenever several GPUs are visible.
+
+    Uses ``cuDeviceGetName`` only — no context is created, so this does not
+    leave a primary CUDA context in a process whose design keeps CUDA in the
+    children. Returns None rather than guessing when the driver is absent.
+    """
+    try:
+        import ctypes
+
+        lib = ctypes.CDLL("libcuda.so.1")
+        if lib.cuInit(0) != 0:
+            return None
+        dev = ctypes.c_int()
+        if lib.cuDeviceGet(ctypes.byref(dev), 0) != 0:
+            return None
+        buf = ctypes.create_string_buffer(256)
+        if lib.cuDeviceGetName(buf, ctypes.c_int(len(buf)), dev) != 0:
+            return None
+        name = buf.value.decode(errors="replace").strip()
+        return name or None
+    except Exception:
+        return None
+
+
+def _declared_weight_formats(rdf_path: str) -> Optional[str]:
+    """The weight formats the tested RDF declares, comma-joined.
+
+    ``test_description`` loops over every declared weight format, so a
+    multi-format model legitimately exercises several and a single-valued
+    answer would be a guess about which one produced the peak. Returns
+    ``None`` rather than inventing a value when the RDF cannot be read.
+    """
+    try:
+        import yaml
+
+        with open(rdf_path, "r") as f:
+            data = yaml.safe_load(f)
+        weights = (data or {}).get("weights") or {}
+        names = sorted(str(k) for k in weights.keys())
+        return ",".join(names) or None
+    except Exception:
+        return None
+
+
+class _PeakGpuMemorySampler:
+    """GPU memory a model test used, as a delta over the REPLICA'S OWN reader.
+
+    **The reader is passed in, and it must be the replica's CUDA reader.**
+    ``RuntimeDeployment`` already holds a ``CudaMemorySampler``
+    (``bioengine/_app/gpu_memory.py``): ``cuMemGetInfo`` on CUDA device 0 of
+    the replica's own ordering. Two reasons that is the only correct source
+    here, both learned the hard way:
+
+    1. **NVML's index is not CUDA's index.** ``CUDA_VISIBLE_DEVICES`` is read
+       by CUDA in its own order, which is FASTEST_FIRST unless
+       ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` — and nothing in Ray or this repo sets
+       that (0 hits). Resolving the variable as an NVML index therefore watches
+       a DIFFERENT card from the one the child runs on whenever more than one
+       GPU is visible, and publishes a 0 that looks like a measurement.
+    2. **NVML's ``memoryUsed`` is untrue on the clusters this is for.** This
+       repo already documents it: on vGPU C-series time-slicing the guest's
+       NVML value latches stale readings (an idle GPU reporting ~14 GiB) and
+       carries a fixed offset, which is why ``cuMemGetInfo`` was introduced
+       (#160, naming KTH A40-16C and deNBI). A latched reading makes the delta
+       ~0 — the same false zero, on exactly the hardware the feature targets.
+
+    **A zero delta is NOT a measurement.** A model that ran on a GPU never used
+    zero bytes, so a zero means the measurement missed it. That is unknown, and
+    unknown is written as NO field — never as ``0``, which a fit check would
+    read as "needs no GPU memory" and wave onto any card.
+
+    **Every number is an UPPER BOUND.** The reader is device-wide, so anything
+    else on the card during the run is inside the rise. The replica itself
+    always holds a CUDA context, so a "quiet card" cannot be established from
+    inside; rather than claim an exclusivity that cannot be checked, the field
+    reports ``exclusive: null`` and ``upper_bound: true`` always. An upper bound
+    is the safe direction for "does it fit?" — it can hide a model that would
+    have fitted, never recommend one that will not.
+
+    **Also a lower bound in time**: a spike shorter than the sampling interval
+    is invisible, so the interval travels with the number.
+
+    **``mode="cpu"`` means no GPU is assigned to this replica**, read the way
+    ``_get_accelerator_name`` reads it, and nothing else.
+    """
+
+    def __init__(
+        self,
+        reader=None,
+        device_name: Optional[str] = None,
+        interval_ms: int = _GPU_SAMPLE_INTERVAL_MS,
+    ):
+        #: callable -> (used_bytes, total_bytes) device-wide, from the
+        #: replica's own CUDA context. None means nothing can be measured.
+        self._reader = reader
+        self._device_name = device_name
+        self.interval_ms = int(interval_ms)
+        self._stop = None
+        self._thread = None
+        self._baseline_used = None
+        self._peak_used = None
+        self._device_total = None
+        self._usable = False
+        self._error = None
+
+    @staticmethod
+    def _assigned_device() -> str:
+        """What Ray gave this replica. Empty means no GPU at all."""
+        return os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+
+    def start(self) -> "_PeakGpuMemorySampler":
+        import threading
+
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._loop, name="gpu-delta-sampler", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        """Idempotent, so a ``finally`` may call it after a normal stop."""
+        if self._stop is not None:
+            self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+            self._thread = None
+
+    def __enter__(self) -> "_PeakGpuMemorySampler":
+        return self.start()
+
+    def __exit__(self, *exc) -> bool:
+        self.stop()
+        return False
+
+    def _prime(self) -> bool:
+        """Take the BEFORE reading. Split from ``_loop`` so the measurement can
+        be driven a step at a time in a test without a thread."""
+        if self._reader is None:
+            self._error = "this replica has no CUDA memory reader"
+            return False
+        try:
+            used, total = self._reader()
+        except Exception as e:
+            self._error = f"the CUDA reader failed: {e}"
+            return False
+        self._baseline_used = int(used)
+        self._peak_used = int(used)
+        self._device_total = int(total)
+        self._usable = True
+        return True
+
+    def _tick(self) -> None:
+        try:
+            used, _total = self._reader()
+        except Exception:
+            return
+        used = int(used)
+        if self._peak_used is None or used > self._peak_used:
+            self._peak_used = used
+
+    def _loop(self) -> None:
+        if not self._assigned_device():
+            return
+        if not self._prime():
+            return
+        try:
+            while True:
+                if self._stop.wait(self.interval_ms / 1000.0):
+                    break
+                self._tick()
+        except Exception as e:
+            self._error = f"sampling failed: {e}"
+
+    def result(self, framework: Optional[str] = None) -> Optional[dict]:
+        """The ``gpu_memory`` field, or ``None`` to write no field at all.
+
+        ``None`` means NOT MEASURED and must be written as an ABSENT key —
+        never as zero, and never as ``mode="cpu"``.
+        """
+        measured_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if not self._assigned_device():
+            return {
+                "mode": "cpu",
+                "peak_mb": None,
+                "device_name": None,
+                "device_total_mb": None,
+                "measured_at": measured_at,
+                "framework": framework,
+                "method": _GPU_MEASUREMENT_METHOD,
+                "sample_interval_ms": self.interval_ms,
+                "exclusive": None,
+                "upper_bound": False,
+            }
+        if not self._usable or self._baseline_used is None:
+            logger.info(
+                "\u2139\ufe0f [test] GPU memory not measured "
+                f"({self._error or 'the device could not be read'}); "
+                "the report will carry no gpu_memory field."
+            )
+            return None
+        delta = max((self._peak_used or 0) - self._baseline_used, 0)
+        if delta <= 0:
+            # A model that ran on a GPU never used zero bytes, so this is the
+            # measurement missing it -- an unreadable card, a latched reading,
+            # or a run shorter than one sample. Unknown, not 0.
+            logger.info(
+                "\u2139\ufe0f [test] GPU memory delta was zero on a GPU replica; "
+                "recording it as unmeasured rather than as 0 MB."
+            )
+            return None
+        return {
+            "mode": "cuda",
+            "peak_mb": round(delta / (1024 * 1024), 1),
+            "device_name": self._device_name,
+            "device_total_mb": (
+                round(self._device_total / (1024 * 1024), 1)
+                if self._device_total
+                else None
+            ),
+            "measured_at": measured_at,
+            "framework": framework,
+            "method": _GPU_MEASUREMENT_METHOD,
+            "sample_interval_ms": self.interval_ms,
+            # Device-wide reader + the replica's own context: a quiet card
+            # cannot be established from in here, so exclusivity is unknown
+            # and the number is always conservative.
+            "exclusive": None,
+            "upper_bound": True,
+        }
+
+
 @bioengine.app(
     num_cpus=1,
     gpu_memory_mb=-1,
@@ -968,26 +1217,41 @@ class RuntimeDeployment:
         visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         if not visible:
             return "cpu"
-        # Resolve the FIRST VISIBLE device, not physical index 0: Ray writes
-        # this var from its own NVML enumeration, so reading it back through
-        # NVML recovers the device Ray actually assigned.
+        # NAME THE CARD THROUGH CUDA, NOT THROUGH AN NVML INDEX.
+        #
+        # This used to resolve CUDA_VISIBLE_DEVICES' first entry as an NVML
+        # index. That is wrong whenever more than one GPU is visible: CUDA
+        # reads the same variable in ITS OWN order, which is FASTEST_FIRST
+        # unless CUDA_DEVICE_ORDER=PCI_BUS_ID, and nothing in Ray or this repo
+        # sets that. Measured on a three-GPU host: with CUDA_VISIBLE_DEVICES=0
+        # the child ran on an RTX 3090 while this named a Quadro P400 — so the
+        # report paired a 2 GB card's name with a 24 GB card's memory.
+        #
+        # ``cuDeviceGet(0)`` is CUDA's device 0 under the same ordering the
+        # child inherits, so the name matches the card every other number in
+        # the report describes. A UUID form needs no lookup at all.
+        name = _cuda_device_name()
+        if name:
+            return name
         first = visible.split(",")[0].strip()
-        try:
-            import pynvml
-
-            pynvml.nvmlInit()
+        if first.startswith(("GPU-", "MIG-")):
+            # Unambiguous on its own, and NVML can resolve it by UUID without
+            # the index mapping above.
             try:
-                if first.startswith(("GPU-", "MIG-")):
+                import pynvml
+
+                pynvml.nvmlInit()
+                try:
                     handle = pynvml.nvmlDeviceGetHandleByUUID(first.encode())
-                else:
-                    handle = pynvml.nvmlDeviceGetHandleByIndex(int(first))
-                raw = pynvml.nvmlDeviceGetName(handle)
-                return raw.decode() if isinstance(raw, bytes) else str(raw)
-            finally:
-                pynvml.nvmlShutdown()
-        except Exception as e:
-            logger.warning(f"⚠️ Could not resolve accelerator name: {e}")
-            return "unknown"
+                    raw = pynvml.nvmlDeviceGetName(handle)
+                    return raw.decode() if isinstance(raw, bytes) else str(raw)
+                finally:
+                    pynvml.nvmlShutdown()
+            except Exception as e:
+                logger.warning(f"⚠️ Could not resolve accelerator name by UUID: {e}")
+        # Deliberately NOT falling back to the index lookup: a wrong card's
+        # name is worse than no name, by the same rule the memory field uses.
+        return "unknown"
 
     # === Subprocess env hardening ===
 
@@ -1333,52 +1597,85 @@ class RuntimeDeployment:
                 logger.info("🔄 [test] Evicting warm inference child before test")
             await asyncio.to_thread(self._evict_warm)
 
-            # Run the sync ``_test`` in a thread so it doesn't block
-            # this replica's asyncio loop. ``_test`` blocks on
-            # ``subprocess.run`` / ``check_call`` (bioimageio subprocess
-            # for the standard path, mamba env-create + ``bioimageio
-            # test`` inside the env for the custom path). A multi-minute
-            # mamba env build would otherwise starve Ray Serve's health
-            # probes on this replica. ``asyncio.to_thread`` keeps
-            # ``ping()`` responsive for the duration of the subprocess
-            # wait (ping isn't guarded by the lock).
-            test_report = await asyncio.to_thread(
-                self._test, rdf_path, custom_environment
-            )
+            # Peak GPU memory is sampled across BOTH child runs below — the
+            # test subprocess and the default-env inference smoke test. The
+            # smoke test is the one that mirrors what ``infer()`` serves, so
+            # excluding it would under-report the number a user needs to size a
+            # card. The warm child was evicted just above, so the descendant
+            # set is quiet before sampling starts. ``finally`` rather than a
+            # ``with`` over this whole block only because the block is large;
+            # either way the thread must not outlive a raising test.
+            # The reader MUST be the replica's own CUDA sampler: it reads the
+            # card the child actually inherits, and it is truthful on the vGPU
+            # profiles where NVML's memoryUsed latches (#160).
+            _cuda = getattr(self, "_bioengine_gpu_sampler", None)
+            gpu_sampler = _PeakGpuMemorySampler(
+                reader=(_cuda.sample if _cuda is not None else None),
+                device_name=self._get_accelerator_name(),
+            ).start()
+            try:
+                # Run the sync ``_test`` in a thread so it doesn't block
+                # this replica's asyncio loop. ``_test`` blocks on
+                # ``subprocess.run`` / ``check_call`` (bioimageio subprocess
+                # for the standard path, mamba env-create + ``bioimageio
+                # test`` inside the env for the custom path). A multi-minute
+                # mamba env build would otherwise starve Ray Serve's health
+                # probes on this replica. ``asyncio.to_thread`` keeps
+                # ``ping()`` responsive for the duration of the subprocess
+                # wait (ping isn't guarded by the lock).
+                test_report = await asyncio.to_thread(
+                    self._test, rdf_path, custom_environment
+                )
 
-            # Extend the report with a default-environment inference
-            # smoke test: run the model on its own example input in THIS
-            # replica's active venv (not the model's declared conda env)
-            # to confirm it actually runs where infer() will serve it.
-            # Fully guarded — any failure is recorded as a report field,
-            # never propagated, so it cannot fail the test itself.
-            # A model that declares its own environment does so because the
-            # runner venv lacks its dependencies, so this check would fail on an
-            # import every time and report nothing about the model (#0079).
-            if custom_environment:
-                # ``error`` rather than a new key because that is the field the
-                # website renders in its failure dialog; leaving it null blanks
-                # the message the user sees.
-                inference_check = {
-                    "status": "skipped",
-                    "error": (
-                        "model declares its own environment; the "
-                        "default-environment check does not apply"
-                    ),
-                }
-            else:
-                try:
-                    inference_check = await asyncio.to_thread(
-                        self._run_inference_smoke_test, rdf_path
-                    )
-                except Exception as e:  # pragma: no cover - defensive backstop
+                # Extend the report with a default-environment inference
+                # smoke test: run the model on its own example input in THIS
+                # replica's active venv (not the model's declared conda env)
+                # to confirm it actually runs where infer() will serve it.
+                # Fully guarded — any failure is recorded as a report field,
+                # never propagated, so it cannot fail the test itself.
+                # A model that declares its own environment does so because the
+                # runner venv lacks its dependencies, so this check would fail on an
+                # import every time and report nothing about the model (#0079).
+                if custom_environment:
+                    # ``error`` rather than a new key because that is the field the
+                    # website renders in its failure dialog; leaving it null blanks
+                    # the message the user sees.
                     inference_check = {
-                        "status": "failed",
-                        "error": f"inference smoke-test harness error: {e}",
+                        "status": "skipped",
+                        "error": (
+                            "model declares its own environment; the "
+                            "default-environment check does not apply"
+                        ),
                     }
+                else:
+                    try:
+                        inference_check = await asyncio.to_thread(
+                            self._run_inference_smoke_test, rdf_path
+                        )
+                    except Exception as e:  # pragma: no cover - defensive backstop
+                        inference_check = {
+                            "status": "failed",
+                            "error": f"inference smoke-test harness error: {e}",
+                        }
+            finally:
+                gpu_sampler.stop()
+
             if isinstance(test_report, dict):
                 test_report["inference_check"] = inference_check
                 test_report["replica_accelerator"] = self._get_accelerator_name()
+                # Absent when it could not be measured — never 0, which would
+                # read as "needs no GPU memory", and never "cpu", which would
+                # claim a measurement that did not happen.
+                gpu_memory = gpu_sampler.result(
+                    framework=_declared_weight_formats(rdf_path)
+                )
+                if gpu_memory is not None:
+                    test_report["gpu_memory"] = gpu_memory
+                    logger.info(
+                        f"📊 [test] Peak GPU memory ({gpu_memory['mode']}): "
+                        f"{gpu_memory['peak_mb']} MB on "
+                        f"{gpu_memory['device_name'] or 'no device'}"
+                    )
 
             cpu_after, gpu_after = self._get_memory_usage()
             logger.info(

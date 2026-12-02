@@ -665,6 +665,11 @@ class EntryDeployment:
     # ``_compute_report_score``.
     _INFERENCE_PASS_SCORE = 3.0
 
+    #: How long a worker GPU-headroom read is reused. ``search_models`` is a
+    #: browse path, so it must not make a worker RPC per call; occupancy that
+    #: is a few seconds stale only ever affects an advisory annotation.
+    _GPU_HEADROOM_TTL_SEC = 30.0
+
     # Async infer-request registry TTL — how long a completed/failed
     # infer job stays retrievable after completion before being swept.
     # Bounds both the in-memory record and the on-disk request dir that
@@ -2632,17 +2637,201 @@ class EntryDeployment:
         ``CELLPOSE3_MODELS`` — the same list ``infer`` uses to pick the venv
         it runs them in.
         """
+        return self._runnable_from_manifests(await self._report_manifests_by_alias())
+
+    def _runnable_from_manifests(self, manifests: Dict[str, dict]) -> Set[str]:
+        """The runnable set, given manifests already fetched.
+
+        One definition, two callers: this method and ``search_models``, which
+        holds the same listing for its ``gpu_memory`` annotation. Duplicating
+        the threshold would let the filter and the browse path disagree.
+        """
+        runnable = {
+            alias
+            for alias, manifest in manifests.items()
+            if (manifest.get("score") or 0) >= self._INFERENCE_PASS_SCORE
+        }
+        return runnable | set(CELLPOSE3_MODELS)
+
+    async def _report_manifests_by_alias(self) -> Dict[str, dict]:
+        """Every test report's manifest, keyed by MODEL alias.
+
+        Split out of ``_runnable_model_ids`` so a caller that needs both the
+        runnable set and another manifest field — ``search_models`` needs
+        ``gpu_memory`` — pays for one listing instead of two.
+        """
         prefix = "test-report-"
         reports = await self.artifact_manager.list(
             parent_id=self._TEST_REPORTS_COLLECTION, limit=1000, stage=False
         )
-        runnable = {
-            report["alias"][len(prefix) :]
-            for report in reports
-            if report["alias"].startswith(prefix)
-            and (report["manifest"].get("score") or 0) >= self._INFERENCE_PASS_SCORE
-        }
-        return runnable | set(CELLPOSE3_MODELS)
+        manifests = {}
+        for report in reports:
+            alias = report.get("alias") or ""
+            if alias.startswith(prefix):
+                manifests[alias[len(prefix) :]] = report.get("manifest") or {}
+        return manifests
+
+    @staticmethod
+    def _as_bytes(value) -> Optional[int]:
+        """A GPU byte count, or ``None`` when the worker reports a sentinel.
+
+        ``used_gpu_memory`` is the string ``"NA"`` on an idle node — measured
+        on two of KTH's three GPU nodes. Arithmetic on that raises
+        ``TypeError`` inside a search, so every read goes through here.
+        ``bool`` is excluded deliberately: it is an ``int`` subclass and a
+        stray ``True`` would become 1 byte.
+        """
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return int(value)
+
+    async def _worker_gpu_headroom(self) -> Dict[str, Any]:
+        """Free VRAM on the largest SINGLE device this worker has.
+
+        Never the cluster total: a model runs on ONE device, so summing three
+        16 GiB cards would call a 20 GiB model a fit when no card can hold it.
+
+        Reads the populated ``*_gpu_memory`` BYTE fields. ``total_vram_mb`` and
+        ``used_vram_mb`` sit beside them and read 0 on every node of both live
+        clusters (filed separately), so a filter built on those computes "0
+        free" and marks everything as not fitting.
+
+        Returns ``{"free_bytes": int|None, "unknown_nodes": bool}``.
+        ``unknown_nodes`` is true when some GPU node's occupancy could not be
+        read, which is what turns a "does not fit" into "cannot tell".
+        """
+        now = time.time()
+        cached = getattr(self, "_gpu_headroom_cache", None)
+        if cached and now - cached[0] < self._GPU_HEADROOM_TTL_SEC:
+            return cached[1]
+
+        result = {"free_bytes": None, "unknown_nodes": False}
+        service_id = os.environ.get("BIOENGINE_WORKER_SERVICE_ID")
+        if not service_id:
+            # The public instance is not asked to size anybody's hardware.
+            self._gpu_headroom_cache = (now, result)
+            return result
+        try:
+            # ONE budget over both calls. ``get_service`` was previously
+            # unbounded, so a browse call could stall on a worker RPC before
+            # even reaching the status timeout.
+            async def _read():
+                worker = await self.hypha_client.get_service(service_id)
+                return await worker.get_status()
+
+            status = await asyncio.wait_for(_read(), timeout=20)
+            nodes = ((status or {}).get("ray_cluster") or {}).get("nodes") or {}
+            items = nodes.values() if isinstance(nodes, dict) else nodes
+            best = None
+            for node in items:
+                if not isinstance(node, dict):
+                    continue
+                total = self._as_bytes(node.get("total_gpu_memory"))
+                if not total:
+                    # The head node legitimately reports 0 GPUs; it is not a
+                    # GPU node with nothing free.
+                    continue
+                # ``total_gpu_memory`` is a per-NODE SUM over that node's cards
+                # (``proxy_actor`` adds ``memoryTotal`` across ``node["gpus"]``,
+                # and says so: "Anything that wants a GPU size must divide
+                # total_gpu_memory"). So on a multi-GPU node it is NOT a device
+                # size, and reading it as one would do exactly what the
+                # cluster-total rule forbids — three 16 GiB cards would look
+                # like one 48 GiB card and a 20 GiB model would "fit".
+                #
+                # Dividing by the count is not a fix either: the cards may be
+                # different sizes (a live single-machine case reports 2048 and
+                # 24576 MiB on one node), and the average is a size no card
+                # has. ``used`` is summed the same way, so one card's free
+                # memory is genuinely not derivable from this payload. Unknown
+                # is the only honest answer.
+                gpu_count = node.get("total_gpu")
+                if not isinstance(gpu_count, (int, float)) or isinstance(
+                    gpu_count, bool
+                ):
+                    result["unknown_nodes"] = True
+                    continue
+                if gpu_count > 1:
+                    result["unknown_nodes"] = True
+                    continue
+                used = self._as_bytes(node.get("used_gpu_memory"))
+                if used is None:
+                    # Occupancy unknown. Excluding it can only SHRINK the
+                    # estimate, which would manufacture a false "does not fit".
+                    result["unknown_nodes"] = True
+                    continue
+                free = max(total - used, 0)
+                if best is None or free > best:
+                    best = free
+            result["free_bytes"] = best
+        except Exception as e:
+            logger.warning(f"⚠️ Could not read this worker's GPU headroom: {e}")
+            result = {"free_bytes": None, "unknown_nodes": True}
+        self._gpu_headroom_cache = (now, result)
+        return result
+
+    @staticmethod
+    def _fits_here(gpu_memory, headroom: Dict[str, Any]) -> Optional[bool]:
+        """Three-valued on purpose: ``True``, ``False`` or ``None`` = unknown.
+
+        Unknown is never rendered as ``False``. A model with no measurement,
+        a CPU-only measurement, or a worker whose headroom could not be read
+        stays visible and unjudged — the caller decides, this only annotates.
+        """
+        if not isinstance(gpu_memory, dict):
+            return None
+        if gpu_memory.get("mode") != "cuda":
+            return None
+        peak_mb = gpu_memory.get("peak_mb")
+        if not isinstance(peak_mb, (int, float)) or isinstance(peak_mb, bool):
+            return None
+        need = int(peak_mb * 1024 * 1024)
+        free = headroom.get("free_bytes")
+        if free is not None and need <= free:
+            return True
+        if headroom.get("unknown_nodes"):
+            # A node whose occupancy we could not read might hold it.
+            return None
+        if free is None:
+            return None
+        return False
+
+    @classmethod
+    def _fit_reason(cls, gpu_memory, headroom: Dict[str, Any]) -> str:
+        """Why a result is flagged the way it is.
+
+        The request asked the runner to *say why* when a model is flagged, and
+        a bare boolean does not. Phrased for a human reading a search result.
+        """
+        verdict = cls._fits_here(gpu_memory, headroom)
+        free = headroom.get("free_bytes")
+        free_mb = round(free / (1024 * 1024)) if free is not None else None
+        if not isinstance(gpu_memory, dict) or not gpu_memory:
+            return "no GPU memory has been measured for this model yet"
+        if gpu_memory.get("mode") == "cpu":
+            return "this model's last test ran on CPU, so it records no GPU requirement"
+        peak = gpu_memory.get("peak_mb")
+        if not isinstance(peak, (int, float)) or isinstance(peak, bool):
+            return "this model's GPU measurement is incomplete"
+        if verdict is True:
+            return (
+                f"needs about {round(peak)} MB and the largest single GPU here "
+                f"has about {free_mb} MB free"
+            )
+        if verdict is False:
+            return (
+                f"needs about {round(peak)} MB but the largest single GPU here "
+                f"has only about {free_mb} MB free"
+            )
+        if headroom.get("unknown_nodes"):
+            return (
+                f"needs about {round(peak)} MB; some GPUs here report an "
+                "unknown size or occupancy, so this cannot be decided"
+            )
+        return (
+            f"needs about {round(peak)} MB; this worker's free GPU memory "
+            "could not be read"
+        )
 
     @bioengine.method
     async def search_models(
@@ -2670,6 +2859,30 @@ class EntryDeployment:
         second venv built from ``requirements-cellpose3.txt``. Pass any id
         listed here straight to ``infer`` — there is no separate service to
         query and no second step.
+
+        Each result also carries two GPU-memory fields, both advisory:
+
+        ``gpu_memory``
+            What the model's last test measured, or ``None`` if it has not
+            been measured since this was introduced. ``None`` means UNKNOWN,
+            not "needs nothing". Shape: ``mode`` (``"cuda"`` or ``"cpu"``),
+            ``peak_mb`` (null on a CPU-only run — never 0), ``device_name``,
+            ``device_total_mb``, ``measured_at``, ``framework``, ``method``,
+            ``sample_interval_ms`` and ``exclusive``. ``peak_mb`` is a LOWER
+            BOUND: it is sampled every ``sample_interval_ms`` and a shorter
+            spike is invisible. It measures the model running its OWN declared
+            test input, so it answers "can this model load and run its test
+            case here", not "can it run MY image".
+
+        ``fits_here``
+            ``True``, ``False``, or ``None`` for unknown — whether the recorded
+            peak fits the largest SINGLE GPU on the worker serving this call
+            (never the cluster total: a model runs on one device). Unknown
+            covers an unmeasured model, a CPU-only measurement, and a worker
+            whose free memory could not be read.
+
+        Nothing is ever hidden on these grounds. A model that does not fit is
+        flagged and still returned, because a removed row carries no reason.
         """
         # A GET query string cannot express a list: ``?keywords=mitochondria`` arrives as
         # the bare string ``"mitochondria"`` where ``List[str]`` is declared, because the
@@ -2725,18 +2938,35 @@ class EntryDeployment:
                 stage=False,
             )
 
+            # One listing serves both the runnable filter and the GPU-memory
+            # annotation below.
+            report_manifests = await self._report_manifests_by_alias()
             if not ignore_checks:
-                runnable_models = await self._runnable_model_ids()
+                runnable_models = self._runnable_from_manifests(report_manifests)
+
+            # ANNOTATE, never hide. A model whose recorded peak exceeds this
+            # worker's largest single GPU is flagged, not removed: a removed row
+            # carries no reason, and "why is this model missing" has no answer a
+            # caller can see. ``fits_here`` is three-valued — None means unknown,
+            # which is the normal state for every model until it is re-tested.
+            headroom = await self._worker_gpu_headroom()
 
             models = []
             for artifact in results:
                 manifest = artifact["manifest"]
-                if not ignore_checks and artifact["alias"] not in runnable_models:
+                alias = artifact["alias"]
+                if not ignore_checks and alias not in runnable_models:
                     continue
+                gpu_memory = (report_manifests.get(alias) or {}).get("gpu_memory")
                 models.append(
                     {
-                        "model_id": artifact["alias"],
+                        "model_id": alias,
                         "description": manifest.get("description", ""),
+                        "gpu_memory": (
+                            gpu_memory if isinstance(gpu_memory, dict) else None
+                        ),
+                        "fits_here": self._fits_here(gpu_memory, headroom),
+                        "fits_here_reason": self._fit_reason(gpu_memory, headroom),
                     }
                 )
 
@@ -3748,6 +3978,19 @@ class EntryDeployment:
 
                 if not stage:
                     manifest["score"] = self._compute_report_score(test_report)
+                    # Peak GPU memory, beside ``score``, so the website reads it
+                    # from the manifest it already lists rather than fetching a
+                    # file per model. Written only when the runtime actually
+                    # measured it: an ABSENT key means unknown, which is the
+                    # normal state for every model until it is next tested, and
+                    # unknown is not zero. A stale measurement is never left
+                    # behind — if this run could not measure, the old value is
+                    # dropped rather than silently re-attributed to new code.
+                    gpu_memory = test_report.get("gpu_memory")
+                    if isinstance(gpu_memory, dict):
+                        manifest["gpu_memory"] = gpu_memory
+                    else:
+                        manifest.pop("gpu_memory", None)
 
                 # Type the report from the model's CURRENT published state — a
                 # non-empty ``versions`` list, matching the website's

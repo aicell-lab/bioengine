@@ -100,17 +100,40 @@ class _FakeArtifactManager:
 class _Entry:
     """An EntryDeployment stand-in carrying only what ``search_models`` reads.
 
-    That is exactly two things: ``artifact_manager`` and ``_runnable_model_ids``.
-    The latter gates the result on whether a model passed the inference checks,
-    so it returns every alias here — otherwise arms would come back empty for a
-    reason that has nothing to do with the keyword filter.
+    ``artifact_manager`` plus the two reads that gate and annotate a result.
+
+    The runnable gate gives every alias a passing report, so no arm here comes
+    back empty for a reason that has nothing to do with the keyword filter.
+    It is expressed as report MANIFESTS rather than a ready-made id set because
+    ``search_models`` now derives both the gate and its GPU-memory annotation
+    from one listing; a stand-in that still answered only ``_runnable_model_ids``
+    would be testing a seam the method no longer uses.
+
+    The headroom read answers "no worker to size against", so every
+    ``fits_here`` here is ``None``. That keeps this file about keywords: the
+    GPU-memory behaviour has its own arms in
+    ``test_gpu_memory_in_test_report.py``.
     """
+
+    _INFERENCE_PASS_SCORE = _ENTRY_CLS._INFERENCE_PASS_SCORE
+    # ``staticmethod()`` on purpose: the plain function a class body gets back
+    # from a staticmethod descriptor would be rebound as an INSTANCE method,
+    # so ``self`` would arrive where the annotation expects a report.
+    _fits_here = staticmethod(_ENTRY_CLS._fits_here)
+    # already bound to the real class; wrap so it is not rebound again
+    _fit_reason = staticmethod(_ENTRY_CLS._fit_reason)
 
     def __init__(self):
         self.artifact_manager = _FakeArtifactManager()
+        self._runnable_from_manifests = _method_of(
+            _ENTRY_CLS, "_runnable_from_manifests", self
+        )
 
-    async def _runnable_model_ids(self):
-        return set(_EVERYTHING)
+    async def _report_manifests_by_alias(self):
+        return {name: {"score": 99.0} for name in _EVERYTHING}
+
+    async def _worker_gpu_headroom(self):
+        return {"free_bytes": None, "unknown_nodes": False}
 
 
 def _search(instance):
