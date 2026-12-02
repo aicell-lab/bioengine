@@ -73,9 +73,36 @@ _COMMITMENT = pool.base_commitment(_BASE_SD, source="test:e2e-init-checkpoint")
 
 
 @pytest.fixture
-def fake_training(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A COMPLETED cpsam session, stubbed rather than created on disk."""
+def fake_training(monkeypatch: pytest.MonkeyPatch) -> List[str]:
+    """A COMPLETED cpsam session, stubbed rather than created on disk.
+
+    BUILT FROM THE REAL MODULE, not from an empty one, and that is the point of
+    this fixture rather than an incidental detail.
+
+    The first version wrote ``types.ModuleType("training")`` and attached three
+    functions. Later a caller-authorisation guard was added to
+    ``entry.contribute``; the double did not have it, and this arm — the one
+    whose whole reason for existing is to drive the REAL contribute coroutine —
+    died at the guard with ``AttributeError: module 'training' has no attribute
+    'require_caller_may_mutate'`` before reaching a single assertion. It had been
+    doing that on ``main``. A double that starts empty is a double that silently
+    stops standing for its subject the moment the subject grows.
+
+    So the namespace is copied from the real module first. Anything added to
+    ``training`` from now on is present here, with its real implementation, and
+    only the names overridden below are faked. If a future addition cannot run
+    in this test's world it fails LOUDLY at its own call site, which is a
+    different and better failure than vanishing.
+
+    Returns the list of session ids the authorisation guard was called with, so
+    the arm can assert the guard RAN rather than that it merely did not explode.
+    """
+    import training as _real_training
+
     mod = types.ModuleType("training")
+    mod.__dict__.update(_real_training.__dict__)
+
+    # Only the collaborators that would touch disk or a GPU are replaced.
     mod.get_status = lambda sid: {
         "status": "COMPLETED",
         "model_type": MODEL_TYPE,
@@ -87,7 +114,21 @@ def fake_training(monkeypatch: pytest.MonkeyPatch) -> None:
         "model_type": MODEL_TYPE,
         "init_checkpoint": "stock",
     }
+
+    # The guard is RECORDED, not skipped. The real one resolves the run's owner
+    # from the sessions root, and this session deliberately never reaches disk,
+    # so it cannot run here -- but a stub that silently returns None would let a
+    # future removal of the guard pass unnoticed, which is the same class of
+    # hole in the other direction.
+    guard_calls: List[str] = []
+
+    def _record_guard(session_id: str, context: Any = None) -> None:
+        guard_calls.append(session_id)
+
+    mod.require_caller_may_mutate = _record_guard
+
     monkeypatch.setitem(sys.modules, "training", mod)
+    return guard_calls
 
 
 class _Runtime:
@@ -200,7 +241,9 @@ def _written_index(stub: _Stub) -> Dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_a_pool_bootstrapped_BY_CONTRIBUTE_can_merge(fake_training: None) -> None:
+async def test_a_pool_bootstrapped_BY_CONTRIBUTE_can_merge(
+    fake_training: List[str],
+) -> None:
     """The arm that catches the defect: `entry.py` must WRITE the commitment it was given.
 
     Against `d0679f8f` this fails at the first assertion — `empty_index` was called with two
@@ -210,6 +253,15 @@ async def test_a_pool_bootstrapped_BY_CONTRIBUTE_can_merge(fake_training: None) 
     stub = _Stub()
     await _deposit(stub)
     index = _written_index(stub)
+
+    # The authorisation guard ran before any of the work below. Asserted rather
+    # than assumed: this arm reached its assertions only because the guard is
+    # stubbed, and a stub that is never called looks exactly like one that is.
+    assert fake_training == [_SESSION], (
+        "contribute did not call require_caller_may_mutate for this session "
+        f"(recorded calls: {fake_training!r}). The deposit below therefore ran "
+        "unauthorised, which is the thing the guard exists to prevent."
+    )
 
     assert index.get("base_commitment") is not None, (
         "contribute bootstrapped a pool with base_commitment: None — the record it wrote "

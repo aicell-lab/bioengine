@@ -212,7 +212,14 @@ def _contribute_of(instance) -> Any:
 def fake_training(monkeypatch: pytest.MonkeyPatch) -> None:
     """A COMPLETED cpsam session. Stubbed rather than created on disk: this test is
     about what the pool index ends up holding, not about reading a real session."""
+    # Built from the real module so a new attribute is never silently absent:
+    # an empty double stops standing for its subject the moment the subject
+    # grows, which is how the end-to-end arm in
+    # test_pool_bootstrap_merge_e2e.py died at a guard added later.
+    import training as _real_training
+
     mod = types.ModuleType("training")
+    mod.__dict__.update(_real_training.__dict__)
     mod.get_status = lambda sid: {
         "status": "COMPLETED",
         "model_type": "cpsam",
