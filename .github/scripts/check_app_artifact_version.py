@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Gate PRs that touch a published BioEngine app on its manifest version.
+"""Gate PRs that touch a BioEngine app on its manifest version.
 
-For each app in ``GATED_APPS`` whose files the PR touches, require BOTH:
+Two legs, applied to different sets of apps:
 
-1. ``version`` in ``manifest.yaml`` is strictly greater (PEP 440) than the
-   same field on ``main``.
-2. That exact version is already present in the published Hypha artifact's
-   version list.
+1. **The bump.** ``version`` in ``manifest.yaml`` is strictly greater
+   (PEP 440) than the same field on ``main``. Required of **every** app under
+   ``apps/`` whose files the PR touches.
+2. **Published membership.** That exact version is already present in the
+   published Hypha artifact's version list. Required only of the apps in
+   ``GATED_APPS``.
 
 Leg 2 is a *membership* test, not "greater than published", and that is the
 reverse of the GHCR rule in ``version-check.yml``. The app workflow uploads
@@ -14,6 +16,22 @@ the real ``X.Y.Z`` to Hypha while the PR is still a draft and only then marks
 it ready, so by gate time the manifest version equals the newest published
 one. A "strictly greater than published" rule here would reject every
 correctly prepared PR.
+
+**Why leg 1 is universal and leg 2 is not.** A published artifact version is
+immutable, so a commit that changes an app's files without bumping its
+manifest makes the repository record a version string for code that version
+does not contain, and no later upload can repair it. That is not specific to
+the two apps leg 2 covers: it was measured across ``apps/`` on 2026-12-02,
+when five apps' published bytes differed from main at the version their
+manifest named. Leg 1 is therefore the rule for every app.
+
+Leg 2 cannot be widened the same way, and deliberately is not. It presumes the
+upload-before-ready workflow, and most apps here do not use it — three name a
+manifest version that was never published at all, and two more resolve to an
+artifact this gate cannot read. Applying membership to them would fail every
+PR that touched them for a pre-existing condition the PR did not cause, which
+is how a required check gets routed around. Those are repaired per app, not by
+this gate.
 """
 
 from __future__ import annotations
@@ -28,7 +46,9 @@ import urllib.request
 import yaml
 from packaging.version import InvalidVersion, Version
 
-# app directory under apps/ -> published Hypha artifact id
+# app directory under apps/ -> published Hypha artifact id.
+# These are the apps leg 2 (published membership) applies to. Leg 1 (the bump)
+# applies to every app discovered under apps/, whether or not it appears here.
 GATED_APPS = {
     "model-runner": "bioimage-io/model-runner",
     "model-finetune": "bioimage-io/model-finetune",
@@ -126,13 +146,41 @@ def newest(published: list[str]) -> str:
     return str(max(parseable)) if parseable else "none"
 
 
-def check_app(
-    app: str, artifact_id: str, main_ref: str, head_ref: str, server_url: str
-) -> list[str]:
-    """Run both legs for one app; return the failure messages (empty = pass)."""
+def changed_apps(changed: list[str]) -> list[str]:
+    """App directories under ``apps/`` with at least one file in the diff.
+
+    Derived from the PR's own file list rather than from a listing of the tree,
+    so an app that exists but was not touched is never considered, and an app
+    added by this very PR is.
+    """
+    apps = set()
+    for path in changed:
+        parts = path.split("/")
+        if len(parts) >= 3 and parts[0] == "apps" and parts[1]:
+            apps.add(parts[1])
+    return sorted(apps)
+
+
+def check_bump(app: str, main_ref: str, head_ref: str) -> list[str]:
+    """Leg 1, for every app: the manifest version must have increased.
+
+    Returns failure messages; empty means pass. Two cases pass without
+    comparing anything, and both are printed rather than silent:
+
+    * the app has no manifest on ``main`` — it is new, there is nothing to
+      exceed;
+    * the app has no manifest at the head — it was deleted by this PR, and a
+      version gate must not block a removal.
+    """
     new_version = manifest_version(head_ref, app)
     if new_version is None:
-        raise GateError(f"apps/{app}/manifest.yaml is missing at {head_ref}")
+        if manifest_version(main_ref, app) is None:
+            raise GateError(
+                f"apps/{app}/manifest.yaml is missing at both {main_ref} and "
+                f"{head_ref}, so this app's version cannot be checked"
+            )
+        print(f"ℹ️  apps/{app} is removed by this change; skipping the version check")
+        return []
     old_version = manifest_version(main_ref, app)
 
     failures = []
@@ -148,9 +196,23 @@ def check_app(
         else:
             failures.append(
                 f"apps/{app}/manifest.yaml version ({new_version}) is not greater "
-                f"than {main_ref}'s ({old_version}). Bump it."
+                f"than {main_ref}'s ({old_version}). Bump it: a published app "
+                f"version is immutable, so changing this app's files without "
+                f"bumping records {new_version} for code it does not contain."
             )
+    return failures
 
+
+def check_published(
+    app: str, artifact_id: str, head_ref: str, server_url: str
+) -> list[str]:
+    """Leg 2, for GATED_APPS only: that version must already be published."""
+    new_version = manifest_version(head_ref, app)
+    if new_version is None:
+        print(f"ℹ️  apps/{app} is removed by this change; skipping the publish check")
+        return []
+
+    failures = []
     published = published_versions(artifact_id, server_url)
     if published is None:
         failures.append(
@@ -191,21 +253,21 @@ def main() -> int:
         for path in changed:
             print(f" - {path}")
 
-        gated = {
-            app: artifact_id
-            for app, artifact_id in GATED_APPS.items()
-            if any(path.startswith(f"apps/{app}/") for path in changed)
-        }
-        if not gated:
-            print("✅ No gated app changed. Skipping app version check.")
+        apps = changed_apps(changed)
+        if not apps:
+            print("✅ No app under apps/ changed. Skipping app version check.")
             return 0
 
         failures = []
-        for app, artifact_id in sorted(gated.items()):
-            print(f"\n--- apps/{app} ({artifact_id}) ---")
-            failures += check_app(
-                app, artifact_id, args.main_ref, args.head_ref, args.server_url
-            )
+        for app in apps:
+            artifact_id = GATED_APPS.get(app)
+            legs = "bump + published" if artifact_id else "bump"
+            print(f"\n--- apps/{app} ({artifact_id or 'not published-gated'}; {legs}) ---")
+            failures += check_bump(app, args.main_ref, args.head_ref)
+            if artifact_id:
+                failures += check_published(
+                    app, artifact_id, args.head_ref, args.server_url
+                )
     except GateError as error:
         print(f"❌ {error}")
         return 1

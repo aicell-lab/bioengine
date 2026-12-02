@@ -38,6 +38,40 @@ synth() {
   git commit-tree "$tree" -p "$base" -m "synthetic: $app $version"
 }
 
+# A commit identical to $1 except that apps/$2/$3 has a line appended, and —
+# when $4 is given — apps/$2/manifest.yaml is set to that version. With $4
+# omitted this is the shape of a change that edits an app's code and forgets
+# the bump.
+synth_app_file() {
+  local base=$1 app=$2 file=$3 version=${4:-}
+  local path="apps/$app/$file" blob tree mblob
+  git show "$base:$path" > "$WORK/appfile"
+  echo "# synthetic change" >> "$WORK/appfile"
+  blob=$(git hash-object -w "$WORK/appfile")
+  GIT_INDEX_FILE="$WORK/index" git read-tree "$base"
+  GIT_INDEX_FILE="$WORK/index" git update-index --cacheinfo "100644,$blob,$path"
+  if [ -n "$version" ]; then
+    git show "$base:apps/$app/manifest.yaml" \
+      | sed -E "s/^version:.*/version: $version/" > "$WORK/manifest.yaml"
+    mblob=$(git hash-object -w "$WORK/manifest.yaml")
+    GIT_INDEX_FILE="$WORK/index" git update-index \
+      --cacheinfo "100644,$mblob,apps/$app/manifest.yaml"
+  fi
+  tree=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+  git commit-tree "$tree" -p "$base" -m "synthetic: $app $file ${version:-no-bump}"
+}
+
+# A commit identical to $1 with every file under apps/$2/ removed.
+synth_remove_app() {
+  local base=$1 app=$2 tree
+  GIT_INDEX_FILE="$WORK/index" git read-tree "$base"
+  git ls-tree -r --name-only "$base" "apps/$app" | while read -r p; do
+    GIT_INDEX_FILE="$WORK/index" git update-index --force-remove "$p"
+  done
+  tree=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+  git commit-tree "$tree" -p "$base" -m "synthetic: remove $app"
+}
+
 # A commit identical to $1 except that CLAUDE.md differs — no apps/ change.
 synth_unrelated() {
   local base=$1 blob tree
@@ -142,10 +176,40 @@ expect "correctly prepared PR passes both legs" pass \
   "0.27.15 is published to bioimage-io/model-finetune" -- \
   --base-ref "$PREPARED" --head-ref "$FT_NEW" --main-ref "$PREPARED"
 
-# 5. A PR that touches no gated app is not gated at all.
+# 5. A PR that touches no app at all is not gated at all.
 UNRELATED=$(synth_unrelated "$HEAD_SHA")
-expect "PR touching no gated app is skipped" pass "No gated app changed" -- \
+expect "PR touching no app is skipped" pass "No app under apps/ changed" -- \
   --base-ref "$HEAD_SHA" --head-ref "$UNRELATED" --main-ref "$HEAD_SHA"
+
+# 5a. THE REGRESSION ARM. A PR shaped exactly like the one that caused this:
+# it changes an app's code and leaves manifest.yaml alone, in an app that is
+# NOT in GATED_APPS. Before leg 1 was made universal this exited 0 and said
+# "No gated app changed", so the change reached main and the published,
+# immutable version silently stopped matching the source.
+#
+# It must fail on the BUMP, and the message must be about the bump — a failure
+# for any other reason (an unreadable artifact, a network error) would pass
+# this assertion for the wrong cause if the needle were weaker.
+UNBUMPED_CODE=$(synth_app_file "$HEAD_SHA" omezarr-view deployment.py)
+expect "ungated app's code changed without a bump is rejected" fail \
+  "apps/omezarr-view/manifest.yaml version (0.2.6) is not greater" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$UNBUMPED_CODE" --main-ref "$HEAD_SHA"
+
+# 5b. The same app, same file change, WITH a bump: passes. This is what keeps
+# leg 2 from being widened by accident — 0.2.7 is not published anywhere, so if
+# the membership leg were applied to an ungated app this case would fail, and
+# every PR touching one of these apps would be blocked by a condition the PR
+# did not create.
+BUMPED_CODE=$(synth_app_file "$HEAD_SHA" omezarr-view deployment.py 0.2.7)
+expect "ungated app with a bump passes, and is NOT membership-checked" pass \
+  "version increased 0.2.6 -> 0.2.7" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$BUMPED_CODE" --main-ref "$HEAD_SHA"
+
+# 5c. Removing an app is not a version change and must not be blocked by one.
+REMOVED=$(synth_remove_app "$HEAD_SHA" slack-notify)
+expect "removing an app is not blocked by the version gate" pass \
+  "is removed by this change" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$REMOVED" --main-ref "$HEAD_SHA"
 
 echo
 echo "Stubbed server (the existence leg must not fail toward green):"
