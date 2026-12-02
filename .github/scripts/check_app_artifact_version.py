@@ -88,7 +88,7 @@ def discover_apps(*refs: str) -> list[str]:
             # machines whose system python is older. CI pins 3.11, so the failure would only ever
             # appear locally -- which is where someone checks a gate before trusting it.
             entry = line.strip().rstrip("/")
-            app = entry[len("apps/"):] if entry.startswith("apps/") else entry
+            app = entry[len("apps/") :] if entry.startswith("apps/") else entry
             if app and manifest_version(ref, app) is not None:
                 out.add(app)
     return sorted(out)
@@ -203,7 +203,9 @@ def check_app(
                 f"Removing a published app is not something this gate can wave through: say so "
                 f"explicitly in the PR and have a maintainer override it."
             ]
-        raise GateError(f"apps/{app}/manifest.yaml is missing at {head_ref} and {main_ref}")
+        raise GateError(
+            f"apps/{app}/manifest.yaml is missing at {head_ref} and {main_ref}"
+        )
 
     failures = []
     if old_version is None:
@@ -225,8 +227,10 @@ def check_app(
         # Leg 1 only. Said out loud so a reader of the log can tell "this app is not
         # membership-gated" from "leg 2 ran and passed" -- silence between those two is how a
         # check stops checking without anyone noticing.
-        print(f"ℹ️  apps/{app}: bump leg only — listed in UNPUBLISHED_REFERENCE_APPS, "
-              f"so its version is not required to be published")
+        print(
+            f"ℹ️  apps/{app}: bump leg only — listed in UNPUBLISHED_REFERENCE_APPS, "
+            f"so its version is not required to be published"
+        )
         return failures
 
     published = published_versions(artifact_id, server_url)
