@@ -21,8 +21,6 @@ Synthetic tensors only: torch, no cellpose, no GPU, no pool artifact.
 """
 
 import json
-import sys
-import types
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
@@ -74,20 +72,46 @@ _COMMITMENT = pool.base_commitment(_BASE_SD, source="test:e2e-init-checkpoint")
 
 @pytest.fixture
 def fake_training(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A COMPLETED cpsam session, stubbed rather than created on disk."""
-    mod = types.ModuleType("training")
-    mod.get_status = lambda sid: {
-        "status": "COMPLETED",
-        "model_type": MODEL_TYPE,
-        "n_epochs_completed": 2,
-        "n_train_inputs": 5,
-    }
-    mod.session_backend = lambda sid: "cellpose"
-    mod.read_training_params = lambda sid: {
-        "model_type": MODEL_TYPE,
-        "init_checkpoint": "stock",
-    }
-    monkeypatch.setitem(sys.modules, "training", mod)
+    """A COMPLETED cpsam session, stubbed rather than created on disk.
+
+    PATCHES THE REAL MODULE RATHER THAN REPLACING IT, and that is the whole
+    point. This fixture used to build a `types.ModuleType("training")` by hand
+    with three attributes and install it over `sys.modules`. When a later change
+    made `contribute` call `training.require_caller_may_mutate`, the double did
+    not have it, and this arm died at the guard with `AttributeError` BEFORE
+    reaching the merge it exists to check -- while still looking like an
+    ordinary red test. A hand-written double is a second copy of a contract, and
+    it drifts silently the moment the real one grows.
+
+    Patching the real module cannot drift: every attribute `contribute` reads
+    that this fixture does not deliberately override is the production one.
+    """
+    import training
+
+    monkeypatch.setattr(
+        training,
+        "get_status",
+        lambda sid: {
+            "status": "COMPLETED",
+            "model_type": MODEL_TYPE,
+            "n_epochs_completed": 2,
+            "n_train_inputs": 5,
+        },
+    )
+    monkeypatch.setattr(training, "session_backend", lambda sid: "cellpose")
+    monkeypatch.setattr(
+        training,
+        "read_training_params",
+        lambda sid: {"model_type": MODEL_TYPE, "init_checkpoint": "stock"},
+    )
+    # The authorisation guard is overridden EXPLICITLY, not by omission. This
+    # arm drives `contribute` without a Hypha context, so the real guard would
+    # refuse; what is under test here is the bootstrap-and-merge path, and
+    # ownership has its own arms elsewhere. Overriding it visibly is the
+    # difference between "not exercised here" and "silently absent".
+    monkeypatch.setattr(
+        training, "require_caller_may_mutate", lambda sid, context: None
+    )
 
 
 class _Runtime:

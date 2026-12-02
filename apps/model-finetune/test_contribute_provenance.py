@@ -21,8 +21,6 @@ No GPU, no torch, no live Hypha.
 from __future__ import annotations
 
 import json
-import sys
-import types
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
@@ -52,27 +50,33 @@ def _contribute_of(instance) -> Any:
 def fake_training(monkeypatch: pytest.MonkeyPatch) -> None:
     """A COMPLETED cpsam session. Stubbed rather than created on disk: this test is
     about what the two records agree on, not about reading a real session."""
-    mod = types.ModuleType("training")
-    mod.get_status = lambda sid: {
-        "status": "COMPLETED",
-        "model_type": "cpsam",
-        "n_epochs_completed": 2,
-        "n_train_inputs": 5,
-    }
-    mod.session_backend = lambda sid: "cellpose"
-    mod.read_training_params = lambda sid: {
-        "model_type": "cpsam",
-        "init_checkpoint": "stock",
-    }
-    # `contribute` is now gated: only the run's owner or a bioimage-io admin may
-    # publish its checkpoint into the shared pool. A stub module has to provide
-    # that function or the method raises AttributeError before reaching anything
-    # these tests are about. It is a no-op HERE on purpose -- these files are
-    # about dedupe and provenance, and the authorisation behaviour has its own
-    # tests (owner allowed, third party and anonymous refused, the refusal
-    # revealing nothing, and three mutants) in test_run_listing_per_caller.py.
-    mod.require_caller_may_mutate = lambda *_a, **_k: None
-    monkeypatch.setitem(sys.modules, "training", mod)
+    import training
+
+    monkeypatch.setattr(
+        training,
+        "get_status",
+        lambda sid: {
+            "status": "COMPLETED",
+            "model_type": "cpsam",
+            "n_epochs_completed": 2,
+            "n_train_inputs": 5,
+        },
+    )
+    monkeypatch.setattr(training, "session_backend", lambda sid: "cellpose")
+    monkeypatch.setattr(
+        training,
+        "read_training_params",
+        lambda sid: {"model_type": "cpsam", "init_checkpoint": "stock"},
+    )
+    # PATCHED ON THE REAL MODULE, not a hand-built one. `contribute` is gated:
+    # only the run's owner or a bioimage-io admin may publish its checkpoint into
+    # the shared pool. A hand-written double had to remember to provide that
+    # function, and the comment that used to sit here said so -- in this file and
+    # one other, while a THIRD file was missed and its arm died at the guard. The
+    # authorisation behaviour has its own tests (owner allowed, third party and
+    # anonymous refused, the refusal revealing nothing, and three mutants) in
+    # test_run_listing_per_caller.py; it is a no-op here on purpose.
+    monkeypatch.setattr(training, "require_caller_may_mutate", lambda *_a, **_k: None)
 
 
 class _Runtime:
