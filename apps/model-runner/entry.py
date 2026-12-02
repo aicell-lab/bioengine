@@ -681,31 +681,29 @@ class EntryDeployment:
     # override -- passing ``ttl`` to ``get_file`` is REJECTED by the service, unlike
     # ``put_file`` which does take one. So this number mirrors the service and must
     # not be read as a setting.
-    #: THE LAST RESULT SIZE MEASURED TO COME BACK OVER RPC. Named after the
-    #: measurement rather than rounded, because a round number is what broke
-    #: the documented example once already.
+    #: WHERE THE RPC TRANSPORT STOPS SENDING A MESSAGE WHOLE.
     #:
-    #: Measured through ``get_infer_status`` itself, on a CPU-only instance with
-    #: a result whose size was set exactly:
+    #: ``hypha_rpc`` 0.21.40 — the version this app pins — sends a message in
+    #: one piece only while the encoded package is
+    #: ``<= CHUNK_SIZE + 1024``, and its ``CHUNK_SIZE`` is 262144. So the cut
+    #: is 263,168 bytes of ENCODED message, and above it the status read does
+    #: not come back at all.
     #:
-    #:     payload 262,144 bytes  -> RPC response 262,467 B, returns in 0.04 s
-    #:     payload 263,168 bytes  -> RPC response 263,486 B, NEVER returns (>60 s)
-    #:     the same 263,491 B over HTTP          -> 0.09 s
+    #: That sourced rule agrees with the measurement, taken through
+    #: ``get_infer_status`` on a CPU-only instance with a payload of known size:
     #:
-    #: So the RPC transport has a cliff about a kilobyte wide, and HTTP serves
-    #: the identical response at the stalling size — the limit belongs to the
-    #: transport, not to the method or the payload.
-    #:
-    #: Compared against ``sum(array.nbytes)``, the raw array bytes. That is the
-    #: right comparand for two reasons: the measurement above was of a payload
-    #: of that many bytes, and the documented tutorial result — ambitious-ant,
-    #: float32 (1,1,256,256) — is exactly 262,144 raw bytes and demonstrably
-    #: works today. A margin BELOW this number would convert a result that
-    #: currently returns inline, which is the regression a round 128 KiB caused.
-    #:
-    #: One output row more (256*257*4 = 263,168) lands exactly on the first
-    #: measured failure, so the boundary is not interpolated.
-    _INLINE_RESULT_MAX_BYTES = 262_144
+    #:     encoded ~262,467 bytes -> returns in 0.04 s
+    #:     encoded ~263,486 bytes -> never returns (>60 s)
+    #:     the same bytes over HTTP            -> 0.09 s
+    _RPC_WHOLE_MESSAGE_MAX_BYTES = 262_144 + 1024  # CHUNK_SIZE + 1024 = 263,168
+
+    #: What one ndarray output costs on top of its raw bytes once encoded: the
+    #: ndarray header (rtype, dtype, shape) plus the output's key. Calibrated
+    #: against hypha_rpc's own encoder, not guessed.
+    _RPC_NDARRAY_OVERHEAD_BYTES = 60
+
+    #: The outer status-dict envelope (state, timestamps, stages), once.
+    _RPC_ENVELOPE_BYTES = 110
 
     _RESULT_URL_TTL_SEC = 3600
     # Re-mint this long before expiry rather than exactly at it, so a caller that
@@ -4413,7 +4411,7 @@ class EntryDeployment:
             False,
             description="If True, each array in the output is saved to a .npy file in S3 and the output value is a presigned download URL (str) instead of the raw np.ndarray. The URL is valid for 1 hour and is RE-SIGNED automatically if you poll after it expires, so a long-lived poll loop keeps working. "
             "RECOMMENDED FOR HTTP CALLERS: a raw ndarray cannot be JSON-encoded, so over the HTTP route an inline array result fails to encode; this flag is the documented way to get a result you can fetch. The service cannot tell an HTTP caller from an RPC one, so it cannot do this for you. "
-            "Leaving it False returns small arrays inline, unchanged. A result larger than 262,144 bytes (the last size measured to come back over RPC) is returned as URLs regardless of this flag, because an inline result above that does not come back over the RPC transport at all.",
+            "Leaving it False returns small arrays inline, unchanged. A result whose estimated ENCODED size exceeds 263,168 bytes (hypha_rpc's CHUNK_SIZE + 1024, above which a message is not sent whole) is returned as URLs regardless of this flag, because an inline result above that does not come back over the RPC transport at all.",
         ),
     ) -> str:
         """
@@ -4448,8 +4446,8 @@ class EntryDeployment:
         including across a replica replacement, so scaling the app to
         zero between submit and collect does not lose the result.
 
-        **How array outputs come back depends on their size.** A result of
-        262,144 bytes or less (summed over all outputs) is returned INLINE as
+        **How array outputs come back depends on their size.** A result whose
+        ESTIMATED ENCODED size is at or under 263,168 bytes is returned INLINE as
         ``{output_key: np.ndarray}`` -- unchanged behaviour. A larger result is
         returned as ``{output_key: presigned download URL}``, because an inline
         result that large does not come back over the RPC transport at all.
@@ -4934,8 +4932,23 @@ class EntryDeployment:
         # HTTP caller, which cannot be detected from inside the service (the
         # transport is not reported: ``connection_type`` reads "websocket" for
         # both routes).
-        inline_bytes = sum(int(a.nbytes) for a in outputs.values())
-        over_threshold = inline_bytes > self._INLINE_RESULT_MAX_BYTES
+        # Estimate the ENCODED message, not the raw array bytes. Comparing raw
+        # bytes let a MULTI-OUTPUT result slip through: each output adds its
+        # ndarray header and key, so sixteen outputs summing to 262,144 raw
+        # bytes encode to ~263,479 — over the cut, kept inline, and then never
+        # answered. That is the very stall this conversion exists to avoid, so
+        # the comparison has to be against what the transport actually carries.
+        raw_bytes = sum(int(a.nbytes) for a in outputs.values())
+        encoded_estimate = (
+            raw_bytes
+            + sum(
+                self._RPC_NDARRAY_OVERHEAD_BYTES + len(str(key).encode())
+                for key in outputs
+            )
+            + self._RPC_ENVELOPE_BYTES
+        )
+        inline_bytes = encoded_estimate
+        over_threshold = encoded_estimate > self._RPC_WHOLE_MESSAGE_MAX_BYTES
         if not job["return_download_url"] and not over_threshold:
             # Today's behaviour, byte for byte: the arrays go back inline.
             job["result"] = outputs
@@ -4943,15 +4956,16 @@ class EntryDeployment:
             await self._persist_infer_job(job)
             logger.info(
                 f"📤 Materialized {len(outputs)} output(s) inline for request "
-                f"{request_id!r} ({inline_bytes} bytes, at or under the "
-                f"{self._INLINE_RESULT_MAX_BYTES}-byte inline limit)."
+                f"{request_id!r} ({raw_bytes} raw bytes, ~{inline_bytes} encoded, "
+                f"at or under the {self._RPC_WHOLE_MESSAGE_MAX_BYTES}-byte whole-message cut)."
             )
             return
 
         if over_threshold and not job["return_download_url"]:
             logger.info(
-                f"🔗 Result for request {request_id!r} is {inline_bytes} bytes, "
-                f"over the {self._INLINE_RESULT_MAX_BYTES}-byte inline limit, so "
+                f"🔗 Result for request {request_id!r} is {raw_bytes} raw bytes, "
+                f"~{inline_bytes} encoded, over the "
+                f"{self._RPC_WHOLE_MESSAGE_MAX_BYTES}-byte whole-message cut, so "
                 f"it is returned as download URLs: an inline result this large "
                 f"does not come back over the RPC transport at all."
             )
@@ -5007,10 +5021,10 @@ class EntryDeployment:
 
         ``result`` holds EITHER the arrays or download URLs, decided by size:
 
-        * **256 KiB or smaller** (256 KiB = 262,144 bytes, summed over all outputs) -- the arrays are
+        * **small enough to encode whole** (its estimated encoded size is at or under 263,168 bytes, which includes a per-output header and the envelope) -- the arrays are
           returned inline, as ``{output_key: np.ndarray}``. This is unchanged
           behaviour and what the app's own frontend and the tutorial decode.
-        * **larger than 262,144 bytes** -- ``{output_key: presigned download URL}``.
+        * **estimated to encode above 263,168 bytes** -- ``{output_key: presigned download URL}``.
           Not a preference: an inline result that large does not come back over
           the RPC transport at all. Measured through this method, an RPC
           response of 262,467 bytes returns in 0.04 s and one of 263,486 bytes

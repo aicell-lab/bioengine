@@ -66,6 +66,14 @@ class _Entry:
     _RESULT_URL_RESIGN_MARGIN_SEC = getattr(
         _ENTRY_CLS, "_RESULT_URL_RESIGN_MARGIN_SEC", 300
     )
+    # getattr with a fallback, so a tree WITHOUT the encoded estimate fails on
+    # BEHAVIOUR (keeping a sixteen-output result inline) rather than erroring
+    # at collection because a constant is missing.
+    _RPC_WHOLE_MESSAGE_MAX_BYTES = getattr(
+        _ENTRY_CLS, "_RPC_WHOLE_MESSAGE_MAX_BYTES", 262_144 + 1024
+    )
+    _RPC_NDARRAY_OVERHEAD_BYTES = getattr(_ENTRY_CLS, "_RPC_NDARRAY_OVERHEAD_BYTES", 60)
+    _RPC_ENVELOPE_BYTES = getattr(_ENTRY_CLS, "_RPC_ENVELOPE_BYTES", 110)
     # Same reasoning: a tree without the threshold must FAIL on behaviour
     # (converting a small result it should have left inline), not ERROR because
     # the constant is missing.
@@ -350,27 +358,32 @@ async def test_the_threshold_decides_and_the_boundary_is_where_it_says(tmp_path)
     """Both sides of the limit, in one arm, so the boundary cannot drift
     unnoticed. float32 is 4 bytes, so the element count sets the size exactly.
     """
-    limit = _ENTRY_CLS._INLINE_RESULT_MAX_BYTES
-    # The ruled limit is the LAST SIZE MEASURED TO WORK, not a round number:
-    # payload 262,144 returns over RPC in 0.04 s and 263,168 never returns.
-    # A margin below this converts results that work today, which is the
-    # regression a round 128 KiB caused to the documented tutorial example.
-    assert limit == 262_144, "the ruled threshold is the measured-working size"
+    limit = _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
+    # The cut is SOURCED, not guessed: hypha_rpc 0.21.40 sends a message whole
+    # only while the encoded package is <= CHUNK_SIZE + 1024, and CHUNK_SIZE is
+    # 262144. The measured bracket agrees (262,467 OK / 263,486 stall).
+    assert limit == 262_144 + 1024, "hypha_rpc's CHUNK_SIZE + 1024"
 
-    # exactly AT the limit -> inline (the rule is "over", not "at or over")
-    at_elems = limit // 4
+    # The cut is on the ENCODED size, so the element count has to be derived
+    # from the estimate rather than from the limit directly: a float32 array of
+    # limit//4 elements is ALREADY over the cut once its header and the
+    # envelope are counted. Getting that wrong is what the raw comparand did.
+    per_out = _ENTRY_CLS._RPC_NDARRAY_OVERHEAD_BYTES + len(b"only")
+    budget = limit - per_out - _ENTRY_CLS._RPC_ENVELOPE_BYTES
+    at_elems = budget // 4
+
     e1 = _Entry(tmp_path)
     j1 = _job(request_id="at-limit")
     _write_outputs(tmp_path, j1["job_id"], keys=("only",), elems=at_elems)
     await _m("_materialize_infer_result", e1)(j1)
-    assert isinstance(j1["result"]["only"], np.ndarray), "at the limit stays inline"
+    assert isinstance(j1["result"]["only"], np.ndarray), "inside the cut stays inline"
 
-    # one float32 OVER the limit -> URLs
+    # enough float32 elements to push the ESTIMATE over the cut -> URLs
     e2 = _Entry(tmp_path)
     j2 = _job(request_id="over-limit")
-    _write_outputs(tmp_path, j2["job_id"], keys=("only",), elems=at_elems + 1)
+    _write_outputs(tmp_path, j2["job_id"], keys=("only",), elems=at_elems + 64)
     await _m("_materialize_infer_result", e2)(j2)
-    assert isinstance(j2["result"]["only"], str), "one element over must convert"
+    assert isinstance(j2["result"]["only"], str), "over the cut must convert"
 
 
 @pytest.mark.asyncio
@@ -378,7 +391,7 @@ async def test_several_small_outputs_that_add_up_do_convert(tmp_path):
     """The limit is the TOTAL serialized result, not the largest output. Two
     outputs each under the limit but over it together must convert, which is
     the case a per-output check would wave through."""
-    limit = _ENTRY_CLS._INLINE_RESULT_MAX_BYTES
+    limit = _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
     each = (limit // 4) // 2 + 64  # each ~half the limit, together over it
     e = _Entry(tmp_path)
     job = _job(request_id="sums-over")
@@ -417,9 +430,15 @@ async def test_the_documented_tutorial_result_stays_inline(tmp_path):
     out.mkdir(parents=True)
     tutorial = np.zeros((1, 1, 256, 256), dtype="float32")
     assert tutorial.nbytes == 262_144, "the tutorial's own result size"
-    assert (
-        tutorial.nbytes == _ENTRY_CLS._INLINE_RESULT_MAX_BYTES
-    ), "the limit IS the measured-working size, not a margin below it"
+    # Its ENCODED estimate must sit UNDER the sourced cut — that is what keeps
+    # the documented example inline, and the headroom is under a kilobyte, so a
+    # per-output overhead that grew would surface here rather than in production.
+    enc = _encoded(_ENTRY_CLS, {"output0": tutorial})
+    assert enc < _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES, enc
+    assert _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES - enc < 1000, (
+        f"only {_ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES - enc} bytes to spare, "
+        "which is why the comparison estimates the encoding"
+    )
     np.save(str(out / "output0.npy"), tutorial)
     await _m("_materialize_infer_result", e)(job)
     got = job["result"]["output0"]
@@ -448,3 +467,80 @@ async def test_one_output_row_larger_converts(tmp_path):
     np.save(str(out / "output0.npy"), bigger)
     await _m("_materialize_infer_result", e)(job)
     assert isinstance(job["result"]["output0"], str), "one row over must convert"
+
+
+# === the ENCODED estimate, not the raw bytes ==============================
+
+
+def _encoded(entry_cls, outputs):
+    """The same estimate the implementation makes, so an arm can sit one byte
+    either side of the cut deliberately rather than by luck."""
+    return (
+        sum(int(a.nbytes) for a in outputs.values())
+        + sum(
+            entry_cls._RPC_NDARRAY_OVERHEAD_BYTES + len(str(k).encode())
+            for k in outputs
+        )
+        + entry_cls._RPC_ENVELOPE_BYTES
+    )
+
+
+@pytest.mark.asyncio
+async def test_sixteen_outputs_summing_under_the_limit_still_convert(tmp_path):
+    """THE arm the raw comparand could not have.
+
+    Each output costs its ndarray header and key on the wire, so a result whose
+    RAW bytes sit under the cut can still ENCODE above it. Sixteen outputs
+    summing to 262,144 raw bytes encode past 263,168 — under the old raw rule
+    they stayed inline and were then never answered, which is the exact stall
+    this conversion exists to prevent.
+    """
+    e = _Entry(tmp_path)
+    job = _job(request_id="sixteen-outputs")
+    out = tmp_path / job["job_id"] / "output"
+    out.mkdir(parents=True)
+    n = 16
+    per = (262_144 // 4) // n  # float32 elements per output
+    keys = [f"out{i:02d}" for i in range(n)]
+    arrays = {k: np.zeros(per, dtype="float32") for k in keys}
+    raw = sum(a.nbytes for a in arrays.values())
+    assert raw <= 262_144, "the RAW total must sit under the cut, or the arm is trivial"
+    assert (
+        _encoded(_ENTRY_CLS, arrays) > _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
+    ), "but the ENCODED estimate must exceed it — that is the whole point"
+    for k, a in arrays.items():
+        np.save(str(out / f"{k}.npy"), a)
+    await _m("_materialize_infer_result", e)(job)
+    assert all(isinstance(v, str) for v in job["result"].values()), (
+        f"sixteen outputs under the raw cut must still convert, got "
+        f"{[type(v).__name__ for v in job['result'].values()][:3]}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_single_output_one_byte_over_the_cut_converts(tmp_path):
+    """The boundary, to the byte, on the estimate the code actually uses.
+    uint8 so nbytes == element count and the arithmetic is exact."""
+    cut = _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
+    per_out = _ENTRY_CLS._RPC_NDARRAY_OVERHEAD_BYTES + len(b"output0")
+    at = cut - per_out - _ENTRY_CLS._RPC_ENVELOPE_BYTES  # encodes to exactly the cut
+
+    e1 = _Entry(tmp_path)
+    j1 = _job(request_id="exactly-at-cut")
+    o1 = tmp_path / j1["job_id"] / "output"
+    o1.mkdir(parents=True)
+    a1 = np.zeros(at, dtype="uint8")
+    assert _encoded(_ENTRY_CLS, {"output0": a1}) == cut
+    np.save(str(o1 / "output0.npy"), a1)
+    await _m("_materialize_infer_result", e1)(j1)
+    assert isinstance(j1["result"]["output0"], np.ndarray), "at the cut stays inline"
+
+    e2 = _Entry(tmp_path)
+    j2 = _job(request_id="one-byte-over-cut")
+    o2 = tmp_path / j2["job_id"] / "output"
+    o2.mkdir(parents=True)
+    a2 = np.zeros(at + 1, dtype="uint8")
+    assert _encoded(_ENTRY_CLS, {"output0": a2}) == cut + 1
+    np.save(str(o2 / "output0.npy"), a2)
+    await _m("_materialize_infer_result", e2)(j2)
+    assert isinstance(j2["result"]["output0"], str), "one byte over must convert"
