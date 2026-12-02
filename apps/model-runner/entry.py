@@ -681,16 +681,31 @@ class EntryDeployment:
     # override -- passing ``ttl`` to ``get_file`` is REJECTED by the service, unlike
     # ``put_file`` which does take one. So this number mirrors the service and must
     # not be read as a setting.
-    #: A result at or under this size is returned INLINE, exactly as before
-    #: this change. Above it the arrays become download URLs, because the RPC
-    #: transport has a measured cliff a little above 256 KB past which a status
-    #: read never returns.
+    #: THE LAST RESULT SIZE MEASURED TO COME BACK OVER RPC. Named after the
+    #: measurement rather than rounded, because a round number is what broke
+    #: the documented example once already.
     #:
-    #: What is compared is ``sum(array.nbytes)`` -- the raw array bytes, NOT the
-    #: serialized response, which also carries a few hundred bytes of envelope
-    #: per output. The difference is immaterial at this margin but the field
-    #: being measured should not be guessed at.
-    _INLINE_RESULT_MAX_BYTES = 128 * 1024
+    #: Measured through ``get_infer_status`` itself, on a CPU-only instance with
+    #: a result whose size was set exactly:
+    #:
+    #:     payload 262,144 bytes  -> RPC response 262,467 B, returns in 0.04 s
+    #:     payload 263,168 bytes  -> RPC response 263,486 B, NEVER returns (>60 s)
+    #:     the same 263,491 B over HTTP          -> 0.09 s
+    #:
+    #: So the RPC transport has a cliff about a kilobyte wide, and HTTP serves
+    #: the identical response at the stalling size — the limit belongs to the
+    #: transport, not to the method or the payload.
+    #:
+    #: Compared against ``sum(array.nbytes)``, the raw array bytes. That is the
+    #: right comparand for two reasons: the measurement above was of a payload
+    #: of that many bytes, and the documented tutorial result — ambitious-ant,
+    #: float32 (1,1,256,256) — is exactly 262,144 raw bytes and demonstrably
+    #: works today. A margin BELOW this number would convert a result that
+    #: currently returns inline, which is the regression a round 128 KiB caused.
+    #:
+    #: One output row more (256*257*4 = 263,168) lands exactly on the first
+    #: measured failure, so the boundary is not interpolated.
+    _INLINE_RESULT_MAX_BYTES = 262_144
 
     _RESULT_URL_TTL_SEC = 3600
     # Re-mint this long before expiry rather than exactly at it, so a caller that
@@ -4398,7 +4413,7 @@ class EntryDeployment:
             False,
             description="If True, each array in the output is saved to a .npy file in S3 and the output value is a presigned download URL (str) instead of the raw np.ndarray. The URL is valid for 1 hour and is RE-SIGNED automatically if you poll after it expires, so a long-lived poll loop keeps working. "
             "RECOMMENDED FOR HTTP CALLERS: a raw ndarray cannot be JSON-encoded, so over the HTTP route an inline array result fails to encode; this flag is the documented way to get a result you can fetch. The service cannot tell an HTTP caller from an RPC one, so it cannot do this for you. "
-            "Leaving it False returns small arrays inline, unchanged. A result larger than 128 KiB is returned as URLs regardless of this flag, because an inline result that large does not come back over the RPC transport at all.",
+            "Leaving it False returns small arrays inline, unchanged. A result larger than 262,144 bytes (the last size measured to come back over RPC) is returned as URLs regardless of this flag, because an inline result above that does not come back over the RPC transport at all.",
         ),
     ) -> str:
         """
@@ -4434,7 +4449,7 @@ class EntryDeployment:
         zero between submit and collect does not lose the result.
 
         **How array outputs come back depends on their size.** A result of
-        128 KiB or less (summed over all outputs) is returned INLINE as
+        262,144 bytes or less (summed over all outputs) is returned INLINE as
         ``{output_key: np.ndarray}`` -- unchanged behaviour. A larger result is
         returned as ``{output_key: presigned download URL}``, because an inline
         result that large does not come back over the RPC transport at all.
@@ -4909,10 +4924,10 @@ class EntryDeployment:
         #
         # So the RPC transport has a CLIFF about a kilobyte wide, and one
         # kilobyte past it the caller gets no answer at all rather than a slow
-        # one. The threshold is set at 128 KiB, roughly half the cliff: the
-        # response carries a few hundred bytes of envelope beyond the payload,
-        # a result may hold SEVERAL outputs whose sizes add, and a sharp cliff
-        # deserves a margin rather than a boundary hugged.
+        # one. The limit is therefore the LAST SIZE MEASURED TO WORK, not a
+        # round number below it: a margin would convert results that return
+        # inline today, which is exactly what a 128 KiB guess did to the
+        # documented tutorial example.
         #
         # ``return_download_url=True`` still forces URLs whatever the size —
         # that is the documented request, and it stays the reliable path for an
@@ -4992,10 +5007,10 @@ class EntryDeployment:
 
         ``result`` holds EITHER the arrays or download URLs, decided by size:
 
-        * **128 KiB or smaller** (summed over all outputs) -- the arrays are
+        * **256 KiB or smaller** (256 KiB = 262,144 bytes, summed over all outputs) -- the arrays are
           returned inline, as ``{output_key: np.ndarray}``. This is unchanged
           behaviour and what the app's own frontend and the tutorial decode.
-        * **larger than 128 KiB** -- ``{output_key: presigned download URL}``.
+        * **larger than 262,144 bytes** -- ``{output_key: presigned download URL}``.
           Not a preference: an inline result that large does not come back over
           the RPC transport at all. Measured through this method, an RPC
           response of 262,467 bytes returns in 0.04 s and one of 263,486 bytes

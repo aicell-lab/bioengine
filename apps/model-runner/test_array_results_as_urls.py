@@ -351,7 +351,11 @@ async def test_the_threshold_decides_and_the_boundary_is_where_it_says(tmp_path)
     unnoticed. float32 is 4 bytes, so the element count sets the size exactly.
     """
     limit = _ENTRY_CLS._INLINE_RESULT_MAX_BYTES
-    assert limit == 128 * 1024, "the ruled threshold"
+    # The ruled limit is the LAST SIZE MEASURED TO WORK, not a round number:
+    # payload 262,144 returns over RPC in 0.04 s and 263,168 never returns.
+    # A margin below this converts results that work today, which is the
+    # regression a round 128 KiB caused to the documented tutorial example.
+    assert limit == 262_144, "the ruled threshold is the measured-working size"
 
     # exactly AT the limit -> inline (the rule is "over", not "at or over")
     at_elems = limit // 4
@@ -392,3 +396,55 @@ async def test_return_download_url_forces_urls_even_for_a_small_result(tmp_path)
     _write_outputs(tmp_path, job["job_id"], elems=_SMALL_ELEMS)
     await _m("_materialize_infer_result", e)(job)
     assert all(isinstance(v, str) for v in job["result"].values()), job["result"]
+
+
+@pytest.mark.asyncio
+async def test_the_documented_tutorial_result_stays_inline(tmp_path):
+    """The regression a round threshold caused, pinned so it cannot return.
+
+    ``tutorial_model_runner.ipynb`` runs ``ambitious-ant``, whose rdf.yaml
+    declares ``output0`` float32, and its recorded output is (1,1,256,256) --
+    exactly 262,144 raw bytes, which is the LAST size measured to come back
+    over RPC (0.04 s). The notebook then does ``mask.shape``.
+
+    A 128 KiB threshold converted that result to a URL and the documented
+    example raised AttributeError. This arm asserts the real shape and dtype,
+    not a stand-in for them, and asserts ``.shape`` works on what comes back.
+    """
+    e = _Entry(tmp_path)
+    job = _job(request_id="tutorial-shape")
+    out = tmp_path / job["job_id"] / "output"
+    out.mkdir(parents=True)
+    tutorial = np.zeros((1, 1, 256, 256), dtype="float32")
+    assert tutorial.nbytes == 262_144, "the tutorial's own result size"
+    assert (
+        tutorial.nbytes == _ENTRY_CLS._INLINE_RESULT_MAX_BYTES
+    ), "the limit IS the measured-working size, not a margin below it"
+    np.save(str(out / "output0.npy"), tutorial)
+    await _m("_materialize_infer_result", e)(job)
+    got = job["result"]["output0"]
+    assert isinstance(
+        got, np.ndarray
+    ), f"the documented example must stay inline, got {type(got)}"
+    assert got.shape == (
+        1,
+        1,
+        256,
+        256,
+    ), got.shape  # `.shape` works, as the notebook does
+    assert got.dtype == np.dtype("float32")
+
+
+@pytest.mark.asyncio
+async def test_one_output_row_larger_converts(tmp_path):
+    """And the boundary is not interpolated: one row more is 256*257*4 =
+    263,168 bytes, which is EXACTLY the first payload measured to stall."""
+    e = _Entry(tmp_path)
+    job = _job(request_id="one-row-over")
+    out = tmp_path / job["job_id"] / "output"
+    out.mkdir(parents=True)
+    bigger = np.zeros((1, 1, 257, 256), dtype="float32")
+    assert bigger.nbytes == 263_168, "the first size measured to stall"
+    np.save(str(out / "output0.npy"), bigger)
+    await _m("_materialize_infer_result", e)(job)
+    assert isinstance(job["result"]["output0"], str), "one row over must convert"
