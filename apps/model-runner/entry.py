@@ -684,8 +684,12 @@ class EntryDeployment:
     #: A result at or under this size is returned INLINE, exactly as before
     #: this change. Above it the arrays become download URLs, because the RPC
     #: transport has a measured cliff a little above 256 KB past which a status
-    #: read never returns. 128 KiB leaves roughly a factor of two for the
-    #: response envelope and for multi-output results whose sizes add.
+    #: read never returns.
+    #:
+    #: What is compared is ``sum(array.nbytes)`` -- the raw array bytes, NOT the
+    #: serialized response, which also carries a few hundred bytes of envelope
+    #: per output. The difference is immaterial at this margin but the field
+    #: being measured should not be guessed at.
     _INLINE_RESULT_MAX_BYTES = 128 * 1024
 
     _RESULT_URL_TTL_SEC = 3600
@@ -4429,18 +4433,19 @@ class EntryDeployment:
         including across a replica replacement, so scaling the app to
         zero between submit and collect does not lose the result.
 
-        **Array outputs always come back as presigned download URLs, never as
-        raw arrays.** ``result`` maps each output key to a URL, and the upload
-        happens on the poll that materialises the result. A raw ndarray cannot
-        cross either transport -- the HTTP route cannot encode it and the RPC
-        route stalls on its size -- so returning one made a completed inference
-        unreadable through the documented poll loop.
+        **How array outputs come back depends on their size.** A result of
+        128 KiB or less (summed over all outputs) is returned INLINE as
+        ``{output_key: np.ndarray}`` -- unchanged behaviour. A larger result is
+        returned as ``{output_key: presigned download URL}``, because an inline
+        result that large does not come back over the RPC transport at all.
 
-        ``return_download_url`` therefore no longer decides the SHAPE of
-        ``result``; it decides whether the arrays are also kept on disk. Left
-        False (the default) they are kept, so the URL is a convenience over a
-        result that still exists. Set True they are deleted and the presigned
-        files are the only copy.
+        ``return_download_url=True`` returns URLs at ANY size, and is the
+        documented path for an HTTP caller: over HTTP an inline ndarray cannot
+        be JSON-encoded, and the service cannot tell an HTTP caller from an RPC
+        one, so it cannot choose this for you. It also decides whether the
+        ``.npy`` files are kept: left False they are kept, so a URL (when size
+        forced one) is a convenience over a result that still exists; set True
+        they are deleted and the presigned files are the only copy.
 
         A URL lives one hour from minting. Poll again to get a fresh one: a poll
         at or near expiry re-mints without re-uploading.
