@@ -38,6 +38,30 @@ synth() {
   git commit-tree "$tree" -p "$base" -m "synthetic: $app $version"
 }
 
+# A commit identical to $1 except that apps/$2/$3 has a line appended — the
+# app's CODE changed and its manifest did NOT. This is the shape of the PR that
+# caused the omezarr-view outage: deployment.py edited, manifest untouched.
+synth_code() {
+  local base=$1 app=$2 file=$3 path blob tree
+  path="apps/$app/$file"
+  git show "$base:$path" > "$WORK/codefile"
+  echo "# touched without a manifest bump" >> "$WORK/codefile"
+  blob=$(git hash-object -w "$WORK/codefile")
+  GIT_INDEX_FILE="$WORK/index" git read-tree "$base"
+  GIT_INDEX_FILE="$WORK/index" git update-index --cacheinfo "100644,$blob,$path"
+  tree=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+  git commit-tree "$tree" -p "$base" -m "synthetic: $app code change, no bump"
+}
+
+# A commit identical to $1 except that apps/$2/manifest.yaml is DELETED.
+synth_delete_manifest() {
+  local base=$1 app=$2 tree
+  GIT_INDEX_FILE="$WORK/index" git read-tree "$base"
+  GIT_INDEX_FILE="$WORK/index" git update-index --force-remove "apps/$app/manifest.yaml"
+  tree=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+  git commit-tree "$tree" -p "$base" -m "synthetic: delete $app manifest"
+}
+
 # A commit identical to $1 except that CLAUDE.md differs — no apps/ change.
 synth_unrelated() {
   local base=$1 blob tree
@@ -63,6 +87,27 @@ expect() {
     PASSED=$((PASSED + 1))
   else
     echo "  FAIL $name — wanted $wanted containing '$needle', got $got (exit $status):"
+    echo "$out" | sed 's/^/       | /'
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+# Like `expect`, but asserts the needle is NOT in the output. Written as its own
+# function rather than a flag on `expect`, because a flag that is silently ignored
+# by an older copy of this harness would turn an absence assertion into a
+# presence one — passing for the opposite reason.
+expect_absent() {
+  local name=$1 wanted=$2 needle=$3 status out
+  shift 4
+  out=$(python3 "$GATE" ${STUB_URL:+--server-url "$STUB_URL"} "$@" 2>&1)
+  status=$?
+  local got=pass
+  [ "$status" -ne 0 ] && got=fail
+  if [ "$got" = "$wanted" ] && ! echo "$out" | grep -qF -- "$needle"; then
+    echo "  ok   $name (exit $status, absent: $needle)"
+    PASSED=$((PASSED + 1))
+  else
+    echo "  FAIL $name — wanted $wanted WITHOUT '$needle', got $got (exit $status):"
     echo "$out" | sed 's/^/       | /'
     FAILED=$((FAILED + 1))
   fi
@@ -144,8 +189,77 @@ expect "correctly prepared PR passes both legs" pass \
 
 # 5. A PR that touches no gated app is not gated at all.
 UNRELATED=$(synth_unrelated "$HEAD_SHA")
-expect "PR touching no gated app is skipped" pass "No gated app changed" -- \
+expect "PR touching no app is skipped" pass "No app changed" -- \
   --base-ref "$HEAD_SHA" --head-ref "$UNRELATED" --main-ref "$HEAD_SHA"
+
+# The arms below pin BOTH sides, per this file's own rule a few lines up: an arm built on
+# whatever main carries today decays the next time that app is released, and this harness has
+# already been broken that way once. OZV_BASE fixes omezarr-view at a version nothing will ever
+# publish, so neither a release nor a rollback can move it.
+OZV_BASE=$(synth "$HEAD_SHA" omezarr-view 90.0.0)
+
+# 5a. THE #466 SHAPE, on an app that is NOT membership-gated: omezarr-view's
+#     deployment.py edited with no manifest bump. On the gate as it stood this
+#     PASSED — omezarr-view was not in the gated map at all, so the check
+#     skipped it, the artifact never received the change, and the app 404'd in
+#     production weeks later. Leg 1 must now reject it.
+OZV_NOBUMP=$(synth_code "$OZV_BASE" omezarr-view deployment.py)
+expect "ungated app: code changed with no bump is rejected" fail \
+  "apps/omezarr-view/manifest.yaml version" -- \
+  --base-ref "$OZV_BASE" --head-ref "$OZV_NOBUMP" --main-ref "$OZV_BASE"
+
+# 5b. The discriminator for 5a: the same app, same code change, WITH a bump — to a version that
+#     IS published (0.2.7), because omezarr-view is membership-gated under this scope. Without
+#     this arm, 5a would also pass if the gate simply rejected every change to this app.
+OZV_PUB_BASE=$(synth "$HEAD_SHA" omezarr-view 0.2.6)
+OZV_PUB_CODE=$(synth_code "$OZV_PUB_BASE" omezarr-view deployment.py)
+OZV_PUB_BUMP=$(synth "$OZV_PUB_CODE" omezarr-view 0.2.7)
+expect "published app: code change with a bump to a published version passes" pass \
+  "0.2.7 is published to bioimage-io/omezarr-view" -- \
+  --base-ref "$OZV_PUB_BASE" --head-ref "$OZV_PUB_BUMP" --main-ref "$OZV_PUB_BASE"
+
+# 5c. The membership leg is genuinely NOT applied to a LISTED reference app: demo-app's
+#     90.0.1 is published nowhere, yet the gate must not ask for it. Asserted as an absence so
+#     that dropping demo-app from the exemption list is caught here, rather than by a reference
+#     app turning permanently red.
+
+# 5d. A LISTED reference app passes WITHOUT a published version. demo-app is in
+#     UNPUBLISHED_REFERENCE_APPS; its artifact 404s, and that must not fail the gate.
+DEMO_BASE=$(synth "$HEAD_SHA" demo-app 90.0.0)
+DEMO_BUMPED=$(synth "$DEMO_BASE" demo-app 90.0.1)
+expect "listed reference app passes without a published version" pass \
+  "UNPUBLISHED_REFERENCE_APPS" -- \
+  --base-ref "$DEMO_BASE" --head-ref "$DEMO_BUMPED" --main-ref "$DEMO_BASE"
+
+expect_absent "listed reference app is never asked to be published first" pass \
+  "is not published to" -- \
+  --base-ref "$DEMO_BASE" --head-ref "$DEMO_BUMPED" --main-ref "$DEMO_BASE"
+
+# 5e. An UNLISTED app with no published version must go RED. slack-notify is published, so
+#     bumping it to a version nobody uploaded is the unlisted-unpublished case — and it is the
+#     discriminator for 5d: without it, 5d would also pass if the gate exempted everything.
+SN_BASE=$(synth "$HEAD_SHA" slack-notify 90.0.0)
+SN_BUMPED=$(synth "$SN_BASE" slack-notify 90.0.1)
+expect "unlisted app bumped to an unpublished version is rejected" fail \
+  "is not published to bioimage-io/slack-notify" -- \
+  --base-ref "$SN_BASE" --head-ref "$SN_BUMPED" --main-ref "$SN_BASE"
+
+# 5f. DELETING a manifest must not make the app invisible. Discovering apps from the head ref
+#     alone removed the app from the list entirely, so the gate printed "No app changed" and
+#     exited 0 while the diff above it removed a published app — green, for a change nobody
+#     could have intended to wave through.
+MR_DELETED=$(synth_delete_manifest "$HEAD_SHA" model-runner)
+expect "deleting an app's manifest is refused, not skipped" fail \
+  "was REMOVED" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$MR_DELETED" --main-ref "$HEAD_SHA"
+
+# 5g. ...and the refusal must not be the old accidental one. On main this case also failed, but
+#     with "manifest.yaml is missing at <head>" — a GateError about a file it could not read,
+#     raised because the app was hardcoded. Assert the message says REMOVAL, so a later change
+#     that reverts to head-only discovery cannot pass this arm by failing for the old reason.
+expect_absent "the refusal names a removal, not an unreadable file" fail \
+  "is missing at" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$MR_DELETED" --main-ref "$HEAD_SHA"
 
 echo
 echo "Stubbed server (the existence leg must not fail toward green):"
