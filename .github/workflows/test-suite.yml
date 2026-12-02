@@ -76,6 +76,35 @@ jobs:
         # .github/app-bundle-suites.json.
         run: pip install --no-cache-dir -r requirements-test.txt -r requirements-datasets.txt pillow aiofiles fsspec
 
+      - name: Install the CPU build of torch, for the app bundle suites
+        # Same case as fsspec above, one step worse. model-finetune's two
+        # heaviest test modules open with a module-level
+        # `pytest.importorskip("torch")`, so without torch each lands as ONE
+        # skipped entry however many cases it holds — including the end-to-end
+        # arm that drives the real contribute coroutine, which is the only test
+        # that catches a pool bootstrapped with no base commitment.
+        #
+        # Measured in this image with the install line above and nothing else:
+        #   no torch    1308 collected, 6 skipped, 1302 ran
+        #   with torch  1348 collected, 3 skipped, 1345 ran
+        # The ceiling in .github/app-bundle-suites.json is 6, so model-finetune
+        # was sitting AT it: the next skip added for any reason would have
+        # turned this job red, and the ceiling that exists to notice a file
+        # dropping out had no room left to notice anything. The three that
+        # remain are one fixture-corpus case and two that cannot run as root.
+        #
+        # SEPARATE STEP, AND THE INDEX URL IS THE WHOLE POINT. `--index-url`
+        # replaces PyPI for the entire pip invocation, so this cannot be folded
+        # into the line above without pointing every other package at the torch
+        # index. And the default index serves a 539 MB CUDA wheel for a job with
+        # no GPU; the CPU wheel installs in about 27 seconds and adds under ten
+        # seconds to the suite, against a 30-minute timeout.
+        #
+        # Measured not to disturb anything else that shares the install: with
+        # torch present, annotation-broker (648 ran), model-runner (214 ran) and
+        # tests/ (1986 ran) are identical in ran, skipped and failures.
+        run: pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+
       - name: Run the suite
         # tests/end_to_end needs a live Hypha workspace and a real cluster.
         # tests/apps/cellpose/test_ui_e2e.py needs playwright and a browser.
