@@ -53,6 +53,15 @@ synth_code() {
   git commit-tree "$tree" -p "$base" -m "synthetic: $app code change, no bump"
 }
 
+# A commit identical to $1 except that apps/$2/manifest.yaml is DELETED.
+synth_delete_manifest() {
+  local base=$1 app=$2 tree
+  GIT_INDEX_FILE="$WORK/index" git read-tree "$base"
+  GIT_INDEX_FILE="$WORK/index" git update-index --force-remove "apps/$app/manifest.yaml"
+  tree=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+  git commit-tree "$tree" -p "$base" -m "synthetic: delete $app manifest"
+}
+
 # A commit identical to $1 except that CLAUDE.md differs — no apps/ change.
 synth_unrelated() {
   local base=$1 blob tree
@@ -234,6 +243,23 @@ SN_BUMPED=$(synth "$SN_BASE" slack-notify 90.0.1)
 expect "unlisted app bumped to an unpublished version is rejected" fail \
   "is not published to bioimage-io/slack-notify" -- \
   --base-ref "$SN_BASE" --head-ref "$SN_BUMPED" --main-ref "$SN_BASE"
+
+# 5f. DELETING a manifest must not make the app invisible. Discovering apps from the head ref
+#     alone removed the app from the list entirely, so the gate printed "No app changed" and
+#     exited 0 while the diff above it removed a published app — green, for a change nobody
+#     could have intended to wave through.
+MR_DELETED=$(synth_delete_manifest "$HEAD_SHA" model-runner)
+expect "deleting an app's manifest is refused, not skipped" fail \
+  "was REMOVED" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$MR_DELETED" --main-ref "$HEAD_SHA"
+
+# 5g. ...and the refusal must not be the old accidental one. On main this case also failed, but
+#     with "manifest.yaml is missing at <head>" — a GateError about a file it could not read,
+#     raised because the app was hardcoded. Assert the message says REMOVAL, so a later change
+#     that reverts to head-only discovery cannot pass this arm by failing for the old reason.
+expect_absent "the refusal names a removal, not an unreadable file" fail \
+  "is missing at" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$MR_DELETED" --main-ref "$HEAD_SHA"
 
 echo
 echo "Stubbed server (the existence leg must not fail toward green):"
