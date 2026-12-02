@@ -484,6 +484,60 @@ def test_the_weight_formats_come_from_the_rdf(tmp_path):
     assert runtime._declared_weight_formats(str(tmp_path / "absent.yaml")) is None
 
 
+class _RuntimeStub:
+    """Carries nothing: `_get_accelerator_name` reads only the environment and
+    the module-level CUDA helper."""
+
+
+# === F5: the device NAME must come from the card the number came from =====
+
+
+def test_the_accelerator_name_comes_from_cuda_not_an_nvml_index(monkeypatch):
+    """Round 3's finding: the number was fixed, the NAME was not.
+
+    `_get_accelerator_name` resolved CUDA_VISIBLE_DEVICES as an NVML index —
+    the exact mapping that picks a different card from CUDA's whenever more
+    than one GPU is visible. Measured on a three-GPU host: with CVD=0 the
+    child ran on an RTX 3090 while the field said "Quadro P400", paired with
+    the 3090's 24 GB total, so the record contradicted itself.
+    """
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    inst = _RuntimeStub()
+    monkeypatch.setattr(runtime, "_cuda_device_name", lambda: "NVIDIA GeForce RTX 3090")
+    got = runtime.RuntimeDeployment.func_or_class._get_accelerator_name(inst)
+    assert got == "NVIDIA GeForce RTX 3090"
+
+    # The decisive part: when CUDA cannot name the card, the index lookup must
+    # NOT be used as a fallback. A wrong card's name is worse than no name.
+    monkeypatch.setattr(runtime, "_cuda_device_name", lambda: None)
+    assert (
+        runtime.RuntimeDeployment.func_or_class._get_accelerator_name(inst) == "unknown"
+    )
+
+
+def test_the_name_lookup_does_not_resolve_an_nvml_index(monkeypatch):
+    """Structural: a reintroduced index lookup has to confront this arm.
+
+    A UUID form is still resolved through NVML, which is unambiguous and needs
+    no index, so the guard is specifically about ByIndex.
+    """
+    import inspect
+
+    src = inspect.getsource(
+        runtime.RuntimeDeployment.func_or_class._get_accelerator_name
+    )
+    assert "nvmlDeviceGetHandleByIndex" not in src
+    assert "nvmlDeviceGetHandleByUUID" in src, "the UUID path is still wanted"
+
+
+def test_no_gpu_is_still_cpu(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert (
+        runtime.RuntimeDeployment.func_or_class._get_accelerator_name(_RuntimeStub())
+        == "cpu"
+    )
+
+
 # === binding point 4, the other half: search annotates, never hides =========
 
 

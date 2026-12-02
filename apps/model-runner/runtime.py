@@ -773,6 +773,37 @@ _GPU_SAMPLE_INTERVAL_MS = 250
 _GPU_MEASUREMENT_METHOD = "device-delta"
 
 
+def _cuda_device_name() -> Optional[str]:
+    """Name of CUDA device 0 — the card a child process inherits — or None.
+
+    Read through ``libcuda`` rather than NVML on purpose. NVML enumerates in
+    its own order, and ``CUDA_VISIBLE_DEVICES`` is interpreted by CUDA in
+    CUDA's order (FASTEST_FIRST unless ``CUDA_DEVICE_ORDER=PCI_BUS_ID``, which
+    nothing in Ray or this repo sets), so an NVML index names a different card
+    from the one the model runs on whenever several GPUs are visible.
+
+    Uses ``cuDeviceGetName`` only — no context is created, so this does not
+    leave a primary CUDA context in a process whose design keeps CUDA in the
+    children. Returns None rather than guessing when the driver is absent.
+    """
+    try:
+        import ctypes
+
+        lib = ctypes.CDLL("libcuda.so.1")
+        if lib.cuInit(0) != 0:
+            return None
+        dev = ctypes.c_int()
+        if lib.cuDeviceGet(ctypes.byref(dev), 0) != 0:
+            return None
+        buf = ctypes.create_string_buffer(256)
+        if lib.cuDeviceGetName(buf, ctypes.c_int(len(buf)), dev) != 0:
+            return None
+        name = buf.value.decode(errors="replace").strip()
+        return name or None
+    except Exception:
+        return None
+
+
 def _declared_weight_formats(rdf_path: str) -> Optional[str]:
     """The weight formats the tested RDF declares, comma-joined.
 
@@ -1186,26 +1217,41 @@ class RuntimeDeployment:
         visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         if not visible:
             return "cpu"
-        # Resolve the FIRST VISIBLE device, not physical index 0: Ray writes
-        # this var from its own NVML enumeration, so reading it back through
-        # NVML recovers the device Ray actually assigned.
+        # NAME THE CARD THROUGH CUDA, NOT THROUGH AN NVML INDEX.
+        #
+        # This used to resolve CUDA_VISIBLE_DEVICES' first entry as an NVML
+        # index. That is wrong whenever more than one GPU is visible: CUDA
+        # reads the same variable in ITS OWN order, which is FASTEST_FIRST
+        # unless CUDA_DEVICE_ORDER=PCI_BUS_ID, and nothing in Ray or this repo
+        # sets that. Measured on a three-GPU host: with CUDA_VISIBLE_DEVICES=0
+        # the child ran on an RTX 3090 while this named a Quadro P400 — so the
+        # report paired a 2 GB card's name with a 24 GB card's memory.
+        #
+        # ``cuDeviceGet(0)`` is CUDA's device 0 under the same ordering the
+        # child inherits, so the name matches the card every other number in
+        # the report describes. A UUID form needs no lookup at all.
+        name = _cuda_device_name()
+        if name:
+            return name
         first = visible.split(",")[0].strip()
-        try:
-            import pynvml
-
-            pynvml.nvmlInit()
+        if first.startswith(("GPU-", "MIG-")):
+            # Unambiguous on its own, and NVML can resolve it by UUID without
+            # the index mapping above.
             try:
-                if first.startswith(("GPU-", "MIG-")):
+                import pynvml
+
+                pynvml.nvmlInit()
+                try:
                     handle = pynvml.nvmlDeviceGetHandleByUUID(first.encode())
-                else:
-                    handle = pynvml.nvmlDeviceGetHandleByIndex(int(first))
-                raw = pynvml.nvmlDeviceGetName(handle)
-                return raw.decode() if isinstance(raw, bytes) else str(raw)
-            finally:
-                pynvml.nvmlShutdown()
-        except Exception as e:
-            logger.warning(f"⚠️ Could not resolve accelerator name: {e}")
-            return "unknown"
+                    raw = pynvml.nvmlDeviceGetName(handle)
+                    return raw.decode() if isinstance(raw, bytes) else str(raw)
+                finally:
+                    pynvml.nvmlShutdown()
+            except Exception as e:
+                logger.warning(f"⚠️ Could not resolve accelerator name by UUID: {e}")
+        # Deliberately NOT falling back to the index lookup: a wrong card's
+        # name is worse than no name, by the same rule the memory field uses.
+        return "unknown"
 
     # === Subprocess env hardening ===
 
