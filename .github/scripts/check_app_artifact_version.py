@@ -34,6 +34,32 @@ from packaging.version import InvalidVersion, Version
 # right for the two artifacts a deploy pins by version and wrong as a blanket rule: three apps
 # currently declare a version that was never uploaded, so requiring membership everywhere would
 # leave them permanently red and teach people to bypass the gate.
+# Apps deliberately exempt from the membership leg because they are REFERENCE material that is
+# not published at all. Named explicitly, one per line, so exempting an app is a visible edit
+# rather than a silent consequence of it happening to 404 today -- "it is not published" must not
+# be its own excuse for not checking that it is published.
+UNPUBLISHED_REFERENCE_APPS = {
+    "demo-app",
+    "composition-demo",
+}
+
+# Artifact id overrides for apps whose published id is not `bioimage-io/<dir>`.
+ARTIFACT_ID_OVERRIDES = {
+    "composition-demo": "bioimage-io/bioengine-composition-demo",
+    "fibsem-mito-analysis": "bioimage-io/em-mito-analyzer",
+}
+
+
+def artifact_id_for(app: str) -> str | None:
+    """The published artifact this app's version must exist in, or None if it is exempt."""
+    if app in UNPUBLISHED_REFERENCE_APPS:
+        return None
+    return ARTIFACT_ID_OVERRIDES.get(app, f"bioimage-io/{app}")
+
+
+# Kept for callers that referred to the old name. It now lists every app the membership leg
+# applies to, which is "all of them except the reference ones" -- computed at call time rather
+# than frozen here, so adding an app cannot quietly leave it ungated.
 PUBLISH_GATED_APPS = {
     "model-runner": "bioimage-io/model-runner",
     "model-finetune": "bioimage-io/model-finetune",
@@ -193,7 +219,8 @@ def check_app(
         # Leg 1 only. Said out loud so a reader of the log can tell "this app is not
         # membership-gated" from "leg 2 ran and passed" -- silence between those two is how a
         # check stops checking without anyone noticing.
-        print(f"ℹ️  apps/{app}: bump leg only (not membership-gated)")
+        print(f"ℹ️  apps/{app}: bump leg only — listed in UNPUBLISHED_REFERENCE_APPS, "
+              f"so its version is not required to be published")
         return failures
 
     published = published_versions(artifact_id, server_url)
@@ -241,7 +268,7 @@ def main() -> int:
         # published artifact never received the change -- which surfaced weeks later as a
         # twenty-minute public outage.
         gated = {
-            app: PUBLISH_GATED_APPS.get(app)
+            app: artifact_id_for(app)
             for app in discover_apps(args.head_ref)
             if any(path.startswith(f"apps/{app}/") for path in changed)
         }

@@ -183,31 +183,57 @@ UNRELATED=$(synth_unrelated "$HEAD_SHA")
 expect "PR touching no app is skipped" pass "No app changed" -- \
   --base-ref "$HEAD_SHA" --head-ref "$UNRELATED" --main-ref "$HEAD_SHA"
 
+# The arms below pin BOTH sides, per this file's own rule a few lines up: an arm built on
+# whatever main carries today decays the next time that app is released, and this harness has
+# already been broken that way once. OZV_BASE fixes omezarr-view at a version nothing will ever
+# publish, so neither a release nor a rollback can move it.
+OZV_BASE=$(synth "$HEAD_SHA" omezarr-view 90.0.0)
+
 # 5a. THE #466 SHAPE, on an app that is NOT membership-gated: omezarr-view's
 #     deployment.py edited with no manifest bump. On the gate as it stood this
 #     PASSED — omezarr-view was not in the gated map at all, so the check
 #     skipped it, the artifact never received the change, and the app 404'd in
 #     production weeks later. Leg 1 must now reject it.
-OZV_NOBUMP=$(synth_code "$HEAD_SHA" omezarr-view deployment.py)
+OZV_NOBUMP=$(synth_code "$OZV_BASE" omezarr-view deployment.py)
 expect "ungated app: code changed with no bump is rejected" fail \
   "apps/omezarr-view/manifest.yaml version" -- \
-  --base-ref "$HEAD_SHA" --head-ref "$OZV_NOBUMP" --main-ref "$HEAD_SHA"
+  --base-ref "$OZV_BASE" --head-ref "$OZV_NOBUMP" --main-ref "$OZV_BASE"
 
-# 5b. The discriminator for 5a: the same app, same code change, WITH a bump,
-#     must pass — and must say the membership leg did not run. Without this,
-#     5a would also pass if the gate simply rejected every ungated app.
-OZV_BUMPED=$(synth "$OZV_NOBUMP" omezarr-view 99.0.1)
-expect "ungated app: code change with a bump passes, membership leg skipped" pass \
-  "bump leg only (not membership-gated)" -- \
-  --base-ref "$HEAD_SHA" --head-ref "$OZV_BUMPED" --main-ref "$HEAD_SHA"
+# 5b. The discriminator for 5a: the same app, same code change, WITH a bump — to a version that
+#     IS published (0.2.7), because omezarr-view is membership-gated under this scope. Without
+#     this arm, 5a would also pass if the gate simply rejected every change to this app.
+OZV_PUB_BASE=$(synth "$HEAD_SHA" omezarr-view 0.2.6)
+OZV_PUB_CODE=$(synth_code "$OZV_PUB_BASE" omezarr-view deployment.py)
+OZV_PUB_BUMP=$(synth "$OZV_PUB_CODE" omezarr-view 0.2.7)
+expect "published app: code change with a bump to a published version passes" pass \
+  "0.2.7 is published to bioimage-io/omezarr-view" -- \
+  --base-ref "$OZV_PUB_BASE" --head-ref "$OZV_PUB_BUMP" --main-ref "$OZV_PUB_BASE"
 
-# 5c. And the membership leg is genuinely NOT applied to an ungated app: 99.0.1
-#     is not published anywhere, yet 5b passed. Asserted as an absence so a
-#     future change that widens leg 2 to every app is caught here rather than
-#     by thirteen permanently-red apps.
-expect_absent "ungated app is never asked to be published first" pass \
+# 5c. The membership leg is genuinely NOT applied to a LISTED reference app: demo-app's
+#     90.0.1 is published nowhere, yet the gate must not ask for it. Asserted as an absence so
+#     that dropping demo-app from the exemption list is caught here, rather than by a reference
+#     app turning permanently red.
+
+# 5d. A LISTED reference app passes WITHOUT a published version. demo-app is in
+#     UNPUBLISHED_REFERENCE_APPS; its artifact 404s, and that must not fail the gate.
+DEMO_BASE=$(synth "$HEAD_SHA" demo-app 90.0.0)
+DEMO_BUMPED=$(synth "$DEMO_BASE" demo-app 90.0.1)
+expect "listed reference app passes without a published version" pass \
+  "UNPUBLISHED_REFERENCE_APPS" -- \
+  --base-ref "$DEMO_BASE" --head-ref "$DEMO_BUMPED" --main-ref "$DEMO_BASE"
+
+expect_absent "listed reference app is never asked to be published first" pass \
   "is not published to" -- \
-  --base-ref "$HEAD_SHA" --head-ref "$OZV_BUMPED" --main-ref "$HEAD_SHA"
+  --base-ref "$DEMO_BASE" --head-ref "$DEMO_BUMPED" --main-ref "$DEMO_BASE"
+
+# 5e. An UNLISTED app with no published version must go RED. slack-notify is published, so
+#     bumping it to a version nobody uploaded is the unlisted-unpublished case — and it is the
+#     discriminator for 5d: without it, 5d would also pass if the gate exempted everything.
+SN_BASE=$(synth "$HEAD_SHA" slack-notify 90.0.0)
+SN_BUMPED=$(synth "$SN_BASE" slack-notify 90.0.1)
+expect "unlisted app bumped to an unpublished version is rejected" fail \
+  "is not published to bioimage-io/slack-notify" -- \
+  --base-ref "$SN_BASE" --head-ref "$SN_BUMPED" --main-ref "$SN_BASE"
 
 echo
 echo "Stubbed server (the existence leg must not fail toward green):"
