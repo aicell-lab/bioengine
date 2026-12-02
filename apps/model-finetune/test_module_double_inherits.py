@@ -93,8 +93,19 @@ def _installed_doubles(tree: ast.AST) -> List[tuple]:
     return found
 
 
-def _copies_namespace(scope: ast.AST) -> bool:
-    """Does *scope* contain a ``<x>.__dict__.update(...)`` call?"""
+def _copies_namespace(scope: ast.AST, target: str) -> bool:
+    """Does *scope* copy a namespace into *target* specifically?
+
+    PER OBJECT, NOT PER SCOPE. The first version asked whether the enclosing
+    function contained *any* ``__dict__.update(...)``, and a review measured the
+    hole that leaves: one fixture installs doubles for two local modules, so a
+    single copy anywhere in it cleared both. With the copy for ``training``
+    deleted and the one for ``pool`` left in place -- a bare double of a local
+    module, exactly the defect this file exists for -- the check stayed green
+    while its control also passed, which is the unreadable kind of green. The
+    target is matched by its written form, so ``mod.__dict__.update(...)``
+    clears ``mod`` and nothing else.
+    """
     for sub in ast.walk(scope):
         if (
             isinstance(sub, ast.Call)
@@ -102,6 +113,7 @@ def _copies_namespace(scope: ast.AST) -> bool:
             and sub.func.attr == "update"
             and isinstance(sub.func.value, ast.Attribute)
             and sub.func.value.attr == "__dict__"
+            and ast.unparse(sub.func.value.value) == target
         ):
             return True
     return False
@@ -120,7 +132,7 @@ def _bare_doubles(source: str, app_modules: Set[str], label: str) -> List[str]:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
     offenders = []
-    for name, _value, lineno in _installed_doubles(tree):
+    for name, value, lineno in _installed_doubles(tree):
         if name not in app_modules:
             continue  # third-party: exempt, see the module docstring
         holder: ast.AST = tree
@@ -129,9 +141,16 @@ def _bare_doubles(source: str, app_modules: Set[str], label: str) -> List[str]:
             if sc.lineno <= lineno <= end:
                 if holder is tree or sc.lineno > holder.lineno:  # type: ignore[attr-defined]
                     holder = sc
-        if _copies_namespace(holder):
+        # An object built inline in the call -- ``setitem(sys.modules, "x",
+        # ModuleType("x"))`` -- has no name to have been updated through, so
+        # ``unparse`` yields something no ``__dict__.update`` target matches and
+        # it is reported, which is correct: nothing copied into it.
+        if _copies_namespace(holder, ast.unparse(value)):
             continue
-        offenders.append(f"{label}:{lineno} installs a bare stand-in for {name!r}")
+        offenders.append(
+            f"{label}:{lineno} installs a stand-in for {name!r} "
+            f"({ast.unparse(value)}) that no __dict__.update fills"
+        )
     return offenders
 
 
@@ -140,10 +159,11 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
 
     A scan that matched nothing and a scan that never ran print the same thing.
 
-    The four spellings below are not invented: a review planted them against an
-    earlier version of this check that keyed on ``types.ModuleType("literal")``,
-    and three of the four walked straight past it. They are kept here so that
-    regression cannot return quietly.
+    None of the spellings below is invented. A review planted the first five
+    against a version of this check that keyed on ``types.ModuleType("literal")``
+    and three walked straight past it; the sixth is a false negative the same
+    review then measured against the version that fixed those. They are kept
+    here so that neither regression can return quietly.
     """
     app = {"training", "pool"}
 
@@ -166,9 +186,31 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
             'monkeypatch.setitem(sys.modules, "training", mod)\n'
         ),
         "direct assignment": ('sys.modules["training"] = types.SimpleNamespace()\n'),
+        # THE MEASURED FALSE NEGATIVE. A review deleted one of two namespace
+        # copies in a fixture that installs doubles for two local modules; the
+        # scope-wide version of this check stayed green, and so did its control.
+        # This is that shape, written as a function because the hole only exists
+        # when both installations share one scope.
+        "two doubles, one copy": (
+            "def _install_stubs(monkeypatch):\n"
+            "    import pool as _real_pool\n"
+            '    fake_pool = types.ModuleType("pool")\n'
+            "    fake_pool.__dict__.update(_real_pool.__dict__)\n"
+            '    monkeypatch.setitem(sys.modules, "pool", fake_pool)\n'
+            '    fake_training = types.ModuleType("training")\n'
+            '    monkeypatch.setitem(sys.modules, "training", fake_training)\n'
+        ),
     }
     missed = [k for k, src in planted.items() if not _bare_doubles(src, app, "planted")]
     assert not missed, f"the detector walked past these spellings: {missed}"
+
+    # ...and the two-double case is flagged for the RIGHT one. A check that
+    # reported both would also have an empty ``missed`` while being useless.
+    mixed = _bare_doubles(planted["two doubles, one copy"], app, "planted")
+    assert len(mixed) == 1 and "'training'" in mixed[0], (
+        "with one of two doubles filled, the detector should name exactly the "
+        f"unfilled one; it said: {mixed}"
+    )
 
     # ...and it clears one that copies the real namespace, whatever the spelling.
     inheriting = (
