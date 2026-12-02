@@ -103,8 +103,31 @@ def _installed_doubles(tree: ast.AST) -> List[tuple]:
     return found
 
 
-def _copies_namespace(scope: ast.AST, target: str) -> bool:
-    """Does *scope* copy a namespace into *target* specifically?
+def _real_module_aliases(tree: ast.AST, modname: str) -> Set[str]:
+    """Names bound to the REAL *modname* by an ``import`` anywhere in the file.
+
+    ``import training as _real_training`` binds ``_real_training``; a plain
+    ``import training`` binds ``training``. Only these can be the source of a
+    faithful namespace copy, which is what lets the check below reject a copy
+    from somewhere else.
+    """
+    bound: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == modname:
+                    bound.add(a.asname or a.name)
+    return bound
+
+
+def _copies_namespace(scope: ast.AST, target: str, sources: Set[str]) -> bool:
+    """Does *scope* copy one of *sources*' namespaces into *target*?
+
+    BOTH SIDES ARE CHECKED, and the argument side is the one a review had to
+    ask for twice. Matching only the receiver accepts ``mod.__dict__.update({})``
+    and ``mod.__dict__.update(json.__dict__)`` — a double that is filled from
+    nothing, and one filled from the wrong module. Both leave exactly the gap
+    this file exists to forbid, and both are in the control below.
 
     PER OBJECT, NOT PER SCOPE. The first version asked whether the enclosing
     function contained *any* ``__dict__.update(...)``, and a review measured the
@@ -116,6 +139,7 @@ def _copies_namespace(scope: ast.AST, target: str) -> bool:
     target is matched by its written form, so ``mod.__dict__.update(...)``
     clears ``mod`` and nothing else.
     """
+    wanted = {f"{alias}.__dict__" for alias in sources}
     for sub in ast.walk(scope):
         if (
             isinstance(sub, ast.Call)
@@ -124,6 +148,8 @@ def _copies_namespace(scope: ast.AST, target: str) -> bool:
             and isinstance(sub.func.value, ast.Attribute)
             and sub.func.value.attr == "__dict__"
             and ast.unparse(sub.func.value.value) == target
+            and len(sub.args) == 1
+            and ast.unparse(sub.args[0]) in wanted
         ):
             return True
     return False
@@ -155,11 +181,13 @@ def _bare_doubles(source: str, app_modules: Set[str], label: str) -> List[str]:
         # ModuleType("x"))`` -- has no name to have been updated through, so
         # ``unparse`` yields something no ``__dict__.update`` target matches and
         # it is reported, which is correct: nothing copied into it.
-        if _copies_namespace(holder, ast.unparse(value)):
+        sources = _real_module_aliases(tree, name)
+        if _copies_namespace(holder, ast.unparse(value), sources):
             continue
         offenders.append(
             f"{label}:{lineno} installs a stand-in for {name!r} "
-            f"({ast.unparse(value)}) that no __dict__.update fills"
+            f"({ast.unparse(value)}) that no "
+            f"<import {name}>.__dict__ is copied into"
         )
     return offenders
 
@@ -169,11 +197,13 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
 
     A scan that matched nothing and a scan that never ran print the same thing.
 
-    None of the spellings below is invented. A review planted the first five
-    against a version of this check that keyed on ``types.ModuleType("literal")``
-    and three walked straight past it; the sixth is a false negative the same
-    review then measured against the version that fixed those. They are kept
-    here so that neither regression can return quietly.
+    None of the spellings below is invented; each is a measured false negative
+    of some earlier version of this check. Five walked past the version that
+    keyed on ``types.ModuleType("literal")``; the sixth walked past the version
+    that keyed on the enclosing scope; the last two walked past the version that
+    matched only the receiver of the namespace copy. Three rounds of review, and
+    every one of them found the check green on a double it should have named.
+    They are kept here so that none of those regressions can return quietly.
     """
     app = {"training", "pool"}
 
@@ -209,6 +239,23 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
             '    monkeypatch.setitem(sys.modules, "pool", fake_pool)\n'
             '    fake_training = types.ModuleType("training")\n'
             '    monkeypatch.setitem(sys.modules, "training", fake_training)\n'
+        ),
+        # FILLED FROM NOTHING, and FILLED FROM THE WRONG MODULE. Both were
+        # measured to pass a version of this check that matched only the
+        # RECEIVER of the update, and both leave a double missing exactly the
+        # attribute whose absence this file exists to forbid.
+        "updated with an empty dict": (
+            "import training as _real\n"
+            'mod = types.ModuleType("training")\n'
+            "mod.__dict__.update({})\n"
+            'monkeypatch.setitem(sys.modules, "training", mod)\n'
+        ),
+        "updated from the wrong module": (
+            "import json\n"
+            "import training as _real\n"
+            'mod = types.ModuleType("training")\n'
+            "mod.__dict__.update(json.__dict__)\n"
+            'monkeypatch.setitem(sys.modules, "training", mod)\n'
         ),
     }
     missed = [k for k, src in planted.items() if not _bare_doubles(src, app, "planted")]
