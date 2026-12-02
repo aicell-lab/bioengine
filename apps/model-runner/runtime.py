@@ -770,7 +770,7 @@ _GPU_SAMPLE_INTERVAL_MS = 250
 
 #: Recorded in the field so a later, better measurement can be told apart from
 #: this one without a schema version negotiation.
-_GPU_MEASUREMENT_METHOD = "nvml-per-process-peak"
+_GPU_MEASUREMENT_METHOD = "device-delta"
 
 
 def _declared_weight_formats(rdf_path: str) -> Optional[str]:
@@ -794,56 +794,66 @@ def _declared_weight_formats(rdf_path: str) -> Optional[str]:
 
 
 class _PeakGpuMemorySampler:
-    """Peak GPU memory used by THIS process's DESCENDANTS, read from NVML.
+    """GPU memory a model test used, measured as a DEVICE-USED DELTA.
 
-    **Descendants, not this process.** The model under test always runs in a
-    child process — both ``_test`` paths and the inference smoke test spawn one
-    for CUDA-context isolation — while the replica itself may hold VRAM from
-    unrelated work. Billing the replica's own context to the model would
-    inflate every number.
+    **Why a delta and not per-process accounting.** NVML reports HOST pids. A
+    Ray pod has its own pid namespace, so matching NVML's pids against this
+    process's descendants can never succeed there however much VRAM the model
+    uses — measured twice, by a container probe on europa and by a live test on
+    KTH that returned "cpu" from a replica holding an A40. A delta on the
+    device this replica was ASSIGNED needs no pid at all, so the namespace
+    cannot silently zero it. There is deliberately no pid lookup left in this
+    class: a stub cannot hide a mismatch that the measurement never consults.
 
-    **Not ``_get_memory_usage``.** That sums ``nvmlDeviceGetMemoryInfo().used``
-    over every device, which is whole-device usage *including other tenants*.
-    KTH holds one card for another app by standing ruling, so reusing it would
-    attribute a co-tenant's VRAM to the model under test.
+    **Not ``_get_memory_usage``.** That sums every device's usage, including
+    other tenants on cards this replica was never given.
 
     **Not ``torch.cuda.max_memory_allocated``.** Blind to TensorFlow and ONNX,
     and it excludes the CUDA context — several hundred MB that anyone sizing a
     card has to include.
 
-    **The number is a LOWER BOUND.** Sampling cannot see a spike shorter than
-    its interval, so the interval travels with the number rather than living in
-    a comment here.
+    **What the number means.** ``used`` on the assigned device at its peak,
+    minus ``used`` before the child started. On a card nothing else is touching,
+    that is the model's own footprint. On a shared card a co-tenant allocating
+    during the run is counted in, so the number is an UPPER BOUND and says so:
+    ``exclusive: false`` and ``upper_bound: true``. An upper bound is the safe
+    direction for "does it fit?" — it can hide a model that would have fitted,
+    never recommend one that will not.
 
-    **A GPU run is never reported as CPU.** If NVML is missing, or per-process
-    accounting is unsupported (a real possibility on the vGPU profiles KTH
-    runs), ``result()`` returns ``None`` and the caller writes no field at all —
-    absent, which reads as *unknown*. ``mode="cpu"`` is claimed only when NVML
-    answered a per-process query and our descendants were on no device.
+    **It is also a LOWER bound in time.** Sampling cannot see a spike shorter
+    than its interval, so the interval travels with the number.
+
+    **A GPU run is never reported as CPU.** ``mode="cpu"`` is claimed ONLY from
+    this replica having no GPU assigned, read the way ``_get_accelerator_name``
+    reads it. If a GPU is assigned but the device cannot be read, ``result()``
+    returns ``None`` and the caller writes no field — absent, which reads as
+    unknown. A confident false value is worse than none.
     """
 
     def __init__(self, interval_ms: int = _GPU_SAMPLE_INTERVAL_MS):
         self.interval_ms = int(interval_ms)
         self._stop = None
         self._thread = None
-        self._root_pid = os.getpid()
-        self._peak_bytes = 0
+        self._baseline_used = None
+        self._baseline_procs = None
+        self._peak_used = None
+        self._max_procs = 0
         self._device_name = None
         self._device_total = None
-        self._exclusive = None
-        self._saw_gpu = False
-        # True once NVML answered a per-process query on any device. Without
-        # this, "no processes found" and "the query is unsupported" would be
-        # indistinguishable and the second would be mislabelled as a CPU run.
-        self._per_process_usable = False
+        self._usable = False
         self._error = None
+
+    @staticmethod
+    def _assigned_device() -> str:
+        """What Ray gave this replica. Empty means no GPU at all."""
+        return os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
 
     def start(self) -> "_PeakGpuMemorySampler":
         import threading
 
         self._stop = threading.Event()
         self._thread = threading.Thread(
-            target=self._loop, name="gpu-peak-sampler", daemon=True
+            target=self._loop, name="gpu-delta-sampler", daemon=True
         )
         self._thread.start()
         return self
@@ -853,7 +863,6 @@ class _PeakGpuMemorySampler:
         if self._stop is not None:
             self._stop.set()
         if self._thread is not None:
-            # Bounded: a wedged NVML call must not hold the GPU lock open.
             self._thread.join(timeout=10)
             self._thread = None
 
@@ -865,9 +874,9 @@ class _PeakGpuMemorySampler:
         return False
 
     @staticmethod
-    def _compute_processes(pynvml, handle):
-        """Running compute processes on one device, or ``None`` if the driver
-        will not answer — which is NOT the same as "no processes"."""
+    def _process_count(pynvml, handle) -> Optional[int]:
+        """How many compute processes are on the device, or None if the driver
+        will not say. Used ONLY to judge exclusivity, never to attribute."""
         for name in (
             "nvmlDeviceGetComputeRunningProcesses_v3",
             "nvmlDeviceGetComputeRunningProcesses_v2",
@@ -877,57 +886,78 @@ class _PeakGpuMemorySampler:
             if fn is None:
                 continue
             try:
-                return fn(handle)
+                return len(fn(handle))
             except Exception:
                 continue
         return None
 
-    def _descendant_pids(self):
-        import psutil
+    def _resolve_handle(self, pynvml):
+        """The handle for the device Ray assigned, never physical index 0.
 
+        Ray writes ``CUDA_VISIBLE_DEVICES`` from its own NVML enumeration, so
+        reading it back through NVML recovers the card it actually gave us.
+        """
+        spec = self._assigned_device().split(",")[0].strip()
+        if not spec:
+            return None
+        if spec.startswith(("GPU-", "MIG-")):
+            return pynvml.nvmlDeviceGetHandleByUUID(spec.encode())
+        return pynvml.nvmlDeviceGetHandleByIndex(int(spec))
+
+    def _read(self, pynvml, handle):
+        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        return int(info.used), int(info.total)
+
+    def _prime(self, pynvml):
+        """Resolve the assigned device and take the BEFORE reading.
+
+        Split from ``_loop`` so the measurement can be driven one step at a
+        time in a test without a thread and without stubbing the thing being
+        measured. Returns the handle, or ``None`` if the device is unreadable.
+        """
+        # Resolution failure is handled HERE rather than only in ``_loop``'s
+        # outer guard, so a direct caller and the thread reach the same state:
+        # ``_usable`` false, which ``result()`` turns into no field.
         try:
-            return {
-                child.pid
-                for child in psutil.Process(self._root_pid).children(recursive=True)
-            }
+            handle = self._resolve_handle(pynvml)
+        except Exception as e:
+            self._error = f"the assigned device could not be resolved: {e}"
+            return None
+        if handle is None:
+            self._error = "no device is assigned to this replica"
+            return None
+        used, total = self._read(pynvml, handle)
+        self._baseline_used = used
+        self._peak_used = used
+        self._device_total = total
+        self._baseline_procs = self._process_count(pynvml, handle)
+        self._max_procs = self._baseline_procs or 0
+        try:
+            raw = pynvml.nvmlDeviceGetName(handle)
+            self._device_name = raw.decode() if isinstance(raw, bytes) else str(raw)
         except Exception:
-            return set()
+            self._device_name = None
+        self._usable = True
+        return handle
 
-    def _sample(self, pynvml, handles) -> None:
-        pids = self._descendant_pids()
-        for handle in handles:
-            procs = self._compute_processes(pynvml, handle)
-            if procs is None:
-                continue
-            self._per_process_usable = True
-            if not pids:
-                continue
-            ours = [
-                p
-                for p in procs
-                if p.pid in pids and isinstance(getattr(p, "usedGpuMemory", None), int)
-            ]
-            if not ours:
-                continue
-            used = sum(p.usedGpuMemory for p in ours)
-            if used <= self._peak_bytes:
-                continue
-            # A model runs on ONE device, so the peak is the largest single
-            # device total, never a sum across devices.
-            self._peak_bytes = used
-            self._saw_gpu = True
-            self._exclusive = len(ours) == len(procs)
-            try:
-                self._device_total = int(pynvml.nvmlDeviceGetMemoryInfo(handle).total)
-            except Exception:
-                self._device_total = None
-            try:
-                raw = pynvml.nvmlDeviceGetName(handle)
-                self._device_name = raw.decode() if isinstance(raw, bytes) else str(raw)
-            except Exception:
-                self._device_name = None
+    def _tick(self, pynvml, handle) -> None:
+        """One sample: keep the high-water mark of used memory and of the
+        device's compute-process count."""
+        try:
+            used, _ = self._read(pynvml, handle)
+        except Exception:
+            return
+        if self._peak_used is None or used > self._peak_used:
+            self._peak_used = used
+        n = self._process_count(pynvml, handle)
+        if n is not None and n > self._max_procs:
+            self._max_procs = n
 
     def _loop(self) -> None:
+        if not self._assigned_device():
+            # No GPU for this replica: nothing to sample, and result() will
+            # say "cpu" on this basis alone.
+            return
         try:
             import pynvml
         except Exception as e:
@@ -939,16 +969,13 @@ class _PeakGpuMemorySampler:
             self._error = f"nvmlInit failed: {e}"
             return
         try:
-            handles = [
-                pynvml.nvmlDeviceGetHandleByIndex(i)
-                for i in range(pynvml.nvmlDeviceGetCount())
-            ]
-            # Sample first, wait second, so a test shorter than one interval
-            # still gets one look rather than none.
+            handle = self._prime(pynvml)
+            if handle is None:
+                return
             while True:
-                self._sample(pynvml, handles)
                 if self._stop.wait(self.interval_ms / 1000.0):
                     break
+                self._tick(pynvml, handle)
         except Exception as e:
             self._error = f"sampling failed: {e}"
         finally:
@@ -960,45 +987,13 @@ class _PeakGpuMemorySampler:
     def result(self, framework: Optional[str] = None) -> Optional[dict]:
         """The ``gpu_memory`` field, or ``None`` to write no field at all.
 
-        ``None`` means *not measured* and must be written as an ABSENT key, not
-        as zero and not as ``mode="cpu"``.
+        ``None`` means NOT MEASURED and must be written as an ABSENT key —
+        never as zero, and never as ``mode="cpu"``.
         """
-        if not self._per_process_usable:
-            logger.info(
-                "ℹ️ [test] GPU memory not measured "
-                f"({self._error or 'per-process accounting unavailable'}); "
-                "the report will carry no gpu_memory field."
-            )
-            return None
         measured_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        if not self._saw_gpu:
-            # WHY A FAILED MATCH IS NOT A CPU RUN.
-            #
-            # NVML reports HOST pids. Inside a container with its own pid
-            # namespace — which is every Ray pod here — our descendants carry
-            # namespace pids, so the match can never succeed however much VRAM
-            # the model uses. Measured both ways: a container probe on europa,
-            # and a live test on KTH that returned "cpu" from a replica holding
-            # an A40. Reporting that as a CPU run writes a confident FALSE
-            # value into the manifest the website reads, which is worse than
-            # writing nothing.
-            #
-            # So "cpu" is claimed only from the replica having no GPU AT ALL,
-            # read the same way ``_get_accelerator_name`` reads it: Ray writes
-            # ``CUDA_VISIBLE_DEVICES``, and NVML enumerating devices injected
-            # into the container cannot stand in for it.
-            if os.environ.get("CUDA_VISIBLE_DEVICES", "").strip():
-                logger.info(
-                    "ℹ️ [test] GPU memory not attributed: this replica HAS a GPU "
-                    "but none of our descendants appeared in NVML's process "
-                    "list (NVML reports host pids; this container has its own "
-                    "pid namespace). Writing no gpu_memory field rather than "
-                    "claiming a CPU run."
-                )
-                return None
-            # A genuine CPU run. Never 0: zero would read as "needs no GPU
-            # memory" and let a fit check recommend the model onto a card it
-            # never touched.
+        if not self._assigned_device():
+            # Never 0: zero would read as "needs no GPU memory" and let a fit
+            # check recommend the model onto a card it never touched.
             return {
                 "mode": "cpu",
                 "peak_mb": None,
@@ -1009,10 +1004,25 @@ class _PeakGpuMemorySampler:
                 "method": _GPU_MEASUREMENT_METHOD,
                 "sample_interval_ms": self.interval_ms,
                 "exclusive": None,
+                "upper_bound": False,
             }
+        if not self._usable or self._baseline_used is None:
+            logger.info(
+                "\u2139\ufe0f [test] GPU memory not measured "
+                f"({self._error or 'the assigned device could not be read'}); "
+                "the report will carry no gpu_memory field."
+            )
+            return None
+        delta = max((self._peak_used or 0) - self._baseline_used, 0)
+        # Exclusive only if the card was QUIET when we started and never held
+        # more than one compute process while we watched. A co-tenant that
+        # joins and leaves between samples is not visible; that is why the
+        # flag is reported rather than assumed, and why the shared case is
+        # published as an upper bound instead of a measurement.
+        exclusive = bool(self._baseline_procs == 0 and self._max_procs <= 1)
         return {
             "mode": "cuda",
-            "peak_mb": round(self._peak_bytes / (1024 * 1024), 1),
+            "peak_mb": round(delta / (1024 * 1024), 1),
             "device_name": self._device_name,
             "device_total_mb": (
                 round(self._device_total / (1024 * 1024), 1)
@@ -1023,7 +1033,8 @@ class _PeakGpuMemorySampler:
             "framework": framework,
             "method": _GPU_MEASUREMENT_METHOD,
             "sample_interval_ms": self.interval_ms,
-            "exclusive": self._exclusive,
+            "exclusive": exclusive,
+            "upper_bound": not exclusive,
         }
 
 

@@ -318,175 +318,213 @@ def test_a_node_of_unknown_occupancy_turns_a_no_into_a_maybe():
     assert _ENTRY_CLS._fits_here(model, certain) is False
 
 
-# === binding point 1: the peak is OURS, not the device's ====================
-
-
-class _FakeProc:
-    def __init__(self, pid, used):
-        self.pid = pid
-        self.usedGpuMemory = used
+# === binding point 1: the peak is the MODEL's, measured without a pid ======
 
 
 class _FakeNvml:
-    """Enough NVML to drive ``_sample`` deterministically.
+    """Enough NVML to drive the delta deterministically.
 
-    ``supported=False`` models a driver that refuses per-process accounting —
-    a real possibility on the vGPU profiles KTH runs — which must NOT be
-    reported as a CPU run.
+    ``used_series`` is what the device reports on successive reads, so an arm
+    says plainly what the card did while the model loaded. ``proc_series`` is
+    the compute-process COUNT, which is all the delta uses processes for — it
+    never attributes by pid, which is the whole point of the mechanism.
     """
 
-    def __init__(self, devices, supported=True):
-        self._devices = devices  # [(name, total_bytes, [procs])]
-        self._supported = supported
-
-    def nvmlDeviceGetCount(self):
-        return len(self._devices)
+    def __init__(
+        self,
+        used_series,
+        total=16 * _GIB,
+        name="NVIDIA A40-16C",
+        proc_series=None,
+        resolvable=True,
+        counts_supported=True,
+    ):
+        self._used = list(used_series)
+        self._i = 0
+        self._total = total
+        self._name = name
+        self._procs = list(proc_series) if proc_series is not None else [0]
+        self._resolvable = resolvable
+        self._counts_supported = counts_supported
 
     def nvmlDeviceGetHandleByIndex(self, i):
-        return i
+        if not self._resolvable:
+            raise RuntimeError("NVML_ERROR_NOT_FOUND")
+        return 0
 
-    def nvmlDeviceGetComputeRunningProcesses_v3(self, h):
-        if not self._supported:
-            raise RuntimeError("NVML_ERROR_NOT_SUPPORTED")
-        return self._devices[h][2]
+    def nvmlDeviceGetHandleByUUID(self, u):
+        return self.nvmlDeviceGetHandleByIndex(0)
+
+    def _at(self, series):
+        return series[min(self._i, len(series) - 1)]
 
     def nvmlDeviceGetMemoryInfo(self, h):
-        return SimpleNamespace(total=self._devices[h][1])
+        v = self._at(self._used)
+        return SimpleNamespace(used=v, total=self._total)
 
     def nvmlDeviceGetName(self, h):
-        return self._devices[h][0]
+        return self._name
+
+    def nvmlDeviceGetComputeRunningProcesses_v3(self, h):
+        if not self._counts_supported:
+            raise RuntimeError("NVML_ERROR_NOT_SUPPORTED")
+        return [object()] * self._at(self._procs)
+
+    def advance(self):
+        self._i += 1
 
 
-def _sampler_over(devices, our_pids, supported=True):
+def _run_delta(nv, steps=3, env="0", monkeypatch=None):
+    """Drive the REAL measurement one step at a time.
+
+    ``_prime`` then ``_tick`` are the same calls ``_loop`` makes; splitting the
+    thread out keeps the arm deterministic without stubbing the thing being
+    measured. Nothing here stubs a pid lookup, because the delta has none.
+    """
+    if monkeypatch is not None:
+        if env is None:
+            monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        else:
+            monkeypatch.setenv("CUDA_VISIBLE_DEVICES", env)
     s = runtime._PeakGpuMemorySampler()
-    s._descendant_pids = lambda: set(our_pids)
-    nv = _FakeNvml(devices, supported=supported)
-    handles = [nv.nvmlDeviceGetHandleByIndex(i) for i in range(nv.nvmlDeviceGetCount())]
-    s._sample(nv, handles)
+    handle = s._prime(nv)
+    if handle is not None:
+        for _ in range(steps):
+            nv.advance()
+            s._tick(nv, handle)
     return s
 
 
-def test_a_co_tenants_vram_is_not_billed_to_the_model_under_test():
-    """THE binding-point-1 arm.
+def test_the_delta_is_the_models_own_rise_on_a_quiet_card(monkeypatch):
+    """(iii) the delta method on a quiet card.
 
-    One card, two processes: ours using 2 GiB and a co-tenant using 9 GiB.
-    A whole-device read — which is exactly what ``_get_memory_usage`` does —
-    reports 11 GiB. The model used 2.
+    The card holds 512 MB of someone else's baseline before we start; the
+    model then takes it to 4608 MB. The model's footprint is the RISE, 4096 MB
+    — not the 4608 MB the device reports, which is what a whole-device read
+    would have published.
     """
-    devices = [
-        (
-            "NVIDIA A40-16C",
-            16 * _GIB,
-            [_FakeProc(4242, 2 * _GIB), _FakeProc(777, 9 * _GIB)],
-        )
-    ]
-    s = _sampler_over(devices, our_pids=[4242])
-    out = s.result()
+    nv = _FakeNvml(
+        used_series=[512 * 1024 * 1024, 4608 * 1024 * 1024], proc_series=[0, 1]
+    )
+    out = _run_delta(nv, monkeypatch=monkeypatch).result()
     assert out["mode"] == "cuda"
-    assert out["peak_mb"] == pytest.approx(2048.0)
-    assert out["exclusive"] is False, "a co-tenant was present and must be reported"
-    # control: the whole-device number this must NOT be
-    assert out["peak_mb"] != pytest.approx(11 * 1024)
-
-
-def test_the_peak_is_one_devices_total_not_a_sum_across_devices():
-    """A model runs on one device, so two cards must not be added together."""
-    devices = [
-        ("A40", 16 * _GIB, [_FakeProc(1, 3 * _GIB)]),
-        ("A40", 16 * _GIB, [_FakeProc(1, 5 * _GIB)]),
-    ]
-    s = _sampler_over(devices, our_pids=[1])
-    assert s.result()["peak_mb"] == pytest.approx(5 * 1024), "the max, not 8 GiB"
-
-
-def test_an_exclusive_device_is_reported_as_exclusive():
-    devices = [("Tesla T4", 15 * _GIB, [_FakeProc(99, 4 * _GIB)])]
-    out = _sampler_over(devices, our_pids=[99]).result()
+    assert out["peak_mb"] == pytest.approx(4096.0), "the rise, not the device total"
+    assert out["method"] == "device-delta"
+    assert out["device_name"] == "NVIDIA A40-16C"
+    # the quiet card is exclusive, so the number is a measurement not a bound
     assert out["exclusive"] is True
-    assert out["device_name"] == "Tesla T4"
-    assert out["device_total_mb"] == pytest.approx(15 * 1024)
+    assert out["upper_bound"] is False
 
 
-def test_a_driver_that_refuses_per_process_accounting_is_not_a_cpu_run():
-    """Unsupported must produce NO field, so it reads as unknown.
+def test_a_shared_card_is_flagged_as_an_upper_bound(monkeypatch):
+    """(iv) the upper-bound flag on a shared card.
 
-    Reporting ``mode="cpu"`` here would claim a measurement that never
-    happened and let the fit check recommend the model onto a card whose
-    usage was never observed.
+    Another tenant is already on the card when we start. We cannot tell its
+    allocations from ours, so the rise is an UPPER BOUND and must say so —
+    conservative for "does it fit?", since it can hide a fitting model but can
+    never recommend one that will not fit.
     """
-    devices = [("A40-16C", 16 * _GIB, [_FakeProc(5, 2 * _GIB)])]
-    s = _sampler_over(devices, our_pids=[5], supported=False)
-    assert s.result() is None
-    # control: the SAME devices and pids with accounting available DO produce a
-    # measurement, so this arm fails for the unsupported-ness and nothing else
-    assert _sampler_over(devices, our_pids=[5], supported=True).result() is not None
+    nv = _FakeNvml(used_series=[2 * _GIB, 6 * _GIB], proc_series=[1, 2])
+    out = _run_delta(nv, monkeypatch=monkeypatch).result()
+    assert out["peak_mb"] == pytest.approx(4096.0)
+    assert out["exclusive"] is False
+    assert out["upper_bound"] is True, "a co-tenant was present and must be declared"
+    # CONTROL: the identical rise on a QUIET card is NOT flagged, so the flag
+    # tracks occupancy rather than being always-on
+    quiet = _FakeNvml(used_series=[2 * _GIB, 6 * _GIB], proc_series=[0, 1])
+    assert _run_delta(quiet, monkeypatch=monkeypatch).result()["upper_bound"] is False
 
 
-def test_a_cpu_only_run_records_null_never_zero(monkeypatch):
-    """A GENUINE CPU run: no GPU assigned to this replica at all.
+def test_no_gpu_assigned_is_the_only_way_to_say_cpu(monkeypatch):
+    """(ii) no GPU -> cpu, and peak_mb null rather than 0.
 
-    This arm previously built "cpu" from a replica that HAD a GPU whose pids
-    simply did not match, and asserted that was correct — enshrining the bug
-    below. "cpu" is now claimed only from the absence of a GPU.
+    0 would read as "needs no GPU memory" and let a fit check recommend the
+    model onto a card it never touched.
     """
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    devices = [("A40", 16 * _GIB, [_FakeProc(777, 9 * _GIB)])]  # only a co-tenant
-    out = _sampler_over(devices, our_pids=[4242]).result()
+    nv = _FakeNvml(used_series=[0])
+    out = _run_delta(nv, env=None, monkeypatch=monkeypatch).result()
     assert out["mode"] == "cpu"
     assert out["peak_mb"] is None, "null, not 0"
     assert out["device_name"] is None
+    assert out["upper_bound"] is False
 
 
-def test_a_gpu_replica_whose_pids_do_not_match_is_not_a_cpu_run(monkeypatch):
-    """THE arm that was missing, and the one the live KTH test failed.
+def test_a_gpu_whose_device_cannot_be_read_writes_no_field(monkeypatch):
+    """(i) the replica HAS a GPU but the measurement failed -> NO field.
 
-    NVML reports HOST pids; a container has its own pid namespace, so our
-    descendants never appear in the device's process list however much VRAM
-    the model uses. Measured twice — a container probe on europa and a live
-    test on KTH that returned "cpu" from a replica holding an A40.
-
-    Writing "cpu" there is a confident FALSE value in the manifest the website
-    reads. Unknown (no field) is the only honest answer.
+    This is the arm the live KTH run turned red: under the old per-process
+    mechanism an unreadable attribution produced `mode: "cpu"`, a confident
+    false value in the manifest the website reads. Absent is the honest answer.
     """
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    devices = [("NVIDIA A40-16C", 16 * _GIB, [_FakeProc(2903737, 9 * _GIB)])]
-    out = _sampler_over(devices, our_pids=[1]).result()  # our pid 1, NVML's 2903737
+    nv = _FakeNvml(used_series=[0], resolvable=False)
+    s = _run_delta(nv, monkeypatch=monkeypatch)
     assert (
-        out is None
-    ), f"a GPU replica with unmatched pids must write NO field, got {out}"
+        s.result() is None
+    ), "a GPU replica with an unreadable device must write NO field"
 
-    # CONTROL 1: with NO GPU assigned, the same unmatched state IS a cpu run,
-    # so this arm fails for the GPU-assigned-ness and not for the mismatch.
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    assert _sampler_over(devices, our_pids=[1]).result()["mode"] == "cpu"
+    # CONTROL 1: the same device, resolvable, DOES produce a number — so this
+    # arm fails for the unreadability and not because the path is dead.
+    ok = _FakeNvml(used_series=[0, 1024 * 1024 * 1024], proc_series=[0, 1])
+    assert _run_delta(ok, monkeypatch=monkeypatch).result()["peak_mb"] == pytest.approx(
+        1024.0
+    )
+    # CONTROL 2: unreadable AND no GPU assigned is a cpu run, not a no-field —
+    # the two reasons must not collapse into one another.
+    nv2 = _FakeNvml(used_series=[0], resolvable=False)
+    assert _run_delta(nv2, env=None, monkeypatch=monkeypatch).result()["mode"] == "cpu"
 
-    # CONTROL 2: with a GPU assigned AND a matching pid, a real number is
-    # still produced — the guard must not suppress a good measurement.
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
-    ok = _sampler_over(devices, our_pids=[2903737]).result()
-    assert ok["mode"] == "cuda" and ok["peak_mb"] == pytest.approx(9 * 1024)
+
+def test_the_measurement_consults_no_pid_at_all(monkeypatch):
+    """The namespace mismatch cannot be hidden by a stub that is not there.
+
+    The live failure was NVML reporting host pids while the replica saw
+    namespace pids. The delta never asks for a pid, so there is nothing to
+    stub and nothing to mismatch. Asserted structurally so a future change
+    that reintroduces pid attribution has to confront this arm.
+    """
+    import inspect
+
+    src = inspect.getsource(runtime._PeakGpuMemorySampler)
+    assert "_descendant_pids" not in src
+    assert "getpid" not in src
+    assert ".pid" not in src, "the sampler must not attribute by pid"
+    # and the process count it DOES read is used only for exclusivity
+    assert "usedGpuMemory" not in src
 
 
-def test_the_field_carries_what_makes_the_number_interpretable():
-    devices = [("A40", 16 * _GIB, [_FakeProc(1, _GIB)])]
-    out = _sampler_over(devices, our_pids=[1]).result(framework="pytorch_state_dict")
-    assert out["method"] == "nvml-per-process-peak"
+def test_a_driver_that_will_not_count_processes_still_measures(monkeypatch):
+    """Process counts drive only the exclusivity flag, so losing them must not
+    lose the number — it must make the number conservative."""
+    nv = _FakeNvml(used_series=[0, 2 * _GIB], counts_supported=False)
+    out = _run_delta(nv, monkeypatch=monkeypatch).result()
+    assert out["peak_mb"] == pytest.approx(2048.0)
+    assert out["exclusive"] is False, "unknown occupancy is not exclusivity"
+    assert out["upper_bound"] is True
+
+
+def test_a_device_that_frees_memory_never_reports_a_negative_peak(monkeypatch):
+    nv = _FakeNvml(used_series=[8 * _GIB, 1 * _GIB])
+    out = _run_delta(nv, monkeypatch=monkeypatch).result()
+    assert out["peak_mb"] == pytest.approx(0.0)
+
+
+def test_the_field_carries_what_makes_the_number_interpretable(monkeypatch):
+    nv = _FakeNvml(used_series=[0, _GIB], proc_series=[0, 1])
+    out = _run_delta(nv, monkeypatch=monkeypatch).result(framework="pytorch_state_dict")
+    assert out["method"] == "device-delta"
     assert out["sample_interval_ms"] == runtime._GPU_SAMPLE_INTERVAL_MS
     assert out["framework"] == "pytorch_state_dict"
     assert out["measured_at"].endswith("Z")
+    assert out["device_total_mb"] == pytest.approx(16 * 1024)
 
 
 def test_the_sampler_thread_always_stops():
     """A daemon thread polling NVML must not outlive the test it measured."""
     s = runtime._PeakGpuMemorySampler(interval_ms=10)
-    sys.modules["pynvml"] = _FakeNvml([("A40", _GIB, [])])
-    try:
-        s.start()
-        s.stop()
-        assert s._thread is None
-        s.stop()  # idempotent: a finally may call it after a normal stop
-    finally:
-        sys.modules.pop("pynvml", None)
+    s.start()
+    s.stop()
+    assert s._thread is None
+    s.stop()  # idempotent: a finally may call it after a normal stop
 
 
 def test_the_weight_formats_come_from_the_rdf(tmp_path):
