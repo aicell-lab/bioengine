@@ -190,19 +190,26 @@ expect "PR touching no app is skipped" pass "No app under apps/ changed" -- \
 # It must fail on the BUMP, and the message must be about the bump — a failure
 # for any other reason (an unreadable artifact, a network error) would pass
 # this assertion for the wrong cause if the needle were weaker.
+# The app's CURRENT version is read from the tree, never hardcoded: these arms used to
+# assert the literal 0.2.6, and that app was bumped to 0.2.7 the same day — which would have
+# broken both arms on the next rebase, for a reason unrelated to the gate.
+OV=$(git show "$HEAD_SHA:apps/omezarr-view/manifest.yaml" | sed -nE 's/^version: //p')
 UNBUMPED_CODE=$(synth_app_file "$HEAD_SHA" omezarr-view deployment.py)
 expect "ungated app's code changed without a bump is rejected" fail \
-  "apps/omezarr-view/manifest.yaml version (0.2.6) is not greater" -- \
+  "apps/omezarr-view/manifest.yaml version ($OV) is not greater" -- \
   --base-ref "$HEAD_SHA" --head-ref "$UNBUMPED_CODE" --main-ref "$HEAD_SHA"
 
 # 5b. The same app, same file change, WITH a bump: passes. This is what keeps
-# leg 2 from being widened by accident — 0.2.7 is not published anywhere, so if
+# leg 2 from being widened by accident — 9.9.9 is not published anywhere, so if
 # the membership leg were applied to an ungated app this case would fail, and
 # every PR touching one of these apps would be blocked by a condition the PR
 # did not create.
-BUMPED_CODE=$(synth_app_file "$HEAD_SHA" omezarr-view deployment.py 0.2.7)
+# 9.9.9 rather than the next patch release, deliberately: it is unambiguously greater than
+# whatever the tree says AND is certainly not published, so this case also proves the
+# membership leg is not being applied to an ungated app.
+BUMPED_CODE=$(synth_app_file "$HEAD_SHA" omezarr-view deployment.py 9.9.9)
 expect "ungated app with a bump passes, and is NOT membership-checked" pass \
-  "version increased 0.2.6 -> 0.2.7" -- \
+  "version increased $OV -> 9.9.9" -- \
   --base-ref "$HEAD_SHA" --head-ref "$BUMPED_CODE" --main-ref "$HEAD_SHA"
 
 # 5c. Removing an app is not a version change and must not be blocked by one.
