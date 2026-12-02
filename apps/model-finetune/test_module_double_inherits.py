@@ -61,9 +61,38 @@ def _app_module_names() -> Set[str]:
     }
 
 
-def _is_sys_modules(node: ast.AST) -> bool:
-    """``sys.modules``, however the module itself was imported."""
+def _sys_modules_names(tree: ast.AST) -> Set[str]:
+    """Local names that denote ``sys.modules`` itself.
+
+    ``from sys import modules`` binds one; so does ``m = sys.modules``, and the
+    table is a live reference rather than a copy, so a write through either name
+    is a write to ``sys.modules``. Found by probing my own check rather than by
+    review: all four shapes in the control marked "aliased table" walked past a
+    version that recognised only the dotted spelling.
+    """
+    names: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "sys":
+            for a in node.names:
+                if a.name == "modules":
+                    names.add(a.asname or a.name)
+        if isinstance(node, ast.Assign) and _dotted_sys_modules(node.value):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    names.add(t.id)
+    return names
+
+
+def _dotted_sys_modules(node: ast.AST) -> bool:
+    """The written form ``<anything>.modules``."""
     return isinstance(node, ast.Attribute) and node.attr == "modules"
+
+
+def _is_sys_modules(node: ast.AST, aliases: Set[str]) -> bool:
+    """``sys.modules``, dotted or reached through a local name bound to it."""
+    if _dotted_sys_modules(node):
+        return True
+    return isinstance(node, ast.Name) and node.id in aliases
 
 
 def _literal_str(node: ast.AST, tree: ast.AST) -> Optional[str]:
@@ -111,40 +140,59 @@ def _installed_doubles(tree: ast.AST) -> List[tuple]:
     ``name=None``, and the caller reports it rather than skipping it: an
     installation the scan cannot read is the one shape most likely to be hiding
     something, so silence there is the failure mode, not the safe default.
+
+    THE TABLE IS FOUND BY ALIAS TOO. ``m = sys.modules`` and
+    ``from sys import modules`` both hand out a live reference, and ``|=`` and
+    ``dict.__setitem__`` are two more ways to write through one. Those four were
+    not reported by review: I planted them against my own check after it had
+    survived three rounds, and all four walked past it.
     """
+    aliases = _sys_modules_names(tree)
     found: List[tuple] = []
+
+    def add_mapping(arg: Optional[ast.AST], lineno: int) -> None:
+        """Keys of a dict literal, or one unreadable entry if it is not one."""
+        if isinstance(arg, ast.Dict):
+            for k, v in zip(arg.keys, arg.values):
+                found.append((_literal_str(k, tree) if k else None, v, lineno))
+        else:
+            found.append((None, None, lineno))
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             kw = {k.arg: k.value for k in node.keywords if k.arg}
-            # <anything>.setitem(sys.modules, <key>, <value>), positional or not
-            if node.func.attr == "setitem":
+            # setitem(sys.modules, <key>, <value>), positional or by keyword --
+            # and `dict.__setitem__`, which is the same call written out.
+            if node.func.attr in ("setitem", "__setitem__"):
                 args = list(node.args)
                 tgt = args[0] if args else kw.get("dic")
                 key = args[1] if len(args) > 1 else (kw.get("name") or kw.get("key"))
                 val = args[2] if len(args) > 2 else (kw.get("value") or kw.get("val"))
-                if _is_sys_modules(tgt) and key is not None:
-                    found.append((_literal_str(key, tree), val, node.lineno))
-            # sys.modules.update({...}) and sys.modules.setdefault(...)
+                if tgt is not None and _is_sys_modules(tgt, aliases):
+                    found.append(
+                        (_literal_str(key, tree) if key else None, val, node.lineno)
+                    )
             elif node.func.attr in ("update", "setdefault") and _is_sys_modules(
-                node.func.value
+                node.func.value, aliases
             ):
                 if node.func.attr == "setdefault":
                     k = node.args[0] if node.args else None
                     v = node.args[1] if len(node.args) > 1 else None
                     found.append((_literal_str(k, tree) if k else None, v, node.lineno))
-                elif node.args and isinstance(node.args[0], ast.Dict):
-                    for k, v in zip(node.args[0].keys, node.args[0].values):
-                        found.append(
-                            (_literal_str(k, tree) if k else None, v, node.lineno)
-                        )
                 else:
-                    # update(**kw) or update(some_mapping): unreadable here
-                    found.append((None, None, node.lineno))
+                    add_mapping(node.args[0] if node.args else None, node.lineno)
         # sys.modules[<key>] = obj
         if isinstance(node, ast.Assign):
             for t in node.targets:
-                if isinstance(t, ast.Subscript) and _is_sys_modules(t.value):
+                if isinstance(t, ast.Subscript) and _is_sys_modules(t.value, aliases):
                     found.append((_literal_str(t.slice, tree), node.value, node.lineno))
+        # sys.modules |= {...}
+        if (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.op, ast.BitOr)
+            and _is_sys_modules(node.target, aliases)
+        ):
+            add_mapping(node.value, node.lineno)
     return found
 
 
@@ -359,6 +407,26 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
         # and closed here because it was cheap. The double is filled from
         # ITSELF, and the alias match is file-wide, so it used to read as a
         # faithful copy of the real module.
+        # ALIASED TABLE, and four ways to write through one. Not reported by
+        # review: I planted these against my own check after it had survived
+        # three rounds of it, and all four walked past. `sys.modules` handed to
+        # another name is the SAME table, so a write through the alias is a
+        # write to it.
+        "alias of the table": (
+            "def test_x():\n"
+            "    m = sys.modules\n"
+            '    m["training"] = types.ModuleType("training")\n'
+        ),
+        "from sys import modules": (
+            "from sys import modules as _mods\n"
+            '_mods["training"] = types.ModuleType("training")\n'
+        ),
+        "augmented or-assign": (
+            'sys.modules |= {"training": types.ModuleType("training")}\n'
+        ),
+        "dict.__setitem__": (
+            'dict.__setitem__(sys.modules, "training", types.ModuleType("training"))\n'
+        ),
         "filled from itself": (
             "import training\n"
             "def test_x(monkeypatch):\n"
