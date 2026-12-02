@@ -694,3 +694,78 @@ def test_the_served_text_agrees_with_the_shipped_limit():
         "served text still calls the size an ESTIMATE; it is the result's real "
         "msgpack encoding"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_result_past_the_budget_is_not_packed_at_all(tmp_path):
+    """Deciding from raw bytes must not cost a full encode of the result.
+
+    `_wire` copies every array with ``tobytes()`` and ``packb`` copies again,
+    both on the event loop. Measured on this code path: 256 MB of output blocks
+    for ~563 ms and adds ~704 MB RSS. On a 4 GB replica serving
+    ``max_ongoing_requests=10`` that is an OOM risk, and it buys nothing --
+    msgpack never shrinks an ndarray, so raw bytes over the budget already
+    settle the answer.
+
+    The stub RAISES, so the arm fails if the encoder is reached at all. The
+    control below is what makes that meaningful.
+    """
+    e = _Entry(tmp_path)
+
+    def _must_not_be_called(job):
+        raise AssertionError(
+            "packed the result even though raw bytes already exceeded the budget"
+        )
+
+    e._encoded_progress_size = _must_not_be_called
+
+    budget = (
+        _ENTRY_CLS._RPC_WHOLE_MESSAGE_MAX_BYTES
+        - _ENTRY_CLS._RPC_OUTER_FRAME_MARGIN_BYTES
+    )
+    job = _job(request_id="past-budget")
+    out = tmp_path / job["job_id"] / "output"
+    out.mkdir(parents=True)
+    np.save(str(out / "output0.npy"), np.zeros(budget + 1, dtype="uint8"))
+
+    await _m("_materialize_infer_result", e)(job)
+
+    assert isinstance(
+        job["result"]["output0"], str
+    ), "a result past the budget must come back as a URL"
+
+    # ...and the same stub on a result that asked for URLs outright: the size
+    # cannot change that answer either, so it must not be packed.
+    e2 = _Entry(tmp_path)
+    e2._encoded_progress_size = _must_not_be_called
+    job2 = _job(request_id="asked-for-urls", return_download_url=True)
+    out2 = tmp_path / job2["job_id"] / "output"
+    out2.mkdir(parents=True)
+    np.save(str(out2 / "output0.npy"), np.zeros(_SMALL_ELEMS, dtype="float32"))
+    await _m("_materialize_infer_result", e2)(job2)
+    assert isinstance(job2["result"]["output0"], str)
+
+
+@pytest.mark.asyncio
+async def test_the_raising_stub_really_is_wired(tmp_path):
+    """CONTROL for the arm above.
+
+    Without this, a stub that is never reached for some unrelated reason -- a
+    renamed attribute, a changed call site, an early return -- would make that
+    arm pass while proving nothing. Here the encoder IS needed, because the
+    result sits under the budget and `return_download_url` is False, so the
+    same stub must blow up.
+    """
+    e = _Entry(tmp_path)
+
+    def _must_not_be_called(job):
+        raise AssertionError("reached the encoder")
+
+    e._encoded_progress_size = _must_not_be_called
+    job = _job(request_id="under-budget")
+    out = tmp_path / job["job_id"] / "output"
+    out.mkdir(parents=True)
+    np.save(str(out / "output0.npy"), np.zeros(_SMALL_ELEMS, dtype="float32"))
+
+    with pytest.raises(AssertionError, match="reached the encoder"):
+        await _m("_materialize_infer_result", e)(job)

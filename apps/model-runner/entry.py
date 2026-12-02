@@ -4991,11 +4991,28 @@ class EntryDeployment:
         # first poll, removes the whole class of error.
         raw_bytes = sum(int(a.nbytes) for a in outputs.values())
         job["result"] = outputs  # the candidate, as a caller would see it
-        encoded_whole = self._encoded_progress_size(job)
-        inline_bytes = encoded_whole
-        over_threshold = (
-            encoded_whole + self._RPC_OUTER_FRAME_MARGIN_BYTES
-            > self._RPC_WHOLE_MESSAGE_MAX_BYTES
+
+        #: What the ENCODED progress dict may come to and still be sent whole.
+        budget = self._RPC_WHOLE_MESSAGE_MAX_BYTES - self._RPC_OUTER_FRAME_MARGIN_BYTES
+        # Pack ONLY when the packing can change the answer. msgpack never makes
+        # an ndarray smaller, so `raw_bytes > budget` already settles it, and a
+        # caller that asked for URLs is getting them whatever the size. Packing
+        # anyway would copy the whole result twice -- once in ``tobytes()``, once
+        # in ``packb`` -- on this event loop, which on a 4 GB replica serving
+        # `max_ongoing_requests=10` means a 256 MB result blocks every status
+        # poll for ~0.5 s and adds ~0.7 GB of transient memory, for an answer
+        # already in hand. Measured 2026-12-02. Past the short-circuit the
+        # candidate is at most `budget` bytes, so the pack is sub-millisecond.
+        encoded_whole: Optional[int] = None
+        if job["return_download_url"] or raw_bytes > budget:
+            over_threshold = raw_bytes > budget
+        else:
+            encoded_whole = self._encoded_progress_size(job)
+            over_threshold = encoded_whole > budget
+        size_note = (
+            f"{raw_bytes} raw bytes"
+            if encoded_whole is None
+            else f"{raw_bytes} raw bytes, {encoded_whole} encoded"
         )
         if not job["return_download_url"] and not over_threshold:
             # Today's behaviour, byte for byte: the arrays go back inline.
@@ -5004,18 +5021,17 @@ class EntryDeployment:
             await self._persist_infer_job(job)
             logger.info(
                 f"📤 Materialized {len(outputs)} output(s) inline for request "
-                f"{request_id!r} ({raw_bytes} raw bytes, ~{inline_bytes} encoded, "
-                f"at or under the {self._RPC_WHOLE_MESSAGE_MAX_BYTES}-byte whole-message cut)."
+                f"{request_id!r} ({size_note}, at or under the {budget}-byte "
+                f"budget for one whole RPC message)."
             )
             return
 
         if over_threshold and not job["return_download_url"]:
             logger.info(
-                f"🔗 Result for request {request_id!r} is {raw_bytes} raw bytes, "
-                f"~{inline_bytes} encoded, over the "
-                f"{self._RPC_WHOLE_MESSAGE_MAX_BYTES}-byte whole-message cut, so "
-                f"it is returned as download URLs: an inline result this large "
-                f"does not come back over the RPC transport at all."
+                f"🔗 Result for request {request_id!r} is {size_note}, over the "
+                f"{budget}-byte budget for one whole RPC message, so it is "
+                f"returned as download URLs: an inline result this large does "
+                f"not come back over the RPC transport at all."
             )
         converted: Dict[str, str] = {}
         url_paths: Dict[str, str] = {}
