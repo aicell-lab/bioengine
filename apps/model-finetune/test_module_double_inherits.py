@@ -427,6 +427,14 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
         "dict.__setitem__": (
             'dict.__setitem__(sys.modules, "training", types.ModuleType("training"))\n'
         ),
+        # The key supplied as ``**kw``, so it is ABSENT rather than unresolvable
+        # -- the same fail-closed question one level out. Reported by review as
+        # a nit against the previous head; measured to be already closed here by
+        # the fail-closed branch, and kept so it stays closed.
+        "key hidden in **kwargs": (
+            'kw = {"name": "training", "value": types.ModuleType("training")}\n'
+            "monkeypatch.setitem(sys.modules, **kw)\n"
+        ),
         "filled from itself": (
             "import training\n"
             "def test_x(monkeypatch):\n"
