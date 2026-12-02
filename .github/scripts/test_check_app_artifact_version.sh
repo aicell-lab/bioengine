@@ -38,6 +38,21 @@ synth() {
   git commit-tree "$tree" -p "$base" -m "synthetic: $app $version"
 }
 
+# A commit identical to $1 except that apps/$2/$3 has a line appended — the
+# app's CODE changed and its manifest did NOT. This is the shape of the PR that
+# caused the omezarr-view outage: deployment.py edited, manifest untouched.
+synth_code() {
+  local base=$1 app=$2 file=$3 path blob tree
+  path="apps/$app/$file"
+  git show "$base:$path" > "$WORK/codefile"
+  echo "# touched without a manifest bump" >> "$WORK/codefile"
+  blob=$(git hash-object -w "$WORK/codefile")
+  GIT_INDEX_FILE="$WORK/index" git read-tree "$base"
+  GIT_INDEX_FILE="$WORK/index" git update-index --cacheinfo "100644,$blob,$path"
+  tree=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+  git commit-tree "$tree" -p "$base" -m "synthetic: $app code change, no bump"
+}
+
 # A commit identical to $1 except that CLAUDE.md differs — no apps/ change.
 synth_unrelated() {
   local base=$1 blob tree
@@ -63,6 +78,27 @@ expect() {
     PASSED=$((PASSED + 1))
   else
     echo "  FAIL $name — wanted $wanted containing '$needle', got $got (exit $status):"
+    echo "$out" | sed 's/^/       | /'
+    FAILED=$((FAILED + 1))
+  fi
+}
+
+# Like `expect`, but asserts the needle is NOT in the output. Written as its own
+# function rather than a flag on `expect`, because a flag that is silently ignored
+# by an older copy of this harness would turn an absence assertion into a
+# presence one — passing for the opposite reason.
+expect_absent() {
+  local name=$1 wanted=$2 needle=$3 status out
+  shift 4
+  out=$(python3 "$GATE" ${STUB_URL:+--server-url "$STUB_URL"} "$@" 2>&1)
+  status=$?
+  local got=pass
+  [ "$status" -ne 0 ] && got=fail
+  if [ "$got" = "$wanted" ] && ! echo "$out" | grep -qF -- "$needle"; then
+    echo "  ok   $name (exit $status, absent: $needle)"
+    PASSED=$((PASSED + 1))
+  else
+    echo "  FAIL $name — wanted $wanted WITHOUT '$needle', got $got (exit $status):"
     echo "$out" | sed 's/^/       | /'
     FAILED=$((FAILED + 1))
   fi
@@ -144,8 +180,34 @@ expect "correctly prepared PR passes both legs" pass \
 
 # 5. A PR that touches no gated app is not gated at all.
 UNRELATED=$(synth_unrelated "$HEAD_SHA")
-expect "PR touching no gated app is skipped" pass "No gated app changed" -- \
+expect "PR touching no app is skipped" pass "No app changed" -- \
   --base-ref "$HEAD_SHA" --head-ref "$UNRELATED" --main-ref "$HEAD_SHA"
+
+# 5a. THE #466 SHAPE, on an app that is NOT membership-gated: omezarr-view's
+#     deployment.py edited with no manifest bump. On the gate as it stood this
+#     PASSED — omezarr-view was not in the gated map at all, so the check
+#     skipped it, the artifact never received the change, and the app 404'd in
+#     production weeks later. Leg 1 must now reject it.
+OZV_NOBUMP=$(synth_code "$HEAD_SHA" omezarr-view deployment.py)
+expect "ungated app: code changed with no bump is rejected" fail \
+  "apps/omezarr-view/manifest.yaml version" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$OZV_NOBUMP" --main-ref "$HEAD_SHA"
+
+# 5b. The discriminator for 5a: the same app, same code change, WITH a bump,
+#     must pass — and must say the membership leg did not run. Without this,
+#     5a would also pass if the gate simply rejected every ungated app.
+OZV_BUMPED=$(synth "$OZV_NOBUMP" omezarr-view 99.0.1)
+expect "ungated app: code change with a bump passes, membership leg skipped" pass \
+  "bump leg only (not membership-gated)" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$OZV_BUMPED" --main-ref "$HEAD_SHA"
+
+# 5c. And the membership leg is genuinely NOT applied to an ungated app: 99.0.1
+#     is not published anywhere, yet 5b passed. Asserted as an absence so a
+#     future change that widens leg 2 to every app is caught here rather than
+#     by thirteen permanently-red apps.
+expect_absent "ungated app is never asked to be published first" pass \
+  "is not published to" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$OZV_BUMPED" --main-ref "$HEAD_SHA"
 
 echo
 echo "Stubbed server (the existence leg must not fail toward green):"

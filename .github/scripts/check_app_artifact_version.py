@@ -28,11 +28,41 @@ import urllib.request
 import yaml
 from packaging.version import InvalidVersion, Version
 
-# app directory under apps/ -> published Hypha artifact id
-GATED_APPS = {
+# app directory under apps/ -> published Hypha artifact id.
+#
+# These two carry BOTH legs. The membership leg (leg 2) forces upload-before-merge, which is
+# right for the two artifacts a deploy pins by version and wrong as a blanket rule: three apps
+# currently declare a version that was never uploaded, so requiring membership everywhere would
+# leave them permanently red and teach people to bypass the gate.
+PUBLISH_GATED_APPS = {
     "model-runner": "bioimage-io/model-runner",
     "model-finetune": "bioimage-io/model-finetune",
 }
+
+# Kept as an alias so an external caller or an older workflow referring to the previous name does
+# not silently gate NOTHING. A rename that makes a required check skip everything is the failure
+# this file exists to prevent.
+GATED_APPS = PUBLISH_GATED_APPS
+
+
+def discover_apps(ref: str) -> list[str]:
+    """Every app directory that has a manifest at ``ref``.
+
+    Read from the tree rather than hardcoded: an app added later is gated the day it lands, with
+    nobody having to remember this file. Measured 2026-12-02 — 13 apps under apps/, of which only
+    the two above were gated, and five of the remaining eleven had drifted from what they publish.
+    """
+    out = []
+    for line in git("ls-tree", "--name-only", "-d", ref, "apps/").splitlines():
+        # NOT str.removeprefix: that is Python 3.9+, and this script is also run by hand
+        # on machines whose system python is older. CI pins 3.11, so the failure would
+        # only ever appear locally -- which is where someone checks a gate before
+        # trusting it.
+        entry = line.strip().rstrip("/")
+        app = entry[len("apps/"):] if entry.startswith("apps/") else entry
+        if app and manifest_version(ref, app) is not None:
+            out.append(app)
+    return sorted(out)
 
 # Not read from HYPHA_SERVER_URL: that variable is set to a different server on
 # developer machines, and an ambient value silently pointing the gate at a host
@@ -127,9 +157,17 @@ def newest(published: list[str]) -> str:
 
 
 def check_app(
-    app: str, artifact_id: str, main_ref: str, head_ref: str, server_url: str
+    app: str,
+    artifact_id: str | None,
+    main_ref: str,
+    head_ref: str,
+    server_url: str,
 ) -> list[str]:
-    """Run both legs for one app; return the failure messages (empty = pass)."""
+    """Run the applicable legs for one app; return failure messages (empty = pass).
+
+    Leg 1 (the manifest version increased) runs for EVERY app. Leg 2 (that version is already
+    published) runs only when ``artifact_id`` is given, i.e. for ``PUBLISH_GATED_APPS``.
+    """
     new_version = manifest_version(head_ref, app)
     if new_version is None:
         raise GateError(f"apps/{app}/manifest.yaml is missing at {head_ref}")
@@ -150,6 +188,13 @@ def check_app(
                 f"apps/{app}/manifest.yaml version ({new_version}) is not greater "
                 f"than {main_ref}'s ({old_version}). Bump it."
             )
+
+    if artifact_id is None:
+        # Leg 1 only. Said out loud so a reader of the log can tell "this app is not
+        # membership-gated" from "leg 2 ran and passed" -- silence between those two is how a
+        # check stops checking without anyone noticing.
+        print(f"ℹ️  apps/{app}: bump leg only (not membership-gated)")
+        return failures
 
     published = published_versions(artifact_id, server_url)
     if published is None:
@@ -191,13 +236,17 @@ def main() -> int:
         for path in changed:
             print(f" - {path}")
 
+        # EVERY app with a manifest, not just the two that are membership-gated. PR #466
+        # changed apps/omezarr-view/deployment.py with no bump, nothing stopped it, and the
+        # published artifact never received the change -- which surfaced weeks later as a
+        # twenty-minute public outage.
         gated = {
-            app: artifact_id
-            for app, artifact_id in GATED_APPS.items()
+            app: PUBLISH_GATED_APPS.get(app)
+            for app in discover_apps(args.head_ref)
             if any(path.startswith(f"apps/{app}/") for path in changed)
         }
         if not gated:
-            print("✅ No gated app changed. Skipping app version check.")
+            print("✅ No app changed. Skipping app version check.")
             return 0
 
         failures = []
