@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import List, Set
+from typing import List, Optional, Set
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -61,8 +61,38 @@ def _app_module_names() -> Set[str]:
     }
 
 
+def _is_sys_modules(node: ast.AST) -> bool:
+    """``sys.modules``, however the module itself was imported."""
+    return isinstance(node, ast.Attribute) and node.attr == "modules"
+
+
+def _literal_str(node: ast.AST, tree: ast.AST) -> Optional[str]:
+    """The string *node* denotes, or ``None`` if the scan cannot be sure.
+
+    A bare ``ast.Name`` is chased to a module-level or function-level
+    ``NAME = "literal"``, and only when that binding is UNIQUE in the file: two
+    assignments to one name mean the value here depends on control flow, which
+    an AST walk cannot decide, and guessing would be the failing-open this
+    returns ``None`` to avoid.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        seen = [
+            n.value.value
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Assign)
+            and isinstance(n.value, ast.Constant)
+            and isinstance(n.value.value, str)
+            and any(isinstance(t, ast.Name) and t.id == node.id for t in n.targets)
+        ]
+        if len(set(seen)) == 1:
+            return seen[0]
+    return None
+
+
 def _installed_doubles(tree: ast.AST) -> List[tuple]:
-    """Every ``(name, value_node, lineno)`` put into ``sys.modules``.
+    """Every ``(name_or_None, value_node, lineno)`` put into ``sys.modules``.
 
     KEYED ON INSTALLATION, NOT CONSTRUCTION. An earlier version matched
     ``types.ModuleType("x")`` and therefore saw one spelling out of several: a
@@ -71,35 +101,50 @@ def _installed_doubles(tree: ast.AST) -> List[tuple]:
     the same key, and all three walked past it. What makes an object a stand-in
     is that it is put into ``sys.modules`` under a module's name; how it was
     built is incidental, so that is what is read here.
+
+    IT FAILS CLOSED, which is the third thing review had to ask for. Matching
+    only ``setitem`` with exactly three POSITIONAL arguments and a constant key
+    let three more spellings through, every one of them a bare ``training``
+    double: the keyword form ``setitem(sys.modules, name=..., value=...)``,
+    ``sys.modules.update({...})``, and a key held in a variable. A write into
+    ``sys.modules`` whose key this cannot resolve is therefore yielded with
+    ``name=None``, and the caller reports it rather than skipping it: an
+    installation the scan cannot read is the one shape most likely to be hiding
+    something, so silence there is the failure mode, not the safe default.
     """
-    found = []
+    found: List[tuple] = []
     for node in ast.walk(tree):
-        # monkeypatch.setitem(sys.modules, "name", obj)
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "setitem"
-            and len(node.args) == 3
-        ):
-            tgt, key, val = node.args
-            if (
-                isinstance(tgt, ast.Attribute)
-                and tgt.attr == "modules"
-                and isinstance(key, ast.Constant)
-                and isinstance(key.value, str)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            kw = {k.arg: k.value for k in node.keywords if k.arg}
+            # <anything>.setitem(sys.modules, <key>, <value>), positional or not
+            if node.func.attr == "setitem":
+                args = list(node.args)
+                tgt = args[0] if args else kw.get("dic")
+                key = args[1] if len(args) > 1 else (kw.get("name") or kw.get("key"))
+                val = args[2] if len(args) > 2 else (kw.get("value") or kw.get("val"))
+                if _is_sys_modules(tgt) and key is not None:
+                    found.append((_literal_str(key, tree), val, node.lineno))
+            # sys.modules.update({...}) and sys.modules.setdefault(...)
+            elif node.func.attr in ("update", "setdefault") and _is_sys_modules(
+                node.func.value
             ):
-                found.append((key.value, val, node.lineno))
-        # sys.modules["name"] = obj
+                if node.func.attr == "setdefault":
+                    k = node.args[0] if node.args else None
+                    v = node.args[1] if len(node.args) > 1 else None
+                    found.append((_literal_str(k, tree) if k else None, v, node.lineno))
+                elif node.args and isinstance(node.args[0], ast.Dict):
+                    for k, v in zip(node.args[0].keys, node.args[0].values):
+                        found.append(
+                            (_literal_str(k, tree) if k else None, v, node.lineno)
+                        )
+                else:
+                    # update(**kw) or update(some_mapping): unreadable here
+                    found.append((None, None, node.lineno))
+        # sys.modules[<key>] = obj
         if isinstance(node, ast.Assign):
             for t in node.targets:
-                if (
-                    isinstance(t, ast.Subscript)
-                    and isinstance(t.value, ast.Attribute)
-                    and t.value.attr == "modules"
-                    and isinstance(t.slice, ast.Constant)
-                    and isinstance(t.slice.value, str)
-                ):
-                    found.append((t.slice.value, node.value, node.lineno))
+                if isinstance(t, ast.Subscript) and _is_sys_modules(t.value):
+                    found.append((_literal_str(t.slice, tree), node.value, node.lineno))
     return found
 
 
@@ -138,8 +183,23 @@ def _copies_namespace(scope: ast.AST, target: str, sources: Set[str]) -> bool:
     while its control also passed, which is the unreadable kind of green. The
     target is matched by its written form, so ``mod.__dict__.update(...)``
     clears ``mod`` and nothing else.
+
+    AN ALIAS THE SCOPE REBINDS IS NOT A SOURCE. ``import training`` at module
+    level, then ``training = types.ModuleType("training")`` inside a test, then
+    ``training.__dict__.update(training.__dict__)`` is a double filled from
+    ITSELF, and the alias match is by name across the whole file, so without
+    this it reads as a faithful copy. An assignment to the name inside the
+    holder disqualifies it; an ``import`` binding does not, because that is how
+    the legitimate form is written.
     """
-    wanted = {f"{alias}.__dict__" for alias in sources}
+    rebound = {
+        t.id
+        for sub in ast.walk(scope)
+        if isinstance(sub, ast.Assign)
+        for t in sub.targets
+        if isinstance(t, ast.Name)
+    }
+    wanted = {f"{alias}.__dict__" for alias in sources - rebound}
     for sub in ast.walk(scope):
         if (
             isinstance(sub, ast.Call)
@@ -169,6 +229,16 @@ def _bare_doubles(source: str, app_modules: Set[str], label: str) -> List[str]:
     ]
     offenders = []
     for name, value, lineno in _installed_doubles(tree):
+        if name is None:
+            # FAILS CLOSED. The key could not be resolved to a literal, so the
+            # scan cannot say whether this installs a double of an app module or
+            # of torch. Reporting it is the only honest answer; the way to clear
+            # it is to write the module name as a literal at the call.
+            offenders.append(
+                f"{label}:{lineno} writes into sys.modules under a key this scan "
+                f"cannot resolve to a literal, so it cannot be checked"
+            )
+            continue
         if name not in app_modules:
             continue  # third-party: exempt, see the module docstring
         holder: ast.AST = tree
@@ -198,12 +268,18 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
     A scan that matched nothing and a scan that never ran print the same thing.
 
     None of the spellings below is invented; each is a measured false negative
-    of some earlier version of this check. Five walked past the version that
-    keyed on ``types.ModuleType("literal")``; the sixth walked past the version
-    that keyed on the enclosing scope; the last two walked past the version that
-    matched only the receiver of the namespace copy. Three rounds of review, and
-    every one of them found the check green on a double it should have named.
-    They are kept here so that none of those regressions can return quietly.
+    of some earlier version of this check, and they arrived in four rounds:
+
+    * five walked past the version keyed on ``types.ModuleType("literal")``;
+    * one walked past the version keyed on the enclosing scope;
+    * two walked past the version that matched only the receiver of the copy;
+    * three walked past the version that required ``setitem`` with exactly three
+      POSITIONAL arguments and a constant key.
+
+    Every round found this check GREEN on a double it should have named, which
+    is the argument for keeping all of them rather than the newest. The last
+    entry is not a spelling but the fail-closed case: a key no AST walk can
+    resolve.
     """
     app = {"training", "pool"}
 
@@ -257,6 +333,39 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
             "mod.__dict__.update(json.__dict__)\n"
             'monkeypatch.setitem(sys.modules, "training", mod)\n'
         ),
+        # THREE WAYS INTO sys.modules THAT A SCAN KEYED ON "setitem with three
+        # POSITIONAL arguments and a constant key" does not see. All three were
+        # planted by a review against the version that had just closed the two
+        # above, and all three installed a bare `training`.
+        "setitem by keyword": (
+            'm = types.ModuleType("training")\n'
+            'monkeypatch.setitem(sys.modules, name="training", value=m)\n'
+        ),
+        "dict update on sys.modules": (
+            'sys.modules.update({"training": types.ModuleType("training")})\n'
+        ),
+        "key held in a variable": (
+            'NAME = "training"\n'
+            "monkeypatch.setitem(sys.modules, NAME, types.ModuleType(NAME))\n"
+        ),
+        # And the shape that cannot be resolved at all. There is no way to tell
+        # whether this installs a double of an app module or of torch, so it is
+        # reported: the scan fails CLOSED. Clearing it means writing a literal.
+        "key the scan cannot resolve": (
+            "for name in NAMES:\n"
+            "    monkeypatch.setitem(sys.modules, name, types.ModuleType(name))\n"
+        ),
+        # SELF-COPY THROUGH A SHADOWED NAME, reported as a nit in the same round
+        # and closed here because it was cheap. The double is filled from
+        # ITSELF, and the alias match is file-wide, so it used to read as a
+        # faithful copy of the real module.
+        "filled from itself": (
+            "import training\n"
+            "def test_x(monkeypatch):\n"
+            '    training = types.ModuleType("training")\n'
+            "    training.__dict__.update(training.__dict__)\n"
+            '    monkeypatch.setitem(sys.modules, "training", training)\n'
+        ),
     }
     missed = [k for k, src in planted.items() if not _bare_doubles(src, app, "planted")]
     assert not missed, f"the detector walked past these spellings: {missed}"
@@ -280,14 +389,24 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
         inheriting, app, "planted"
     ), "the detector flagged a stand-in that does copy the real namespace"
 
-    # A third-party stand-in stays exempt however it is written.
-    third_party = (
-        'mod = types.ModuleType("torch")\n'
-        'monkeypatch.setitem(sys.modules, "torch", mod)\n'
-    )
-    assert not _bare_doubles(
-        third_party, app, "planted"
-    ), "the detector reached outside this app's own modules"
+    # A third-party stand-in stays exempt however it is written -- including in
+    # the spellings added above, or widening the scan would have quietly turned
+    # into a rule the suite's torch and ray fakes all break.
+    for label, third_party in {
+        "positional": (
+            'mod = types.ModuleType("torch")\n'
+            'monkeypatch.setitem(sys.modules, "torch", mod)\n'
+        ),
+        "keyword": (
+            'mod = types.ModuleType("torch")\n'
+            'monkeypatch.setitem(sys.modules, name="torch", value=mod)\n'
+        ),
+        "dict update": ('sys.modules.update({"ray": types.ModuleType("ray")})\n'),
+        "direct assignment": ('sys.modules["micro_sam.util"] = mod\n'),
+    }.items():
+        assert not _bare_doubles(
+            third_party, app, "planted"
+        ), f"the detector reached outside this app's own modules ({label})"
 
 
 def test_no_test_builds_a_bare_double_of_an_app_module() -> None:
