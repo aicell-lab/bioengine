@@ -794,51 +794,62 @@ def _declared_weight_formats(rdf_path: str) -> Optional[str]:
 
 
 class _PeakGpuMemorySampler:
-    """GPU memory a model test used, measured as a DEVICE-USED DELTA.
+    """GPU memory a model test used, as a delta over the REPLICA'S OWN reader.
 
-    **Why a delta and not per-process accounting.** NVML reports HOST pids. A
-    Ray pod has its own pid namespace, so matching NVML's pids against this
-    process's descendants can never succeed there however much VRAM the model
-    uses — measured twice, by a container probe on europa and by a live test on
-    KTH that returned "cpu" from a replica holding an A40. A delta on the
-    device this replica was ASSIGNED needs no pid at all, so the namespace
-    cannot silently zero it. There is deliberately no pid lookup left in this
-    class: a stub cannot hide a mismatch that the measurement never consults.
+    **The reader is passed in, and it must be the replica's CUDA reader.**
+    ``RuntimeDeployment`` already holds a ``CudaMemorySampler``
+    (``bioengine/_app/gpu_memory.py``): ``cuMemGetInfo`` on CUDA device 0 of
+    the replica's own ordering. Two reasons that is the only correct source
+    here, both learned the hard way:
 
-    **Not ``_get_memory_usage``.** That sums every device's usage, including
-    other tenants on cards this replica was never given.
+    1. **NVML's index is not CUDA's index.** ``CUDA_VISIBLE_DEVICES`` is read
+       by CUDA in its own order, which is FASTEST_FIRST unless
+       ``CUDA_DEVICE_ORDER=PCI_BUS_ID`` — and nothing in Ray or this repo sets
+       that (0 hits). Resolving the variable as an NVML index therefore watches
+       a DIFFERENT card from the one the child runs on whenever more than one
+       GPU is visible, and publishes a 0 that looks like a measurement.
+    2. **NVML's ``memoryUsed`` is untrue on the clusters this is for.** This
+       repo already documents it: on vGPU C-series time-slicing the guest's
+       NVML value latches stale readings (an idle GPU reporting ~14 GiB) and
+       carries a fixed offset, which is why ``cuMemGetInfo`` was introduced
+       (#160, naming KTH A40-16C and deNBI). A latched reading makes the delta
+       ~0 — the same false zero, on exactly the hardware the feature targets.
 
-    **Not ``torch.cuda.max_memory_allocated``.** Blind to TensorFlow and ONNX,
-    and it excludes the CUDA context — several hundred MB that anyone sizing a
-    card has to include.
+    **A zero delta is NOT a measurement.** A model that ran on a GPU never used
+    zero bytes, so a zero means the measurement missed it. That is unknown, and
+    unknown is written as NO field — never as ``0``, which a fit check would
+    read as "needs no GPU memory" and wave onto any card.
 
-    **What the number means.** ``used`` on the assigned device at its peak,
-    minus ``used`` before the child started. On a card nothing else is touching,
-    that is the model's own footprint. On a shared card a co-tenant allocating
-    during the run is counted in, so the number is an UPPER BOUND and says so:
-    ``exclusive: false`` and ``upper_bound: true``. An upper bound is the safe
-    direction for "does it fit?" — it can hide a model that would have fitted,
-    never recommend one that will not.
+    **Every number is an UPPER BOUND.** The reader is device-wide, so anything
+    else on the card during the run is inside the rise. The replica itself
+    always holds a CUDA context, so a "quiet card" cannot be established from
+    inside; rather than claim an exclusivity that cannot be checked, the field
+    reports ``exclusive: null`` and ``upper_bound: true`` always. An upper bound
+    is the safe direction for "does it fit?" — it can hide a model that would
+    have fitted, never recommend one that will not.
 
-    **It is also a LOWER bound in time.** Sampling cannot see a spike shorter
-    than its interval, so the interval travels with the number.
+    **Also a lower bound in time**: a spike shorter than the sampling interval
+    is invisible, so the interval travels with the number.
 
-    **A GPU run is never reported as CPU.** ``mode="cpu"`` is claimed ONLY from
-    this replica having no GPU assigned, read the way ``_get_accelerator_name``
-    reads it. If a GPU is assigned but the device cannot be read, ``result()``
-    returns ``None`` and the caller writes no field — absent, which reads as
-    unknown. A confident false value is worse than none.
+    **``mode="cpu"`` means no GPU is assigned to this replica**, read the way
+    ``_get_accelerator_name`` reads it, and nothing else.
     """
 
-    def __init__(self, interval_ms: int = _GPU_SAMPLE_INTERVAL_MS):
+    def __init__(
+        self,
+        reader=None,
+        device_name: Optional[str] = None,
+        interval_ms: int = _GPU_SAMPLE_INTERVAL_MS,
+    ):
+        #: callable -> (used_bytes, total_bytes) device-wide, from the
+        #: replica's own CUDA context. None means nothing can be measured.
+        self._reader = reader
+        self._device_name = device_name
         self.interval_ms = int(interval_ms)
         self._stop = None
         self._thread = None
         self._baseline_used = None
-        self._baseline_procs = None
         self._peak_used = None
-        self._max_procs = 0
-        self._device_name = None
         self._device_total = None
         self._usable = False
         self._error = None
@@ -873,116 +884,44 @@ class _PeakGpuMemorySampler:
         self.stop()
         return False
 
-    @staticmethod
-    def _process_count(pynvml, handle) -> Optional[int]:
-        """How many compute processes are on the device, or None if the driver
-        will not say. Used ONLY to judge exclusivity, never to attribute."""
-        for name in (
-            "nvmlDeviceGetComputeRunningProcesses_v3",
-            "nvmlDeviceGetComputeRunningProcesses_v2",
-            "nvmlDeviceGetComputeRunningProcesses",
-        ):
-            fn = getattr(pynvml, name, None)
-            if fn is None:
-                continue
-            try:
-                return len(fn(handle))
-            except Exception:
-                continue
-        return None
-
-    def _resolve_handle(self, pynvml):
-        """The handle for the device Ray assigned, never physical index 0.
-
-        Ray writes ``CUDA_VISIBLE_DEVICES`` from its own NVML enumeration, so
-        reading it back through NVML recovers the card it actually gave us.
-        """
-        spec = self._assigned_device().split(",")[0].strip()
-        if not spec:
-            return None
-        if spec.startswith(("GPU-", "MIG-")):
-            return pynvml.nvmlDeviceGetHandleByUUID(spec.encode())
-        return pynvml.nvmlDeviceGetHandleByIndex(int(spec))
-
-    def _read(self, pynvml, handle):
-        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-        return int(info.used), int(info.total)
-
-    def _prime(self, pynvml):
-        """Resolve the assigned device and take the BEFORE reading.
-
-        Split from ``_loop`` so the measurement can be driven one step at a
-        time in a test without a thread and without stubbing the thing being
-        measured. Returns the handle, or ``None`` if the device is unreadable.
-        """
-        # Resolution failure is handled HERE rather than only in ``_loop``'s
-        # outer guard, so a direct caller and the thread reach the same state:
-        # ``_usable`` false, which ``result()`` turns into no field.
+    def _prime(self) -> bool:
+        """Take the BEFORE reading. Split from ``_loop`` so the measurement can
+        be driven a step at a time in a test without a thread."""
+        if self._reader is None:
+            self._error = "this replica has no CUDA memory reader"
+            return False
         try:
-            handle = self._resolve_handle(pynvml)
+            used, total = self._reader()
         except Exception as e:
-            self._error = f"the assigned device could not be resolved: {e}"
-            return None
-        if handle is None:
-            self._error = "no device is assigned to this replica"
-            return None
-        used, total = self._read(pynvml, handle)
-        self._baseline_used = used
-        self._peak_used = used
-        self._device_total = total
-        self._baseline_procs = self._process_count(pynvml, handle)
-        self._max_procs = self._baseline_procs or 0
-        try:
-            raw = pynvml.nvmlDeviceGetName(handle)
-            self._device_name = raw.decode() if isinstance(raw, bytes) else str(raw)
-        except Exception:
-            self._device_name = None
+            self._error = f"the CUDA reader failed: {e}"
+            return False
+        self._baseline_used = int(used)
+        self._peak_used = int(used)
+        self._device_total = int(total)
         self._usable = True
-        return handle
+        return True
 
-    def _tick(self, pynvml, handle) -> None:
-        """One sample: keep the high-water mark of used memory and of the
-        device's compute-process count."""
+    def _tick(self) -> None:
         try:
-            used, _ = self._read(pynvml, handle)
+            used, _total = self._reader()
         except Exception:
             return
+        used = int(used)
         if self._peak_used is None or used > self._peak_used:
             self._peak_used = used
-        n = self._process_count(pynvml, handle)
-        if n is not None and n > self._max_procs:
-            self._max_procs = n
 
     def _loop(self) -> None:
         if not self._assigned_device():
-            # No GPU for this replica: nothing to sample, and result() will
-            # say "cpu" on this basis alone.
+            return
+        if not self._prime():
             return
         try:
-            import pynvml
-        except Exception as e:
-            self._error = f"pynvml unavailable: {e}"
-            return
-        try:
-            pynvml.nvmlInit()
-        except Exception as e:
-            self._error = f"nvmlInit failed: {e}"
-            return
-        try:
-            handle = self._prime(pynvml)
-            if handle is None:
-                return
             while True:
                 if self._stop.wait(self.interval_ms / 1000.0):
                     break
-                self._tick(pynvml, handle)
+                self._tick()
         except Exception as e:
             self._error = f"sampling failed: {e}"
-        finally:
-            try:
-                pynvml.nvmlShutdown()
-            except Exception:
-                pass
 
     def result(self, framework: Optional[str] = None) -> Optional[dict]:
         """The ``gpu_memory`` field, or ``None`` to write no field at all.
@@ -992,8 +931,6 @@ class _PeakGpuMemorySampler:
         """
         measured_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if not self._assigned_device():
-            # Never 0: zero would read as "needs no GPU memory" and let a fit
-            # check recommend the model onto a card it never touched.
             return {
                 "mode": "cpu",
                 "peak_mb": None,
@@ -1009,17 +946,20 @@ class _PeakGpuMemorySampler:
         if not self._usable or self._baseline_used is None:
             logger.info(
                 "\u2139\ufe0f [test] GPU memory not measured "
-                f"({self._error or 'the assigned device could not be read'}); "
+                f"({self._error or 'the device could not be read'}); "
                 "the report will carry no gpu_memory field."
             )
             return None
         delta = max((self._peak_used or 0) - self._baseline_used, 0)
-        # Exclusive only if the card was QUIET when we started and never held
-        # more than one compute process while we watched. A co-tenant that
-        # joins and leaves between samples is not visible; that is why the
-        # flag is reported rather than assumed, and why the shared case is
-        # published as an upper bound instead of a measurement.
-        exclusive = bool(self._baseline_procs == 0 and self._max_procs <= 1)
+        if delta <= 0:
+            # A model that ran on a GPU never used zero bytes, so this is the
+            # measurement missing it -- an unreadable card, a latched reading,
+            # or a run shorter than one sample. Unknown, not 0.
+            logger.info(
+                "\u2139\ufe0f [test] GPU memory delta was zero on a GPU replica; "
+                "recording it as unmeasured rather than as 0 MB."
+            )
+            return None
         return {
             "mode": "cuda",
             "peak_mb": round(delta / (1024 * 1024), 1),
@@ -1033,8 +973,11 @@ class _PeakGpuMemorySampler:
             "framework": framework,
             "method": _GPU_MEASUREMENT_METHOD,
             "sample_interval_ms": self.interval_ms,
-            "exclusive": exclusive,
-            "upper_bound": not exclusive,
+            # Device-wide reader + the replica's own context: a quiet card
+            # cannot be established from in here, so exclusivity is unknown
+            # and the number is always conservative.
+            "exclusive": None,
+            "upper_bound": True,
         }
 
 
@@ -1616,7 +1559,14 @@ class RuntimeDeployment:
             # set is quiet before sampling starts. ``finally`` rather than a
             # ``with`` over this whole block only because the block is large;
             # either way the thread must not outlive a raising test.
-            gpu_sampler = _PeakGpuMemorySampler().start()
+            # The reader MUST be the replica's own CUDA sampler: it reads the
+            # card the child actually inherits, and it is truthful on the vGPU
+            # profiles where NVML's memoryUsed latches (#160).
+            _cuda = getattr(self, "_bioengine_gpu_sampler", None)
+            gpu_sampler = _PeakGpuMemorySampler(
+                reader=(_cuda.sample if _cuda is not None else None),
+                device_name=self._get_accelerator_name(),
+            ).start()
             try:
                 # Run the sync ``_test`` in a thread so it doesn't block
                 # this replica's asyncio loop. ``_test`` blocks on
