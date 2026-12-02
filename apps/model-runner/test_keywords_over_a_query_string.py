@@ -86,8 +86,12 @@ class _FakeArtifactManager:
     async def list(self, parent_id=None, filters=None, keywords=None, limit=None, **kw):
         self.received = keywords
         if isinstance(keywords, list):
-            # a model matches if it carries ANY of the requested tags, exactly
-            names = [n for n in _EVERYTHING if any(k in _TAGS[n] for k in keywords)]
+            # A model matches only if it carries ALL the requested tags.
+            # Measured live and ruled on #1215: the comma form is an AND, not an
+            # OR -- nuclei alone returned 36, segmentation alone 130, and
+            # "nuclei,segmentation" 31, the intersection, where the union would
+            # be 135. A double that ORs would let a wrong implementation pass.
+            names = [n for n in _EVERYTHING if all(k in _TAGS[n] for k in keywords)]
         else:
             # a str (or None) is ignored: the measured no-op that hid this bug
             names = list(_EVERYTHING)
@@ -225,7 +229,9 @@ async def test_a_comma_separated_value_becomes_several_tags():
         "segmentation",
     ], e.artifact_manager.received
     ids = sorted(m.get("model_id") for m in out)
-    assert ids == ["affable-shark", "chatty-frog", "impartial-shrimp"], ids
+    # AND, so only the models carrying BOTH tags: impartial-shrimp has
+    # segmentation but not nuclei, so it is correctly absent.
+    assert ids == ["affable-shark", "chatty-frog"], ids
 
 
 @pytest.mark.asyncio

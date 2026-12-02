@@ -30,7 +30,7 @@ import traceback
 import uuid
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Set, Union
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple, Union
 
 import bioengine
 import httpx
@@ -675,6 +675,51 @@ class EntryDeployment:
     # Bounds both the in-memory record and the on-disk request dir that
     # backs it, whether or not the caller ever polls.
     _INFER_JOBS_TTL_SEC = 3600
+    #: WHERE THE RPC TRANSPORT STOPS SENDING A MESSAGE WHOLE.
+    #:
+    #: Read out of ``hypha_rpc`` 0.21.40, the version this app pins:
+    #: ``CHUNK_SIZE = 1024 * 256`` and a message is sent in one piece only
+    #: while the package is ``<= CHUNK_SIZE + 1024``. The package itself is
+    #: ``msgpack.packb(main_message) + msgpack.packb(extra_data)``.
+    #:
+    #: The rule agrees with the measurement, taken through
+    #: ``get_infer_status`` on a CPU-only instance:
+    #:
+    #:     encoded ~262,467 bytes -> returns in 0.04 s
+    #:     encoded ~263,486 bytes -> never returns (>60 s)
+    #:     the same bytes over HTTP            -> 0.09 s
+    _RPC_WHOLE_MESSAGE_MAX_BYTES = 1024 * 256 + 1024  # CHUNK_SIZE + 1024 = 263,168
+
+    #: Headroom for the two framings ``_encoded_progress_size`` cannot see.
+    #: It packs the progress dict; the wire also carries
+    #: ``msgpack.packb(main_message)`` and the ``{"args": [...]}`` wrapper
+    #: around the return, and ``main_message`` holds the workspace, client and
+    #: callback ids, whose lengths vary per connection.
+    #:
+    #: MEASURED 2026-12-02 against ``hypha_rpc`` 0.21.40:
+    #:
+    #:     observed ids on the live instance -> 182 + 20 = 202 bytes
+    #:     long workspace, session callback
+    #:       and a ``parent`` field           -> 355 + 20 = 375 bytes
+    #:
+    #: This is bounded from BOTH sides, so it is not free to round up:
+    #: below ~375 a long-id connection stalls, and above ~753 the documented
+    #: tutorial result (262,415 encoded) stops being sent inline. 512 sits in
+    #: that window with slack either way, and
+    #: ``test_the_frame_margin_covers_the_real_frame_without_evicting_the_tutorial``
+    #: fails if it is moved out of it.
+    _RPC_OUTER_FRAME_MARGIN_BYTES = 512
+
+    # How long a presigned result URL lives. MEASURED 2026-12-01 against
+    # ``public/s3-storage``: ``get_file(file_path=..., use_proxy=True)`` returns a
+    # SigV4 link with ``X-Amz-Expires=3600``. It is NOT a default this app can
+    # override -- passing ``ttl`` to ``get_file`` is REJECTED by the service, unlike
+    # ``put_file`` which does take one. So this number mirrors the service and must
+    # not be read as a setting.
+    _RESULT_URL_TTL_SEC = 3600
+    # Re-mint this long before expiry rather than exactly at it, so a caller that
+    # fetches a URL it has just been handed does not race the deadline.
+    _RESULT_URL_RESIGN_MARGIN_SEC = 300
 
     # Per-request scratch on the app's shared PVC-backed HOME. EntryDeployment
     # writes ``input/<key>.npy`` here on ``infer()`` receipt so large
@@ -1642,6 +1687,20 @@ class EntryDeployment:
             # poll on THIS replica has read the outputs into ``result``.
             # Not persisted — a fresh replica re-reads them off disk.
             "_result_materialized": False,
+            # NOT underscore-prefixed, deliberately: ``_write_infer_job_file`` strips
+            # every key starting with ``_``, and these two must SURVIVE a replica
+            # replacement. The underscore marks per-replica state (``_task``,
+            # ``_result_materialized``); these describe durable S3 objects. They do
+            # not leak to callers because ``_infer_job_progress`` builds an explicit
+            # dict rather than returning the record.
+            # ``{output_key: s3 file_path}`` once the outputs have been
+            # materialised as download URLs. Kept so a later poll can RE-MINT an
+            # expired URL without re-uploading the array: minting is a pure
+            # signature over a path (``_get_download_url``).
+            "result_url_paths": None,
+            # When the URLs currently in ``result`` were minted, so staleness is a
+            # subtraction rather than a guess.
+            "result_urls_minted_at": None,
             # Background asyncio.Task handle for ``cancel_request``. Never
             # surfaced in the progress dict.
             "_task": None,
@@ -2556,6 +2615,61 @@ class EntryDeployment:
         )
         return array
 
+    async def _upload_array_for_result(self, array: np.ndarray) -> Tuple[str, str]:
+        """Upload one array and return ``(download_url, file_path)``.
+
+        ``_save_array_to_temp_file`` returns only the URL and discards the path,
+        which is fine for a one-shot conversion but makes re-minting impossible.
+        The path is what lets a later poll hand out a fresh URL for the SAME
+        object instead of re-uploading it.
+        """
+        upload_info = await self.get_upload_url(file_type=".npy")
+        file_path = upload_info["file_path"]
+        buffer = BytesIO()
+        np.save(buffer, array)
+        await self.model_cache.client.put(
+            upload_info["upload_url"], data=buffer.getvalue()
+        )
+        url = await self._get_download_url(file_path)
+        return url, file_path
+
+    async def _resign_result_urls_if_stale(self, job: dict) -> None:
+        """Re-mint the result's download URLs when they are at or near expiry.
+
+        Materialising once is not enough on its own: a presigned URL dies after
+        ``_RESULT_URL_TTL_SEC`` and a job polled later would otherwise be handed a
+        URL that 403s, with nothing in the payload saying why.
+
+        **This is a LIVE production state, not a hypothetical.** An earlier version
+        of this docstring claimed the opposite, reasoning that the job is swept at
+        ``completed_at + _INFER_JOBS_TTL_SEC`` before its URL expires. That is
+        wrong: ``_sweep_expired_infer_jobs`` is called ONLY from
+        ``_new_infer_job``, and ``get_infer_status`` checks no TTL at all. So on an
+        idle service -- no further ``infer()`` calls -- a completed job stays
+        pollable indefinitely while its URL dies an hour after minting. Without
+        this re-mint such a poll hands back a URL that 403s, with nothing in the
+        payload saying why.
+
+        The margin window, ``mint + TTL - margin`` onwards, is reachable even when
+        a new submit does sweep.
+        """
+        paths = job.get("result_url_paths")
+        minted = job.get("result_urls_minted_at")
+        if not paths or minted is None:
+            return
+        age = time.time() - minted
+        if age < (self._RESULT_URL_TTL_SEC - self._RESULT_URL_RESIGN_MARGIN_SEC):
+            return
+        logger.info(
+            f"🔁 Re-minting {len(paths)} result URL(s) for request "
+            f"{job['job_id']!r}: the previous set is {age:.0f}s old against a "
+            f"{self._RESULT_URL_TTL_SEC}s lifetime."
+        )
+        refreshed = {k: await self._get_download_url(fp) for k, fp in paths.items()}
+        job["result"] = refreshed
+        job["result_urls_minted_at"] = time.time()
+        await self._persist_infer_job(job)
+
     async def _save_array_to_temp_file(self, array: np.ndarray) -> str:
         """
         Save a NumPy array to a temporary ``.npy`` file in S3 and return a presigned download URL.
@@ -2915,9 +3029,16 @@ class EntryDeployment:
         #
         # KNOWN LIMIT, not fixed here and not fixable in this method: a repeated
         # parameter, ``?keywords=nuclei&keywords=segmentation``, delivers only ONE
-        # value to this function. The other is gone before the call, so the filter
-        # silently uses a single tag. Callers wanting several tags over HTTP should
-        # use the comma form, or POST/RPC with a real list.
+        # value to this function -- the LAST one, measured live 2026-12-01: that
+        # query returns exactly the ``segmentation`` result, not the ``nuclei``
+        # one. The other value is gone before the call, so the filter silently
+        # uses a single tag. Callers wanting several tags over HTTP should use the
+        # comma form, or POST/RPC with a real list.
+        #
+        # Also measured the same day, and worth knowing before reading the filter
+        # as a widening one: the comma form is an AND. ``nuclei`` matches 36
+        # models, ``segmentation`` 130, and ``nuclei,segmentation`` 31 -- exactly
+        # the intersection, where the union is 135.
         if isinstance(keywords, str):
             parsed = [k.strip() for k in keywords.split(",")]
             parsed = [k for k in parsed if k]
@@ -4299,7 +4420,9 @@ class EntryDeployment:
         ),
         return_download_url: Optional[bool] = Field(
             False,
-            description="If True, each array in the output will be saved to a temporary .npy file in S3 and the output value will be a presigned download URL (str) instead of the raw np.ndarray. The URL is valid for 1 hour.",
+            description="If True, each array in the output is saved to a .npy file in S3 and the output value is a presigned download URL (str) instead of the raw np.ndarray. The URL is valid for 1 hour and is RE-SIGNED automatically if you poll after it expires, so a long-lived poll loop keeps working. "
+            "RECOMMENDED FOR HTTP CALLERS: a raw ndarray cannot be JSON-encoded, so over the HTTP route an inline array result fails to encode; this flag is the documented way to get a result you can fetch. The service cannot tell an HTTP caller from an RPC one, so it cannot do this for you. "
+            "Leaving it False returns small arrays inline, unchanged. A result that would not fit in ONE RPC message is returned as URLs regardless of this flag, because an inline result that large does not come back over the RPC transport at all. The limit is hypha_rpc's: a message is sent whole only up to CHUNK_SIZE + 1024 = 263,168 bytes, and the encoded result has to fit inside that along with the message frame.",
         ),
     ) -> str:
         """
@@ -4334,9 +4457,25 @@ class EntryDeployment:
         including across a replica replacement, so scaling the app to
         zero between submit and collect does not lose the result.
 
-        When ``return_download_url=True`` the ``result`` maps output
-        keys to presigned S3 URLs instead of raw arrays; the S3 upload
-        happens on the poll that materialises the result.
+        **How array outputs come back depends on their size.** A result that
+        fits in ONE RPC message is returned INLINE as ``{output_key: np.ndarray}``
+        -- unchanged behaviour. A larger one is returned as
+        ``{output_key: presigned download URL}``, because an inline result that
+        large does not come back over the RPC transport at all. The size is the
+        result's real msgpack encoding, not a guess, and it is measured against
+        hypha_rpc's whole-message limit of 263,168 bytes less the frame the
+        transport wraps around it.
+
+        ``return_download_url=True`` returns URLs at ANY size, and is the
+        documented path for an HTTP caller: over HTTP an inline ndarray cannot
+        be JSON-encoded, and the service cannot tell an HTTP caller from an RPC
+        one, so it cannot choose this for you. It also decides whether the
+        ``.npy`` files are kept: left False they are kept, so a URL (when size
+        forced one) is a convenience over a result that still exists; set True
+        they are deleted and the presigned files are the only copy.
+
+        A URL lives one hour from minting. Poll again to get a fresh one: a poll
+        at or near expiry re-mints without re-uploading.
 
         Raises:
             ValueError: if ``model_id`` is a URL, or the resolved
@@ -4741,6 +4880,42 @@ class EntryDeployment:
             # instead of a bare "unknown request_id".
             await self._persist_infer_job(job)
 
+    def _encoded_progress_size(self, job: dict) -> int:
+        """Bytes the status response actually packs to, for THIS job.
+
+        Measured, not estimated. Earlier versions of this compared raw
+        ``nbytes`` and then a hand-calibrated estimate; both were wrong in a
+        direction that left a band of results sitting inline and never coming
+        back, which is the failure this conversion exists to prevent. Every
+        calibration constant removed here is one that cannot be wrong.
+
+        ``hypha_rpc`` packs the payload with msgpack, and an ndarray crosses as
+        ``{_rtype, _rvalue, _rshape, _rdtype}`` -- the shape the app's own
+        frontend decodes. Packing the real progress dict with those
+        substitutions therefore measures what the caller will receive, leaving
+        only the outer frame (``_RPC_OUTER_FRAME_MARGIN_BYTES``) unmeasured
+        because its ids vary per connection.
+        """
+        import msgpack
+
+        def _wire(obj):
+            if isinstance(obj, np.ndarray):
+                return {
+                    "_rtype": "ndarray",
+                    "_rvalue": obj.tobytes(),
+                    "_rshape": list(obj.shape),
+                    "_rdtype": str(obj.dtype),
+                }
+            if isinstance(obj, dict):
+                return {k: _wire(v) for k, v in obj.items()}
+            if isinstance(obj, (list, tuple)):
+                return [_wire(v) for v in obj]
+            return obj
+
+        return len(
+            msgpack.packb(_wire(self._infer_job_progress(job)), use_bin_type=True)
+        )
+
     async def _materialize_infer_result(self, job: dict) -> None:
         """Read outputs off disk, apply ``return_download_url`` conversion
         if requested, and cache the result on the job. Called at most once
@@ -4779,19 +4954,99 @@ class EntryDeployment:
             await self._persist_infer_job(job)
             return
 
-        if job["return_download_url"]:
-            converted: Dict[str, str] = {}
-            for key, array in outputs.items():
-                converted[key] = await self._save_array_to_temp_file(array)
-            job["result"] = converted
-            job["_result_materialized"] = True
-            await self._persist_infer_job(job)
-            # The presigned URLs are the durable copy now.
-            await asyncio.to_thread(shutil.rmtree, str(output_dir), ignore_errors=True)
+        # WHEN A RESULT BECOMES URLS, AND WHY THE SIZE DECIDES IT.
+        #
+        # A small array result crosses the RPC transport today and callers rely
+        # on it — the app's own frontend decodes ndarrays, and so does the
+        # tutorial. So small results are left EXACTLY as they were: inline,
+        # unchanged, not a URL. An earlier version of this code converted
+        # unconditionally and justified it with "no working caller is changed",
+        # which was false: it broke the shipped UI, the notebook and the README.
+        #
+        # What cannot cross is a LARGE result. Measured on the live service with
+        # a payload of controlled size, read through this very method:
+        #
+        #     RPC response 262,467 bytes  ->  returns in 0.04 s
+        #     RPC response 263,486 bytes  ->  never returns (>60 s)
+        #     the same 263,491 bytes over HTTP  ->  0.09 s
+        #
+        # So the RPC transport has a CLIFF about a kilobyte wide, and one
+        # kilobyte past it the caller gets no answer at all rather than a slow
+        # one. The limit is therefore the LAST SIZE MEASURED TO WORK, not a
+        # round number below it: a margin would convert results that return
+        # inline today, which is exactly what a 128 KiB guess did to the
+        # documented tutorial example.
+        #
+        # ``return_download_url=True`` still forces URLs whatever the size —
+        # that is the documented request, and it stays the reliable path for an
+        # HTTP caller, which cannot be detected from inside the service (the
+        # transport is not reported: ``connection_type`` reads "websocket" for
+        # both routes).
+        # MEASURE the inline candidate rather than estimating it. Pack the
+        # progress dict the caller would receive and compare it against the
+        # transport's own cut. A calibrated estimate was wrong twice: first by
+        # ignoring the per-output header, then by undercounting the envelope by
+        # ~207 bytes, and each time a band of results stayed inline and then
+        # never came back. One msgpack of a few hundred kB, once per job on the
+        # first poll, removes the whole class of error.
+        raw_bytes = sum(int(a.nbytes) for a in outputs.values())
+        job["result"] = outputs  # the candidate, as a caller would see it
+
+        #: What the ENCODED progress dict may come to and still be sent whole.
+        budget = self._RPC_WHOLE_MESSAGE_MAX_BYTES - self._RPC_OUTER_FRAME_MARGIN_BYTES
+        # Pack ONLY when the packing can change the answer. msgpack never makes
+        # an ndarray smaller, so `raw_bytes > budget` already settles it, and a
+        # caller that asked for URLs is getting them whatever the size. Packing
+        # anyway would copy the whole result twice -- once in ``tobytes()``, once
+        # in ``packb`` -- on this event loop, which on a 4 GB replica serving
+        # `max_ongoing_requests=10` means a 256 MB result blocks every status
+        # poll for ~0.5 s and adds ~0.7 GB of transient memory, for an answer
+        # already in hand. Measured 2026-12-02. Past the short-circuit the
+        # candidate is at most `budget` bytes, so the pack is sub-millisecond.
+        encoded_whole: Optional[int] = None
+        if job["return_download_url"] or raw_bytes > budget:
+            over_threshold = raw_bytes > budget
         else:
+            encoded_whole = self._encoded_progress_size(job)
+            over_threshold = encoded_whole > budget
+        size_note = (
+            f"{raw_bytes} raw bytes"
+            if encoded_whole is None
+            else f"{raw_bytes} raw bytes, {encoded_whole} encoded"
+        )
+        if not job["return_download_url"] and not over_threshold:
+            # Today's behaviour, byte for byte: the arrays go back inline.
             job["result"] = outputs
             job["_result_materialized"] = True
             await self._persist_infer_job(job)
+            logger.info(
+                f"📤 Materialized {len(outputs)} output(s) inline for request "
+                f"{request_id!r} ({size_note}, at or under the {budget}-byte "
+                f"budget for one whole RPC message)."
+            )
+            return
+
+        if over_threshold and not job["return_download_url"]:
+            logger.info(
+                f"🔗 Result for request {request_id!r} is {size_note}, over the "
+                f"{budget}-byte budget for one whole RPC message, so it is "
+                f"returned as download URLs: an inline result this large does "
+                f"not come back over the RPC transport at all."
+            )
+        converted: Dict[str, str] = {}
+        url_paths: Dict[str, str] = {}
+        for key, array in outputs.items():
+            url, file_path = await self._upload_array_for_result(array)
+            converted[key] = url
+            url_paths[key] = file_path
+        job["result"] = converted
+        job["result_url_paths"] = url_paths
+        job["result_urls_minted_at"] = time.time()
+        job["_result_materialized"] = True
+        await self._persist_infer_job(job)
+        if job["return_download_url"]:
+            # The caller asked for URLs; the presigned files are the durable copy.
+            await asyncio.to_thread(shutil.rmtree, str(output_dir), ignore_errors=True)
 
         logger.info(
             f"📤 Materialized {len(outputs)} output(s) for request " f"{request_id!r}."
@@ -4826,9 +5081,30 @@ class EntryDeployment:
             }
 
         On the FIRST poll after ``result`` becomes available the
-        outputs are read off ``<request_id>/output/*.npy`` and cached in
-        memory, converted to presigned S3 URLs if
-        ``return_download_url=True`` was set on submit. Subsequent polls
+        outputs are read off ``<request_id>/output/*.npy`` and cached.
+
+        ``result`` holds EITHER the arrays or download URLs, decided by size:
+
+        * **small enough to be sent in one RPC message** (its real msgpack
+          encoding, plus the frame the transport adds, fits in 263,168 bytes)
+          -- the arrays are
+          returned inline, as ``{output_key: np.ndarray}``. This is unchanged
+          behaviour and what the app's own frontend and the tutorial decode.
+        * **too large for one RPC message** -- ``{output_key: presigned download URL}``.
+          Not a preference: an inline result that large does not come back over
+          the RPC transport at all. Measured through this method, an RPC
+          response of 262,467 bytes returns in 0.04 s and one of 263,486 bytes
+          never returns, while HTTP serves the same bytes in 0.09 s.
+        * ``return_download_url=True`` on submit -- URLs at ANY size, and the
+          ``.npy`` files are then dropped because the URLs are the durable copy.
+          This is the documented path for an HTTP caller, where an inline
+          ndarray cannot be JSON-encoded at all. The service cannot detect the
+          caller's transport, so it cannot choose this for you.
+
+        Each URL is valid for one hour from minting. A poll at or near expiry
+        re-mints the URLs for the same objects, so a later poll is handed a
+        working URL rather than an expired one, and no array is uploaded twice.
+        Subsequent polls
         return the cached result until the TTL (1 hour after completion)
         sweeps it.
 
@@ -4851,5 +5127,9 @@ class EntryDeployment:
         # error stored via ``_execute_infer``, so nothing to materialise.
         if job["state"] == "completed" and not job["_result_materialized"]:
             await self._materialize_infer_result(job)
+
+        # A result materialised on an earlier poll carries URLs with a finite
+        # lifetime. Hand out fresh ones rather than expired ones.
+        await self._resign_result_urls_if_stale(job)
 
         return self._infer_job_progress(job)
