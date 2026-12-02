@@ -51,102 +51,143 @@ def _app_module_names() -> Set[str]:
     }
 
 
-def _bare_doubles(source: str, app_modules: Set[str], label: str) -> List[str]:
-    """Doubles of app modules in *source* that do not copy the real namespace.
+def _installed_doubles(tree: ast.AST) -> List[tuple]:
+    """Every ``(name, value_node, lineno)`` put into ``sys.modules``.
 
-    A double is a call ``types.ModuleType("x")``. It counts as inheriting if the
-    function that builds it also calls ``<something>.__dict__.update(...)``.
-    Both are read from the parse tree, so prose naming either one is invisible.
+    KEYED ON INSTALLATION, NOT CONSTRUCTION. An earlier version matched
+    ``types.ModuleType("x")`` and therefore saw one spelling out of several: a
+    review planted ``from types import ModuleType; ModuleType("training")``,
+    ``types.ModuleType(name="pool")`` and a ``SimpleNamespace`` installed under
+    the same key, and all three walked past it. What makes an object a stand-in
+    is that it is put into ``sys.modules`` under a module's name; how it was
+    built is incidental, so that is what is read here.
     """
+    found = []
+    for node in ast.walk(tree):
+        # monkeypatch.setitem(sys.modules, "name", obj)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "setitem"
+            and len(node.args) == 3
+        ):
+            tgt, key, val = node.args
+            if (
+                isinstance(tgt, ast.Attribute)
+                and tgt.attr == "modules"
+                and isinstance(key, ast.Constant)
+                and isinstance(key.value, str)
+            ):
+                found.append((key.value, val, node.lineno))
+        # sys.modules["name"] = obj
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if (
+                    isinstance(t, ast.Subscript)
+                    and isinstance(t.value, ast.Attribute)
+                    and t.value.attr == "modules"
+                    and isinstance(t.slice, ast.Constant)
+                    and isinstance(t.slice.value, str)
+                ):
+                    found.append((t.slice.value, node.value, node.lineno))
+    return found
+
+
+def _copies_namespace(scope: ast.AST) -> bool:
+    """Does *scope* contain a ``<x>.__dict__.update(...)`` call?"""
+    for sub in ast.walk(scope):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "update"
+            and isinstance(sub.func.value, ast.Attribute)
+            and sub.func.value.attr == "__dict__"
+        ):
+            return True
+    return False
+
+
+def _bare_doubles(source: str, app_modules: Set[str], label: str) -> List[str]:
+    """App-module stand-ins in *source* that do not copy the real namespace."""
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:  # a file that cannot parse is a louder problem
         return [f"{label}: could not parse ({exc.msg})"]
 
-    def _is_module_type(call: ast.Call) -> bool:
-        f = call.func
-        return (
-            isinstance(f, ast.Attribute)
-            and f.attr == "ModuleType"
-            and isinstance(f.value, ast.Name)
-            and f.value.id == "types"
-        )
-
-    def _copies_namespace(node: ast.AST) -> bool:
-        for sub in ast.walk(node):
-            if not isinstance(sub, ast.Call):
-                continue
-            f = sub.func
-            if (
-                isinstance(f, ast.Attribute)
-                and f.attr == "update"
-                and isinstance(f.value, ast.Attribute)
-                and f.value.attr == "__dict__"
-            ):
-                return True
-        return False
-
-    # Map each ModuleType call to the function that contains it.
-    offenders = []
     scopes = [
         n
         for n in ast.walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
-    for call in [
-        n for n in ast.walk(tree) if isinstance(n, ast.Call) and _is_module_type(n)
-    ]:
-        if not call.args or not isinstance(call.args[0], ast.Constant):
-            continue
-        name = call.args[0].value
-        if not isinstance(name, str) or name not in app_modules:
+    offenders = []
+    for name, _value, lineno in _installed_doubles(tree):
+        if name not in app_modules:
             continue  # third-party: exempt, see the module docstring
-        # The scope to search for the namespace copy: the innermost function
-        # containing the call, or the module itself when the call is at top
-        # level. Defaulting to "no scope" instead of the module made the
-        # control fail -- its synthetic source builds the double at module
-        # level, which is how the omission showed up at all.
         holder: ast.AST = tree
         for sc in scopes:
-            if (
-                sc.lineno
-                <= call.lineno
-                <= (getattr(sc, "end_lineno", None) or call.lineno)
-            ):
+            end = getattr(sc, "end_lineno", None) or sc.lineno
+            if sc.lineno <= lineno <= end:
                 if holder is tree or sc.lineno > holder.lineno:  # type: ignore[attr-defined]
                     holder = sc
         if _copies_namespace(holder):
             continue
-        offenders.append(f"{label}:{call.lineno} builds a bare double of {name!r}")
+        offenders.append(f"{label}:{lineno} installs a bare stand-in for {name!r}")
     return offenders
 
 
-def test_the_detector_flags_a_bare_double_and_clears_an_inheriting_one() -> None:
+def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
     """CONTROL, and it runs FIRST because the arm below passes when it is empty.
 
     A scan that matched nothing and a scan that never ran print the same thing.
-    These two synthetic sources differ only in the namespace copy, so the
-    detector has to separate them or the arm beneath is decoration.
+
+    The four spellings below are not invented: a review planted them against an
+    earlier version of this check that keyed on ``types.ModuleType("literal")``,
+    and three of the four walked straight past it. They are kept here so that
+    regression cannot return quietly.
     """
-    app = {"training"}
+    app = {"training", "pool"}
 
-    bare = 'mod = types.ModuleType("training")\nmod.get_status = lambda s: {}\n'
-    assert _bare_doubles(bare, app, "synthetic"), "the detector missed a bare double"
+    planted = {
+        "plain constructor": (
+            'mod = types.ModuleType("training")\n'
+            'monkeypatch.setitem(sys.modules, "training", mod)\n'
+        ),
+        "imported constructor": (
+            "from types import ModuleType\n"
+            'mod = ModuleType("training")\n'
+            'monkeypatch.setitem(sys.modules, "training", mod)\n'
+        ),
+        "keyword argument": (
+            'mod = types.ModuleType(name="pool")\n'
+            'monkeypatch.setitem(sys.modules, "pool", mod)\n'
+        ),
+        "not a module at all": (
+            "mod = types.SimpleNamespace(get_status=lambda s: {})\n"
+            'monkeypatch.setitem(sys.modules, "training", mod)\n'
+        ),
+        "direct assignment": ('sys.modules["training"] = types.SimpleNamespace()\n'),
+    }
+    missed = [k for k, src in planted.items() if not _bare_doubles(src, app, "planted")]
+    assert not missed, f"the detector walked past these spellings: {missed}"
 
+    # ...and it clears one that copies the real namespace, whatever the spelling.
     inheriting = (
         "import training as _real\n"
         'mod = types.ModuleType("training")\n'
         "mod.__dict__.update(_real.__dict__)\n"
-        "mod.get_status = lambda s: {}\n"
+        'monkeypatch.setitem(sys.modules, "training", mod)\n'
     )
     assert not _bare_doubles(
-        inheriting, app, "synthetic"
-    ), "the detector flagged a double that does copy the real namespace"
+        inheriting, app, "planted"
+    ), "the detector flagged a stand-in that does copy the real namespace"
 
-    # And a third-party double must stay exempt however it is written.
-    third_party = 'mod = types.ModuleType("torch")\nmod.cuda = None\n'
+    # A third-party stand-in stays exempt however it is written.
+    third_party = (
+        'mod = types.ModuleType("torch")\n'
+        'monkeypatch.setitem(sys.modules, "torch", mod)\n'
+    )
     assert not _bare_doubles(
-        third_party, app, "synthetic"
+        third_party, app, "planted"
     ), "the detector reached outside this app's own modules"
 
 
@@ -160,14 +201,28 @@ def test_no_test_builds_a_bare_double_of_an_app_module() -> None:
     )
 
     scanned = 0
+    seen = 0
     offenders: List[str] = []
     for path in sorted(APP_DIR.glob("test_*.py")):
         if path.name == Path(__file__).name:
             continue
         scanned += 1
-        offenders += _bare_doubles(path.read_text(), app_modules, path.name)
+        source = path.read_text()
+        seen += sum(
+            1
+            for name, _v, _l in _installed_doubles(ast.parse(source))
+            if name in app_modules
+        )
+        offenders += _bare_doubles(source, app_modules, path.name)
 
     assert scanned > 10, f"only {scanned} test files scanned; the glob is wrong"
+    # NOT VACUOUS. With no stand-ins found this arm would pass on a suite full of
+    # bare ones, which is the same green as a suite with none. The count is the
+    # difference between "all of them inherit" and "I could not see any".
+    assert seen >= 3, (
+        f"only {seen} app-module stand-ins found across {scanned} files; the "
+        "detector has stopped seeing them and this arm is passing on nothing"
+    )
     assert not offenders, (
         "a module double of one of this app's own modules does not copy the real "
         "namespace, so it will silently stop standing for its subject the next "
