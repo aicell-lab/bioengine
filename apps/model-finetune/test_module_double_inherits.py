@@ -161,9 +161,22 @@ def _installed_doubles(tree: ast.AST) -> List[tuple]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             kw = {k.arg: k.value for k in node.keywords if k.arg}
+            # THE BOUND FORM FIRST, because it is the one that was missed.
+            # `sys.modules.__setitem__(k, v)` puts the table in `func.value` and
+            # the KEY in args[0] -- so reading it like the unbound call below
+            # checks the key for being sys.modules and never matches. Measured
+            # green by review at the previous head after I had reported it
+            # closed, which is why the two spellings are now separate branches
+            # rather than one list of names.
+            if node.func.attr == "__setitem__" and _is_sys_modules(
+                node.func.value, aliases
+            ):
+                k = node.args[0] if node.args else None
+                v = node.args[1] if len(node.args) > 1 else None
+                found.append((_literal_str(k, tree) if k else None, v, node.lineno))
             # setitem(sys.modules, <key>, <value>), positional or by keyword --
-            # and `dict.__setitem__`, which is the same call written out.
-            if node.func.attr in ("setitem", "__setitem__"):
+            # and `dict.__setitem__(sys.modules, ...)`, the same call unbound.
+            elif node.func.attr in ("setitem", "__setitem__"):
                 args = list(node.args)
                 tgt = args[0] if args else kw.get("dic")
                 key = args[1] if len(args) > 1 else (kw.get("name") or kw.get("key"))
@@ -424,8 +437,16 @@ def test_the_detector_sees_every_spelling_of_a_stand_in() -> None:
         "augmented or-assign": (
             'sys.modules |= {"training": types.ModuleType("training")}\n'
         ),
-        "dict.__setitem__": (
+        "dict.__setitem__ unbound": (
             'dict.__setitem__(sys.modules, "training", types.ModuleType("training"))\n'
+        ),
+        # The BOUND form of the same call. It is a separate entry because it is
+        # a separate code path -- the table is the receiver and the key is the
+        # first argument -- and because reading the unbound one as proof the
+        # bound one works is the mistake that put it here: I reported this shape
+        # closed while review measured it green.
+        "__setitem__ bound": (
+            'sys.modules.__setitem__("training", types.ModuleType("training"))\n'
         ),
         # The key supplied as ``**kw``, so it is ABSENT rather than unresolvable
         # -- the same fail-closed question one level out. Reported by review as
