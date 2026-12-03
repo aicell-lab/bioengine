@@ -120,6 +120,21 @@ def _read_pip(name: str) -> List[str]:
 # refusal, and the run proceeds exactly as it did before.
 _PREFLIGHT_RDF_TIMEOUT_S = 5.0
 
+# One retry, deliberately SHORTER than the first attempt.
+#
+# The first read is the one expected to succeed; the retry exists only to survive
+# a transient — a dropped connection, a momentary artifact-manager stall — without
+# turning the pre-check into a second multi-second wait on every call that was
+# going to fail anyway. 5.0 + 1.5 bounds the worst case at ~6.5 s, which is what a
+# caller pays before an UNCHECKED job is queued. Measured at idle the read takes
+# 0.57-1.40 s, so neither bound is near the normal path.
+#
+# Why retry at all rather than fail closed: what makes this read fail is still
+# unidentified (#1074). A retry mitigates the transient case without refusing work
+# the model would have accepted, and ``checks_skipped.error`` below is what will
+# finally name the cause from production.
+_PREFLIGHT_RDF_RETRY_TIMEOUT_S = 1.5
+
 # How long a dispatched inference may sit at the RUNTIME ROUTER — not having
 # reached any replica — before the entry stops waiting and refuses it.
 #
@@ -1701,6 +1716,15 @@ class EntryDeployment:
             # When the URLs currently in ``result`` were minted, so staleness is a
             # subtraction rather than a guess.
             "result_urls_minted_at": None,
+            # Set ONLY when BOTH pre-checks were skipped because ``infer``'s
+            # preflight could not read the RDF; ``None`` on every other path, and
+            # ``_infer_job_progress`` omits the key entirely when it is falsy, so a
+            # normal poll's payload is byte-identical to before.
+            #
+            # NOT underscore-prefixed, for the reason given above: it must SURVIVE a
+            # replica replacement. The caller polling after a replacement is exactly
+            # the caller who needs to know their job was never checked.
+            "checks_skipped": None,
             # Background asyncio.Task handle for ``cancel_request``. Never
             # surfaced in the progress dict.
             "_task": None,
@@ -1956,13 +1980,24 @@ class EntryDeployment:
         ):
             job["run_started_ts"] = time.time()
 
-        return {
+        progress = {
             "state": job["state"],
             "submitted_at": job["started_at"],
             "completed_at": job["completed_at"],
             "result": job["result"],
             "stages": self._stage_timeline(job),
         }
+        # TOP LEVEL, and only when something actually WAS skipped.
+        #
+        # Never inside ``result``: ``result`` is the model's own output (or an
+        # ``{"error": str}`` dict), and a caller unpacking it by output-tensor name
+        # must not meet a field describing the REQUEST. Omitted rather than set to
+        # None so the overwhelmingly common payload is unchanged and a caller can
+        # test presence rather than value. ``.get`` because a job record persisted
+        # before this field existed is merged onto the skeleton on recovery.
+        if job.get("checks_skipped"):
+            progress["checks_skipped"] = job["checks_skipped"]
+        return progress
 
     # === Conda env name computation (matches bioimageio.core) ===
 
@@ -4362,6 +4397,63 @@ class EntryDeployment:
         logger.info(f"✅ Presigned upload URL generated for '{file_path}'.")
         return {"upload_url": upload_url, "file_path": file_path}
 
+    async def _read_rdf_for_preflight(self, model_id: str) -> tuple:
+        """Read the RDF the two ``infer`` pre-checks share. Returns
+        ``(model_rdf, checks_skipped)``.
+
+        ``model_rdf`` is ``None`` when it could not be read, which is what makes
+        both pre-checks skip themselves — they are each guarded on
+        ``isinstance(model_rdf, dict)``. ``checks_skipped`` is ``None`` unless
+        BOTH attempts failed, in which case it is the record the caller is owed.
+
+        Separate from ``infer`` so the retry and the record are testable without
+        standing up storage, a runtime handle and a queue: the behaviour that
+        regressed is entirely in here.
+        """
+        model_rdf = None
+        attempts = 0
+        started = time.monotonic()
+        for attempt_timeout in (
+            _PREFLIGHT_RDF_TIMEOUT_S,
+            _PREFLIGHT_RDF_RETRY_TIMEOUT_S,
+        ):
+            attempts += 1
+            try:
+                model_rdf = await asyncio.wait_for(
+                    self.get_model_rdf(model_id=model_id),
+                    timeout=attempt_timeout,
+                )
+                return model_rdf, None
+            except Exception as rdf_error:
+                elapsed = time.monotonic() - started
+                logger.warning(
+                    f"⚠️ RDF pre-check read for '{model_id}' failed on attempt "
+                    f"{attempts} after {elapsed:.2f}s: "
+                    f"{type(rdf_error).__name__}: {rdf_error}"
+                )
+                # A transient the retry survives leaves NOTHING behind: the checks
+                # did run, so the caller has nothing to be told.
+                if attempts == 1:
+                    continue
+                logger.warning(
+                    f"⚠️ Could not read the RDF for '{model_id}' before queueing, "
+                    f"so neither the input fit nor the output extent was "
+                    f"pre-checked: {type(rdf_error).__name__} after {attempts} "
+                    f"attempts in {elapsed:.2f}s"
+                )
+                return None, {
+                    # BOTH names, because one failed read skips both checks.
+                    "checks": ["input_fit", "output_extent"],
+                    "reason": "rdf_unreadable",
+                    # The exception CLASS only. A message can carry a URL and
+                    # this field is public.
+                    "error": type(rdf_error).__name__,
+                    "attempts": attempts,
+                    "seconds": round(elapsed, 2),
+                }
+        # Unreachable: the loop either returns or exhausts into the branch above.
+        return model_rdf, None
+
     @bioengine.method
     async def infer(
         self,
@@ -4537,18 +4629,15 @@ class EntryDeployment:
         # neither helper can read, queue the job exactly as before: a pre-check that
         # refuses on a guess would reject work the model would have accepted, which
         # is worse than the slow failure it replaces.
-        try:
-            model_rdf = await asyncio.wait_for(
-                self.get_model_rdf(model_id=model_id),
-                timeout=_PREFLIGHT_RDF_TIMEOUT_S,
-            )
-        except Exception as rdf_error:
-            logger.warning(
-                f"⚠️ Could not read the RDF for '{model_id}' before queueing, so "
-                f"neither the input fit nor the output extent was pre-checked: "
-                f"{type(rdf_error).__name__}: {rdf_error}"
-            )
-            model_rdf = None
+        #
+        # Failing open is still right, but it USED TO BE SILENT: the caller got a
+        # request id and, later, a result that no pre-check had ever looked at, with
+        # nothing in the payload saying so. Measured on ``serious-lobster`` at
+        # (1,1,768,768): 3 of 445 oversized inputs were accepted and returned a
+        # (1,2,256,256) crop, all three inside one ~5-minute window. So the read is
+        # retried once, and when BOTH attempts fail the fact is recorded on the job
+        # and surfaced by ``get_infer_status`` as ``checks_skipped``.
+        model_rdf, checks_skipped = await self._read_rdf_for_preflight(model_id)
         if isinstance(model_rdf, dict) and not (
             default_blocksize_parameter is not None or _rdf_is_cellpose(model_rdf)
         ):
@@ -4576,6 +4665,10 @@ class EntryDeployment:
         job = self._new_infer_job(
             model_id=model_id, return_download_url=bool(return_download_url)
         )
+        # Attach BEFORE the first persist, so a replica replaced between here and
+        # the caller's first poll still serves the fact that nothing was checked.
+        if checks_skipped:
+            job["checks_skipped"] = checks_skipped
         request_id = job["job_id"]
         request_dir = self._inference_dir / request_id
         input_dir = request_dir / "input"
@@ -5078,7 +5171,31 @@ class EntryDeployment:
                 "run":       {"start": float|None, "end": float|None,
                               "queue_position": int|None},  # combined test+infer GPU queue
               },
+              # PRESENT ONLY when the pre-checks were skipped -- see below.
+              "checks_skipped": {
+                "checks":   ["input_fit", "output_extent"],
+                "reason":   "rdf_unreadable",
+                "error":    str,    # exception CLASS name, not its message
+                "attempts": int,
+                "seconds":  float,  # total across attempts
+              },
             }
+
+        ``checks_skipped`` is **absent** on the normal path and is never nested
+        inside ``result``. ``infer`` pre-checks two things before queueing — that
+        the input FITS the model, and that the model can RETURN a result for an
+        input that size — and both read one RDF. That read fails OPEN by design:
+        a pre-check that refused on a guess would reject work the model would
+        have accepted. It is retried once (5.0 s then 1.5 s); only when BOTH
+        attempts fail is the job queued unchecked, and this key is then the
+        record of it.
+
+        **What its presence means for a caller:** the result was not verified
+        against the model's declared extents, so an output smaller than the input
+        is possible and will not have been flagged. Measured on a fixed-output
+        model at (1,1,768,768), an unchecked oversized input comes back silently
+        cropped to (1,2,256,256). Assert the returned shape when this key is
+        present. Its absence means both checks ran.
 
         On the FIRST poll after ``result`` becomes available the
         outputs are read off ``<request_id>/output/*.npy`` and cached.
