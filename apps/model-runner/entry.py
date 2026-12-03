@@ -135,6 +135,24 @@ _PREFLIGHT_RDF_TIMEOUT_S = 5.0
 # finally name the cause from production.
 _PREFLIGHT_RDF_RETRY_TIMEOUT_S = 1.5
 
+
+class NonDictRDF(Exception):
+    """The RDF read RETURNED, but not as a mapping — so nothing was read.
+
+    Round-1 review found the hole this closes: an exception is not the only way
+    the pre-check read can come back useless. ``get_model_rdf`` parses the body
+    with ``yaml.safe_load``, and an empty 200 body parses to ``None`` without
+    raising. Both pre-checks are guarded on ``isinstance(model_rdf, dict)``, so a
+    ``None`` skipped BOTH of them and recorded nothing — the exact silence this
+    issue exists to remove, reached by a different door.
+
+    Raised inside the attempt loop rather than returned, so a non-mapping is
+    retried and recorded on precisely the same path as a timeout. The class name
+    is what lands in ``checks_skipped.error``, which is how this cause will be
+    told apart from an exception in production.
+    """
+
+
 # How long a dispatched inference may sit at the RUNTIME ROUTER — not having
 # reached any replica — before the entry stops waiting and refuses it.
 #
@@ -4406,6 +4424,10 @@ class EntryDeployment:
         ``isinstance(model_rdf, dict)``. ``checks_skipped`` is ``None`` unless
         BOTH attempts failed, in which case it is the record the caller is owed.
 
+        "Failed" includes RETURNING A NON-MAPPING, not only raising: the guards
+        downstream test for a dict, so anything else is a skipped check wearing
+        the costume of a successful read. See ``NonDictRDF``.
+
         Separate from ``infer`` so the retry and the record are testable without
         standing up storage, a runtime handle and a queue: the behaviour that
         regressed is entirely in here.
@@ -4423,6 +4445,14 @@ class EntryDeployment:
                     self.get_model_rdf(model_id=model_id),
                     timeout=attempt_timeout,
                 )
+                if not isinstance(model_rdf, dict):
+                    # NOT a successful read. Both pre-checks test for a dict, so
+                    # returning this would skip them exactly as a timeout does,
+                    # and silently. Clear it first: the final ``return`` below
+                    # must never hand a non-mapping back.
+                    bad_type = type(model_rdf).__name__
+                    model_rdf = None
+                    raise NonDictRDF(f"the RDF read returned {bad_type}, not a mapping")
                 return model_rdf, None
             except Exception as rdf_error:
                 elapsed = time.monotonic() - started
@@ -5195,7 +5225,17 @@ class EntryDeployment:
         is possible and will not have been flagged. Measured on a fixed-output
         model at (1,1,768,768), an unchecked oversized input comes back silently
         cropped to (1,2,256,256). Assert the returned shape when this key is
-        present. Its absence means both checks ran.
+        present.
+
+        **What its absence means is narrower, and the difference matters:** the
+        RDF was READ. It is not a promise that both checks ran. Round-1 review
+        was right that the stronger sentence is false — each pre-check also
+        declines, quietly and by design, on shapes it cannot judge: ``input_fit``
+        is not run at all when the request routes through blocked prediction
+        (an explicit ``default_blocksize_parameter``, or a Cellpose model), and
+        the output check returns a pass for any model that does not have exactly
+        one input. Widening the key to cover those deliberate skips is a
+        separate decision, not this change.
 
         On the FIRST poll after ``result`` becomes available the
         outputs are read off ``<request_id>/output/*.npy`` and cached.

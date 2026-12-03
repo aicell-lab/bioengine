@@ -264,6 +264,15 @@ def _infer_source() -> str:
 
 
 def test_infer_attaches_the_record_without_refusing():
+    """A SOURCE check, kept only as a cheap fail-closed tripwire.
+
+    Round-1 review was right that this alone proves nothing a caller would see:
+    deleting the two lines that actually attach the record left this test green,
+    because the word ``checks_skipped`` still appears in a comment a few lines
+    above. The behavioural proof is ``test_infer_...`` in section 6, which calls
+    ``infer`` and reads what a caller reads. This one survives because what it
+    is good at — noticing a ``raise`` keyed to the record — section 6 cannot see.
+    """
     src = _infer_source()
     assert "_read_rdf_for_preflight" in src, "infer no longer uses the helper"
     assert "checks_skipped" in src, "infer never attaches the record to the job"
@@ -290,3 +299,188 @@ def test_the_retry_timeout_is_shorter_than_the_first_attempt():
     assert (
         first + retry <= 7.0
     ), f"worst case {first + retry}s exceeds the ~6.5s the design is bounded by"
+
+
+# --------------------------------------------------------------------------
+# 6. The wiring, exercised rather than grepped: CALL ``infer``.
+#
+# Round-1 review's blocking finding. Deleting the two lines in ``infer`` that
+# attach the record
+#
+#     if checks_skipped:
+#         job["checks_skipped"] = checks_skipped
+#
+# left every test above green — a caller would never see the field again and
+# nothing went red. Sections 1-5 test the helper and the payload builder in
+# isolation; NOTHING tested that they are connected. These do, by calling the
+# real ``infer`` with ``get_model_rdf`` forced to fail and then reading what a
+# caller reads: the job record, the ``get_infer_status`` payload, and the file
+# a replacement replica would recover from.
+#
+# Only the three collaborators that need real infrastructure are stubbed — the
+# model-id normalizer, the job sweeper and the background execution task. The
+# persistence path is the REAL one.
+# --------------------------------------------------------------------------
+
+
+def _infer_instance(tmp_path, rdf_behaviour: _Stub):
+    """An ``EntryDeployment`` with just enough wired to run ``infer`` to the
+    point where the job exists and has been persisted."""
+    cls = _entry_class()
+    inst = object.__new__(cls)
+
+    inst._inference_dir = tmp_path
+    inst._infer_jobs = {}
+    inst._normalize_model_id = lambda model_id: model_id
+    inst._sweep_expired_infer_jobs = lambda: None
+    inst._stage_timeline = lambda _job: {}
+    inst.get_model_rdf = rdf_behaviour.get_model_rdf
+
+    # The real ones: the whole point is that the record reaches disk.
+    for name in (
+        "_blank_infer_job",
+        "_new_infer_job",
+        "_write_infer_job_file",
+        "_persist_infer_job",
+        "_load_infer_job_file",
+        "_infer_job_progress",
+    ):
+        setattr(inst, name, getattr(cls, name).__get__(inst, cls))
+
+    async def _never_runs(**_kwargs):
+        # The job is never executed: this test is about what ``infer`` RECORDS
+        # before dispatch, and running a prediction would need a runtime.
+        return None
+
+    inst._execute_infer = _never_runs
+    return cls, inst
+
+
+def _call_infer(inst, cls, tmp_path, **overrides):
+    import numpy as np
+
+    kwargs = dict(
+        model_id="some-model",
+        inputs=np.zeros((1, 1, 64, 64), dtype=np.float32),
+        weights_format=None,
+        default_blocksize_parameter=None,
+        sample_id="sample",
+        cache="check",
+        preprocessing=None,
+        postprocessing=None,
+        return_download_url=False,
+    )
+    kwargs.update(overrides)
+
+    async def _go():
+        request_id = await cls.infer(inst, **kwargs)
+        # Let the dispatched task finish so nothing is left pending; it is a
+        # no-op coroutine.
+        await asyncio.sleep(0)
+        return request_id
+
+    loop = asyncio.get_event_loop_policy().new_event_loop()
+    try:
+        return loop.run_until_complete(_go())
+    finally:
+        loop.close()
+
+
+def _what_a_caller_sees(inst, cls, request_id, tmp_path):
+    """The three places the record has to be, read the way callers read them."""
+    job = inst._infer_jobs[request_id]
+    progress = cls._infer_job_progress(inst, job)
+    recovered = inst._load_infer_job_file(tmp_path / request_id)
+    return job, progress, recovered
+
+
+def test_infer_with_an_unreadable_rdf_queues_AND_the_caller_sees_the_field(tmp_path):
+    cls, inst = _infer_instance(
+        tmp_path, _Stub(raises_for=2, exc=TimeoutError("boom"), rdf=_RDF)
+    )
+    request_id = _call_infer(inst, cls, tmp_path)
+
+    assert isinstance(request_id, str) and request_id.startswith("ij-"), (
+        "the job was NOT queued: the fix must stay fail-OPEN — an unreadable "
+        f"RDF still accepts the work. Got {request_id!r}"
+    )
+
+    job, progress, recovered = _what_a_caller_sees(inst, cls, request_id, tmp_path)
+
+    assert job.get("checks_skipped"), (
+        "infer did not attach the record to the job. This is the mutant that "
+        "round 1 found: delete the two attaching lines and every other test "
+        "here still passes while the caller is told nothing."
+    )
+    assert sorted(job["checks_skipped"]["checks"]) == ["input_fit", "output_extent"]
+    assert job["checks_skipped"]["error"] == "TimeoutError"
+
+    assert progress.get("checks_skipped", {}).get("error") == "TimeoutError", (
+        "get_infer_status does not surface it: the record exists but no caller "
+        "can reach it"
+    )
+    assert "checks_skipped" not in (progress.get("result") or {})
+
+    assert recovered is not None, "nothing was persisted for this request"
+    assert recovered.get("checks_skipped", {}).get("error") == "TimeoutError", (
+        "the record did not survive the round trip through job.json, so a "
+        "replica replaced between queueing and the first poll serves a job "
+        "that looks checked"
+    )
+
+
+def test_infer_with_a_NON_DICT_rdf_also_tells_the_caller(tmp_path):
+    """The second round-1 finding, end to end.
+
+    ``yaml.safe_load`` of an empty 200 body returns ``None`` without raising.
+    Both pre-checks are guarded on ``isinstance(model_rdf, dict)``, so before
+    the fix this skipped both of them and recorded nothing — a silent skip
+    reached without any exception at all.
+    """
+    cls, inst = _infer_instance(
+        tmp_path, _Stub(raises_for=0, exc=TimeoutError(), rdf=None)
+    )
+    request_id = _call_infer(inst, cls, tmp_path)
+    job, progress, _ = _what_a_caller_sees(inst, cls, request_id, tmp_path)
+
+    assert job.get("checks_skipped"), (
+        "the RDF read RETURNED None and both pre-checks were skipped, yet the "
+        "caller was told nothing — an exception is not the only way this read "
+        "comes back useless"
+    )
+    assert job["checks_skipped"]["error"] == "NonDictRDF", (
+        "the cause must be distinguishable from an exception in production; got "
+        f"{job['checks_skipped']['error']!r}"
+    )
+    assert job["checks_skipped"]["attempts"] == 2, "a non-mapping must be retried"
+    assert progress["checks_skipped"]["error"] == "NonDictRDF"
+
+
+def test_infer_records_NOTHING_when_the_rdf_reads_fine(tmp_path):
+    """The control. Without it the two tests above pass under an implementation
+    that attaches the field unconditionally, which would tell every caller its
+    checked job was unchecked."""
+    cls, inst = _infer_instance(
+        tmp_path, _Stub(raises_for=0, exc=TimeoutError(), rdf=_RDF)
+    )
+    request_id = _call_infer(inst, cls, tmp_path)
+    job, progress, recovered = _what_a_caller_sees(inst, cls, request_id, tmp_path)
+
+    assert not job.get(
+        "checks_skipped"
+    ), "the RDF read fine, so both checks ran and there is nothing to report"
+    assert "checks_skipped" not in progress
+    assert not (recovered or {}).get("checks_skipped")
+
+
+def test_a_non_dict_rdf_is_unreadable_at_the_helper_too(tmp_path):
+    """The same finding at the unit level, where round 1 measured it:
+    ``_read_rdf_for_preflight`` with ``get_model_rdf`` returning None used to
+    return ``(None, None)`` — no RDF and no record."""
+    stub = _Stub(raises_for=0, exc=TimeoutError(), rdf=None)
+    model_rdf, skipped = _run(stub)
+    assert model_rdf is None
+    assert skipped is not None, "a non-mapping read as a SUCCESS and said nothing"
+    assert skipped["error"] == "NonDictRDF"
+    assert skipped["reason"] == "rdf_unreadable"
+    assert stub.calls == 2
