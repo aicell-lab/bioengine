@@ -388,6 +388,18 @@ for line in sys.stdin:
             "skip_preprocessing": skip_pre,
             "skip_postprocessing": skip_post,
         }
+        # The ORDER of these branches is load-bearing, and the final ``else`` is
+        # the one that surprises people (#1139). A spec-0.4 model that is not
+        # Cellpose declines every branch above it: ``_fits_whole`` returns False
+        # for 0.4 and ``_all_space_axes_fixed`` guards on 0.4 too, so neither of
+        # the two middle branches can fire for it. It therefore reaches
+        # ``predict_sample_without_blocking`` with padding ENABLED, which is why
+        # an input the entry's off-grid pre-check refused may in fact have been
+        # paddable — the pre-check reasons about the size the model declares, and
+        # this path pads the outer boundary by the declared halo before the model
+        # ever sees it. Routing such a model to blocking instead is NOT a fix:
+        # ``predict_sample_with_blocking`` raises ``NotImplementedError`` for
+        # ``v0_4.ModelDescr``, measured on ``discreet-rooster``.
         if default_blocksize_parameter:
             result = pipeline.predict_sample_with_blocking(sample, **skips)
         elif _fits_whole(pipeline.model_description, sample) and (

@@ -60,6 +60,28 @@ def _infer_source() -> str:
     return inspect.getsource(cls.infer)
 
 
+def _preflight_source() -> str:
+    """Source of the pre-check RDF read, WHEREVER it currently lives.
+
+    The read was inline in ``infer`` and now sits behind
+    ``_read_rdf_for_preflight`` (#1074 — a skipped check has to be REPORTABLE,
+    and the retry plus the record are untestable while they are buried in a
+    method that needs storage and a queue to call).
+
+    The invariants below are about the READ, not about which function holds it.
+    Asserting on ``infer``'s head alone goes red on a pure relocation and — worse
+    — green on a bound that was deleted after being moved. So this returns
+    ``infer``'s head, plus the helper's source when ``infer`` delegates to it.
+    """
+    obj = entry.EntryDeployment
+    cls = getattr(obj, "func_or_class", obj)
+    head = inspect.getsource(cls.infer).split("self._new_infer_job(")[0]
+    helper = getattr(cls, "_read_rdf_for_preflight", None)
+    if helper is not None and "_read_rdf_for_preflight" in head:
+        head += inspect.getsource(helper)
+    return head
+
+
 def _rdf_05(axes: List[Dict[str, Any]], input_id: str = "input0") -> Dict[str, Any]:
     return {"inputs": [{"id": input_id, "axes": axes}]}
 
@@ -281,8 +303,7 @@ def test_the_check_runs_before_the_job_is_queued() -> None:
 def test_an_unreachable_rdf_does_not_fail_the_submit() -> None:
     """The RDF fetch is a network call. If it throws, the job must still queue —
     otherwise a transient artifact-store blip becomes a refused inference."""
-    src = _infer_source()
-    head = src[: src.index("self._new_infer_job(")]
+    head = _preflight_source()
     assert "get_model_rdf" in head
     assert "except Exception" in head, "the RDF fetch must be guarded"
     assert (
@@ -346,8 +367,7 @@ def test_a_blocked_run_is_not_pre_checked_at_all() -> None:
     """Both a caller-supplied blocksize and a Cellpose model route the run
     through blocking, where core builds on-grid blocks and pads. An off-grid
     whole-image size is not a model error there."""
-    src = _infer_source()
-    head = src[: src.index("self._new_infer_job(")]
+    head = _preflight_source()
     assert "default_blocksize_parameter is not None" in head, head[-400:]
     assert "_rdf_is_cellpose(" in head, head[-400:]
 
@@ -363,7 +383,7 @@ def test_the_preflight_rdf_read_is_bounded() -> None:
     check is an optimisation over failing later — abandoning it costs only the
     early refusal.
     """
-    head = _infer_source().split("self._new_infer_job(")[0]
+    head = _preflight_source()
     assert "asyncio.wait_for(" in head, "the pre-check RDF read is unbounded"
     assert "_PREFLIGHT_RDF_TIMEOUT_S" in head, head[-300:]
     assert entry._PREFLIGHT_RDF_TIMEOUT_S <= 10, "a submit must not wait this long"
