@@ -16,6 +16,17 @@
 # opencv-python-headless (5.0.0.93) requires numpy>=2, which collides with the
 # numpy 1.26.4 the rest of the app is pinned to. 4.11 is the newest that does
 # not; `pip check` is clean with it.
+#
+# bioimageio.core MUST track requirements-runtime.txt, and the reason is the
+# warm child rather than tidiness. _WARM_CHILD_SCRIPT is one source string run
+# under whichever interpreter _ensure_alt_venv hands back, so this venv executes
+# the same prediction calls the runtime env does. Core renamed those methods in
+# 0.12.0 — predict_sample_with_blocking became predict_with_blocking, and the
+# old names are GONE rather than aliased — so leaving this pin behind would make
+# the cellpose-3 route raise AttributeError at predict time while every other
+# route worked. The in-bundle suite cannot catch that: it parses the shipped
+# source and asserts on names, so it is green under either pin.
+# test_runtime_requirements_pins.py is the check that can.
 bioimageio.core==0.12.0
 cellpose==3.1.1.2
 imageio>=2.37.0
