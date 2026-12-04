@@ -284,11 +284,15 @@ def test_the_cross_product_check_fails_on_a_half_migrated_tree():
         "the two name sets overlap, so a half-migrated tree would partially "
         "pass; core removed the old names rather than aliasing them"
     )
-    assert sorted(old - set(new)), "a 0.11.0-named child must be caught under a 0.12.0 pin"
+    assert sorted(
+        old - set(new)
+    ), "a 0.11.0-named child must be caught under a 0.12.0 pin"
 
     # Pin left at 0.11.0, names moved to 0.12.0 — the reverse, which is what
     # breaks the cellpose-3 venv specifically.
-    assert sorted(new - set(old)), "a 0.12.0-named child must be caught under a 0.11.0 pin"
+    assert sorted(
+        new - set(old)
+    ), "a 0.12.0-named child must be caught under a 0.11.0 pin"
 
     # And the matching combinations must NOT be flagged.
     assert not (new - set(new)) and not (old - set(old))

@@ -133,7 +133,9 @@ def _pip_of(result):
 
 def _conda_of(result):
     """The non-pip dependency entries."""
-    return [d for d in result["dependencies"] if not (isinstance(d, dict) and "pip" in d)]
+    return [
+        d for d in result["dependencies"] if not (isinstance(d, dict) and "pip" in d)
+    ]
 
 
 def _pin(ns, dependencies):
@@ -205,7 +207,9 @@ def test_the_env_name_is_dropped_so_the_hash_is_over_deps_alone(ns):
     """Two models declaring the same deps under different ``environment.yaml`` names
     must resolve to the same env and share it."""
     a = _pin(ns, ["micro_sam"])
-    b = ns["pin_bioimageio_conda_env"](_FakeEnv(["micro_sam"], name="other"), CORE, SPEC)
+    b = ns["pin_bioimageio_conda_env"](
+        _FakeEnv(["micro_sam"], name="other"), CORE, SPEC
+    )
     assert a["name"] is None and b["name"] is None
     assert a["dependencies"] == b["dependencies"]
 
