@@ -594,7 +594,7 @@ def _unrepresentable_output_error(model_rdf, arrays):
                 continue
             # ONLY the blocked path discards tiles. runtime.py routes there when
             # every space axis is FIXED and the input does not fit whole
-            # (_all_space_axes_fixed -> predict_sample_with_blocking). If this
+            # (_all_space_axes_fixed -> predict_with_blocking). If this
             # axis is parameterized, or the input is within its declared extent,
             # core never blocks it and the fixed output beside it is legitimate.
             in_fixed = declared_in.get(aid)
