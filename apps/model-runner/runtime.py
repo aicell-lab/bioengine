@@ -393,15 +393,15 @@ for line in sys.stdin:
         # Cellpose declines every branch above it: ``_fits_whole`` returns False
         # for 0.4 and ``_all_space_axes_fixed`` guards on 0.4 too, so neither of
         # the two middle branches can fire for it. It therefore reaches
-        # ``predict_sample_without_blocking`` with padding ENABLED, which is why
+        # ``predict_without_blocking`` with padding ENABLED, which is why
         # an input the entry's off-grid pre-check refused may in fact have been
         # paddable — the pre-check reasons about the size the model declares, and
         # this path pads the outer boundary by the declared halo before the model
         # ever sees it. Routing such a model to blocking instead is NOT a fix:
-        # ``predict_sample_with_blocking`` raises ``NotImplementedError`` for
+        # ``predict_with_blocking`` raises ``NotImplementedError`` for
         # ``v0_4.ModelDescr``, measured on ``discreet-rooster``.
         if default_blocksize_parameter:
-            result = pipeline.predict_sample_with_blocking(sample, **skips)
+            result = pipeline.predict_with_blocking(sample, **skips)
         elif _fits_whole(pipeline.model_description, sample) and (
             cellpose or _all_space_axes_fixed(pipeline.model_description)
         ):
@@ -425,7 +425,7 @@ for line in sys.stdin:
             # invalid and would silently change results for models that already
             # worked. The 384 cut-off inside ``_fits_whole`` is a Cellpose-DINO
             # block constant and carries no meaning for those models at all.
-            result = pipeline.predict_sample_without_blocking(
+            result = pipeline.predict_without_blocking(
                 sample,
                 skip_input_padding=True,
                 skip_output_cropping=True,
@@ -440,7 +440,7 @@ for line in sys.stdin:
             # Cellpose-SAM image over 256 px. A too-small input on this path
             # still fails inside core rather than with an actionable message,
             # which is pre-existing and out of scope here.
-            result = pipeline.predict_sample_with_blocking(
+            result = pipeline.predict_with_blocking(
                 sample,
                 ns=_block_size_ns(pipeline.model_description, sample),
                 **skips,
@@ -455,9 +455,9 @@ for line in sys.stdin:
             too_small = _fixed_extent_too_small(pipeline.model_description, sample)
             if too_small:
                 raise ValueError(too_small)
-            result = pipeline.predict_sample_with_blocking(sample, **skips)
+            result = pipeline.predict_with_blocking(sample, **skips)
         else:
-            result = pipeline.predict_sample_without_blocking(sample, **skips)
+            result = pipeline.predict_without_blocking(sample, **skips)
         members = {
             str(key): member.data.data for key, member in result.members.items()
         }
@@ -1723,7 +1723,7 @@ class RuntimeDeployment:
             # Padding by the output halo grows the input, which a model declaring a
             # fixed input size cannot accept. The two flags are a matched pair:
             # cropping fires unconditionally and would remove a halo never added.
-            "pipeline.predict_sample_without_blocking(\n"
+            "pipeline.predict_without_blocking(\n"
             "    sample, skip_input_padding=True, skip_output_cropping=True\n"
             ")\n"
             "print('SMOKE_OK')\n"
