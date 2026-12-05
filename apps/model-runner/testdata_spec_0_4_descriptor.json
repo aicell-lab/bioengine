@@ -1,0 +1,19 @@
+{
+  "_provenance": {
+    "what": "The shape a loaded spec-0.4 ModelDescr presents to runtime.py's helpers.",
+    "model": "bioimage-io/ambitious-ant (UniFMIRSuperResolutionOnMicrotubules)",
+    "rdf": "testdata_spec_0_4_rdf.yaml, byte-identical to the zoo artifact's rdf.yaml",
+    "measured_with": "bioimageio.spec==0.5.12.0 with pydantic<2.14, build_description(rdf, format_version='discover') -> v0_4.ModelDescr",
+    "measured_on": "2026-12-05",
+    "why_json": "The CI image has no bioimageio and no guarantee of PyYAML, so the test reads this. test_the_json_matches_the_real_rdf re-derives it from the YAML wherever PyYAML is present.",
+    "note": "has_id is false: a 0.4 input exposes `name`, NOT `id`. That is the attribute whose absence makes _block_size_ns raise."
+  },
+  "format_version": "0.4.10",
+  "descr_class": "ModelDescr",
+  "inputs": [
+    {"has_id": false, "name": "input0", "axes": "bcyx", "shape": [1, 1, 128, 128]}
+  ],
+  "outputs": [
+    {"has_id": false, "name": "output0", "axes": "bcyx", "postprocessing": []}
+  ]
+}
