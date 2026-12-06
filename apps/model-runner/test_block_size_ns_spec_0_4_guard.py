@@ -38,12 +38,15 @@ Not from my idea of spec 0.4. ``testdata_spec_0_4_rdf.yaml`` is byte-identical
 to ``bioimage-io/ambitious-ant``'s zoo ``rdf.yaml`` (format 0.4.10), and
 ``testdata_spec_0_4_descriptor.json`` records what that RDF presents once
 ``bioimageio.spec`` has actually loaded it: inputs expose ``name`` and **no**
-``id``, and ``axes`` is the string ``"bcyx"``. The CI image has neither
-bioimageio nor a guaranteed PyYAML, so the cases read the JSON;
-``test_the_json_matches_the_real_rdf`` re-derives it from the YAML wherever
-PyYAML exists, and ``test_against_a_really_loaded_descriptor`` drives the real
-loaded object wherever bioimageio.spec does, so the two forms cannot drift
-apart silently.
+``id``, and ``axes`` is the string ``"bcyx"``. Measured inside the CI image on
+2026-12-07: PyYAML is **present** and bioimageio is **absent** (an earlier
+version of this docstring called PyYAML "not guaranteed" there, which was
+wrong). So the guard cases read the JSON, which runs everywhere;
+``test_the_json_matches_the_real_rdf`` re-derives it from the committed YAML and
+does run in CI; and ``test_against_a_really_loaded_descriptor`` drives the real
+loaded object wherever bioimageio.spec exists, so the three forms cannot drift
+apart silently. That last case is the suite's single declared skip — see its own
+docstring.
 
 ## The discrimination control
 
@@ -128,18 +131,37 @@ def _captured() -> Dict[str, Any]:
 
 
 class _Spec04Input:
-    """A 0.4 input: exposes ``name``, and ``id`` RAISES, as the real one does.
+    """A 0.4 input: exposes ``name``, and has no ``id``, as the real one has not.
 
-    ``__getattr__`` is what makes this faithful. A plain object without an ``id``
-    attribute raises AttributeError too, but silently tolerates ``getattr(ipt,
-    "id", None)``; the real v0_4 input behaves the same way, and the point of
-    the fixture is that ``ipt.id`` is an error rather than ``None``.
+    **The absence of ``id`` comes from the captured data, not from this class.**
+    ``has_id`` is read out of ``testdata_spec_0_4_descriptor.json``, which
+    recorded what ``bioimageio.spec`` actually built from the real RDF. A capture
+    recording ``has_id: true`` would give this object an ``id``, the guard cases
+    would stop describing spec 0.4, and
+    ``test_the_captured_shape_is_spec_0_4_and_not_0_5`` would refuse it. Before,
+    the field was asserted on but fed nothing, so the stand-in's shape was this
+    file's assumption rather than the measurement.
+
+    ``__getattr__`` is NOT what makes the fixture faithful — an earlier version
+    of this docstring claimed it was, and that claim was wrong. It changes
+    nothing a caller can observe: ``__getattr__`` runs only after normal lookup
+    fails, so a plain object without ``id`` already raises ``AttributeError`` on
+    ``ipt.id`` and already yields ``None`` from ``getattr(ipt, "id", None)``. It
+    is kept for one reason only — so the error names spec 0.4 rather than
+    reading like a typo in the test.
     """
 
-    def __init__(self, name: str, axes: str, shape: List[int]) -> None:
+    def __init__(
+        self, name: str, axes: str, shape: List[int], has_id: bool
+    ) -> None:
         self.name = name
         self.axes = axes
         self.shape = shape
+        if has_id:
+            # Unreachable from the committed capture (has_id is false there).
+            # Driven by the data so that a capture which ever says otherwise
+            # changes the fixture instead of being silently ignored.
+            self.id = name
 
     def __getattr__(self, item: str) -> Any:
         raise AttributeError(
@@ -174,7 +196,10 @@ def _descr_0_4() -> _Spec04Descr:
     cap = _captured()
     return _Spec04Descr(
         inputs=[
-            _Spec04Input(i["name"], i["axes"], i["shape"]) for i in cap["inputs"]
+            # has_id is passed positionally-by-keyword and NOT defaulted: a
+            # capture missing the field must be an error, not a quiet False.
+            _Spec04Input(i["name"], i["axes"], i["shape"], has_id=i["has_id"])
+            for i in cap["inputs"]
         ],
         outputs=[
             _Spec04Output(o["name"], list(o["postprocessing"])) for o in cap["outputs"]
@@ -310,9 +335,22 @@ def test_removing_the_guard_turns_these_cases_RED() -> None:
 def test_against_a_really_loaded_descriptor() -> None:
     """Same assertions against an object bioimageio.spec actually built.
 
-    Skipped wherever bioimageio.spec is absent (the CI image, by design). This
-    is the case that keeps the stand-in honest: if a future spec release changes
-    what a 0.4 input exposes, this fails where the JSON cannot.
+    **This is the one case in this suite that skips in CI, and it is the whole
+    of model-runner's declared allowance of 1 in
+    ``.github/app-bundle-suites.json``.** The CI image
+    (``ghcr.io/aicell-lab/bioengine-worker:latest``) ships PyYAML but not
+    bioimageio — measured with ``find_spec`` inside the image on 2026-12-07 —
+    and neither ``requirements-test.txt`` nor ``requirements-datasets.txt``
+    brings it. So this case cannot run there, and the allowance exists for it
+    alone: a SECOND skip appearing in model-runner, such as a whole module
+    dropping out behind a module-level importorskip, still turns the job red.
+
+    It is not decoration. Run against ``origin/main``'s ``runtime.py`` with
+    bioimageio.spec present it FAILS with the genuine
+    ``AttributeError: 'InputTensorDescr' object has no attribute 'id'`` raised
+    from inside ``_block_size_ns`` — so wherever it does run, it is a true
+    discriminator, and it is what keeps the captured JSON honest if a future
+    spec release changes what a 0.4 input exposes.
     """
     spec = pytest.importorskip("bioimageio.spec")
     yaml = pytest.importorskip("yaml")

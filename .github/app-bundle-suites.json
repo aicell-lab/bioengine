@@ -8,6 +8,6 @@
   "max_skipped": {
     "annotation-broker": 0,
     "model-finetune": 6,
-    "model-runner": 0
+    "model-runner": 1
   }
 }
