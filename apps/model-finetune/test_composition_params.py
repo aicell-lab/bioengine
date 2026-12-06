@@ -1,59 +1,72 @@
-"""The GPU backends must actually be COMPOSED, and a wrong type hint must not silently un-compose them.
+"""The GPU backends must be COMPOSED, and each composed handle must also be WRAPPED.
 
 ``EntryApp.__init__`` declares its two GPU backends as bare annotations::
 
     runtime: RuntimeApp = None
     cellpose_runtime: CellposeRuntime = None
 
-Wrapping either annotation removes that backend from the composition graph. The app
-still deploys, the entry still answers, and every serving and training call to the
-missing backend then fails as "backend not deployed".
-
 Two lines further down the SAME signature already uses ``Optional[int]``, and
 ``Optional`` is already imported, so normalising the style — or taking the standard
 advice a type checker gives for an ``X = None`` default — is the obvious way in.
 
-## Which spelling is actually silent, measured rather than assumed
+## THE WORKER HAS TWO RESOLVERS, AND THEY DISAGREE. That is the point of this file.
 
-The two mutations this guard is tested against do NOT behave alike, and only one of
-them is quiet. Measured in the worker image (ray 2.55.1, python 3.11), both backends
-enabled:
+An earlier version of this guard read only the second one and called its result "the
+composition graph". It is not, and the distinction decides what each mutation means:
 
-* ``runtime: "RuntimeApp"`` — the string / forward-reference form — is **silent**.
-  ``import entry`` succeeds, ``RuntimeApp`` is still bound, and the composed set goes
-  from ``{runtime, cellpose_runtime}`` to ``{cellpose_runtime}`` with nothing raised
-  anywhere. This is the hazard exactly as described.
-* ``runtime: Optional[RuntimeApp]`` is **loud**, and not for a principled reason.
-  ``@bioengine.app`` returns a Ray Serve ``Deployment`` INSTANCE, not a class, so
-  ``RuntimeApp`` is not a type; ``typing.Optional[...]`` calls ``_type_check``, which
-  does ``arg in (Any, ...)``, which calls ``Deployment.__eq__``, which reads
-  ``other._name`` and raises ``AttributeError: type object 'Any' has no attribute
-  '_name'`` while the module is still importing.
+* **The deployment graph** — ``bootstrap._describe_init``, which produces the
+  ``deployment_handle`` init params and the child deployments the worker actually
+  deploys. It resolves annotations through ``bootstrap._resolve_annotation``, which
+  **EVALs string forward references** against the user module's globals.
+* **The handle-wrapping map** — ``_bioengine_composition_params``, computed at
+  decoration time by ``decorators._extract_composition_params``, which **SKIPS string
+  annotations**. Its only consumer is ``mixin._wrap_runtime_handles``, and all it
+  decides is whether an incoming ``DeploymentHandle`` is wrapped in
+  ``BioEngineRuntimeHandle`` before user code sees it.
 
-So the Optional spelling currently fails fast by accident, and the accident lives in
-ray's ``Deployment.__eq__``. If that is ever made well-behaved — returning
-``NotImplemented`` for a foreign operand, which is what ``__eq__`` is supposed to do —
-``Optional[RuntimeApp]`` becomes a valid annotation that the resolver skips, and the
-Optional form joins the string form in being silent. The guard covers both so that
-change cannot land this defect quietly.
+So a string annotation is composed by the first and skipped by the second. Measured in
+the worker image (ray 2.55.1, python 3.11), both backends enabled:
 
-## Why the failure is silent, which is the reason this file exists
+=========================  ==============================  ==========================
+mutation                   deployment graph handles        wrapping map keys
+=========================  ==============================  ==========================
+(control)                  runtime, cellpose_runtime       runtime, cellpose_runtime
+``runtime: "RuntimeApp"``  runtime, cellpose_runtime       cellpose_runtime
+``Optional[RuntimeApp]``   n/a — ``import entry`` raises   n/a
+=========================  ==============================  ==========================
 
-A backend that is deliberately disabled through ``MODEL_FINETUNE_BACKENDS`` arrives the
-same way. ``entry.py`` sets ``RuntimeApp = None`` at module level and only imports the
-real class when the backend is enabled, so a disabled backend's annotation is literally
-the object ``None`` and the resolver skips it by design. The broken state and the
-correctly-configured serving-only state are therefore indistinguishable: there is no
-error to notice, and nothing in the app's suite looked at the composition graph at all.
+**The string form therefore does NOT detach the backend.** It leaves it composed and
+deployed, and silently delivers a RAW ``DeploymentHandle`` where user code expects a
+``BioEngineRuntimeHandle``. That is a real defect and a quiet one, but it is a different
+defect from "backend not deployed", and this file now names it correctly: one assertion
+per resolver, each saying what its own failure costs.
 
-## What this reads, and what it refuses to read
+``Optional[RuntimeApp]`` is **loud**, and not for a principled reason. ``@bioengine.app``
+returns a Ray Serve ``Deployment`` INSTANCE, not a class, so ``RuntimeApp`` is not a
+type; ``typing.Optional[...]`` calls ``_type_check``, which evaluates ``arg in (Any,
+...)``, which calls ``Deployment.__eq__`` on a typing sentinel and raises. Measured here
+on ray 2.55.1 the missing attribute is ``_name`` (``AttributeError: type object 'Any' has
+no attribute '_name'``); ``bootstrap._resolve_annotation``'s own docstring cites
+``_version`` for the same mechanism, so the attribute differs by sentinel or by ray
+version and only the mechanism is stable. ``_resolve_annotation`` exists precisely to
+avoid ``typing.get_type_hints`` for this reason.
 
-The assertion goes through the worker's OWN resolver — ``_extract_composition_params``
-in ``bioengine/_app/decorators.py``, whose result the decorator stores on the class as
-``_bioengine_composition_params``. It deliberately does NOT grep ``entry.py`` for the
-annotation text, because the string-form mutation ``runtime: "RuntimeApp"`` leaves that
-text in place while still un-composing the backend: a source-grep guard passes under the
-very mutation it is supposed to catch.
+That accident lives in ray, not here. If ``Deployment.__eq__`` is ever made to return
+``NotImplemented`` for a foreign operand — the correct behaviour — ``Optional[RuntimeApp]``
+becomes a constructible annotation which BOTH resolvers skip, and it would then detach
+the backend for real and quietly. The guard covers that transition.
+
+## Why a disabled backend is indistinguishable, which is why nothing caught this
+
+A backend disabled through ``MODEL_FINETUNE_BACKENDS`` arrives the same way. ``entry.py``
+sets ``RuntimeApp = None`` at module level and imports the real class only when the
+backend is enabled, so a disabled backend's annotation is literally the object ``None``
+and both resolvers skip it by design. A detached backend and a deliberate serving-only
+configuration look identical at runtime, and before this file nothing in the app's suite
+read either resolver.
+
+Neither assertion greps ``entry.py`` for the annotation text: under the string mutation
+that text is unchanged, so a source-grep guard passes while the wrapping is broken.
 
 ## How the arms are split, and why that is not a convenience
 
@@ -61,12 +74,13 @@ very mutation it is supposed to catch.
 decorator cannot run without ray and neither can ``import entry``.
 
 * The HAZARD arms use ``_resolve_app_user_class`` / ``_extract_composition_params``
-  directly, with classes marked by hand exactly as the decorator marks them. That module
-  imports without ray, so these run everywhere — including the repo suite outside the
-  worker image.
-* The REAL arm imports ``entry`` lazily, inside the test, and skips with a stated reason
+  directly, with classes marked by hand exactly as the decorator marks them. Those
+  modules import without ray, so these run everywhere — including the repo suite outside
+  the worker image. They describe the DECORATION-TIME resolver, so where the two
+  resolvers diverge (strings) their subject is the wrapping map, not the graph.
+* The REAL arms import ``entry`` lazily, inside the test, and skip with a stated reason
   where ray is absent. CI's app-bundle job runs inside the worker image, which has ray
-  (and no GPU), so it runs there.
+  (and no GPU), so they run there.
 
 Importing ``entry`` at module scope instead would have turned the ray-free arms into a
 collection skip, and a collection skip emits no test case under its own name at all —
@@ -153,24 +167,29 @@ def test_an_unmarked_class_does_not_resolve():
     "annotation, shape",
     [
         (Optional[_Leaf], "Optional[X]"),
-        ("_Leaf", "a string / forward reference — the SILENT hazard in the real app"),
+        (
+            "_Leaf",
+            "a string / forward reference — skipped HERE, but EVALd by the graph",
+        ),
         (List[_Leaf], "List[X]"),
         (Dict[str, _Leaf], "Dict[str, X]"),
         (None, "None — what a disabled backend's annotation actually is"),
     ],
 )
 def test_a_wrapped_annotation_does_not_resolve(annotation, shape):
-    """Anything but the bare class (or its Deployment wrapper) un-composes the backend.
+    """Anything but the bare class (or its Deployment wrapper) is skipped by this resolver.
 
-    If one of these ever starts resolving, the hazard for that shape is gone and this
-    guard can relax for it — but check that test_the_composed_backends_are_exactly_the_enabled_ones
-    still holds before deleting anything.
+    This is the DECORATION-TIME resolver, so a skip here means the handle is not WRAPPED.
+    Whether the backend is also absent from the deployment graph is a separate question,
+    answered by bootstrap._resolve_annotation, which EVALs strings — see the module
+    docstring. If one of these ever starts resolving, the hazard for that shape is gone
+    and this guard can relax for it, but check the two real arms first.
     """
     assert _resolve_app_user_class(annotation) is None, shape
 
 
 def test_extract_skips_the_optional_parameter_and_keeps_the_bare_one():
-    """The whole defect in miniature, at the function that decides composition."""
+    """The skip in miniature, at the function that decides handle WRAPPING."""
 
     class _Both:
         def __init__(self, bare: _Leaf = None, wrapped: Optional[_Leaf] = None) -> None:
@@ -185,7 +204,7 @@ def test_extract_skips_the_optional_parameter_and_keeps_the_bare_one():
 
 
 def test_a_container_only_signature_composes_nothing():
-    """A signature whose every parameter is wrapped composes NOTHING — which is exactly
+    """A signature whose every parameter is wrapped records NO wrapping at all — which is
     what the app looks like after the one-keystroke mistake on both backends."""
 
     class _AllWrapped:
@@ -223,10 +242,45 @@ def _entry_module():
     return entry
 
 
-def _composed_params(entry) -> Dict[str, str]:
-    """The composition mapping the DECORATOR computed, read off the class it built."""
-    cls = getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
-    params = getattr(cls, "_bioengine_composition_params", None)
+def _entry_class(entry):
+    return getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
+
+
+def _graph_handles(entry) -> Dict[str, str]:
+    """``{param: "module:qualname"}`` for every DEPLOYMENT HANDLE the worker would build.
+
+    This is the real composition graph: ``bootstrap._describe_init`` is what produces the
+    child deployments and the ``deployment_handle`` init params at deploy time.
+    """
+    from bioengine._app.bootstrap import _describe_init
+
+    init_params, child_refs = _describe_init(_entry_class(entry))
+    kinds = {p.get("kind") for p in init_params}
+    # Fail CLOSED on a renamed key. Without this, a changed `kind` string would make
+    # every handle vanish and the arms below would compare two empty sets and pass.
+    assert "deployment_handle" in kinds, (
+        f"no init param has kind 'deployment_handle' (kinds seen: {sorted(k for k in kinds if k)}). "
+        "The key was renamed, so this arm is reading nothing rather than measuring an empty graph."
+    )
+    handles = {
+        p["name"]: p.get("target")
+        for p in init_params
+        if p.get("kind") == "deployment_handle"
+    }
+    assert len(child_refs) == len(handles), (
+        f"{len(handles)} deployment_handle params but {len(child_refs)} child refs — "
+        "the graph and its children disagree"
+    )
+    return handles
+
+
+def _wrapping_map(entry) -> Dict[str, str]:
+    """``_bioengine_composition_params`` — the HANDLE-WRAPPING map, not the graph.
+
+    Read by ``mixin._wrap_runtime_handles`` only, to decide which incoming
+    ``DeploymentHandle`` is wrapped in ``BioEngineRuntimeHandle``.
+    """
+    params = getattr(_entry_class(entry), "_bioengine_composition_params", None)
     assert params is not None, (
         "EntryApp carries no _bioengine_composition_params: the decorator did not run, "
         "so this arm would otherwise pass by reading nothing"
@@ -244,41 +298,76 @@ def test_every_backend_has_a_parameter():
     )
 
 
-def test_the_composed_backends_are_exactly_the_enabled_ones():
-    """DONE WHEN 1: composed parameters == the backends MODEL_FINETUNE_BACKENDS enabled.
+def _expected_params(entry):
+    enabled = set(entry._ENABLED_BACKENDS)
+    return enabled, {_BACKEND_PARAM[b] for b in enabled if b in _BACKEND_PARAM}
 
-    Stated against whatever the environment enabled at import time rather than against a
-    fixed pair, so it holds on a cellpose-only or micro-sam-only worker too, and so it
-    cannot be satisfied by hard-coding today's default.
+
+def test_the_deployment_graph_composes_exactly_the_enabled_backends():
+    """DONE WHEN 1: the DEPLOYMENT GRAPH's handles == the backends the env enabled.
+
+    Read through ``bootstrap._describe_init``, which is what actually builds the child
+    deployments — not through the wrapping map, which skips string annotations and would
+    report a detached backend that is in fact deployed.
+
+    Stated against whatever the environment enabled at import time rather than a fixed
+    pair, so it holds on a cellpose-only or micro-sam-only worker and cannot be satisfied
+    by hard-coding today's default.
     """
     entry = _entry_module()
-    enabled = set(entry._ENABLED_BACKENDS)
-    expected = {_BACKEND_PARAM[b] for b in enabled if b in _BACKEND_PARAM}
-    composed = set(_composed_params(entry))
-    assert composed == expected, (
-        f"enabled backends {sorted(enabled)} expect composed parameters "
-        f"{sorted(expected)}, but the worker's resolver composed {sorted(composed)}. "
-        "A missing name means that backend is NOT in the composition graph: the app "
-        "will deploy, answer, and fail every call to it as 'backend not deployed'."
+    enabled, expected = _expected_params(entry)
+    handles = set(_graph_handles(entry))
+    assert handles == expected, (
+        f"enabled backends {sorted(enabled)} expect deployment handles "
+        f"{sorted(expected)}, but the worker would build {sorted(handles)}. "
+        "A missing name means that backend is NOT in the deployment graph: the app will "
+        "deploy, answer, and fail every call to it as 'backend not deployed'."
     )
-    assert composed, (
-        "nothing at all is composed — with any backend enabled this means both GPU "
-        "runtimes are detached, which is the failure this file exists to catch"
+    assert handles, (
+        "the graph has no deployment handles at all — with any backend enabled that "
+        "means both GPU runtimes are detached"
+    )
+
+
+def test_every_composed_backend_also_gets_a_wrapped_handle():
+    """The wrapping map must agree with the graph, or user code gets a RAW handle.
+
+    ``_bioengine_composition_params`` is what ``mixin._wrap_runtime_handles`` reads to
+    decide which ``DeploymentHandle`` becomes a ``BioEngineRuntimeHandle``. Because it
+    skips string annotations while the graph EVALs them, a forward-reference annotation
+    leaves the backend deployed and UNWRAPPED — no error, and user code holding a raw
+    handle instead of the wrapper it expects.
+
+    This is the arm the string mutation turns RED, and it is the one that names that
+    defect correctly. The graph arm above stays green under it, which is the point.
+    """
+    entry = _entry_module()
+    _, expected = _expected_params(entry)
+    wrapped = set(_wrapping_map(entry))
+    graph = set(_graph_handles(entry))
+    assert wrapped == expected, (
+        f"expected wrapped handles {sorted(expected)} but the decorator recorded "
+        f"{sorted(wrapped)}; the deployment graph has {sorted(graph)}. "
+        f"COMPOSED BUT NOT WRAPPED: {sorted(graph - wrapped)} — those backends deploy "
+        "and answer, but user code receives a raw DeploymentHandle instead of a "
+        "BioEngineRuntimeHandle, with nothing raised. The usual cause is a string or "
+        "otherwise wrapped annotation, which _extract_composition_params skips and "
+        "_resolve_annotation does not."
     )
 
 
 def test_each_composed_parameter_names_its_runtime_class():
-    """The resolver's VALUES must name the real runtime classes.
+    """The graph's handle TARGETS must name the real runtime classes.
 
-    A parameter can be present and still point at the wrong class — the keys alone do not
+    A handle can be present and still point at the wrong class — the names alone do not
     say what was composed.
     """
     entry = _entry_module()
-    params = _composed_params(entry)
+    params = _graph_handles(entry)
     for backend, param in _BACKEND_PARAM.items():
         if backend not in entry._ENABLED_BACKENDS:
             continue
-        target = params.get(param, "<ABSENT>")
+        target = params.get(param) or "<ABSENT>"
         assert ":" in target, f"{param} resolved to {target!r}, not a module:qualname"
         module, _, qualname = target.rpartition(":")
         declared = getattr(entry, _BACKEND_CLASS[backend])
@@ -297,13 +386,16 @@ def test_the_optional_spelling_is_still_rejected_at_annotation_time():
     ``typing.Optional[RuntimeApp]`` raises while entry.py is still importing — which is
     why that spelling fails fast today instead of silently detaching the backend.
 
-    The raise comes out of ``Deployment.__eq__`` reading ``other._name`` during typing's
-    ``arg in (Any, ...)`` check. That is ray's bug, not a guarantee. If ray makes
-    ``__eq__`` return ``NotImplemented`` for a foreign operand — the correct behaviour —
-    this arm goes RED, and that is the signal that ``Optional[RuntimeApp]`` has become a
-    perfectly valid annotation which the resolver silently skips. Nothing needs fixing
-    here when that happens: read the note, delete this arm, and rely on
-    test_the_composed_backends_are_exactly_the_enabled_ones, which catches it either way.
+    The raise comes out of ``Deployment.__eq__`` being called on a typing sentinel during
+    ``arg in (Any, ...)``. Measured on ray 2.55.1 the missing attribute is ``_name``;
+    ``bootstrap._resolve_annotation``'s docstring cites ``_version`` for the same
+    mechanism, so only the mechanism is stable across sentinels and ray versions. That is
+    ray's bug, not a guarantee. If ``__eq__`` is ever made to return ``NotImplemented``
+    for a foreign operand — the correct behaviour — this arm goes RED, and that is the
+    signal that ``Optional[RuntimeApp]`` has become a constructible annotation which BOTH
+    resolvers skip, detaching the backend for real and quietly. Nothing needs fixing here
+    when that happens: read the note, delete this arm, and rely on the two real arms,
+    which catch it either way.
     """
     entry = _entry_module()
     if "microsam" not in entry._ENABLED_BACKENDS:
