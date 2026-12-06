@@ -2085,6 +2085,96 @@ class AnnotationBroker:
             **probe,
         }
 
+    async def _add_remote_manifest_entry(
+        self, artifact_id: str, meta: Dict[str, Any], stem: str, entry: Dict[str, Any]
+    ) -> None:
+        """Add one ``remote`` entry to the image manifest and commit it.
+
+        Shared by every remote import (an OME-Zarr store, image files), so the
+        refusal of a taken stem and the narrow write below are one piece of
+        code rather than two that could drift apart.
+        """
+        async with self._image_manifest_lock(artifact_id):
+            doc = await self._read_json_file(
+                artifact_id, core.IMAGE_MANIFEST_PATH, None
+            )
+            # THE LISTING IS PAGED, AND A SHORT ONE MAKES THE CHECK BELOW
+            # LOOSER -- which is the opposite of the withheld set's direction
+            # and is why this needs its own refusal. Fewer listed names means
+            # fewer names look taken, so on a dataset above `list_files`'s
+            # default page of 1000 a remote import could take a stem whose local
+            # FILE sits on a later page. The write is the stored manifest plus
+            # this one entry, so that file is not deleted -- it is shadowed: the
+            # stem now resolves to a remote source, and the local object at
+            # `images/<stem><ext>` is unreachable through the manifest while
+            # still occupying the path.
+            listing, listing_complete = await self._list_files_all(
+                artifact_id, "images"
+            )
+            if not listing_complete:
+                raise RuntimeError(
+                    f"The images in '{artifact_id}' could not be listed in "
+                    f"full, so whether '{stem}' is already an image in this "
+                    "dataset cannot be decided. NOTHING was imported. Try "
+                    "again in a moment; if this repeats, the dataset's storage "
+                    "is not answering and a manager should look at it."
+                )
+            # THE CHECK AND THE WRITE USE DIFFERENT SETS, deliberately, and
+            # separating them is what makes this writer safe without a
+            # fail-closed branch of its own.
+            #
+            # The CHECK wants the widest view -- the stored manifest UNION the
+            # listing, minus withheld names -- because its job is to refuse a
+            # stem that is already an image, and a stem present only as a file
+            # would otherwise be overwritten. A short withheld set makes that
+            # check STRICTER (more names look taken), which is the refusing
+            # direction, so it is safe on a partial read.
+            #
+            # The WRITE takes only the stored manifest plus the remote entry
+            # this call came to add. It no longer folds listing-derived local
+            # names into the committed manifest at all -- so it cannot record
+            # an unfinished upload as an image however the marker read went,
+            # which is the hole a review measured here and at the sync. What
+            # that gives up is incidental manifest healing: a local file absent
+            # from the stored manifest stays absent from it. That costs the
+            # extra metadata for those stems and never their visibility, since
+            # reads union the manifest with the listing anyway, and healing is
+            # exactly what `sync_image_manifest` exists to do.
+            withheld, _complete = await self._withheld_upload_paths(artifact_id)
+            stored = core.parse_image_manifest(doc)
+            visible, _ = core.merge_image_manifest(
+                stored,
+                core.image_names_from_listing(listing),
+                dims=dict(meta.get("image_dims") or {}),
+                withheld_paths=withheld,
+            )
+            if stem in visible:
+                raise ValueError(
+                    f"'{stem}' is already an image of this dataset. Pass a "
+                    f"different name."
+                )
+            entries = dict(stored)
+            entries[stem] = entry
+
+            async def _write():
+                await self._write_json_file(
+                    artifact_id,
+                    core.IMAGE_MANIFEST_PATH,
+                    core.build_image_manifest(entries),
+                )
+
+            await self._ensure_staged(artifact_id, _write)
+            # Staged-only writes reappear as absent after a restage, the same
+            # trap sync_image_manifest, delete_label and delete_annotation hit.
+            await self._commit_tolerating_pending_uploads(artifact_id)
+            # POPPED, not written. `entries` is now the STORED manifest plus
+            # this import -- deliberately narrower than what a reader sees,
+            # since the write no longer folds in listing-derived names. Seeding
+            # the cache with it would drop every local file from the image list
+            # until the entry expired. The next read rebuilds the union, which
+            # is the only thing that can produce the reader's view.
+            self._image_manifest_cache.pop(artifact_id, None)
+
     @bioengine.method(context=True)
     async def import_ngff_image(
         self,
@@ -2199,86 +2289,7 @@ class AnnotationBroker:
             },
         )
 
-        async with self._image_manifest_lock(artifact_id):
-            doc = await self._read_json_file(
-                artifact_id, core.IMAGE_MANIFEST_PATH, None
-            )
-            # THE LISTING IS PAGED, AND A SHORT ONE MAKES THE CHECK BELOW
-            # LOOSER -- which is the opposite of the withheld set's direction
-            # and is why this needs its own refusal. Fewer listed names means
-            # fewer names look taken, so on a dataset above `list_files`'s
-            # default page of 1000 a remote import could take a stem whose local
-            # FILE sits on a later page. The write is the stored manifest plus
-            # this one entry, so that file is not deleted -- it is shadowed: the
-            # stem now resolves to a remote source, and the local object at
-            # `images/<stem><ext>` is unreachable through the manifest while
-            # still occupying the path.
-            listing, listing_complete = await self._list_files_all(
-                artifact_id, "images"
-            )
-            if not listing_complete:
-                raise RuntimeError(
-                    f"The images in '{artifact_id}' could not be listed in "
-                    f"full, so whether '{stem}' is already an image in this "
-                    "dataset cannot be decided. NOTHING was imported. Try "
-                    "again in a moment; if this repeats, the dataset's storage "
-                    "is not answering and a manager should look at it."
-                )
-            # THE CHECK AND THE WRITE USE DIFFERENT SETS, deliberately, and
-            # separating them is what makes this writer safe without a
-            # fail-closed branch of its own.
-            #
-            # The CHECK wants the widest view -- the stored manifest UNION the
-            # listing, minus withheld names -- because its job is to refuse a
-            # stem that is already an image, and a stem present only as a file
-            # would otherwise be overwritten. A short withheld set makes that
-            # check STRICTER (more names look taken), which is the refusing
-            # direction, so it is safe on a partial read.
-            #
-            # The WRITE takes only the stored manifest plus the remote entry
-            # this call came to add. It no longer folds listing-derived local
-            # names into the committed manifest at all -- so it cannot record
-            # an unfinished upload as an image however the marker read went,
-            # which is the hole a review measured here and at the sync. What
-            # that gives up is incidental manifest healing: a local file absent
-            # from the stored manifest stays absent from it. That costs the
-            # extra metadata for those stems and never their visibility, since
-            # reads union the manifest with the listing anyway, and healing is
-            # exactly what `sync_image_manifest` exists to do.
-            withheld, _complete = await self._withheld_upload_paths(artifact_id)
-            stored = core.parse_image_manifest(doc)
-            visible, _ = core.merge_image_manifest(
-                stored,
-                core.image_names_from_listing(listing),
-                dims=dict(meta.get("image_dims") or {}),
-                withheld_paths=withheld,
-            )
-            if stem in visible:
-                raise ValueError(
-                    f"'{stem}' is already an image of this dataset. Pass a "
-                    f"different name."
-                )
-            entries = dict(stored)
-            entries[stem] = entry
-
-            async def _write():
-                await self._write_json_file(
-                    artifact_id,
-                    core.IMAGE_MANIFEST_PATH,
-                    core.build_image_manifest(entries),
-                )
-
-            await self._ensure_staged(artifact_id, _write)
-            # Staged-only writes reappear as absent after a restage, the same
-            # trap sync_image_manifest, delete_label and delete_annotation hit.
-            await self._commit_tolerating_pending_uploads(artifact_id)
-            # POPPED, not written. `entries` is now the STORED manifest plus
-            # this import -- deliberately narrower than what a reader sees,
-            # since the write no longer folds in listing-derived names. Seeding
-            # the cache with it would drop every local file from the image list
-            # until the entry expired. The next read rebuilds the union, which
-            # is the only thing that can produce the reader's view.
-            self._image_manifest_cache.pop(artifact_id, None)
+        await self._add_remote_manifest_entry(artifact_id, meta, stem, entry)
 
         if credential:
             # Read-modify-write through update_metadata, because THIS is the widest window
@@ -2296,6 +2307,120 @@ class AnnotationBroker:
 
             core.update_metadata(artifact_id, _store_credential, root=STATE_ROOT)
 
+        return {"stem": stem, **entry}
+
+    async def _read_file_header(self, url: str, origin: str) -> Dict[str, Any]:
+        """``{info, validator}`` for one remote image file, by ranged GET.
+
+        Reads the first 64 KiB (and, for a TIFF whose first IFD lies further
+        in, the bytes of that IFD), never the pixels. The same request carries
+        *origin*, so a file the browser may not read is refused here with the
+        reason rather than failing on every open.
+        """
+        async def _get(start: int, length: int):
+            try:
+                resp = await self._http.get(
+                    url,
+                    headers={
+                        "Origin": origin,
+                        "Range": f"bytes={start}-{start + length - 1}",
+                    },
+                )
+            except Exception as exc:
+                raise core.NgffSourceError(f"Could not reach {url}: {exc}") from exc
+            if resp.status_code >= 400:
+                raise core.NgffSourceError(f"{url} returned HTTP {resp.status_code}.")
+            return resp
+
+        resp = await _get(0, 65536)
+        allow = resp.headers.get("access-control-allow-origin", "")
+        if allow not in ("*", origin):
+            raise core.NgffSourceError(
+                f"{url} does not allow cross-origin reads from {origin} "
+                f"(Access-Control-Allow-Origin: {allow or 'absent'}). The "
+                "browser reads the file directly, so the server's CORS policy "
+                "has to permit it."
+            )
+        # A 200 means the server ignored Range and sent the whole file, which
+        # still starts at byte 0, so it parses the same way.
+        buf = bytes(resp.content or b"")
+        try:
+            info = core.parse_image_header(buf)
+        except core.FileHeaderNeedsMore as more:
+            if resp.status_code == 200:
+                raise core.NgffSourceError(
+                    f"{url}: the TIFF directory lies outside the file."
+                )
+            extra = await _get(more.offset, more.length)
+            tail = bytes(extra.content or b"")
+            if more.offset > len(buf):
+                buf = buf + b"\x00" * (more.offset - len(buf))
+            buf = buf[: more.offset] + tail
+            try:
+                info = core.parse_image_header(buf)
+            except core.FileHeaderNeedsMore:
+                raise core.NgffSourceError(
+                    f"{url}: could not read the TIFF directory."
+                ) from None
+        validator = resp.headers.get("etag") or resp.headers.get("last-modified") or ""
+        return {"info": info, "validator": validator}
+
+    @bioengine.method(context=True)
+    async def import_files_image(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        files: List[Dict[str, Any]] = Field(
+            ...,
+            description=(
+                "The image's files, [{url, channel}], one per channel in "
+                "channel order (e.g. a Cell Painting field of view is five "
+                "TIFFs). A single file may omit channel. Public https urls "
+                "only: no query string and no path-form credential."
+            ),
+        ),
+        stem: str = Field(..., description="Name for the image."),
+        display: Optional[List[str]] = Field(
+            None,
+            description=(
+                "Up to three channel names the page shows. Omit for the "
+                "first three in list order."
+            ),
+        ),
+        origin: str = Field(
+            "https://bioimage.io",
+            description="Browser origin the CORS check is made against.",
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Add an image made of remote PNG, JPEG or TIFF files, without copying.
+
+        Reads each file's header only, to record size and data type and to
+        prove a browser may read it. The page fetches the files itself and
+        stacks them as channels. Training does not read this kind yet, and the
+        dataset index says so per image (``training_unsupported``).
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "manager")
+        stem = (stem or "").strip()
+        if not core.is_valid_image_stem(stem):
+            raise ValueError(
+                f"Invalid image name {stem!r}: must match ^[A-Za-z0-9._-]+$."
+            )
+        checked = core.normalise_file_list(files)
+        shown = core.normalise_display(display, checked)
+        reads = await asyncio.gather(
+            *(self._read_file_header(f["url"], origin) for f in checked)
+        )
+        info = core.combine_file_headers(checked, [r["info"] for r in reads])
+        entry = core.files_image_entry(
+            checked,
+            info,
+            content_hint=core.files_content_hint(
+                checked, [r["validator"] for r in reads]
+            ),
+            display=shown,
+        )
+        await self._add_remote_manifest_entry(artifact_id, meta, stem, entry)
         return {"stem": stem, **entry}
 
     @bioengine.method(context=True)
@@ -3287,10 +3412,16 @@ class AnnotationBroker:
 
         dims_cache: Dict[str, Any] = dict(meta.get("image_dims") or {})
         manifest = await self._image_manifest(artifact_id, dims=dims_cache)
-        images = [
-            {"stem": stem, "state": entry.get("state"), "path": entry.get("path")}
-            for stem, entry in sorted(manifest.items())
-        ]
+        images = []
+        for stem, entry in sorted(manifest.items()):
+            row = {"stem": stem, "state": entry.get("state"), "path": entry.get("path")}
+            # Only on an image training cannot use, so the page can say
+            # "annotation only" on the dataset before anyone annotates it,
+            # instead of the refusal surfacing when somebody presses Train.
+            reason = core.training_unsupported_reason(entry)
+            if reason:
+                row["training_unsupported"] = reason
+            images.append(row)
 
         # Per-image width/height (0.8.0) so the frontend can flag images
         # below the segmentation models' input minimum without loading
@@ -3458,6 +3589,9 @@ class AnnotationBroker:
 
         if not core.image_entry_is_local(entry):
             source = entry.get("source") or {}
+            if source.get("kind") == core.FILES_SOURCE_KIND:
+                # Public file URLs, never a credential: the import refuses one.
+                return core.files_image_url(image_stem, entry)
             if source.get("kind") != core.NGFF_SOURCE_KIND:
                 raise FileNotFoundError(
                     f"Image '{image_stem}' has no file and no readable source "
