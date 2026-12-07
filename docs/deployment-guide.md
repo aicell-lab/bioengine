@@ -347,12 +347,15 @@ splits it shell-style into a separate `#SBATCH` directive per argument, so no se
 flag is needed:
 
 ```bash
---further-slurm-args="--reservation=safe --account=my-project"
---further-slurm-args=--reservation=safe
+--further-slurm-args="--reservation=NAME --account=my-project"
+--further-slurm-args=--reservation=NAME
 ```
 
+Replace `NAME` with the reservation your site gave you; there is no conventional name
+for it, and one site's name is not valid at another.
+
 Join the value with `=`. The flag takes one value, so a space-separated
-`--further-slurm-args --reservation=safe` is read as two flags and argparse exits with
+`--further-slurm-args --reservation=NAME` is read as two flags and argparse exits with
 `expected one argument` — and quoting alone does not save it, because the shell removes
 the quotes and argparse still sees a lone flag-shaped token. A quoted string survives
 only when it contains a space, which makes the two-directive form work by accident and
