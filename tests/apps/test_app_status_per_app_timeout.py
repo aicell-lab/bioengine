@@ -322,9 +322,20 @@ async def test_a_raising_app_is_reported_without_losing_the_others(bound):
     assert (
         raising_logs
     ), f"nothing was logged for the raising app: {m.logger.error_calls!r}"
-    assert all(exc is True for _, exc in raising_logs), (
-        "the raising branch logged without exc_info=True, so the traceback is "
-        f"gone and the status message points at a log that lacks it: {raising_logs!r}"
+    # ASSERTS THE BEHAVIOUR, NOT THE SPELLING. `logging` renders a traceback from
+    # either form of `exc_info`: `True`, which makes it read ambient
+    # `sys.exc_info()`, or an exception instance, which does not. An earlier
+    # revision of this arm demanded `exc is True` and so failed the product for
+    # passing the exception OBJECT -- a stricter log, not a missing one. What has
+    # to be true is that SOMETHING a traceback can be rendered from was passed,
+    # and the two forms below are exhaustive for that. `None`, absent, or any
+    # other falsy value still fails, which is the regression being guarded.
+    assert all(
+        exc is True or isinstance(exc, BaseException) for _, exc in raising_logs
+    ), (
+        "the raising branch logged with no renderable exc_info, so the traceback "
+        "is gone and the status message points at a log that lacks it: "
+        f"{raising_logs!r}"
     )
     # ...and the TIMEOUT branch must not claim a traceback it does not have:
     # there is no exception there to render, only a deadline that passed.
