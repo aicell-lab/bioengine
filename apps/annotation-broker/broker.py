@@ -91,6 +91,25 @@ def _is_send_failure(exc: Exception) -> bool:
     return any(marker in str(exc) for marker in _SEND_FAILURE_MARKERS)
 
 
+#: "This read did not happen", distinct from every value a read can return.
+#: `_read_json_file` reports a failure by returning the default it was given,
+#: so a default of `None` makes a failed read indistinguishable from a document
+#: that is legitimately absent -- and the trained-model flag has to tell those
+#: apart, because it CACHES its answer.
+_UNREADABLE = object()
+
+
+class _IncompleteWalk(Exception):
+    """A splits walk could not see everything, for an EXPECTED reason.
+
+    Raised, rather than returned, so that the caller can cover a whole label's
+    listing and reads with one `try` and still tell "I looked and could not see
+    all of it" apart from "something unexpected went wrong". Both answers are
+    "not known" and neither may be cached; they are separated only so the
+    unexpected one gets logged.
+    """
+
+
 class _ReconnectingService:
     """Auto-re-resolving wrapper around a Hypha service proxy.
 
@@ -446,6 +465,42 @@ class AnnotationBroker:
             if _is_send_failure(exc):
                 raise
             return []
+
+    async def _list_files_or_none(
+        self, artifact_id: str, dir_path: str
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Entries under *dir_path*, or ``None`` when the LISTING ITSELF failed.
+
+        `_list_files_safe` reports a failed listing as an empty directory,
+        which is right for rendering — a panel with nothing in it beats a
+        refused call — and wrong for anything that CACHES the answer, because
+        a one-off error then becomes a stored fact. This variant keeps the two
+        apart, and only the trained-model flag uses it.
+
+        The distinction is cheap and not ambiguous, which is the thing worth
+        recording here: an absent directory does not raise. Measured
+        read-only against the live artifact manager — `list_files` on
+        `definitely-not-a-directory-xyz`, and on a nested path under it,
+        returned an empty list both times, while the artifact's root listing
+        returned 101 entries in the same session. So reaching the `except`
+        below means something really went wrong, and reporting `None` for it
+        costs an untrained dataset nothing: its splits directory is simply
+        absent, which comes back as `[]` and counts as a clean walk.
+        """
+        try:
+            files = await self._am.list_files(
+                artifact_id, dir_path=dir_path, stage=True
+            )
+            return files or []
+        except Exception as exc:
+            if _is_send_failure(exc):
+                raise
+            logger.warning(
+                f"annotation-broker: listing '{dir_path}' of '{artifact_id}' "
+                f"failed ({exc}); treating the trained-model answer as NOT "
+                "KNOWN rather than caching a negative built on it"
+            )
+            return None
 
     async def _list_files_all(
         self, artifact_id: str, dir_path: str, stage: bool = True
@@ -912,30 +967,204 @@ class AnnotationBroker:
         meta = core.new_metadata(artifact_id, owner=owner)
         return core.write_metadata(meta, root=STATE_ROOT)
 
+    async def _trained_flag(self, artifact_id: str, meta: Dict[str, Any]) -> bool:
+        """Whether this dataset has a trained model, from the cached flag.
+
+        MAINTAINED, not computed per call. The flag is written by
+        `set_split_checkpoint` (the only writer of a checkpoint), refreshed for
+        free by `list_splits` (which reads every split document anyway), and
+        dropped by `delete_label` (which deletes the label's `splits/` folder
+        and so can remove the last trained split). This method is the fallback
+        for the remaining case: a dataset whose flag has never been written,
+        either because it predates the field or because nothing has read its
+        splits since.
+
+        That fallback walks the artifact ONCE per dataset, ever, and caches
+        what it finds. The cost the listing clause rules out is a walk per LIST
+        CALL; this is a walk per dataset per lifetime, which is why it is here
+        and not inlined into the loop below as an unconditional computation.
+        Reporting `False` instead would be cheaper and wrong: the key's absence
+        means not known, and a dataset trained before this field existed would
+        be reported as never trained.
+        """
+        cached = meta.get(core.TRAINED_FLAG)
+        if isinstance(cached, bool):
+            return cached
+        trained = await self._compute_trained_flag(artifact_id, meta)
+        # A walk that could not see everything answers None, and None is NOT
+        # written: a stored `False` is never looked behind again -- the cache
+        # is what stops the walk happening -- so one failed read would turn a
+        # trained dataset into an untrained one until somebody happened to
+        # open its training view. Nothing is stored, the caller is told "not
+        # known", and the next listing tries again.
+        if trained is not None:
+            self._store_trained_flag(artifact_id, trained)
+        return trained
+
+    async def _compute_trained_flag(
+        self, artifact_id: str, meta: Dict[str, Any]
+    ) -> Optional[bool]:
+        """Walk the dataset's splits and answer whether any is trained.
+
+        Three answers, not two. `True` and `False` are findings; `None` means
+        the walk could not see everything, and it is what makes caching the
+        negative safe. A listing that failed, or a split document the listing
+        named and this could not read, both produce `None` -- because "I saw
+        no checkpoint" and "I could not look" are the same observation here
+        and only one of them may be stored.
+
+        Short-circuits on the first trained split: the question is
+        existential, so a dataset with twenty labels and a checkpoint on the
+        first one costs one listing and one read. The short circuit is why
+        `True` wins over an earlier failed read -- a checkpoint that WAS seen
+        is a finding no unreadable sibling can take away.
+        """
+        complete = True
+        for label in meta.get("labels", []) or []:
+            name = label.get("name") if isinstance(label, dict) else None
+            if not name:
+                continue
+            try:
+                if await self._label_has_trained_split(artifact_id, name):
+                    return True
+            except _IncompleteWalk:
+                complete = False
+            except Exception as exc:
+                # EVERY exception from the walk, send failures included, is
+                # "not known" rather than an error for the whole call. Found in
+                # review: `_read_json_file`'s own guard covers only `get_file`,
+                # so `raise_for_status()` and `json()` raised through, and
+                # `_list_files_or_none` re-raises a send failure on purpose. The
+                # consequence was that ONE HTTP 503, or one `.json` under
+                # `splits/` that is not a dict, made the whole dataset listing
+                # raise -- for every dataset, including the ones that were fine,
+                # because this walk runs inside the listing loop for any dataset
+                # whose flag is not stored yet.
+                #
+                # Swallowing a send failure here is deliberate and is the one
+                # part of this worth arguing about. A dead RPC connection will
+                # surface on the very next call either way; what it must not do
+                # is take out a rendering call that has nothing to do with the
+                # one broken dataset. `_cached_manifest_info` has always behaved
+                # this way. The flag is not stored, so nothing is cached on the
+                # strength of a failure, and the next listing walks again.
+                logger.warning(
+                    f"annotation-broker: walking splits of '{artifact_id}' "
+                    f"label '{name}' failed ({exc!r}); the trained-model answer "
+                    "for this dataset is NOT KNOWN and is not being cached"
+                )
+                complete = False
+        return False if complete else None
+
+    async def _label_has_trained_split(self, artifact_id: str, name: str) -> bool:
+        """Whether any split under *name* is trained.
+
+        Split out of the walk so that ONE ``try`` in the caller covers the
+        listing and every document read for a label, however they fail. Raises
+        ``_IncompleteWalk`` for the two failures that are expected rather than
+        exceptional -- a listing that failed, and a document the listing named
+        that could not be read -- so the caller does not have to tell an
+        expected gap apart from an unexpected one by inspecting an exception.
+        """
+        dir_path = core.splits_dir_path(name)
+        entries = await self._list_files_or_none(artifact_id, dir_path)
+        if entries is None:
+            raise _IncompleteWalk(dir_path)
+        incomplete = False
+        for entry in entries:
+            fname = entry.get("name", "") if isinstance(entry, dict) else str(entry)
+            if not fname.endswith(".json"):
+                continue
+            doc = await self._read_json_file(
+                artifact_id, f"{dir_path}/{fname}", default=_UNREADABLE
+            )
+            if doc is _UNREADABLE or not isinstance(doc, dict):
+                # Includes a 404 on a file the listing just named, which is
+                # a delete race rather than an error -- but it is still a
+                # document this walk did not read, so the negative stays
+                # uncacheable until a walk sees the whole dataset.
+                incomplete = True
+                continue
+            if core.split_doc_is_trained(doc):
+                # Deliberately BEFORE the incompleteness check: the question is
+                # existential, so a checkpoint that WAS seen is a finding no
+                # unreadable sibling can take away.
+                return True
+        if incomplete:
+            raise _IncompleteWalk(dir_path)
+        return False
+
+    def _store_trained_flag(self, artifact_id: str, trained: Optional[bool]) -> None:
+        """Write the cached flag, or drop it when *trained* is None.
+
+        Through `update_metadata` rather than `write_metadata` because every
+        caller here read its record before awaiting something, and this must
+        not discard whatever landed meanwhile. Setting a named key is
+        idempotent-safe to re-apply, which is what `update_metadata`'s retry
+        requires. Best-effort on purpose: this is a cache, and failing a
+        listing because a cache write lost a race would be a worse outcome than
+        recomputing the flag on the next call.
+        """
+
+        def _mutate(record: Dict[str, Any]) -> Dict[str, Any]:
+            if trained is None:
+                record.pop(core.TRAINED_FLAG, None)
+            else:
+                record[core.TRAINED_FLAG] = bool(trained)
+            return record
+
+        try:
+            core.update_metadata(artifact_id, _mutate, root=STATE_ROOT)
+        except Exception as exc:  # noqa: BLE001 - a cache write, never a gate
+            logger.warning(
+                f"annotation-broker: could not store '{core.TRAINED_FLAG}' for "
+                f"'{artifact_id}': {exc}"
+            )
+
     @bioengine.method(context=True)
     async def list_my_datasets(self, context=None) -> Dict[str, Any]:
-        """Datasets where the caller is a manager or annotator (NOT owner —
-        the frontend gets the caller's own datasets from the collection)."""
+        """The caller's datasets, split into ``owned`` and ``shared``.
+
+        Every row carries ``member_count`` and ``has_trained_model`` so a list
+        of N datasets costs the caller ONE call rather than N+1. Both come from
+        the broker metadata record this loop already reads: the count is
+        derived from it, and the trained flag is a maintained field on it.
+        Neither adds a per-dataset round trip to the steady-state call.
+
+        ``shared`` is unchanged and still holds exactly the manager and
+        annotator rows. ``owned`` is a SEPARATE key rather than a widening of
+        that list, because the role filter is read by existing callers and a
+        dataset arriving in ``shared`` with ``role: "owner"`` would change what
+        that list means. The frontend gets owned datasets themselves from the
+        collection; what it cannot get there is these two fields, and without
+        them it is back to one call per owned row — which is the cost this
+        payload exists to remove, for owned and shared rows alike.
+        """
         caller = self._ctx_user(context)
+        owned: List[Dict[str, Any]] = []
         shared: List[Dict[str, Any]] = []
         for artifact_id in core.list_dataset_ids(root=STATE_ROOT):
             meta = core.read_metadata(artifact_id, root=STATE_ROOT)
             if meta is None:
                 continue
             role = core.resolve_role(meta, caller["id"], caller["email"])
-            if role not in ("manager", "annotator"):
+            if role not in ("owner", "manager", "annotator"):
                 continue
             info = await self._cached_manifest_info(artifact_id)
-            shared.append(
-                {
-                    "artifact_id": artifact_id,
-                    "name": info["name"],
-                    "description": info["description"],
-                    "role": role,
-                    "labels": meta.get("labels", []),
-                }
-            )
-        return {"shared": shared}
+            row = {
+                "artifact_id": artifact_id,
+                "name": info["name"],
+                "description": info["description"],
+                "role": role,
+                "labels": meta.get("labels", []),
+                # APPENDED, never reordered: the frontend reads parts of
+                # this payload positionally, so an added key is safe and a
+                # moved one is not.
+                "member_count": core.member_count(meta),
+                "has_trained_model": await self._trained_flag(artifact_id, meta),
+            }
+            (owned if role == "owner" else shared).append(row)
+        return {"owned": owned, "shared": shared}
 
     @bioengine.method(context=True)
     async def get_dataset(
@@ -1204,6 +1433,12 @@ class AnnotationBroker:
             await self._write_json_file(artifact_id, core.split_path(label, name), doc)
 
         await self._ensure_staged(artifact_id, _write)
+        # The dataset now has a trained model, and this is the ONLY place a
+        # checkpoint is ever written — so maintaining the cached flag here is
+        # what lets `list_my_datasets` answer without walking the artifact.
+        # AFTER the write, never before: a flag set ahead of a write that then
+        # failed would claim a checkpoint nothing can find.
+        self._store_trained_flag(artifact_id, True)
         return doc
 
     @bioengine.method(context=True)
@@ -1240,19 +1475,43 @@ class AnnotationBroker:
             else [l.get("name") for l in meta.get("labels", []) or [] if l.get("name")]
         )
         summaries: List[Dict[str, Any]] = []
+        complete = True
         for lbl in labels:
-            entries = await self._list_files_safe(
+            entries = await self._list_files_or_none(
                 artifact_id, core.splits_dir_path(lbl)
             )
+            if entries is None:
+                complete = False
+                entries = []
             for e in entries:
                 fname = e.get("name", "") if isinstance(e, dict) else str(e)
                 if not fname.endswith(".json"):
                     continue
                 doc = await self._read_json_file(
-                    artifact_id, f"{core.splits_dir_path(lbl)}/{fname}", default=None
+                    artifact_id,
+                    f"{core.splits_dir_path(lbl)}/{fname}",
+                    default=_UNREADABLE,
                 )
                 if isinstance(doc, dict):
                     summaries.append(core.split_summary(doc))
+                else:
+                    complete = False
+        # Refresh the cached trained flag for FREE: every split document of
+        # every label has just been read, so this knows the answer with no
+        # extra call. Two conditions, and both are load-bearing. Only when
+        # `label` was omitted, because a single-label listing has not seen the
+        # other labels and "no trained split here" does not mean "none
+        # anywhere". And only when the walk was COMPLETE: a failed listing or
+        # an unreadable split document leaves `summaries` short, and writing
+        # `False` from a short walk would store a negative built on reads that
+        # did not happen. Whatever is cached is left exactly as it is -- not
+        # dropped either, since a failed read is no reason to discard a
+        # checkpoint somebody did see.
+        if label is None and complete:
+            self._store_trained_flag(
+                artifact_id,
+                any(s.get("checkpoint") for s in summaries),
+            )
         return summaries
 
     @bioengine.method(context=True)
@@ -1549,6 +1808,13 @@ class AnnotationBroker:
             record["labels"] = [
                 l for l in record.get("labels", []) or [] if l.get("name") != name
             ]
+            # INVALIDATE, do not recompute: the folder just deleted contains
+            # this label's `splits/`, so the last trained split of the dataset
+            # may have gone with it and a cached `True` would outlive the
+            # checkpoint it describes. Dropping the key returns it to NOT
+            # KNOWN, which the reader recomputes once. Setting it False here
+            # would be the opposite error — another label may still be trained.
+            record.pop(core.TRAINED_FLAG, None)
 
         meta = core.update_metadata(artifact_id, _drop_the_label, root=STATE_ROOT)
         # Persist the deletion into the committed version as well: staged

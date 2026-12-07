@@ -169,3 +169,81 @@ def test_an_override_naming_another_deployment_falls_back_to_the_default():
     changes nothing rather than suppressing logs.
     """
     assert _tails_requested({"SomeOtherClass": {"logs_tail": 5}}) == [30]
+
+
+# --------------------------------------------------------------------------
+# The TOP-LEVEL counts must be checked by get_app_status too.
+#
+# `tests/test_log_count_bounds.py` covers `_validate_log_count` and
+# `_validate_log_counts` thoroughly and drives neither through the public
+# method -- the same gap this file's own docstring describes, reintroduced for
+# the new argument. Every mutation arm run on that file disarmed the
+# validator's BODY, so none of them could notice the CALL being absent: delete
+# `_validate_log_counts(...)` from `get_app_status` and all 67 of those cases
+# stay green while `logs_tail=-2` sails through to Ray again.
+#
+# Both directions, for the same reason as above: a refusal alone also passes
+# against a method that refuses everything, including the defaults every
+# existing caller passes.
+# --------------------------------------------------------------------------
+
+
+async def _status_counts(manager, **counts):
+    """Drive ``get_app_status`` with the top-level counts and nothing else."""
+    return await manager.get_app_status(
+        application_ids=None,
+        deployment_logs=None,
+        context=CONTEXT,
+        **counts,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["logs_tail", "n_previous_replica"])
+@pytest.mark.parametrize("bad", [-2, -5, -1000])
+async def test_a_top_level_count_below_minus_one_is_refused_by_get_app_status(key, bad):
+    """THE PIN for the new gate. Delete the ``_validate_log_counts`` call from
+    ``get_app_status`` and this fails: the value sails through and the call
+    returns ``{}`` instead of raising."""
+    manager = _make_manager()
+
+    with pytest.raises(ValueError) as caught:
+        await _status_counts(manager, **{key: bad})
+
+    message = str(caught.value)
+    assert f"{key}={bad}" in message, message
+    assert "get_app_status" in message, message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "counts",
+    [
+        {},  # the defaults every existing caller relies on
+        {"logs_tail": -1},  # whole stream -- the feature the bound must not break
+        {"n_previous_replica": -1},  # every dead replica -- likewise
+        {"logs_tail": 0, "n_previous_replica": 0},
+        {"logs_tail": 200, "n_previous_replica": 3},
+    ],
+)
+async def test_every_honoured_count_gets_past_get_app_status(counts):
+    """POSITIVE CONTROL. ``-1`` is the one that matters: a gate written as
+    ``>= 0`` would refuse the whole-stream read, and the refusal cases above
+    cannot tell that apart from a correct bound."""
+    manager = _make_manager()
+
+    assert await _status_counts(manager, **counts) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_bad_count_is_refused_before_the_ray_connection():
+    """Same placement argument as for the map: a refusal must be free. The
+    value used to reach Ray and come back as an HTTP 500 per stream, which cost
+    a cluster round trip to learn nothing."""
+    manager = _make_manager()
+    manager.ray_cluster = MagicMock()
+
+    with pytest.raises(ValueError):
+        await _status_counts(manager, logs_tail=-2)
+
+    manager.ray_cluster.check_connection.assert_not_called()
