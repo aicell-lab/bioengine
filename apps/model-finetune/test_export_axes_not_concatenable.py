@@ -237,6 +237,13 @@ def test_the_export_itself_runs_with_the_patch_active(worker, tmp_path, monkeypa
         model_export = sys.modules["micro_sam.bioimageio"].model_export
         axis = model_export.spec.SpaceInputAxis(id="y", size=("p", 64))
         seen["concatenable"] = axis.concatenable
+        # ...and micro-sam's self-test calls the prediction pipeline by the name
+        # bioimageio.core 0.12.0 renamed away, so the fake export does too: this
+        # is what fails if main stops entering the SECOND context manager.
+        pipeline = sys.modules["bioimageio.core"].PredictionPipeline()
+        seen["predict"] = pipeline.predict_sample_without_blocking(
+            "a-sample", skip_preprocessing=True
+        )
         with __import__("zipfile").ZipFile(output_path, "w") as z:
             z.writestr(
                 "rdf.yaml",
@@ -250,6 +257,7 @@ def test_the_export_itself_runs_with_the_patch_active(worker, tmp_path, monkeypa
     core.test_model = lambda path: types.SimpleNamespace(
         status="passed", format=lambda: ""
     )
+    core.PredictionPipeline = _FakePipelineNewNameOnly
     monkeypatch.setitem(sys.modules, "bioimageio.core", core)
 
     ew.main("sess-1", str(export_dir))
@@ -257,6 +265,11 @@ def test_the_export_itself_runs_with_the_patch_active(worker, tmp_path, monkeypa
     assert seen.get("concatenable") is False, (
         "an input axis built while the export was running was not forced to "
         f"concatenable=False: {seen!r} — is main still using the context manager?"
+    )
+    assert seen.get("predict", {}).get("sample") == "a-sample", (
+        "the prediction-pipeline method micro-sam calls did not resolve while "
+        f"the export was running: {seen!r} — is main still entering "
+        "_prediction_pipeline_answers_to_micro_sams_name?"
     )
     assert (export_dir / "export_result.json").exists()
 
@@ -372,3 +385,275 @@ def test_the_real_validator_rejects_the_unpatched_description_and_accepts_the_pa
 
     green = _real_ais_model_descr(spec, tmp_path / "green", concatenable=False)
     assert green is not None
+
+
+# --------------------------------------------------------------------------
+# arms 9-14: the SECOND upstream break — the renamed prediction-pipeline method
+#
+# bioimageio.core 0.12.0 renamed PredictionPipeline.predict_sample_without_blocking
+# to predict_without_blocking, and micro-sam calls the old name (1.8.11 and 2.0.2
+# alike, on both of 2.0.2's export paths). Clearing the validator is not enough:
+# without this second shim the export dies in micro-sam's own _check_model and
+# still writes no package. Arms 9-13 run anywhere, against a fake core.
+# --------------------------------------------------------------------------
+
+
+class _FakePipelineNewNameOnly:
+    """``bioimageio.core`` 0.12.0's shape: only the NEW method name."""
+
+    def predict_without_blocking(
+        self,
+        sample,
+        skip_input_padding=False,
+        skip_preprocessing=False,
+        skip_postprocessing=False,
+        skip_output_cropping=False,
+    ):
+        return {
+            "sample": sample,
+            "skip_input_padding": skip_input_padding,
+            "skip_preprocessing": skip_preprocessing,
+            "skip_postprocessing": skip_postprocessing,
+        }
+
+
+class _FakePipelineOldNameToo:
+    """``bioimageio.core`` 0.11.0's shape: the name micro-sam calls is present."""
+
+    def predict_sample_without_blocking(self, sample, **kwargs):
+        return {"sample": sample, "kwargs": kwargs}
+
+
+@pytest.fixture
+def core(worker, monkeypatch):
+    """``worker``, plus a fake ``bioimageio.core`` whose pipeline class is swappable."""
+    core_mod = types.ModuleType("bioimageio.core")
+    core_mod.PredictionPipeline = _FakePipelineNewNameOnly
+    monkeypatch.setitem(sys.modules, "bioimageio.core", core_mod)
+    return types.SimpleNamespace(ew=worker.ew, mod=core_mod)
+
+
+def test_the_name_micro_sam_calls_resolves_only_inside_the_shim(core):
+    """The arm that pins the defect's remedy: the old name is absent, then present."""
+    pipeline = core.mod.PredictionPipeline
+    assert not hasattr(pipeline, "predict_sample_without_blocking"), (
+        "the fake core already has the old name, so this arm would pass without "
+        "the shim doing anything"
+    )
+
+    with core.ew._prediction_pipeline_answers_to_micro_sams_name() as predict:
+        assert predict.bound is True
+        out = pipeline().predict_sample_without_blocking(
+            "a-sample", skip_preprocessing=True, skip_postprocessing=True
+        )
+
+    assert out["sample"] == "a-sample"
+    assert out["skip_preprocessing"] is True
+    assert out["skip_postprocessing"] is True
+    assert out["skip_input_padding"] is False, (
+        "a keyword micro-sam did not pass came out set — the wrapper is binding "
+        "arguments by position"
+    )
+    assert not hasattr(
+        pipeline, "predict_sample_without_blocking"
+    ), "the shim did not remove the name it bound"
+
+
+def test_only_the_sample_may_be_passed_positionally(core):
+    """0.12.0 moved ``skip_input_padding`` from fourth parameter to second.
+
+    A caller that passed a flag positionally would silently get a DIFFERENT flag,
+    which is the one way a pure rename can still produce a wrong export. micro-sam
+    passes only ``sample`` positionally at all five of its call sites; this makes
+    that a refusal rather than a convention.
+    """
+    with core.ew._prediction_pipeline_answers_to_micro_sams_name():
+        with pytest.raises(TypeError):
+            core.mod.PredictionPipeline().predict_sample_without_blocking(
+                "a-sample", True
+            )
+
+
+def test_a_core_that_still_has_the_old_name_is_left_alone(core):
+    core.mod.PredictionPipeline = _FakePipelineOldNameToo
+    original = _FakePipelineOldNameToo.predict_sample_without_blocking
+
+    with core.ew._prediction_pipeline_answers_to_micro_sams_name() as predict:
+        assert predict.bound is False, "an unnecessary patch was applied"
+        assert (
+            _FakePipelineOldNameToo.predict_sample_without_blocking is original
+        ), "the method micro-sam calls was replaced when it did not need to be"
+
+    assert _FakePipelineOldNameToo.predict_sample_without_blocking is original
+
+
+def test_a_core_with_neither_method_name_is_refused_before_the_export(core):
+    class _Neither:
+        pass
+
+    core.mod.PredictionPipeline = _Neither
+    with pytest.raises(RuntimeError, match="export_predict_rename_unsupported"):
+        with core.ew._prediction_pipeline_answers_to_micro_sams_name():
+            pass
+
+
+def test_a_rename_that_also_dropped_a_keyword_is_refused(core):
+    """A rename is only safe if the arguments survived it. This asserts the guard
+    reads the signature rather than trusting the name."""
+
+    class _DroppedAKeyword:
+        def predict_without_blocking(self, sample, skip_preprocessing=False):
+            return sample
+
+    core.mod.PredictionPipeline = _DroppedAKeyword
+    with pytest.raises(RuntimeError, match="export_predict_rename_unsupported"):
+        with core.ew._prediction_pipeline_answers_to_micro_sams_name():
+            pass
+    assert not hasattr(_DroppedAKeyword, "predict_sample_without_blocking")
+
+
+def test_the_name_is_restored_even_when_the_export_raises(core):
+    with pytest.raises(ValueError):
+        with core.ew._prediction_pipeline_answers_to_micro_sams_name():
+            assert hasattr(
+                core.mod.PredictionPipeline, "predict_sample_without_blocking"
+            )
+            raise ValueError("the export blew up")
+    assert not hasattr(core.mod.PredictionPipeline, "predict_sample_without_blocking")
+
+
+# --------------------------------------------------------------------------
+# arms 15-16: micro-sam's OWN description builder, driven through the real shim
+#
+# Arm 8 above builds the failing description by hand, which pins the SPEC's rule
+# and would stay green if the shim were deleted. These two call
+# ``micro_sam.bioimageio.model_export._build_model_description`` — the function
+# that actually builds what production validates — once with the shim and once
+# without, on each of micro-sam's two paths. They need no checkpoint, no GPU and
+# no model weights: the builder reads test tensors off disk and constructs, and
+# construction is where the validation happens.
+#
+# Skipped where micro-sam and bioimageio.spec are absent, which includes CI, so
+# they are not evidence unless you can see them run. Measured by hand in an
+# environment holding the app's runtime pins (bioimageio.spec 0.5.15.0,
+# bioimageio.core 0.12.0, micro-sam 1.8.11): both paths raise their production
+# error unpatched and both construct patched.
+# --------------------------------------------------------------------------
+
+
+def _spread_bytes(shape, dtype):
+    """Deterministic and NOT constant — see ``_real_ais_model_descr``."""
+    n = int(np.prod(shape))
+    return (np.arange(n, dtype="int64") % 251).astype(dtype).reshape(shape)
+
+
+def _micro_sam_builder_kwargs(spec, tmp_path, size=64, nobj=2, npoint=2):
+    """Exactly the arguments micro-sam's own export passes its description builder.
+
+    Shapes come from the axes micro-sam declares: the image is batch/RGB/y/x, the
+    prompts carry ``object`` and ``point`` index axes, mask prompts are fixed at
+    256x256, and embeddings are 256 channels at 64x64.
+    """
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for key, shape, dtype in (
+        ("image", (1, 3, size, size), "uint8"),
+        ("box_prompts", (1, nobj, 4), "int64"),
+        ("point_prompts", (1, nobj, npoint, 2), "int64"),
+        ("point_labels", (1, nobj, npoint), "int64"),
+        ("mask_prompts", (1, nobj, 1, 256, 256), "float32"),
+        ("mask", (1, nobj, 1, size, size), "uint8"),
+        ("score", (1, nobj, 1), "float32"),
+        ("embeddings", (1, 256, 64, 64), "float32"),
+    ):
+        p = tmp_path / f"{key}.npy"
+        np.save(p, _spread_bytes(shape, dtype))
+        paths[key] = p
+
+    weights = tmp_path / "weights.pt"
+    weights.write_bytes(b"x")
+    doc = tmp_path / "README.md"
+    doc.write_text("# t\n")
+
+    return dict(
+        # At least five characters: the spec refuses a shorter name, which would
+        # fail these arms for a reason that says nothing about concatenable axes.
+        name="micro-sam export arm",
+        input_paths={
+            k: paths[k]
+            for k in (
+                "image",
+                "box_prompts",
+                "point_prompts",
+                "point_labels",
+                "mask_prompts",
+            )
+        },
+        result_paths={k: paths[k] for k in ("mask", "score", "embeddings")},
+        weight_descriptions=spec.WeightsDescr(
+            torchscript=spec.TorchscriptWeightsDescr(
+                source=weights, pytorch_version="2.1.0"
+            )
+        ),
+        doc_path=doc,
+        covers=[],
+        extra_kwargs={},
+    )
+
+
+def _build_through_micro_sam(tmp_path, *, with_decoder, patched):
+    """micro-sam's own builder, inside the real shim or outside it."""
+    spec = pytest.importorskip(
+        "bioimageio.spec.model.v0_5",
+        reason="bioimageio.spec is a runtime-only dependency of this app",
+    )
+    model_export = pytest.importorskip(
+        "micro_sam.bioimageio.model_export",
+        reason="micro-sam is a runtime-only dependency of this app",
+    )
+    ew = importlib.import_module("export_worker")
+
+    kwargs = _micro_sam_builder_kwargs(spec, tmp_path)
+    kwargs["with_decoder"] = with_decoder
+    if not patched:
+        return model_export._build_model_description(**kwargs)
+    with ew._input_axes_not_concatenable() as axes:
+        descr = model_export._build_model_description(**kwargs)
+    assert axes.axes_defaulted, (
+        "micro-sam built no input axis through the shim, so this arm proves "
+        "nothing about the fix — has micro-sam stopped resolving axes through "
+        "model_export.spec?"
+    )
+    return descr
+
+
+def test_micro_sams_automatic_path_is_rejected_unpatched_and_accepted_patched(
+    tmp_path,
+):
+    with pytest.raises(Exception) as excinfo:
+        _build_through_micro_sam(tmp_path / "red", with_decoder=True, patched=False)
+    assert "must be larger than minimum size" in str(excinfo.value), (
+        "micro-sam's automatic path failed for some OTHER reason, so this arm is "
+        f"not measuring the defect: {excinfo.value}"
+    )
+
+    assert (
+        _build_through_micro_sam(tmp_path / "green", with_decoder=True, patched=True)
+        is not None
+    )
+
+
+def test_micro_sams_interactive_path_is_rejected_unpatched_and_accepted_patched(
+    tmp_path,
+):
+    with pytest.raises(Exception) as excinfo:
+        _build_through_micro_sam(tmp_path / "red", with_decoder=False, patched=False)
+    assert "Concatenable input axes must be referenced" in str(excinfo.value), (
+        "micro-sam's interactive path failed for some OTHER reason, so this arm "
+        f"is not measuring the defect: {excinfo.value}"
+    )
+
+    assert (
+        _build_through_micro_sam(tmp_path / "green", with_decoder=False, patched=True)
+        is not None
+    )

@@ -17,9 +17,23 @@ result on ``bioimageio.core.test_model``, and re-zip; no package rewrite.
 ``license`` in the request is not honoured — ``export_sam_model`` hard-codes
 CC-BY-4.0 on the RDF.
 
-One thing is NOT left to micro-sam: the ``concatenable`` flag on the input axes
-it declares. See ``_input_axes_not_concatenable`` — without that, no micro-sam
-export validates at all, on either of its two paths.
+TWO things are NOT left to micro-sam, and without either of them no micro-sam
+export produces a package at all, on either of micro-sam's two paths:
+
+* the ``concatenable`` flag on the input axes it declares — see
+  ``_input_axes_not_concatenable``, which keeps its description out of two
+  validator rules that reject it before any file is written;
+* the name of the prediction-pipeline method it calls — see
+  ``_prediction_pipeline_answers_to_micro_sams_name``, which lets its own
+  self-test run at all.
+
+Both are local workarounds for upstream breaks, and both arrived from ONE
+unpinned dependency upgrade: ``bioimageio.core`` 0.12.0 (2026-12-03) carries the
+method rename and requires ``bioimageio.spec==0.5.15.0``, which is where the two
+concatenable rules are new. ``core`` 0.11.0 requires ``spec==0.5.12.0``, where
+neither rule exists, so pinning ``bioimageio.core<0.12`` would remove both
+symptoms by reverting the validator for every other export in this app as well —
+which is why it is not what either shim does.
 """
 
 import contextlib
@@ -107,6 +121,40 @@ _PATCH_INERT_NOTE = (
     "is quietly wrong. It does mean the workaround is no longer load-bearing and "
     "should be re-checked against the installed micro-sam."
 )
+
+
+# The prediction-pipeline method micro-sam calls, and the name bioimageio.core
+# 0.12.0 renamed it to. See ``_prediction_pipeline_answers_to_micro_sams_name``.
+_MICRO_SAM_PREDICT = "predict_sample_without_blocking"
+_CORE_PREDICT = "predict_without_blocking"
+
+# Every keyword micro-sam passes that method, at any of its call sites. Asserted
+# against the installed core before the old name is bound to the new method, so a
+# rename that also changed the arguments is refused instead of exported wrongly.
+_MICRO_SAM_PREDICT_KWARGS = (
+    "sample",
+    "skip_preprocessing",
+    "skip_postprocessing",
+    "skip_input_padding",
+)
+
+_PREDICT_RENAME_INERT_NOTE = (
+    "export_predict_rename_inert: the installed bioimageio.core still has "
+    f"PredictionPipeline.{_MICRO_SAM_PREDICT}, so nothing was bound. Not failed "
+    "here on purpose, for the same reason as the axis shim: an export either "
+    "runs (nothing was needed) or raises the upstream AttributeError (visible, "
+    "and the same failure as before this workaround existed), so inertness "
+    "cannot produce a package that is quietly wrong. It does mean this "
+    "workaround is no longer load-bearing and should be re-checked against the "
+    "installed bioimageio.core and micro-sam."
+)
+
+
+class _PredictPatch:
+    """Whether the rename shim actually bound anything, for the inertness note."""
+
+    def __init__(self):
+        self.bound = False
 
 
 class _NonConcatenableInputAxes:
@@ -212,6 +260,100 @@ def _input_axes_not_concatenable():
         model_export.spec = original
 
 
+@contextlib.contextmanager
+def _prediction_pipeline_answers_to_micro_sams_name():
+    """Let micro-sam call the prediction-pipeline method it was written against.
+
+    SECOND upstream break, same symptom as the first: without this the export
+    dies after the validator and still produces no package. ``bioimageio.core``
+    0.12.0 renamed ``PredictionPipeline.predict_sample_without_blocking`` to
+    ``predict_without_blocking``, and micro-sam calls the old name — five sites
+    in ``bioimageio/model_export.py`` in 1.8.11, and also in BOTH export paths
+    of 2.0.2, so no micro-SAM release currently published is compatible. micro-sam
+    requires only ``bioimageio.core>=0.11`` with no upper bound, so a fresh
+    resolve of this app's runtime takes 0.12.0 and every export raises
+    ``AttributeError: 'PredictionPipeline' object has no attribute
+    'predict_sample_without_blocking'`` inside micro-sam's ``_check_model``.
+
+    It is a pure rename — same four keyword names, same return type — which is
+    what makes binding the new implementation under the old name a sound remedy
+    rather than a guess. What is NOT the same is the POSITIONAL ORDER:
+    ``skip_input_padding`` is the second parameter in 0.12.0 and the fourth in
+    0.11.0. micro-sam passes only ``sample`` positionally and everything else by
+    keyword, at every one of its call sites, but a future caller that did not
+    would silently get a different flag — so what is bound here is a wrapper that
+    accepts ``sample`` positionally and REFUSES any further positional argument,
+    turning that into a ``TypeError`` instead of a wrong export.
+
+    Fails closed, like the axis shim: if neither name is present the export is
+    refused before it starts, and if the installed core does not accept the
+    keywords micro-sam passes it is refused too, rather than failing later with
+    an upstream error that says nothing about this. The patch is on the class, so
+    it reaches every pipeline micro-sam creates; it is removed on the way out
+    even if the export raises; and if the installed core still HAS the old name
+    nothing is patched at all and the inertness is reported.
+
+    LOCAL WORKAROUND for an upstream defect. The alternative is pinning
+    ``bioimageio.core<0.12``, which also reverts ``bioimageio.spec`` to 0.5.12.0
+    — where the two concatenable rules the other shim works around do not exist
+    at all — and so hides both defects for every other export in this app rather
+    than fixing this one.
+    """
+    import inspect
+
+    from bioimageio.core import PredictionPipeline
+
+    shim = _PredictPatch()
+    if hasattr(PredictionPipeline, _MICRO_SAM_PREDICT):
+        # The installed core still has the name micro-sam calls: nothing to do.
+        yield shim
+        return
+
+    new = getattr(PredictionPipeline, _CORE_PREDICT, None)
+    if new is None:
+        raise RuntimeError(
+            "export_predict_rename_unsupported: bioimageio.core's "
+            f"PredictionPipeline has neither {_MICRO_SAM_PREDICT!r} (the name "
+            f"micro-sam calls) nor {_CORE_PREDICT!r} (the name it was renamed "
+            "to), so this worker cannot make micro-sam's export reach a package. "
+            "Refusing before the export rather than failing inside micro-sam "
+            "with an AttributeError that says nothing about this."
+        )
+
+    params = inspect.signature(new).parameters
+    missing = [k for k in _MICRO_SAM_PREDICT_KWARGS if k not in params]
+    if missing:
+        raise RuntimeError(
+            "export_predict_rename_unsupported: bioimageio.core's "
+            f"{_CORE_PREDICT} does not accept {missing} — the keyword "
+            "arguments micro-sam passes it — so it is not the renamed method "
+            "this shim assumes and binding it would export with the wrong "
+            "arguments."
+        )
+
+    def _sample_only_positionally(self, sample, **kwargs):
+        """``sample`` positionally, everything else by keyword — see above."""
+        return new(self, sample, **kwargs)
+
+    setattr(PredictionPipeline, _MICRO_SAM_PREDICT, _sample_only_positionally)
+    if getattr(PredictionPipeline, _MICRO_SAM_PREDICT, None) is not (
+        _sample_only_positionally
+    ):
+        raise RuntimeError(
+            "export_predict_rename_unsupported: binding "
+            f"{_MICRO_SAM_PREDICT!r} onto PredictionPipeline did not take, so "
+            "micro-sam would still fail on the renamed method."
+        )
+    shim.bound = True
+    try:
+        yield shim
+    finally:
+        try:
+            delattr(PredictionPipeline, _MICRO_SAM_PREDICT)
+        except AttributeError:
+            pass
+
+
 def _test_model_gate(pkg_dir: Path) -> None:
     from bioimageio.core import test_model
 
@@ -246,18 +388,24 @@ def main(session_id: str, export_dir: str) -> None:
         export_kwargs["authors"] = authors
 
     zip_path = export_path / f"{_slug(name)}.zip"
+    # Nested rather than one comma-separated `with`: both shims have to be active
+    # for the whole export, and the two-statement form is the one every Python and
+    # formatter this app runs under agrees about.
     with _input_axes_not_concatenable() as axes:
-        export_sam_model(
-            image=image,
-            label_image=label_image,
-            model_type=model_type,
-            name=name,
-            output_path=str(zip_path),
-            checkpoint_path=str(ckpt),
-            **export_kwargs,
-        )
+        with _prediction_pipeline_answers_to_micro_sams_name() as predict:
+            export_sam_model(
+                image=image,
+                label_image=label_image,
+                model_type=model_type,
+                name=name,
+                output_path=str(zip_path),
+                checkpoint_path=str(ckpt),
+                **export_kwargs,
+            )
     if not axes.axes_defaulted:
         print(_PATCH_INERT_NOTE, flush=True)
+    if not predict.bound:
+        print(_PREDICT_RENAME_INERT_NOTE, flush=True)
 
     pkg_dir = export_path / "package"
     if pkg_dir.exists():
