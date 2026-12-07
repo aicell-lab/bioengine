@@ -82,9 +82,23 @@ DISAGREES = 1
 NOT_CHECKED = 2
 
 
+# How many commands have been compared when a refusal happens. `refuse` reads it
+# so the message can be true: a page can legitimately be refused over ONE
+# unparseable surface after other commands were compared fine, and the flat
+# "NO command block was checked" then contradicted the line above it, which read
+# "commands compared: 1 of 13".
+_COMPARED = 0
+
+
 def refuse(message: str) -> "NoReturn":  # noqa: F821 - quoted for 3.9/3.10
-    """Exit 2 with a message that says nothing was checked."""
-    sys.stderr.write(f"REFUSED: {message}\nNO command block was checked.\n")
+    """Exit 2: nothing was checked, or not enough of it to judge the page."""
+    tail = (
+        "NO command block was checked."
+        if not _COMPARED
+        else f"{_COMPARED} command(s) were compared before this, but the surface "
+        "named above could not be read, so this run does NOT clear the page."
+    )
+    sys.stderr.write(f"REFUSED: {message}\n{tail}\n")
     raise SystemExit(NOT_CHECKED)
 
 
@@ -557,10 +571,15 @@ def compare(decl: dict, text: str) -> list:
     print(
         f"  shared options {sorted(shared) or 'NONE'} scoped to {list(shared_scope) or 'NOTHING'}"
     )
+    # The ghost count is printed, not just counted, because the previous banner
+    # reported only `announced ∩ CLI` and so could not show what it dropped.
+    ghosts = sorted(set(announced) - set(decl) - {c.split(" ")[0] for c in decl})
     print(
         f"blocks found: {sum(len(v) for v in blocks.values())} "
         f"for {len(blocks)} command(s); page announces "
-        f"{len(set(announced) & set(decl))} command(s) this CLI has\n"
+        f"{len(set(announced) & set(decl))} command(s) this CLI has"
+        + (f"; headings naming NO such command: {ghosts}" if ghosts else "")
+        + "\n"
     )
 
     findings = []
@@ -589,6 +608,39 @@ def compare(decl: dict, text: str) -> list:
             )
             if cmd in decl:
                 compared.add(cmd)
+
+    # GHOST HEADINGS — a heading naming a command this CLI does NOT have.
+    #
+    # Everything below this point only ever looked at `announced ∩ decl`, so a
+    # heading for a command that does not exist was dropped silently and the
+    # banner's count could not show the drop either. Measured on the otherwise
+    # clean page: a `### `bioengine worker restart`` section with a `--grace`
+    # table gave rc=0, and so did widening the shared `stop` / `logs` heading to
+    # include a `worker status` that is not a command — while the SAME ghost
+    # written as a `Usage:` block was caught and named. Which Markdown shape the
+    # page happened to use decided whether a removed command was reported, and
+    # the three `worker` commands are exactly the ones written as tables.
+    #
+    # A GROUP heading is not a ghost: `## `bioengine apps` — deploy and manage
+    # applications` announces the group, not a command, and `worker`, `apps` and
+    # `cluster` all legitimately appear that way. So a name is accepted when it
+    # is a command OR a prefix of one; anything else is reported with its own
+    # heading line, which is what makes the finding actionable.
+    groups_of = {c.split(" ")[0] for c in decl}
+    for name in sorted(set(announced) - set(decl)):
+        if name in groups_of:
+            continue
+        findings.append(
+            (
+                name,
+                announced[name][0],
+                "is announced by a heading, but this CLI has no such command "
+                "and it is not a command group either. Either the page "
+                "documents a command that was removed, or the heading is "
+                "misspelled — a page naming a command that does not exist is "
+                "drift whichever it is",
+            )
+        )
 
     # SURFACE 2 — commands the page announces but documents as an option TABLE
     # rather than a `Usage:` block. `bioengine worker start`, `stop` and `logs`
@@ -685,6 +737,14 @@ def compare(decl: dict, text: str) -> list:
             )
         )
     print(f"commands compared: {len(compared)} of {len(decl)} the CLI declares")
+
+    # Published so a refusal from the surface below can say what HAD been
+    # compared. Without it the worker-process refusal printed "NO command block
+    # was checked" directly under "commands compared: 1 of 13" -- the exit code
+    # was right and the sentence was false, which is the same confusion this
+    # check exists to remove, pointed the other way.
+    global _COMPARED
+    _COMPARED = len(compared)
     return findings + _compare_worker_process_surface(lines)
 
 
