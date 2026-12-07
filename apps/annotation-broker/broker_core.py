@@ -1347,6 +1347,498 @@ def ngff_region_source(entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, An
 
 
 # ---------------------------------------------------------------------------
+# Remote image files: one file per channel (dataset index 0.1.1)
+# ---------------------------------------------------------------------------
+#
+# A ``files`` source is an image whose pixels are ordinary PNG, JPEG or TIFF
+# files on a public server, one file per channel (JUMP Cell Painting stores a
+# field of view as five 16-bit TIFFs). The browser fetches each file whole,
+# decodes it and stacks the files as channels in the order listed. Nothing is
+# copied, the same as an NGFF source.
+#
+# The broker reads only each file's HEADER, by a ranged GET, at import. That is
+# enough to record the size and data type and to prove a browser may read the
+# file, and it keeps the "the broker never touches a pixel" rule.
+
+FILES_SOURCE_KIND = "files"
+
+# One field of view is a handful of channels. The ceiling bounds the import's
+# header reads and the browser's per-open fetches, and is far above any real
+# per-channel layout (Cell Painting uses five, HPA four).
+MAX_FILES_PER_IMAGE = 16
+
+# TIFF compression tag values and the ones geotiff.js decodes in the browser.
+TIFF_COMPRESSION = {
+    1: "none",
+    5: "lzw",
+    7: "jpeg",
+    8: "deflate",
+    32946: "deflate",
+    32773: "packbits",
+    50000: "zstd",
+    34887: "lerc",
+}
+BROWSER_TIFF_COMPRESSION = frozenset(
+    {"none", "lzw", "jpeg", "deflate", "packbits", "zstd", "lerc"}
+)
+
+# Data types a stacked file image may have. 64-bit integers have no JS typed
+# array, so they are refused here as they are for NGFF.
+FILES_READABLE_DTYPES = frozenset(
+    {"uint8", "int8", "uint16", "int16", "uint32", "int32", "float32", "float64"}
+)
+
+
+class FileHeaderNeedsMore(Exception):
+    """The header parser needs the bytes at ``offset`` (a TIFF whose first IFD
+    lies beyond the bytes already read). Carries what to fetch next."""
+
+    def __init__(self, offset: int, length: int):
+        super().__init__(f"need {length} bytes at {offset}")
+        self.offset = offset
+        self.length = length
+
+
+def normalise_file_url(url: Any) -> str:
+    """Validate one image file URL.
+
+    https only, and no query string or fragment. A query string is where a
+    presigned or token credential would ride, and an index entry or a manifest
+    that can be made public must never carry a secret. A path-form
+    ``/t/<token>/`` is refused for the same reason.
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise NgffSourceError("Every file needs a url.")
+    u = url.strip()
+    if not u.lower().startswith("https://"):
+        raise NgffSourceError(f"File url must be https, got {u!r}.")
+    if "?" in u or "#" in u:
+        raise NgffSourceError(
+            f"File url {u!r} carries a query string or fragment. That is where "
+            "a credential would be, and a dataset's image list must not hold "
+            "one. Use a public url."
+        )
+    if _TOKEN_SEGMENT.search(u):
+        raise NgffSourceError(
+            f"File url {u!r} carries a path-form credential (/t/<token>/), "
+            "which a dataset's image list must not hold."
+        )
+    return u
+
+
+def normalise_file_list(files: Any) -> List[Dict[str, Any]]:
+    """``[{url, channel}]`` checked and in order; ``channel`` is None for a
+    single unnamed file.
+
+    Several files must each name a distinct channel, because the name is how
+    an annotator tells the stacked planes apart and how a re-import can be
+    compared with the first.
+    """
+    if not isinstance(files, list) or not files:
+        raise NgffSourceError("files must be a non-empty list of {url, channel}.")
+    if len(files) > MAX_FILES_PER_IMAGE:
+        raise NgffSourceError(
+            f"{len(files)} files for one image, over the {MAX_FILES_PER_IMAGE} "
+            "this import accepts."
+        )
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for item in files:
+        if isinstance(item, str):
+            item = {"url": item}
+        if not isinstance(item, dict):
+            raise NgffSourceError("Each file must be {url, channel}.")
+        url = normalise_file_url(item.get("url"))
+        channel = item.get("channel")
+        if channel is not None and (
+            not isinstance(channel, str) or not channel.strip()
+        ):
+            raise NgffSourceError(f"Channel name for {url} must be a non-empty string.")
+        channel = channel.strip() if isinstance(channel, str) else None
+        if len(files) > 1:
+            if not channel:
+                raise NgffSourceError(
+                    f"{url} has no channel name. When an image is several files, "
+                    "each one is a channel and needs a name."
+                )
+            if channel in seen:
+                raise NgffSourceError(f"Channel {channel!r} is listed twice.")
+            seen.add(channel)
+        out.append({"url": url, "channel": channel})
+    return out
+
+
+# Tags whose every value matters: one entry per sample, so for an RGB file the
+# three values do not fit the entry and sit elsewhere in the file.
+_TIFF_PER_SAMPLE_TAGS = (258, 339)
+
+
+def _tiff_first_ifd(buf: bytes) -> Dict[int, Any]:
+    """Tags of a TIFF or BigTIFF's first IFD out of *buf*, which starts at byte
+    0 of the file, each as a LIST of its values.
+
+    A value too long for the entry's own field (BitsPerSample of an RGB file is
+    three SHORTs, six bytes, against a classic TIFF's four) is stored at an
+    offset, and the field holds that offset. Reading the field as the value is
+    how an RGB TIFF came out as "uint134". So for the per-sample tags the values
+    are read at the offset, and :class:`FileHeaderNeedsMore` names that range
+    when it is not in *buf*. Other out-of-line tags are recorded as None: this
+    reader needs only their presence.
+
+    Raises :class:`FileHeaderNeedsMore` when the IFD itself lies past *buf*.
+    """
+    import struct
+
+    bo = "<" if buf[:2] == b"II" else ">"
+    magic = struct.unpack(bo + "H", buf[2:4])[0]
+    if magic == 43:
+        big = True
+        off = struct.unpack(bo + "Q", buf[8:16])[0]
+    elif magic == 42:
+        big = False
+        off = struct.unpack(bo + "I", buf[4:8])[0]
+    else:
+        raise NgffSourceError(f"Not a TIFF file (magic {magic}).")
+    cnt_size, ent_size = (8, 20) if big else (2, 12)
+    head = buf[off : off + cnt_size]
+    if len(head) < cnt_size:
+        raise FileHeaderNeedsMore(off, 64 * 1024)
+    n = struct.unpack(bo + ("Q" if big else "H"), head)[0]
+    end = off + cnt_size + n * ent_size
+    if len(buf[off:end]) < end - off:
+        raise FileHeaderNeedsMore(off, end - off)
+    sizes = {1: 1, 3: 2, 4: 4, 16: 8}
+    fmt = {1: "B", 3: "H", 4: "I", 16: "Q"}
+    tags: Dict[int, Any] = {}
+    for i in range(n):
+        e = buf[off + cnt_size + i * ent_size : off + cnt_size + (i + 1) * ent_size]
+        tag, typ = struct.unpack(bo + "HH", e[:4])
+        count = struct.unpack(bo + ("Q" if big else "I"), e[4:12] if big else e[4:8])[0]
+        val = e[12:20] if big else e[8:12]
+        if typ not in fmt or count < 1:
+            tags[tag] = None
+            continue
+        nbytes = sizes[typ] * count
+        if nbytes <= len(val):
+            raw = val[:nbytes]
+        elif tag in _TIFF_PER_SAMPLE_TAGS:
+            at = struct.unpack(bo + ("Q" if big else "I"), val[: 8 if big else 4])[0]
+            try:
+                raw = buf[at : at + nbytes]
+            except FileHeaderNeedsMore:
+                raw = b""
+            if len(raw) < nbytes:
+                # Ask for a few KiB, not just these bytes: the other
+                # per-sample tag's values are usually stored right after.
+                raise FileHeaderNeedsMore(at, max(nbytes, 4096))
+        else:
+            tags[tag] = None
+            continue
+        tags[tag] = list(struct.unpack(bo + fmt[typ] * count, raw))
+    return tags
+
+
+def _one_per_file(tags: Dict[int, Any], tag: int, default: int, what: str) -> int:
+    """The single value of a per-sample tag, refusing samples that differ."""
+    values = tags.get(tag)
+    if not values:
+        return default
+    if len(set(values)) != 1:
+        raise NgffSourceError(
+            f"This TIFF's samples have different {what} ({values}); a browser "
+            "image needs one data type for every channel."
+        )
+    return int(values[0])
+
+
+class SparseBytes:
+    """The parts of a file fetched so far, addressed by file offset.
+
+    Slicing a range that was not fetched raises :class:`FileHeaderNeedsMore`
+    for it, so a parser never mistakes an unfetched gap for zeros. That
+    mistake is easy with a zero-filled buffer: once a later read lands past
+    the gap, the gap looks like data, and an RGB TIFF's per-sample values
+    read there as a bit depth of 0.
+    """
+
+    def __init__(self, data: bytes = b""):
+        self._parts: List[Tuple[int, bytes]] = [(0, bytes(data))] if data else []
+
+    def add(self, offset: int, data: bytes) -> None:
+        if data:
+            self._parts.append((int(offset), bytes(data)))
+
+    def __len__(self) -> int:
+        return max((o + len(d) for o, d in self._parts), default=0)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self[key : key + 1][0]
+        start = key.start or 0
+        stop = len(self) if key.stop is None else key.stop
+        stop = min(stop, len(self))
+        if stop <= start:
+            return b""
+        for o, d in self._parts:
+            if o <= start and stop <= o + len(d):
+                return d[start - o : stop - o]
+        raise FileHeaderNeedsMore(start, stop - start)
+
+
+def parse_image_header(buf: bytes) -> Dict[str, Any]:
+    """``{format, width, height, dtype, samples, compression?, tiled?}`` from
+    the first bytes of a PNG, JPEG or TIFF file.
+
+    Pure, so it is testable without a network. *buf* must start at byte 0 of
+    the file. For a TIFF whose first IFD is not inside *buf* this raises
+    :class:`FileHeaderNeedsMore` with the range to fetch, and the caller
+    retries with ``buf`` covering it (the gap may be zero-filled: only the IFD
+    bytes are read).
+    """
+    import struct
+
+    if buf[:8] == b"\x89PNG\r\n\x1a\n" and len(buf) >= 26:
+        w, h = struct.unpack(">II", buf[16:24])
+        depth, colour = buf[24], buf[25]
+        samples = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(colour, 1)
+        return {
+            "format": "png",
+            "width": int(w),
+            "height": int(h),
+            "dtype": "uint16" if depth == 16 else "uint8",
+            "samples": samples,
+        }
+    if buf[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(buf):
+            if buf[i] != 0xFF:
+                i += 1
+                continue
+            marker = buf[i + 1]
+            seg = (buf[i + 2] << 8) + buf[i + 3]
+            if marker in (0xC0, 0xC1, 0xC2):
+                return {
+                    "format": "jpeg",
+                    "height": (buf[i + 5] << 8) + buf[i + 6],
+                    "width": (buf[i + 7] << 8) + buf[i + 8],
+                    "dtype": "uint8",
+                    "samples": buf[i + 9],
+                }
+            i += 2 + seg
+        raise NgffSourceError(
+            "Could not find the image size in the first bytes of this JPEG."
+        )
+    if buf[:2] in (b"II", b"MM") and len(buf) >= 16:
+        tags = _tiff_first_ifd(buf)
+
+        def first(tag, default=None):
+            values = tags.get(tag)
+            return values[0] if values else default
+
+        if not first(256) or not first(257):
+            raise NgffSourceError("This TIFF does not state its width and height.")
+        bits = _one_per_file(tags, 258, 1, "bit depths")
+        kind = {1: "uint", 2: "int", 3: "float"}.get(
+            _one_per_file(tags, 339, 1, "sample formats"), "uint"
+        )
+        code = first(259, 1) or 1
+        info = {
+            "format": "tiff",
+            "width": int(first(256)),
+            "height": int(first(257)),
+            "dtype": f"{kind}{bits}",
+            "samples": int(first(277, 1) or 1),
+            "compression": TIFF_COMPRESSION.get(code, f"code-{code}"),
+        }
+        if 322 in tags:
+            info["tiled"] = True
+        return info
+    raise NgffSourceError("Not a PNG, JPEG or TIFF file.")
+
+
+def check_file_header(url: str, info: Dict[str, Any]) -> None:
+    """Refuse a file the browser could not display, naming why."""
+    if info.get("dtype") not in FILES_READABLE_DTYPES:
+        raise NgffSourceError(
+            f"{url} has data type {info.get('dtype')!r}, which cannot be "
+            "displayed in the browser."
+        )
+    comp = info.get("compression")
+    if comp is not None and comp not in BROWSER_TIFF_COMPRESSION:
+        raise NgffSourceError(
+            f"{url} uses TIFF compression {comp!r}, which the browser cannot "
+            f"decode. Supported: {', '.join(sorted(BROWSER_TIFF_COMPRESSION))}."
+        )
+    if info.get("tiled"):
+        # A tiled TIFF is a whole-slide image, read a tile at a time over HTTP
+        # ranges. The page reads a file whole, which for a slide is gigabytes.
+        raise NgffSourceError(
+            f"{url} is a tiled TIFF (a whole-slide image). Only untiled files, "
+            "read whole, are supported so far."
+        )
+
+
+def combine_file_headers(
+    files: List[Dict[str, Any]], infos: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """The one image the files make, or a refusal naming the odd one out.
+
+    Every file must have the same format, size and data type. With several
+    files each must hold ONE sample, since each file is one channel: an RGB
+    file among them would make the stacked channel count disagree with the
+    channel list.
+    """
+    first = infos[0]
+    for f, info in zip(files, infos):
+        check_file_header(f["url"], info)
+        for key in ("format", "width", "height", "dtype"):
+            if info.get(key) != first.get(key):
+                raise NgffSourceError(
+                    f"All files of one image must share format, size and data "
+                    f"type. {f['url']} has {key} {info.get(key)!r}, the first "
+                    f"file {first.get(key)!r}."
+                )
+        if len(files) > 1 and int(info.get("samples") or 1) != 1:
+            raise NgffSourceError(
+                f"{f['url']} holds {info.get('samples')} samples per pixel. "
+                "When an image is several files, each file must be one channel."
+            )
+    return first
+
+
+def files_content_hint(files: List[Dict[str, Any]], validators: List[str]) -> str:
+    """A short digest of the file list and each file's ETag or Last-Modified,
+    so a later reader can tell whether the source changed since import."""
+    doc = [[f["url"], f.get("channel"), v] for f, v in zip(files, validators)]
+    return hashlib.sha256(json.dumps(doc, sort_keys=True).encode("utf-8")).hexdigest()[
+        :16
+    ]
+
+
+def normalise_display(display: Any, files: List[Dict[str, Any]]) -> Optional[List[str]]:
+    """The channels the page shows, by name, at most three (red, green, blue).
+
+    Absent means the first three channels in list order. Stated rather than
+    left to the reader because the annotator draws on what is shown: two
+    datasets of the same plates in a different channel order would otherwise
+    be annotated against different pictures with nothing saying so.
+    """
+    if display is None:
+        return None
+    names = [f.get("channel") for f in files if f.get("channel")]
+    if not isinstance(display, list) or not 1 <= len(display) <= 3:
+        raise NgffSourceError("display must list one to three channel names.")
+    out = []
+    for d in display:
+        if d not in names:
+            raise NgffSourceError(
+                f"display names {d!r}, which is not one of the channels "
+                f"{', '.join(names) or '(none named)'}."
+            )
+        if d in out:
+            raise NgffSourceError(f"display lists {d!r} twice.")
+        out.append(d)
+    return out
+
+
+def files_image_entry(
+    files: List[Dict[str, Any]],
+    info: Dict[str, Any],
+    content_hint: Optional[str] = None,
+    fetched_at: Optional[str] = None,
+    display: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """A ``remote`` manifest entry for an image made of files.
+
+    Like :func:`remote_image_entry`, it has no ``path``: nothing is stored in
+    the artifact, so every "give me the file" caller keeps refusing it.
+    """
+    channels = [f["channel"] for f in files if f.get("channel")]
+    samples = int(info.get("samples") or 1)
+    source: Dict[str, Any] = {
+        "kind": FILES_SOURCE_KIND,
+        "format": info["format"],
+        "files": [{"url": f["url"], "channel": f.get("channel")} for f in files],
+        "samples_per_file": samples,
+        "fetched_at": fetched_at or now_iso(),
+        "content_hint": content_hint,
+    }
+    if info.get("compression"):
+        source["compression"] = info["compression"]
+    if display:
+        source["display"] = list(display)
+    entry: Dict[str, Any] = {
+        "state": IMAGE_STATE_REMOTE,
+        "width": int(info["width"]),
+        "height": int(info["height"]),
+        "dtype": info["dtype"],
+        "levels": 1,
+        "source": source,
+    }
+    if channels:
+        entry["channels"] = channels
+    return entry
+
+
+def files_image_url(stem: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+    """What ``get_image_url`` returns for a ``files`` entry: everything the
+    page needs to fetch, decode and stack the files, and nothing else.
+
+    Two reader paths, told apart by ``samples_per_file``:
+
+    * ``samples_per_file == 1``: one file per channel. Decode each and stack
+      them as channels in list order.
+    * ``samples_per_file > 1``: EXACTLY ONE file (the import refuses anything
+      else), whose samples ARE the channels, e.g. an RGB PNG. Do not stack.
+
+    ``display`` names the (at most three) channels shown, or is null, meaning
+    the first three in list order.
+    """
+    source = entry.get("source") or {}
+    return {
+        "stem": stem,
+        "kind": FILES_SOURCE_KIND,
+        "format": source.get("format"),
+        "files": [
+            {"url": f.get("url"), "channel": f.get("channel")}
+            for f in (source.get("files") or [])
+        ],
+        "width": entry.get("width"),
+        "height": entry.get("height"),
+        "dtype": entry.get("dtype"),
+        "channels": entry.get("channels") or None,
+        "samples_per_file": int(source.get("samples_per_file") or 1),
+        "display": list(source.get("display") or []) or None,
+    }
+
+
+# Stable codes for "this image cannot be trained on", so the page can say so on
+# the dataset before anyone annotates, without matching an error sentence.
+TRAINING_UNSUPPORTED_FILES = "files_source"
+TRAINING_UNSUPPORTED_NGFF_NO_LAYOUT = "ngff_no_layout"
+TRAINING_UNSUPPORTED_UNKNOWN_SOURCE = "unknown_source"
+
+
+def training_unsupported_reason(entry: Optional[Dict[str, Any]]) -> Optional[str]:
+    """None when the training listing can hand this image over, else a code.
+
+    Derived from :func:`ngff_region_source`, the same function the training
+    listing uses to decide, so the flag on the dataset index and the refusal
+    at training time cannot disagree.
+    """
+    if not isinstance(entry, dict) or image_entry_is_local(entry):
+        return None
+    if ngff_region_source(entry) is not None:
+        return None
+    kind = (entry.get("source") or {}).get("kind")
+    if kind == FILES_SOURCE_KIND:
+        return TRAINING_UNSUPPORTED_FILES
+    if kind == NGFF_SOURCE_KIND:
+        return TRAINING_UNSUPPORTED_NGFF_NO_LAYOUT
+    return TRAINING_UNSUPPORTED_UNKNOWN_SOURCE
+
+
+# ---------------------------------------------------------------------------
 # Materialisation (0.11.0, design §8)
 # ---------------------------------------------------------------------------
 #
@@ -1434,6 +1926,14 @@ def check_materialisable(
     if entry.get("state") != IMAGE_STATE_REMOTE:
         raise ValueError(
             f"'{stem}' is not a remote image, so there is nothing to " f"materialise."
+        )
+    source = entry.get("source")
+    if isinstance(source, dict) and source.get("kind") == FILES_SOURCE_KIND:
+        # The page reads these files straight from their server, and remote
+        # pixels are never copied into the dataset.
+        raise ValueError(
+            f"'{stem}' is read from its image files where they are, so there "
+            f"is nothing to materialise."
         )
     channels = entry.get("channels")
     count = len(channels) if isinstance(channels, list) else 0
