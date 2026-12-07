@@ -160,7 +160,6 @@ async def test_worker_retries_the_initial_hypha_connection(monkeypatch):
         logger=_RecordingLogger(),
         server_url="http://hypha:9520",
         _token="token",
-        _token_came_from_environment=False,
         workspace="ws",
         client_id="worker",
     )

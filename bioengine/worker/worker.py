@@ -741,12 +741,6 @@ class BioEngineWorker:
         self.server: Optional[RemoteService] = None
         self.workspace = workspace
         self._token = token or os.environ.get("HYPHA_TOKEN")
-        # Which of the two sources supplied it, recorded here because it cannot
-        # be worked out later: `_token` is overwritten by every token the worker
-        # mints for itself. Used only to make an expiry message actionable --
-        # "look at your environment" is the wrong advice for a token that was
-        # passed in explicitly, and the right advice for one that was not.
-        self._token_came_from_environment = not token and bool(self._token)
         # The credential the worker STARTED with, kept so it is never lost. _token below is
         # overwritten by each short-lived token the worker mints for itself, and that overwrite
         # used to destroy the only copy of this one: a worker whose minted token expired while
@@ -1314,9 +1308,18 @@ class BioEngineWorker:
 
         The sentence names the expiry time and where the credential came from,
         because the two failures this is for look identical from the error
-        alone: a token passed in explicitly and a stale one inherited from the
+        alone: a credential given explicitly and a stale one inherited from the
         environment. Only the second is fixed by looking at the environment,
         and that is the one a reader does not think to check.
+
+        ⚠ The source is decided by COMPARING THE VALUE IN USE against
+        ``HYPHA_TOKEN``, not by remembering which argument carried it. The
+        command-line entry point resolves ``--token-file``, ``--token`` and
+        ``HYPHA_TOKEN`` into one ``token`` argument before constructing the
+        worker, so by the time this object exists there is nothing left to
+        remember: a flag set from "was the constructor's token argument empty"
+        reads False on every CLI start and names the wrong source in exactly
+        the case this note exists for. Measured against a real worker start.
         """
         expires_at = _token_expiry(self._token)
         if expires_at is None or expires_at > time.time():
@@ -1331,14 +1334,16 @@ class BioEngineWorker:
             how_long = f"{int(age_s // 3600)} hour(s) ago"
         else:
             how_long = f"{int(age_s // 60)} minute(s) ago"
-        source = (
-            "the HYPHA_TOKEN environment variable"
-            if self._token_came_from_environment
-            else "the token passed to this worker"
-        )
+        if self._token and self._token == os.environ.get("HYPHA_TOKEN"):
+            source = "it is the value in the HYPHA_TOKEN environment variable"
+        else:
+            source = (
+                "it did not come from HYPHA_TOKEN, so look at --token-file, "
+                "--token, or whatever started this worker"
+            )
         return (
             f"The credential in use EXPIRED {how_long}, at {expired_on} "
-            f"(read from its own unverified exp claim; it came from {source}). "
+            f"(read from its own unverified exp claim; {source}). "
             "A server refusing it is behaving correctly, so look at the "
             "credential rather than at the server or the network."
         )
