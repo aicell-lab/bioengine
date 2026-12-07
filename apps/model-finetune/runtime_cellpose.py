@@ -396,6 +396,58 @@ class CellposeRuntime:
             logger.info(f"✅ Cellpose model ({label}) loaded.")
         return self._model
 
+    def _base_state_dict(self, model_type: str = "cpsam") -> Dict[str, Any]:
+        """The stock base's state dict for ``model_type``, as CPU tensors.
+
+        Built from a CONSTRUCTED net and deliberately NOT from ``torch.load`` of the
+        stock checkpoint file: the file is a bare net state dict carrying no
+        ``diam_labels``/``diam_mean``, and those two are exactly what
+        ``pool.base_commitment`` records as a pool's non-learned values. Reading the
+        file instead would anchor every stock-based pool to a base whose
+        ``non_learned`` map is empty. ``prepare_contribution``'s stock branch states
+        the same reasoning at its call site, with the measurement behind it.
+
+        A THROWAWAY CPU MODEL, and emphatically NOT ``_ensure_model``. An earlier
+        version of this helper routed through ``_ensure_model(None, model_type)`` to
+        share the one resident model, and that was wrong in a way worth recording,
+        because it reads like the tidier choice.
+
+        ``_ensure_model`` calls ``_release_model`` and rebinds ``self._model`` and
+        ``self._loaded_key``. Every other caller of that pair holds ``_gpu_lock``;
+        ``prepare_contribution`` reaches here holding only ``_soup_sem``. So a deposit
+        could mutate the resident model while another task held the GPU lock
+        specifically to keep it still. Measured: a deposit ran straight through with
+        ``_gpu_lock`` held elsewhere, without waiting. Two consequences follow by
+        reading the callers. ``training`` takes ``_gpu_lock`` across its whole
+        subprocess right after ``_release_model``, precisely so the GPU is free — a
+        deposit in that window builds a cpsam model on cuda beside the training process
+        and leaves it resident until the next lock holder, which is OOM exposure for the
+        training run. And against ``auto_segment``'s worker thread, the release can land
+        between ``_segment``'s key check and its ``return self._model``, handing
+        ``_segment`` ``None`` or swapping the base in under a request for a specific
+        checkpoint.
+
+        Building a separate model with ``gpu=False`` avoids all of it: nothing shared is
+        touched, no GPU memory is claimed, and a deposit no longer has to wait behind a
+        training run. The cost is one extra CPU model construction per deposit, which is
+        cheap next to the merge the deposit is part of.
+
+        The tensors are still moved to the CPU, which a ``gpu=False`` model makes
+        redundant today. It is kept because the guarantee is what the one caller depends
+        on: ``pool.state_dict_l2_from_base`` subtracts this dict elementwise from a
+        checkpoint read under ``map_location="cpu"``, and torch refuses that across
+        devices. Blocking — call via ``asyncio.to_thread`` under ``_soup_sem``.
+        """
+        import training
+        from cellpose import models as cpmodels
+
+        model = cpmodels.CellposeModel(
+            gpu=False, pretrained_model=training.cellpose_base_model(model_type)
+        )
+        return {
+            key: value.detach().cpu() for key, value in model.net.state_dict().items()
+        }
+
     def _release_model(self) -> None:
         self._model = None
         self._loaded_key = None
@@ -963,6 +1015,13 @@ class CellposeRuntime:
                 # the file does not hold -- and the constructed net loses nothing.
                 # The branch ABOVE must stay on torch.load: a fine-tuned base DOES carry a
                 # learned diam_labels, where the widening would be lossy.
+                #
+                # The net is constructed by `_base_state_dict` on a THROWAWAY CPU model,
+                # not by `_ensure_model`: this path holds only `_soup_sem`, and
+                # `_ensure_model` rebinds the shared resident model, which every other
+                # mutator touches under `_gpu_lock`. The reason in full is in that
+                # helper's docstring; what matters here is that a deposit neither evicts
+                # the resident model nor claims GPU memory.
                 stock = self._base_state_dict(model_type)
                 # Half 1: measure against the stock base that was actually
                 # used, so the field stops being null for exactly these deposits.
