@@ -396,6 +396,37 @@ class ModelCache:
         # included, and that is a requirement rather than a nicety.
         raise unknown_model_error(alias)
 
+    # A per-use lock older than this is treated as abandoned by a crashed
+    # replica. Same value, and the same reasoning, as the eviction scan's own
+    # staleness limit: one number, so the two cannot drift into disagreeing
+    # about whether a package is in use.
+    IN_USE_LOCK_MAX_AGE_S = 600
+
+    def _has_in_use_lock(self, package_dir: Path) -> bool:
+        """Is another replica holding this package open right now?
+
+        Synchronous on purpose: the only caller is the migration, which runs
+        inside ``__init__`` where there is no event loop to await on.
+
+        A lock whose name does not parse is treated as NOT holding the package.
+        That is the same choice the eviction scan makes, and it is the safe one
+        here for the opposite reason: an unparseable name must not be able to
+        block a migration for ever.
+        """
+        try:
+            lock_files = list(package_dir.glob(".in_use_*"))
+        except (OSError, IOError):
+            return False
+        for lock_file in lock_files:
+            try:
+                # Filename format: .in_use_{replica_id}_{token_microseconds}
+                token_us = int(lock_file.name.rsplit("_", 1)[-1])
+            except (ValueError, IndexError):
+                continue
+            if time.time() - token_us / 1_000_000 < self.IN_USE_LOCK_MAX_AGE_S:
+                return True
+        return False
+
     def _migrate_flat_cache_layout(self) -> None:
         """Move legacy ``<cache_dir>/<alias>`` models under the default workspace.
 
@@ -425,6 +456,29 @@ class ModelCache:
                 ):
                     # Not a model: either already a workspace directory, or
                     # something this class did not put here.
+                    continue
+                if self._has_in_use_lock(entry):
+                    # ANOTHER REPLICA IS READING THIS PACKAGE RIGHT NOW.
+                    #
+                    # The cache directory is shared by every replica of one
+                    # application_id -- measured, not assumed: on the de.NBI
+                    # worker it is <apps_workdir>/<ws>-<app_id>/home/models,
+                    # one directory serving all replicas. During a Ray Serve
+                    # rolling update a NEW replica starts while an OLD one is
+                    # still serving, so this migration runs while old-code
+                    # replicas hold packages open -- and the first rolling
+                    # update after this change ships is exactly when it runs.
+                    #
+                    # Renaming the directory out from under such a reader turns
+                    # its in-flight test or inference into a FileNotFoundError
+                    # that surfaces as a failed model, not as a cache event.
+                    # Leaving it is free: it migrates on the next start, and
+                    # until then it is still found by the legacy one-level
+                    # branch of _iter_cached_model_dirs.
+                    logger.info(
+                        f"⏭️ Not migrating '{entry.name}' yet: another replica "
+                        "is using it. It will migrate on a later start."
+                    )
                     continue
                 destination_root.mkdir(parents=True, exist_ok=True)
                 target = destination_root / entry.name

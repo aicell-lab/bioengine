@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -805,3 +806,281 @@ def test_the_background_executors_take_the_workspace_too():
 def test_os_is_imported_where_the_server_url_is_read():
     """Guards the one import the host change depends on."""
     assert hasattr(entry, "os") and entry.os is os
+
+
+# ---------------------------------------------------------------------------
+# The report layer. Review round 1 refused this change because `test()` carried
+# only the ALIAS past the id split, leaving every report-layer site keyed on
+# `<_MODELS_WORKSPACE>/<alias>`. The damaging one: testing `some-ws/affable-shark`
+# with a collection write grant would overwrite `bioimage-io/test-report-
+# affable-shark`, the PUBLIC zoo verdict, with a report about different weights.
+#
+# These arms drive the REAL `_execute_test`. A signature assertion cannot see
+# any of this -- `test_the_background_executors_take_the_workspace_too` above
+# passed throughout, which is exactly how the defect survived to review.
+# ---------------------------------------------------------------------------
+
+
+class _FakePackage:
+    """Stands in for the downloaded model package."""
+
+    def __init__(self, path: Path):
+        self.package_path = path
+        self.source = path / "rdf.yaml"
+        self.latest_remote_modified = "2026-12-07T00:00:00Z"
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def _method_of(instance, name):
+    """Bind a real method of the class to this instance.
+
+    Assigning an unbound function to an INSTANCE attribute drops ``self``;
+    staticmethods tolerate that and instance methods do not. An earlier pass
+    here produced 23 failures that read like an app signature change.
+    """
+    cls = type(instance)
+    return getattr(cls, name).__get__(instance, cls)
+
+
+def _app_for_execute_test(tmp_path: Path):
+    """An entry instance whose only real logic is the report-layer decisions.
+
+    Everything the pipeline needs is stubbed so that the ONLY thing that can
+    change the recorded outcome is the workspace. In particular
+    ``_caller_may_publish`` always says yes, so a refusal to publish can come
+    from nothing but the new workspace gate.
+    """
+    cls = _entry_cls()
+    app = cls.__new__(cls)
+    rec = {"uploaded": [], "published_reads": [], "artifact_reads": []}
+
+    async def _read(artifact_id, silent=False):
+        rec["artifact_reads"].append(artifact_id)
+        return {"versions": ["0.1.0"], "manifest": {"status": "accepted"}}
+
+    async def _get_model_package(model_id, workspace=None, **kw):
+        return _FakePackage(tmp_path)
+
+    async def _read_published_report(alias, stage):
+        rec["published_reads"].append(alias)
+        return None
+
+    async def _upload(model_id, stage, report):
+        rec["uploaded"].append(model_id)
+        return True
+
+    async def _runtime_test(**kw):
+        return {"status": "passed", "tested_at": 1.0, "env": []}
+
+    app.artifact_manager = type("AM", (), {"read": staticmethod(_read)})()
+    app.model_cache = type(
+        "MC", (), {"get_model_package": staticmethod(_get_model_package)}
+    )()
+    app.runtime = type("RT", (), {"test": staticmethod(_runtime_test)})()
+    app._read_published_report = _read_published_report
+    app._upload_test_report = _upload
+    app._test_reports_writable = True
+
+    app._update_test_job = lambda job, **kw: None
+    app._get_bioimageio_versions = lambda: {}
+    app._report_is_current = lambda *a, **kw: False
+    app._compute_report_score = lambda report: 1.0
+    app._stamp_runtime_versions_in_test_env = lambda report, versions: report
+    app._release_inuse_envs = lambda envs: None
+    app._caller_label = lambda caller: "tester"
+
+    async def _localize(package, model_id):
+        return None
+
+    async def _may_publish(model_id, caller):
+        return True
+
+    async def _prebuild(*a, **kw):
+        return []
+
+    app._localize_hf_weights = _localize
+    app._caller_may_publish = _may_publish
+    app._prebuild_conda_envs = _prebuild
+
+    app._reports_belong_to_the_zoo = _method_of(app, "_reports_belong_to_the_zoo")
+    app._qualified_model_id = _method_of(app, "_qualified_model_id")
+    return app, rec
+
+
+def _run_execute_test(
+    tmp_path: Path, workspace, alias="affable-shark", stage=True, cache="skip"
+):
+    """``cache`` is a parameter because it decides which paths are even REACHED.
+
+    With ``cache="skip"`` the published-report fallback is skipped outright, so
+    an assertion that no prior report was read passes whatever the workspace
+    gate does. That arm was vacuous until this became settable -- it survived
+    the pre-fix mutant that turned five other arms red, which is how a control
+    that cannot fail announces itself.
+    """
+    app, rec = _app_for_execute_test(tmp_path)
+    report = asyncio.run(
+        _method_of(app, "_execute_test")(
+            job={"job_id": "tj-test", "custom_environment": False},
+            model_id=alias,
+            stage=stage,
+            custom_environment=False,
+            cache=cache,
+            caller={"id": "someone"},
+            workspace=workspace,
+        )
+    )
+    return report, rec
+
+
+@pytest.mark.parametrize("workspace", [None, "bioimage-io"])
+def test_a_zoo_model_still_publishes_and_is_named_by_its_bare_alias(
+    tmp_path, workspace
+):
+    """The control. Without it, the refusal arms below prove nothing.
+
+    If this went red the change would have broken publishing outright, and a
+    "we never publish" bug looks identical to "we correctly refuse to publish
+    for a foreign workspace" when only the refusal is tested.
+    """
+    report, rec = _run_execute_test(tmp_path, workspace)
+    assert report["id"] == "affable-shark"
+    assert rec["uploaded"] == ["affable-shark"]
+    assert report["published"] is True
+
+
+def test_a_foreign_models_report_is_never_published_to_the_zoo(tmp_path):
+    """The damaging case: the public zoo verdict must not be overwritten."""
+    report, rec = _run_execute_test(tmp_path, "some-other-ws")
+    assert rec["uploaded"] == [], (
+        "a model outside the zoo published a report; _upload_test_report writes "
+        "to <models-workspace>/test-report-<alias>, i.e. another model's "
+        "public verdict"
+    )
+    assert report["published"] is False
+
+
+def test_a_foreign_models_report_names_the_artifact_it_is_about(tmp_path):
+    """``id`` must not label the report as the zoo model of the same alias."""
+    report, _ = _run_execute_test(tmp_path, "some-other-ws")
+    assert report["id"] == "some-other-ws/affable-shark"
+
+
+def test_a_foreign_model_is_never_handed_the_zoo_models_report(tmp_path):
+    """No prior-report lookup may resolve against the public collection.
+
+    ``cache="check"`` is required: ``skip`` never reaches the fallback, so this
+    arm cannot fail with it.
+    """
+    _, rec = _run_execute_test(tmp_path, "some-other-ws", cache="check")
+    assert (
+        rec["published_reads"] == []
+    ), f"read the zoo's report for a foreign model: {rec['published_reads']}"
+
+
+def test_a_zoo_model_does_still_consult_its_published_report(tmp_path):
+    """The companion control for the arm above.
+
+    Without it, the fallback being deleted outright would look exactly like
+    the foreign-workspace gate working.
+    """
+    _, rec = _run_execute_test(tmp_path, "bioimage-io", cache="check")
+    assert rec["published_reads"] == ["affable-shark"]
+
+
+def test_a_foreign_model_cannot_be_tested_as_published(tmp_path):
+    """``stage=False`` asks for a published verdict, which a foreign model has
+    no claim to -- and the unguarded check read the ZOO artifact's status to
+    decide, so it gated one model on another's."""
+    with pytest.raises(RuntimeError) as excinfo:
+        _run_execute_test(tmp_path, "some-other-ws", stage=False)
+    message = str(excinfo.value)
+    assert "stage=False" in message and "some-other-ws" in message
+
+
+def test_the_published_path_still_checks_the_zoo_artifact_for_a_zoo_model(tmp_path):
+    """The companion control: the committed-version guard must still run."""
+    _, rec = _run_execute_test(tmp_path, "bioimage-io", stage=False)
+    assert any("affable-shark" in a for a in rec["artifact_reads"])
+
+
+@pytest.mark.parametrize(
+    "workspace,expected",
+    [
+        (None, True),
+        ("", True),
+        ("bioimage-io", True),
+        ("some-other-ws", False),
+        ("Bioimage-IO", False),
+    ],
+)
+def test_whose_verdict_a_report_is_has_one_definition(workspace, expected):
+    """Six sites ask this; a second copy of the comparison could drift.
+
+    ``Bioimage-IO`` is here deliberately: Hypha workspace names are
+    case-sensitive, so a differently-cased name is a DIFFERENT workspace and
+    must not be treated as the zoo.
+    """
+    cls = _entry_cls()
+    assert cls._reports_belong_to_the_zoo(cls, workspace) is expected
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 also raised a rolling-upgrade hazard as PLAUSIBLE: old-code
+# and new-code replicas sharing ~/models during a Ray Serve rolling update.
+# It is not hypothetical -- the cache directory is shared by every replica of
+# one application_id, measured on the de.NBI worker. So the migration must not
+# rename a package out from under a replica that is reading it.
+# ---------------------------------------------------------------------------
+
+
+def test_the_migration_leaves_a_package_another_replica_is_using(tmp_path):
+    """A live ``.in_use_*`` lock defers the move rather than breaking a reader."""
+    model = _make_model_dir(tmp_path, "affable-shark")
+    (model / f".in_use_other-replica_{int(time.time() * 1_000_000)}").write_text("")
+
+    _bare_cache(tmp_path)._migrate_flat_cache_layout()
+
+    assert model.is_dir(), "renamed a package another replica had open"
+    assert not (tmp_path / "bioimage-io" / "affable-shark").exists()
+
+
+def test_an_abandoned_lock_does_not_block_the_migration_for_ever(tmp_path):
+    """The control: a stale lock must NOT defer the move.
+
+    Without this, 'never migrate anything that has a lock file' would pass the
+    arm above and quietly disable the migration for any model whose replica
+    once crashed mid-use.
+    """
+    model = _make_model_dir(tmp_path, "affable-shark")
+    stale_us = int((time.time() - 3600) * 1_000_000)
+    (model / f".in_use_dead-replica_{stale_us}").write_text("")
+
+    _bare_cache(tmp_path)._migrate_flat_cache_layout()
+
+    assert (tmp_path / "bioimage-io" / "affable-shark").is_dir()
+    assert not model.exists()
+
+
+def test_an_unparseable_lock_name_does_not_block_the_migration(tmp_path):
+    """An unrecognised lock filename must not deadlock the layout change."""
+    model = _make_model_dir(tmp_path, "affable-shark")
+    (model / ".in_use_no_timestamp_here").write_text("")
+
+    _bare_cache(tmp_path)._migrate_flat_cache_layout()
+
+    assert (tmp_path / "bioimage-io" / "affable-shark").is_dir()
+
+
+def test_the_in_use_check_and_the_eviction_scan_share_one_staleness_limit(tmp_path):
+    """Two copies of 600 could drift into disagreeing about 'in use'."""
+    import inspect
+
+    source = inspect.getsource(type(_bare_cache(tmp_path))._get_cached_models_info)
+    assert "in_use_lock_max_age_s = 600" in source
+    assert _bare_cache(tmp_path).IN_USE_LOCK_MAX_AGE_S == 600

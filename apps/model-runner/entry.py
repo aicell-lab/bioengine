@@ -3409,6 +3409,26 @@ class EntryDeployment:
         """
         return f"{workspace}/{alias}"
 
+    def _reports_belong_to_the_zoo(self, workspace: Optional[str]) -> bool:
+        """Whether this workspace's test reports are the PUBLIC zoo verdict.
+
+        The whole report layer -- the report's ``id``, the
+        ``test-report-<alias>`` artifact it is published to, the publish
+        authorization, the prior-report lookups -- is keyed on the bare ALIAS
+        in ``_MODELS_WORKSPACE``. That is correct and unchanged for a model
+        that really is in the zoo, and WRONG for a model of the same alias in
+        any other workspace: it would read, and overwrite, a different model's
+        public verdict.
+
+        So every one of those sites asks this question first, and there is one
+        definition of it rather than six copies of ``workspace ==
+        _MODELS_WORKSPACE`` that can drift apart. ``None`` means "no workspace
+        was carried", which is how a bare id arrives, so it answers True --
+        a bare id must behave exactly as it did before ids could name a
+        workspace.
+        """
+        return (workspace or self._MODELS_WORKSPACE) == self._MODELS_WORKSPACE
+
     def _artifact_file_url(self, workspace: str, alias: str, filename: str) -> str:
         """URL of one file in a model artifact, in the workspace that holds it.
 
@@ -3559,11 +3579,19 @@ class EntryDeployment:
         # versa. No prior report → standard (False).
 
         if custom_environment is None:
-            model_alias = model_id.rsplit("/", 1)[-1]
-            prior_report = await self._read_published_report(model_alias, stage)
-            custom_environment = (prior_report or {}).get(
-                "test_environment"
-            ) == "custom"
+            if self._reports_belong_to_the_zoo(workspace):
+                model_alias = model_id.rsplit("/", 1)[-1]
+                prior_report = await self._read_published_report(model_alias, stage)
+                custom_environment = (prior_report or {}).get(
+                    "test_environment"
+                ) == "custom"
+            else:
+                # A foreign model must not inherit the ENVIRONMENT CHOICE of
+                # the zoo model that happens to share its alias -- that would
+                # silently test it in a custom env it never asked for, or
+                # standard when it needs custom. No prior report of its own is
+                # reachable, so this is the same answer as "no prior report".
+                custom_environment = False
 
         # Publishing is authorized by the CALLER's identity; the write itself
         # still uses the app's own bioimage-io token. Authorization and
@@ -3629,6 +3657,22 @@ class EntryDeployment:
         # (published) test requires a committed version and a public status —
         # draft/in-review/in-revision never yield a published report even if a
         # committed version somehow exists.
+        if not stage and not self._reports_belong_to_the_zoo(workspace):
+            # stage=False means "produce the model's PUBLISHED verdict", and a
+            # model outside the zoo has no published verdict here to produce --
+            # publishing for a foreign workspace is refused further down. Left
+            # unguarded, this check would read the ZOO artifact of the same
+            # alias and gate a foreign model on an unrelated model's status:
+            # absent from the zoo it fails with a wrong reason, present in the
+            # zoo it passes for the wrong one. Refuse it by name instead.
+            raise RuntimeError(
+                f"Cannot test '{self._qualified_model_id(workspace, model_id)}' "
+                f"as published (stage=False): a published test report is the "
+                f"'{self._MODELS_WORKSPACE}' collection's public verdict, and "
+                f"this model is in '{workspace}'. Use stage=True; the report is "
+                f"returned to you and cached, but not published."
+            )
+
         if not stage:
             model_alias = model_id.rsplit("/", 1)[-1]
             model_artifact = await self.artifact_manager.read(
@@ -3775,7 +3819,16 @@ class EntryDeployment:
 
             # Fall back to the published report in the collection when the
             # local cache is absent (evicted / fresh package download).
-            if should_run_test and cache != "skip" and not local_report_stale:
+            if (
+                should_run_test
+                and cache != "skip"
+                and not local_report_stale
+                # A foreign model must never be handed the ZOO model's report
+                # as its own: that would return a verdict about somebody
+                # else's weights, and skip running the test that would have
+                # found out.
+                and self._reports_belong_to_the_zoo(workspace)
+            ):
                 model_alias = model_id.rsplit("/", 1)[-1]
                 published = await self._read_published_report(model_alias, stage)
                 if published and self._report_is_current(
@@ -3835,7 +3888,14 @@ class EntryDeployment:
                     # to be real. If the second run fails too we publish it, but
                     # do not trust it as the cached answer: a wedged GPU node
                     # fails both attempts identically.
-                    if self._compute_report_score(test_report) == 0.0:
+                    # Gated on the workspace for the same reason as every other
+                    # prior-report read: for a foreign model the zoo's passing
+                    # verdict is about a different model, so comparing against
+                    # it would trigger a pointless second full test run on
+                    # every genuinely failing foreign model.
+                    if self._compute_report_score(
+                        test_report
+                    ) == 0.0 and self._reports_belong_to_the_zoo(workspace):
                         prior = await self._read_published_report(
                             model_id.rsplit("/", 1)[-1], stage
                         )
@@ -3951,7 +4011,17 @@ class EntryDeployment:
             # omit it and consumers keyed on the field drop the whole report.
             # Stamp it from the identity we were called with; the bare alias is
             # what core writes when the RDF does carry one.
-            test_report["id"] = model_id.rsplit("/", 1)[-1]
+            # For a zoo model this is the bare alias, exactly as core writes it
+            # and exactly as before this change. For a model in any other
+            # workspace the alias alone would label the report as the ZOO
+            # model's -- "affable-shark" for a report about
+            # "some-lab/affable-shark" -- which is the confusion this whole
+            # change exists to remove, so that one carries the workspace.
+            test_report["id"] = (
+                model_id.rsplit("/", 1)[-1]
+                if self._reports_belong_to_the_zoo(workspace)
+                else self._qualified_model_id(workspace, model_id.rsplit("/", 1)[-1])
+            )
 
             # Persist to disk for fresh successful runs and for reports
             # reused from the collection, so the next run loads from disk
@@ -3979,6 +4049,31 @@ class EntryDeployment:
                 logger.warning(
                     f"⚠️ Not publishing the fallback report for '{model_id}': "
                     "the test did not run, so it is not a verdict on the model."
+                )
+            elif not self._reports_belong_to_the_zoo(workspace):
+                # THE one that would do real damage. _upload_test_report writes
+                # to '<_MODELS_WORKSPACE>/test-report-<alias>' and
+                # _caller_may_publish authorizes against
+                # '<_MODELS_WORKSPACE>/<alias>' -- both keyed on the bare alias.
+                # So a caller holding a write grant on the models collection,
+                # testing 'some-ws/affable-shark', would overwrite the PUBLIC
+                # zoo verdict of 'bioimage-io/affable-shark' with a report
+                # about a different model's weights. Before ids could name a
+                # workspace this was unreachable: a foreign id 404'd long
+                # before here. It is reachable now, so it is refused here.
+                #
+                # Refusing is not a reduction in service: this is the same
+                # "returned and cached but not published" path the docstring
+                # already documents for a token that cannot write reports.
+                # Whether a foreign model should get a report artifact of its
+                # own, under a workspace-qualified alias, is a separate design
+                # question and is NOT silently decided here.
+                logger.info(
+                    f"🔒 Not publishing the report for "
+                    f"'{self._qualified_model_id(workspace, model_id)}': a "
+                    f"published report is the '{self._MODELS_WORKSPACE}' "
+                    f"collection's public verdict and this model is not in it. "
+                    f"The report is returned to the caller regardless."
                 )
             elif not await self._caller_may_publish(model_id, caller):
                 logger.info(

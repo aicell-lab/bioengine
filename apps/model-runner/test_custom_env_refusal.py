@@ -160,9 +160,18 @@ class _Harness:
             "_stamp_runtime_versions_in_test_env",
             "_release_inuse_envs",
             "_compute_report_score",
+            # Bound, not stubbed: this harness drives the real report-layer
+            # decisions, and a stub that always said "the zoo" would hide a
+            # regression in exactly the gate that keeps a foreign model's
+            # report off the public collection.
+            "_reports_belong_to_the_zoo",
+            "_qualified_model_id",
         ):
             setattr(self, name, _method_of(_ENTRY_CLS, name, self))
         self._model_declares_custom_env = _ENTRY_CLS._model_declares_custom_env
+        # Read from the class rather than restated, so this harness cannot
+        # disagree with the app about which workspace holds the public zoo.
+        self._MODELS_WORKSPACE = _ENTRY_CLS._MODELS_WORKSPACE
 
     # --- stubbed I/O ---
 
