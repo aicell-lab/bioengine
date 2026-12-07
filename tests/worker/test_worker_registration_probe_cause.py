@@ -189,6 +189,40 @@ def test_a_stale_rpc_reference_is_not_the_servers_verdict_about_the_service(erro
     assert "answered and no longer serves" not in message
 
 
+#: Hypha's wording when it declares the worker's OWN session dead while the
+#: socket is still open. MEASURED on hypha.aicell.io, 2026-12-07: a second
+#: client tried to connect with an existing client_id; the newcomer is refused
+#: ("Client already exists and is active"), and from then on every call the
+#: incumbent makes comes back with this. It is a plain ``Exception`` with no
+#: errno, and the three words between "connection" and "closed" are enough to
+#: defeat a substring test for "connection closed" or "connection is closed".
+SESSION_DECLARED_CLOSED = Exception(
+    "RemoteError:Connection has already been closed "
+    "(client: my-ws/bioengine-worker-1)"
+)
+
+
+def test_a_session_the_server_declares_closed_is_a_transport_failure():
+    """It is not "undetermined": the cause was established, by the server.
+
+    ``undetermined`` exists for a failure nothing can interpret, and its
+    sentence says the failure is "neither a transport failure nor the server's
+    verdict". For this one that is false twice over — the connection is exactly
+    what failed, and Hypha is the one that said so. Reporting it as
+    uninterpretable is the same kind of error as the line this change fixes,
+    just quieter: a slot that looks filled and misdescribes what is known.
+    """
+    assert classify_probe_failure(SESSION_DECLARED_CLOSED) == _PROBE_UNREACHABLE
+
+    message = probe_failure_message(SERVICE_ID, SESSION_DECLARED_CLOSED)
+    # And it must still not claim the registration is gone, which is the thing
+    # this whole change exists to stop.
+    assert "answered and no longer serves" not in message
+    assert "could not be determined" not in message
+    # The operator gets the server's own words, not a paraphrase of them.
+    assert "Connection has already been closed" in message
+
+
 def test_the_servers_real_wording_is_still_recognised():
     """The narrowing must not cost the case it exists for.
 

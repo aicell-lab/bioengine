@@ -117,6 +117,18 @@ _PROBE_SERVER_SAID_ABSENT = ("service not found",)
 _PROBE_TRANSPORT_WORDS = (
     "connection closed",
     "connection is closed",
+    # ⚠ MEASURED, and not reachable by the two phrases above. When Hypha itself
+    # declares the worker's own session dead it answers, over a websocket that
+    # is still open, "Connection has already been closed (client: <ws>/<id>)".
+    # The words in between defeat a "connection closed" / "connection is
+    # closed" substring test, so this landed in `undetermined` -- whose
+    # sentence says the failure "is neither a transport failure nor the
+    # server's verdict", which is simply untrue of it: the connection is
+    # exactly what failed, and the server said so. Observed on
+    # hypha.aicell.io, 2026-12-07, after a second client tried to take over
+    # the first's client_id: the newcomer is refused, and the incumbent's
+    # session is closed server-side while its socket stays up.
+    "has already been closed",
     "connection refused",
     "connect call failed",
     "connection reset",
