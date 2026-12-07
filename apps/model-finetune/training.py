@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import trainers
 
 STATUS_STALE_SECONDS = 600
 
@@ -194,10 +195,11 @@ def session_dir(session_id: str) -> Path:
 
 
 def session_backend(session_id: str, *, status: Optional[Dict[str, Any]] = None) -> str:
-    """Fine-tuning backend a session used — 'microsam' (default) or 'cellpose'.
+    """The trainer a session used, by name (``trainers.TrainerSpec.name``).
 
-    Recorded in status.json at session start; the two backends save their
-    checkpoint in different places, so this drives ``checkpoint_path``.
+    Recorded in status.json at session start; trainers save their checkpoint
+    in different places, so this drives ``checkpoint_path``. A record with no
+    ``backend`` field predates it and was trained by the default trainer.
 
     *status* lets a caller that has ALREADY read the record answer from it
     instead of reading it again. `get_status` does, and that one re-read was
@@ -206,7 +208,7 @@ def session_backend(session_id: str, *, status: Optional[Dict[str, Any]] = None)
     """
     if status is None:
         status = read_status(session_id)
-    return status.get("backend", "microsam")
+    return status.get("backend", trainers.DEFAULT_TRAINER)
 
 
 # Our public cpsam/cpdino model_type strings → the cellpose ``pretrained_model``
@@ -418,18 +420,23 @@ def detect_gpu_memory() -> Dict[str, Any]:
 def checkpoint_path(
     session_id: str, *, status: Optional[Dict[str, Any]] = None
 ) -> Path:
-    """Servable checkpoint for a finished session, by backend:
-    micro-sam's torch_em writes ``<dir>/checkpoints/<name>/best.pt``; cellpose's
-    ``train_seg`` (save_path=<dir>, model_name='model') writes ``<dir>/models/model``.
+    """Servable checkpoint for a finished session, where its trainer leaves it
+    (``TrainerSpec.checkpoint_relpath``: micro-sam's torch_em writes
+    ``<dir>/checkpoints/<name>/best.pt``, cellpose's ``train_seg`` writes
+    ``<dir>/models/model``).
+
+    An external trainer keeps its checkpoint itself, so its session has no
+    local file: the path returned then never exists, and ``checkpoint_ref`` on
+    the status record is the reference the trainer handed back.
 
     *status* is passed straight to `session_backend`, so a caller holding the
     record already does not pay for a second read of it. `get_status` calls
     this on every run it reports.
     """
     sdir = session_dir(session_id)
-    if session_backend(session_id, status=status) == "cellpose":
-        return sdir / "models" / "model"
-    return sdir / "checkpoints" / session_id / "best.pt"
+    spec = trainers.builtin_spec(session_backend(session_id, status=status))
+    location = spec.checkpoint_location(sdir, session_id) if spec else None
+    return location if location is not None else sdir / "remote_checkpoint.absent"
 
 
 #: The mode a run's `status.json` must carry. Named here, beside the writer,
@@ -1915,7 +1922,9 @@ def get_status(session_id: str, *, include_private: bool = False) -> Dict[str, A
         # `session_backend`, and without it the record this function has just
         # parsed is read a SECOND time, once per run in every listing. The read
         # count is pinned by a test, which is what caught it.
-        checkpoint_available=checkpoint_path(session_id, status=st).exists(),
+        # An external trainer keeps its checkpoint and hands back a reference.
+        checkpoint_available=checkpoint_path(session_id, status=st).exists()
+        or bool(st.get("checkpoint_ref")),
     )
     if not include_private:
         redact_private(st)

@@ -29,6 +29,7 @@ import httpx
 
 import ngff_region
 import numpy as np
+import trainers
 import training_switch
 import yaml
 from hypha_rpc import connect_to_server
@@ -36,24 +37,31 @@ from pydantic import Field
 
 
 def _parse_backends(raw: Optional[str]) -> set:
-    """Backends this worker deploys, from ``MODEL_FINETUNE_BACKENDS`` (comma list
-    over ``microsam``/``cellpose``); unset or empty → both. A disabled backend's
+    """Built-in trainers this worker composes, from ``MODEL_FINETUNE_BACKENDS``
+    (comma list over ``trainers.BUILTIN_NAMES``); unset or empty → all of them. A disabled backend's
     runtime class is left ``None`` so its ``EntryApp.__init__`` annotation resolves
     to ``None`` at introspection — the composition graph drops it, so it reserves
     no GPU and never builds its pip env."""
+    builtins = set(trainers.BUILTIN_NAMES)
     if not raw or not raw.strip():
-        return {"microsam", "cellpose"}
+        return builtins
     picked = {b.strip().lower() for b in raw.split(",") if b.strip()}
-    unknown = picked - {"microsam", "cellpose"}
+    unknown = picked - builtins
     if unknown:
         raise ValueError(
             f"MODEL_FINETUNE_BACKENDS: unknown backend(s) {sorted(unknown)}; "
-            "valid values are 'microsam' and 'cellpose'."
+            f"valid values are {' and '.join(repr(b) for b in trainers.BUILTIN_NAMES)}."
         )
     return picked
 
 
 _ENABLED_BACKENDS = _parse_backends(os.getenv("MODEL_FINETUNE_BACKENDS"))
+# External trainers (``MODEL_FINETUNE_TRAINERS``) and the trainer allow-list
+# (``MODEL_FINETUNE_TRAINER_ALLOWLIST``), parsed here only so a malformed value
+# fails the deployment at import. The registry re-reads both on every build;
+# see ``trainers.py``.
+trainers.parse_external(os.getenv(trainers.ENV_TRAINERS))
+trainers.parse_allowlist(os.getenv(trainers.ENV_ALLOWLIST))
 # Whether the worker environment allows TRAINING (``MODEL_FINETUNE_TRAINING``).
 # A different layer from the backend allow-list above: a serve-only worker keeps
 # every composed runtime up and refuses only ``start_training``. Parsed at import
@@ -127,28 +135,17 @@ _STORE_VIEW_PING_TIMEOUT_S = 2.0
 _STORE_VIEW_UNREACHABLE_FOR_S = 30.0
 SUPPORTED_FILE_TYPES = Literal[".npy", ".png", ".tiff", ".tif", ".jpeg", ".jpg"]
 UPLOAD_FILE_TYPES = Literal[".npy", ".png", ".tiff", ".tif", ".jpeg", ".jpg", ".npz"]
-ModelType = Literal[
-    "vit_l_lm",
-    "vit_b_lm",
-    "vit_t_lm",
-    "vit_l_em_organelles",
-    "vit_b_em_organelles",
-    "vit_t_em_organelles",
-    "vit_b",
-    "vit_l",
-    "vit_h",
-    "cpsam",
-    "cpdino",
-    "cpdino-vitb",
-]
-# Model types served by the isolated Cellpose runtime rather than micro-sam.
-CELLPOSE_MODEL_TYPES = ("cpsam", "cpdino", "cpdino-vitb")
+# The built-in trainers' model types, for the serving methods' schema. Which
+# trainer owns which model type is the trainer registry's answer (trainers.py),
+# never a test on the string; start_training accepts any registered model type.
+ModelType = Literal[trainers.BUILTIN_MODEL_TYPES]
 
 # Backends that cost a GPU. Each enabled one composes a runtime deployment
 # declaring gpu_memory_mb=-1, which the worker resolves to a WHOLE device
 # (bioengine/apps/builder.py), so the app's GPU floor is simply how many of
 # these are on. Named here because _gpu_placement_report has to count them.
-GPU_BACKENDS = ("microsam", "cellpose")
+# External trainers run elsewhere and book nothing here.
+GPU_BACKENDS = tuple(s.name for s in trainers.BUILTINS if s.local_gpu)
 
 # How long the whole base-checkpoint preflight may take, across all of a model
 # type's parts. Bounded because it sits on the admission path: a preflight that
@@ -293,25 +290,58 @@ def _gpu_placement_report(enabled: Iterable[str]) -> Dict[str, Any]:
     return report
 
 
-# Which backends each start_training parameter actually affects. The training UI
-# reads this (via get_training_capabilities) to show a control only for the
-# selected model's backend. Parameters common to both are listed under both.
-TRAINING_PARAM_BACKENDS = {
-    "n_epochs": ["microsam", "cellpose"],
-    "batch_size": ["microsam", "cellpose"],
-    "learning_rate": ["microsam", "cellpose"],
-    "val_fraction": ["microsam", "cellpose"],
-    "n_samples": ["microsam", "cellpose"],
-    "n_objects_per_batch": ["microsam"],
-    "patch_size": ["microsam"],
-    "diam_mean": ["cellpose"],
-    "train_tile_size": ["cellpose"],
-}
+# Which built-in trainers each start_training parameter actually affects, from
+# each trainer's ``TrainerSpec.training_params``. The training UI reads this
+# (via get_training_capabilities, which adds any external trainers) to show a
+# control only for the selected model's trainer.
+TRAINING_PARAM_BACKENDS = trainers.training_param_trainers(trainers.BUILTINS)
 
-# cellpose locks the training tile to its backbone: cpsam raises
-# ValueError for any bsize != 256 (cellpose/train.py), while cpdino is free and
-# defaults to 384. Keyed on the model_type the caller passes, not the backbone.
-CELLPOSE_FIXED_TILE_SIZE = {"cpsam": 256}
+
+# ── the trainer registry, as seen from one app instance ──────────────────────
+#
+# Module functions of the instance rather than methods, on purpose: they read
+# only optional attributes, so they work on a half-constructed instance and on
+# the suite's duck-typed stand-ins as well as on a live replica.
+
+# Which composed ``EntryApp.__init__`` parameter holds each built-in trainer's
+# runtime handle. This is composition wiring -- BioEngine composes one named,
+# concretely-annotated parameter per sub-deployment -- not dispatch: nothing but
+# `_trainer_registry` reads these attributes.
+_BUILTIN_HANDLE_ATTR = {"microsam": "runtime", "cellpose": "cellpose_runtime"}
+
+
+def _trainer_registry(app) -> "trainers.TrainerRegistry":
+    """Every trainer *app* can reach (``trainers.py``).
+
+    Built from the instance's composed handles and the environment on each
+    call: it is a handful of small objects, and building it fresh means an
+    external trainer is re-resolved at call time and never cached under a
+    service id that a pod replacement would make stale.
+    """
+    enabled = getattr(app, "_enabled_backends", None)
+    return trainers.build_registry(
+        handles={
+            name: getattr(app, attr, None)
+            for name, attr in _BUILTIN_HANDLE_ATTR.items()
+        },
+        enabled=set(_ENABLED_BACKENDS) if enabled is None else enabled,
+        server=lambda: getattr(app, "_hypha", None),
+    )
+
+
+def _probe_model_type(app, trainer_name: str) -> Optional[str]:
+    """A model type owned by *trainer_name*, to route a per-trainer probe or a
+    per-session call through ``_runtime_for``. None for a trainer that is not
+    registered (e.g. an external trainer since removed), which routes to the
+    default."""
+    trainer = _trainer_registry(app).get(trainer_name)
+    return trainer.spec.model_types[0] if trainer is not None else None
+
+
+def _spec_for(app, model_type: Optional[str]) -> "trainers.TrainerSpec":
+    """What the registry knows about the trainer owning *model_type* -- data
+    only, no call; calls go through ``_runtime_for``."""
+    return _trainer_registry(app).for_model_type(model_type).spec
 
 
 def _read_pip(name: str) -> List[str]:
@@ -862,20 +892,27 @@ class EntryApp:
             raise RuntimeError(f"Hypha server connection unusable: {exc}") from exc
 
     def _runtime_for(self, model_type: Optional[str]):
-        """Route to the backend that owns ``model_type`` (cpsam → CellposeRuntime,
-        vit_* / None → micro-sam RuntimeApp). Raises if that backend is not
-        deployed on this worker — the single choke point every serving/training
-        path funnels through, so one guard here rejects a disabled backend
-        everywhere (all direct ``self.runtime`` uses are gated by a prior
-        ``_check_runtime_available``, which routes through here)."""
-        backend = "cellpose" if model_type in CELLPOSE_MODEL_TYPES else "microsam"
-        if backend not in self._enabled_backends:
+        """The TRAINER that owns ``model_type`` (``None`` → the default trainer).
+
+        The single choke point every serving and training path funnels
+        through: the four stages and every trainer-specific feature are reached
+        on what this returns, and nothing else in this app decides which trainer
+        a model type belongs to. Raises ``trainers.UnknownModelType`` for a model
+        type no registered trainer owns, and ValueError when the owning built-in
+        is not composed on this worker, so one guard here rejects a disabled
+        backend everywhere.
+
+        The name predates the trainer interface and is kept because the suite's
+        stand-ins patch this seam."""
+        trainer = _trainer_registry(self).for_model_type(model_type)
+        if not trainer.enabled:
+            enabled = getattr(self, "_enabled_backends", None) or set()
             raise ValueError(
-                f"The '{backend}' backend is not deployed on this worker "
-                f"(MODEL_FINETUNE_BACKENDS={','.join(sorted(self._enabled_backends))}); "
+                f"The '{trainer.name}' backend is not deployed on this worker "
+                f"(MODEL_FINETUNE_BACKENDS={','.join(sorted(enabled))}); "
                 f"model_type '{model_type}' is unavailable here."
             )
-        return self.cellpose_runtime if backend == "cellpose" else self.runtime
+        return trainer
 
     async def _refuse_unavailable_base_checkpoint(self, model_type: str) -> None:
         """Raise if this site cannot produce *model_type*'s base checkpoint.
@@ -1133,9 +1170,8 @@ class EntryApp:
             and (time.time() - last_failed) < _STORE_VIEW_UNREACHABLE_FOR_S
         ):
             return {}
-        probe = "cpsam" if backend == "cellpose" else None
         try:
-            runtime = self._runtime_for(probe)
+            runtime = self._runtime_for(_probe_model_type(self, backend))
             out = await asyncio.wait_for(
                 runtime.ping(), timeout=_STORE_VIEW_PING_TIMEOUT_S
             )
@@ -1193,15 +1229,19 @@ class EntryApp:
         """VRAM view for a backend used by get_training_capabilities. A deploy-time
         declared value wins and is answered CPU-side (never wakes a GPU); otherwise
         fall back to a live runtime probe, which is only cheap on a warm cluster."""
-        if self.declared_gpu_memory_mb is not None:
+        trainer = _trainer_registry(self).get(backend)
+        # The declaration describes THIS cluster's GPU, so it answers only for a
+        # trainer composed here; an external trainer reports its own.
+        if self.declared_gpu_memory_mb is not None and (
+            trainer is None or trainer.spec.local_gpu
+        ):
             return {
                 "available": True,
                 "total_mb": self.declared_gpu_memory_mb,
                 "device_name": self.declared_gpu_device or "declared",
                 "source": "declared",
             }
-        model_type = "cpsam" if backend == "cellpose" else None
-        gpu = await self._runtime_gpu_memory(model_type)
+        gpu = await self._runtime_gpu_memory(_probe_model_type(self, backend))
         return {**gpu, "source": "detected"} if gpu else {}
 
     # === I/O transport (S3 + URL) ===
@@ -1532,10 +1572,15 @@ class EntryApp:
         )
 
     def _session_checkpoint(self, session_id: str) -> str:
+        """The checkpoint a finished session's trainer left: a local path for a
+        built-in, the reference an external trainer handed back otherwise."""
         import training
 
         ckpt = training.checkpoint_path(session_id)
         if not ckpt.exists():
+            ref = training.read_status(session_id).get("checkpoint_ref")
+            if ref:
+                return str(ref)
             raise FileNotFoundError(
                 f"No trained checkpoint for session '{session_id}' "
                 "(training may be unfinished or failed)."
@@ -1696,7 +1741,7 @@ class EntryApp:
             pkg = await self._fetch_model_package(model_id, model_token)
             await self._check_runtime_available(pkg["model_type"])
             images = [await self._resolve_image(src) for src in input_arrays]
-            return await self._runtime_for(pkg["model_type"]).auto_segment(
+            return await self._runtime_for(pkg["model_type"]).evaluate(
                 images=images,
                 model_type=pkg["model_type"],
                 checkpoint=pkg["weights_path"],
@@ -1706,31 +1751,43 @@ class EntryApp:
             raise ValueError("Provide exactly one of 'input_arrays' or 'embeddings'.")
         checkpoint = self._session_checkpoint(session_id) if session_id else None
         if embeddings is not None:
-            # Embeddings are a micro-sam-only path (cpsam has no encoder embedding).
-            await self._check_runtime_available()
+            # Only a trainer offering the embedding feature has an encoder
+            # embedding to decode (micro-sam does; cpsam has none).
             embs = [await self._resolve_embedding(e) for e in embeddings]
             emb_model = next(
                 (e["model_type"] for e in embs if e.get("model_type")), None
             )
-            return await self.runtime.auto_segment_from_embedding(
+            trainer = self._embedding_trainer(
+                emb_model or model_type, "infer(embeddings=...)"
+            )
+            await self._check_runtime_available(emb_model or model_type)
+            return await trainer.auto_segment_from_embedding(
                 embeddings=embs,
                 model_type=emb_model or model_type,
                 generate_kwargs=generate_kwargs,
                 checkpoint=checkpoint,
             )
-        # A fine-tuned session's backend fixes the runtime; otherwise route by model_type.
+        # A fine-tuned session's trainer fixes what is served; otherwise route
+        # by model_type. What the trainer serves a session AS is its spec's
+        # answer, not a test on its name.
         served_type = model_type
-        if session_id and training.session_backend(session_id) == "cellpose":
-            cparams = training.read_training_params(session_id)
-            served_type = cparams.get("model_type", "cpsam")
-            # Serve at the diameter the session trained/exports at, so live GPU
-            # masks match the exported package's CPU self-test.
-            diam = cparams.get("diam_mean")
-            if diam is not None:
-                generate_kwargs["diameter"] = diam
+        if session_id:
+            spec = (
+                _trainer_registry(self)
+                .for_name(training.session_backend(session_id))
+                .spec
+            )
+            sparams = training.read_training_params(session_id)
+            if spec.serve_session_model_type:
+                served_type = sparams.get("model_type", spec.model_types[0])
+            # e.g. serve cellpose at the diameter the session trained/exports
+            # at, so live GPU masks match the exported package's CPU self-test.
+            for param, kwarg in spec.session_generate_kwargs.items():
+                if sparams.get(param) is not None:
+                    generate_kwargs[kwarg] = sparams[param]
         await self._check_runtime_available(served_type)
         images = [await self._resolve_image(src) for src in input_arrays]
-        return await self._runtime_for(served_type).auto_segment(
+        return await self._runtime_for(served_type).evaluate(
             images=images,
             model_type=served_type,
             generate_kwargs=generate_kwargs,
@@ -1767,14 +1824,11 @@ class EntryApp:
         ``embedding_upload_url`` the .npz is PUT to your URL and ``features`` is
         dropped from the return.
         """
-        if model_type in CELLPOSE_MODEL_TYPES:
-            raise ValueError(
-                "compute_embedding is micro-sam only; cpsam has no embedding path."
-            )
-        await self._check_runtime_available()
+        trainer = self._embedding_trainer(model_type, "compute_embedding")
+        await self._check_runtime_available(model_type)
         checkpoint = self._session_checkpoint(session_id) if session_id else None
         image = await self._resolve_image(inputs)
-        payload = await self.runtime.encode(
+        payload = await trainer.encode(
             image=image,
             model_type=model_type,
             checkpoint=checkpoint,
@@ -1806,12 +1860,26 @@ class EntryApp:
         ),
     ) -> bytes:
         """The interactive prompt decoder as ONNX bytes for onnxruntime-web."""
-        if model_type in CELLPOSE_MODEL_TYPES:
+        spec = _spec_for(self, model_type)
+        if not spec.has(trainers.FEATURE_ONNX_DECODER):
             raise ValueError(
-                "get_onnx_model is micro-sam only; cpsam has no ONNX prompt decoder."
+                f"get_onnx_model needs an ONNX prompt decoder, which the "
+                f"'{spec.name}' trainer ({model_type}) does not have."
             )
-        await self._check_runtime_available()
-        return await self.runtime.export_onnx(model_type=model_type, quantize=quantize)
+        await self._check_runtime_available(model_type)
+        return await self._runtime_for(model_type).export_onnx(
+            model_type=model_type, quantize=quantize
+        )
+
+    def _embedding_trainer(self, model_type: Optional[str], what: str):
+        """The trainer for *model_type*, refused unless it offers embeddings."""
+        spec = _spec_for(self, model_type)
+        if not spec.has(trainers.FEATURE_EMBEDDING):
+            raise ValueError(
+                f"{what} needs an encoder embedding, which the '{spec.name}' "
+                f"trainer ({model_type}) does not have."
+            )
+        return self._runtime_for(model_type)
 
     # === fine-tuning orchestration (async-job model) ===
 
@@ -1835,13 +1903,11 @@ class EntryApp:
 
         train = await pairs(train_images, train_labels)
         val = await pairs(val_images, val_labels) if val_images and val_labels else None
-        return await asyncio.to_thread(
-            training.materialize_pairs,
-            session_id,
-            train,
-            val,
-            params["val_fraction"],
-            params["patch_shape"],
+        # Stage 1 of the trainer interface. Inputs are resolved above, which is
+        # transport and the same for every trainer; laying them out for
+        # training is the trainer's.
+        return await self._runtime_for(params.get("model_type")).prepare_data(
+            session_id=session_id, train=train, val=val, params=params
         )
 
     async def _preparing_heartbeat(
@@ -2586,102 +2652,115 @@ class EntryApp:
         # of every timeout. Concurrently the worst case is the LONGEST one, not
         # the sum -- and with VRAM declared the GPU views cost nothing at all,
         # so what is left is a single bounded store probe.
-        enabled = [b for b in ("microsam", "cellpose") if b in self._enabled_backends]
+        registry = _trainer_registry(self)
         refusal = self._training_refusal()
+        every = registry.trainers()
+        enabled = [t.name for t in every if t.enabled]
 
         async def _nothing() -> Dict[str, Any]:
             return {}
 
-        gpu_order = ("microsam", "cellpose")
         views = await asyncio.gather(
-            *(
-                self._gpu_view(b) if b in self._enabled_backends else _nothing()
-                for b in gpu_order
-            ),
+            *(self._gpu_view(t.name) if t.enabled else _nothing() for t in every),
             *(self._backend_store_view(b) for b in enabled),
         )
-        microsam, cellpose = views[0], views[1]
-        stores = dict(zip(enabled, views[len(gpu_order) :]))
+        gpus = {t.name: views[i] for i, t in enumerate(every)}
+        stores = dict(zip(enabled, views[len(every) :]))
 
         models = []
-        for m in ModelType.__args__:
-            backend = "cellpose" if m in CELLPOSE_MODEL_TYPES else "microsam"
-            enabled = backend in self._enabled_backends
-            gpu = cellpose if backend == "cellpose" else microsam
-            store = stores.get(backend) or {}
-            required = training.min_training_vram_mb(m)
-            rec = {
-                "model_type": m,
-                "backend": backend,
-                "min_gpu_memory_mb": required,
-                "family": training.model_family(m),
-                "size": training.model_size(m),
-                "source": (
-                    "disabled"
-                    if not enabled
-                    else (gpu.get("source", "unavailable") if gpu else "unavailable")
-                ),
-            }
-            if not enabled:
-                rec["trainable"], rec["reason"] = (
-                    False,
-                    "backend not deployed on this worker",
-                )
-            elif not gpu:
-                rec["trainable"], rec["reason"] = None, "runtime unavailable"
-            elif not gpu.get("available"):
-                rec["trainable"], rec["reason"] = (
-                    False,
-                    "no GPU detected on the runtime",
-                )
-            elif store.get("writable") is False:
-                # Before the VRAM comparison on purpose: a replica that cannot
-                # write its run store cannot train whatever its GPU has, and
-                # reporting the VRAM reason would send the user to buy a bigger
-                # card for a read-only filesystem.
-                rec["trainable"] = False
-                rec["reason"] = str(
-                    store.get("detail") or "the runtime cannot write its run store"
-                )
-            elif gpu["total_mb"] < required:
-                rec["trainable"] = False
-                rec["reason"] = f"needs ~{required} MB, GPU has {gpu['total_mb']} MB"
-            else:
-                rec["trainable"], rec["reason"] = True, "fits"
-            if refusal is not None:
-                # Last, so it wins over every hardware verdict: a serve-only
-                # worker cannot train any model whatever its GPU has.
-                rec["trainable"], rec["reason"] = False, refusal
-            models.append(rec)
+        for trainer in every:
+            spec = trainer.spec
+            gpu = gpus[trainer.name]
+            store = stores.get(trainer.name) or {}
+            allow_refusal = registry.refusal(trainer.name)
+            for m in spec.model_types:
+                required = trainer.min_training_vram_mb(m)
+                rec = {
+                    "model_type": m,
+                    "backend": trainer.name,
+                    "builtin": spec.builtin,
+                    "allowlisted": allow_refusal is None,
+                    "min_gpu_memory_mb": required,
+                    "family": trainer.model_family(m),
+                    "size": trainer.model_size(m),
+                    "source": (
+                        "disabled"
+                        if not trainer.enabled
+                        else (
+                            gpu.get("source", "unavailable") if gpu else "unavailable"
+                        )
+                    ),
+                }
+                if not trainer.enabled:
+                    rec["trainable"], rec["reason"] = (
+                        False,
+                        "backend not deployed on this worker",
+                    )
+                elif not gpu:
+                    rec["trainable"], rec["reason"] = None, "runtime unavailable"
+                elif not gpu.get("available"):
+                    rec["trainable"], rec["reason"] = (
+                        False,
+                        "no GPU detected on the runtime",
+                    )
+                elif store.get("writable") is False:
+                    # Before the VRAM comparison on purpose: a replica that cannot
+                    # write its run store cannot train whatever its GPU has, and
+                    # reporting the VRAM reason would send the user to buy a bigger
+                    # card for a read-only filesystem.
+                    rec["trainable"] = False
+                    rec["reason"] = str(
+                        store.get("detail") or "the runtime cannot write its run store"
+                    )
+                elif (gpu.get("total_mb") or 0) < required:
+                    rec["trainable"] = False
+                    rec["reason"] = (
+                        f"needs ~{required} MB, GPU has {gpu['total_mb']} MB"
+                    )
+                else:
+                    rec["trainable"], rec["reason"] = True, "fits"
+                if allow_refusal is not None:
+                    # The allow-list decides whether the page may offer this
+                    # trainer at all, whatever its hardware would allow.
+                    rec["trainable"], rec["reason"] = False, allow_refusal
+                if refusal is not None:
+                    # Last, so it wins over every hardware verdict: a serve-only
+                    # worker cannot train any model whatever its GPU has.
+                    rec["trainable"], rec["reason"] = False, refusal
+                models.append(rec)
         return {
             # The training switch as DATA, so a page can hide its training
             # controls without parsing a reason string. Serving is unaffected.
             "training_enabled": refusal is None,
             "training_disabled_reason": refusal,
             "gpus": {
-                "microsam": (
-                    microsam
-                    if "microsam" in self._enabled_backends
-                    else {"enabled": False}
-                ),
-                "cellpose": (
-                    cellpose
-                    if "cellpose" in self._enabled_backends
-                    else {"enabled": False}
-                ),
+                t.name: (gpus[t.name] if t.enabled else {"enabled": False})
+                for t in every
             },
             "models": models,
+            # Every registered trainer, and whether this deployment allows it to
+            # train (MODEL_FINETUNE_TRAINER_ALLOWLIST).
+            "trainers": [
+                {
+                    "name": t.name,
+                    "builtin": t.spec.builtin,
+                    "enabled": t.enabled,
+                    "allowlisted": registry.is_allowed(t.name),
+                    "model_types": list(t.spec.model_types),
+                }
+                for t in every
+            ],
             # The per-backend store verdict as DATA, not only folded into a
             # model's reason string: an operator wants to see which backend
             # cannot write, and a UI should not have to parse prose for it.
             # `writable: None` means the runtime could not be asked.
             "stores": {
-                b: (
-                    stores.get(b) or {"writable": None, "detail": "not reported"}
-                    if b in self._enabled_backends
+                t.name: (
+                    stores.get(t.name) or {"writable": None, "detail": "not reported"}
+                    if t.enabled
                     else {"enabled": False}
                 )
-                for b in ("microsam", "cellpose")
+                for t in every
             },
             "parameters": self._training_parameter_schema(),
             # Why a backend reads 'runtime unavailable' when nothing is broken: on
@@ -2699,7 +2778,14 @@ class EntryApp:
         inclusive/exclusive Field bounds, ``applies_to`` the backends it affects."""
         props = self.start_training.__schema__["parameters"]["properties"]
         out = []
-        for name, backends in TRAINING_PARAM_BACKENDS.items():
+        param_trainers = trainers.training_param_trainers(
+            t.spec for t in _trainer_registry(self).trainers()
+        )
+        for name, backends in param_trainers.items():
+            if name not in props:
+                # An external trainer may name a parameter start_training does
+                # not have; there is no control to offer for it.
+                continue
             spec = props.get(name, {})
             # Optional params surface as anyOf([<real>, {"type": "null"}]).
             typed = spec
@@ -2750,11 +2836,13 @@ class EntryApp:
             "a .geojson FeatureCollection read under the same convention "
             "((x, y), origin top-left, y downward, one id per polygon part).",
         ),
-        model_type: ModelType = Field(
+        model_type: str = Field(
             "vit_l_lm",
-            description="Base model to fine-tune. vit_* → micro-sam (AIS decoder); "
-            "'cpsam' → Cellpose-SAM, 'cpdino'/'cpdino-vitb' → Cellpose-DINO "
-            "(all cellpose types share the isolated Cellpose runtime).",
+            description="Base model to fine-tune; the trainer that owns it does the "
+            "training. Built in: vit_* → micro-sam (AIS decoder); 'cpsam' → "
+            "Cellpose-SAM, 'cpdino'/'cpdino-vitb' → Cellpose-DINO. A deployment may "
+            "register further trainers; get_training_capabilities lists every "
+            "model type and whether its trainer is allow-listed to train here.",
         ),
         n_epochs: int = Field(5, ge=1, description="Number of training epochs."),
         n_objects_per_batch: int = Field(
@@ -2872,6 +2960,13 @@ class EntryApp:
         # answer that names the setting, and leaves nothing behind.
         training_switch.check(_TRAINING_ENV_ALLOWS, self._training_enabled_arg)
 
+        # WHICH TRAINER, AND WHETHER IT MAY TRAIN HERE, next -- before anything
+        # is validated against it. An unknown model type and a trainer missing
+        # from MODEL_FINETUNE_TRAINER_ALLOWLIST are both refused by name.
+        registry = _trainer_registry(self)
+        trainer_spec = registry.for_model_type(model_type).spec
+        registry.require_allowed(trainer_spec.name)
+
         if (
             sum(
                 x is not None and x != ""
@@ -2934,18 +3029,24 @@ class EntryApp:
                 "init_from_pool."
             )
 
-        # Refuse here rather than let cellpose raise it: train_seg checks this only
-        # after data prep and after the run has taken the single GPU training slot.
-        fixed_tile = CELLPOSE_FIXED_TILE_SIZE.get(model_type)
+        # Refuse here rather than let the trainer raise it: cellpose's train_seg
+        # checks this only after data prep and after the run has taken the
+        # single GPU training slot.
+        fixed_tile = trainer_spec.fixed_tile_size.get(model_type)
         if (
             train_tile_size is not None
             and fixed_tile is not None
             and train_tile_size != fixed_tile
         ):
+            free = [
+                m
+                for m in trainer_spec.model_types
+                if m not in trainer_spec.fixed_tile_size
+            ]
             raise ValueError(
-                f"{model_type} trains at a fixed tile size of {fixed_tile} — cellpose rejects "
-                f"any other value. Omit train_tile_size, or use a cpdino model type, which "
-                f"accepts it."
+                f"{model_type} trains at a fixed tile size of {fixed_tile} — "
+                f"{trainer_spec.name} rejects any other value. Omit train_tile_size"
+                + (f", or use {' / '.join(free)}, which accepts it." if free else ".")
             )
 
         pool_provenance = None
@@ -2975,21 +3076,22 @@ class EntryApp:
         # now -- is not waiting on micro-sam's registry, and refusing them
         # would be refusing a run this site CAN do.
         #
-        # micro-sam types only: cellpose does not resolve weights through that
-        # registry, and asking the micro-sam runtime about `cpsam` would be
-        # asking the wrong backend.
-        if not init_checkpoint and model_type not in CELLPOSE_MODEL_TYPES:
+        # Only for a trainer whose spec has the preflight (micro-sam): cellpose
+        # does not resolve weights through that registry, and asking the
+        # micro-sam runtime about `cpsam` would be asking the wrong backend.
+        if not init_checkpoint and trainer_spec.has(
+            trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT
+        ):
             await self._refuse_unavailable_base_checkpoint(model_type)
 
         gpu = await self._runtime_gpu_memory(model_type)
-        required = training.min_training_vram_mb(model_type)
-        if gpu.get("available") and gpu["total_mb"] < required:
-            same_backend = model_type in CELLPOSE_MODEL_TYPES
+        trainer = registry.for_model_type(model_type)
+        required = trainer.min_training_vram_mb(model_type)
+        if gpu.get("available") and (gpu.get("total_mb") or 0) < required:
             fits = [
                 m
-                for m, req in training.MODEL_TRAIN_VRAM_MB.items()
-                if (m in CELLPOSE_MODEL_TYPES) == same_backend
-                and req <= gpu["total_mb"]
+                for m in trainer_spec.model_types
+                if trainer.min_training_vram_mb(m) <= gpu["total_mb"]
             ]
             raise ValueError(
                 f"{model_type} needs ~{required} MB of GPU memory to fine-tune, but "
@@ -3000,7 +3102,7 @@ class EntryApp:
                 f"smaller model."
             )
 
-        backend = "cellpose" if model_type in CELLPOSE_MODEL_TYPES else "microsam"
+        backend = trainer_spec.name
         session_id = training.new_session_id()
         training.write_status(
             session_id,
@@ -3030,6 +3132,8 @@ class EntryApp:
             pool_provenance=pool_provenance,
         )
         params = dict(
+            # Which trainer's stages run this; `_prepare_training_data` routes on it.
+            model_type=model_type,
             n_epochs=n_epochs,
             n_objects_per_batch=n_objects_per_batch,
             batch_size=batch_size,
@@ -4110,7 +4214,7 @@ class EntryApp:
         # unauthorised caller whether the session exists and whether it trained.
         training.require_caller_may_mutate(session_id, context)
         self._session_checkpoint(session_id)  # raises if no trained checkpoint
-        served = "cpsam" if training.session_backend(session_id) == "cellpose" else None
+        served = _probe_model_type(self, training.session_backend(session_id))
         await self._check_runtime_available(served)
         export_id = uuid.uuid4().hex
         # WHO asked, recorded from the injected context at creation time. The
@@ -4173,10 +4277,9 @@ class EntryApp:
             training.write_export(
                 export_id, status="BUILDING", progress=0.1, message="building package"
             )
-            served = (
-                "cpsam" if training.session_backend(session_id) == "cellpose" else None
-            )
-            res = await self._runtime_for(served).export_bioimageio(
+            # Stage 4 of the trainer interface, on the trainer the session used.
+            served = _probe_model_type(self, training.session_backend(session_id))
+            res = await self._runtime_for(served).export(
                 session_id=session_id, request=request
             )
             training.write_export(
@@ -4673,7 +4776,10 @@ class EntryApp:
                 f"session '{session_id}' is {st.get('status')}, not COMPLETED — only a "
                 f"finished fine-tune can be contributed."
             )
-        if training.session_backend(session_id) != "cellpose":
+        session_trainer = trainers.builtin_spec(training.session_backend(session_id))
+        if session_trainer is None or not session_trainer.has(
+            trainers.FEATURE_POOL_CONTRIBUTION
+        ):
             raise ValueError(
                 "contribute currently accepts cpsam (cellpose) sessions only."
             )
@@ -5001,7 +5107,7 @@ class EntryApp:
 
         await self._check_runtime_available(model_type)
         images = [await self._resolve_image(src) for src in val_images]
-        return await self._runtime_for(model_type).auto_segment(
+        return await self._runtime_for(model_type).evaluate(
             images=images,
             model_type=model_type,
             checkpoint=str(dest),

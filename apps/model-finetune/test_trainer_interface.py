@@ -1,0 +1,581 @@
+"""The trainer interface (``trainers.py``) and how ``entry.py`` reaches it.
+
+What these pin:
+
+1. No trainer-choosing branch is left in ``entry.py`` or ``training.py``: the
+   registry is the only way a model type reaches a trainer.
+2. micro-SAM and Cellpose-SAM are REGISTERED built-ins, reached through the
+   four stages rather than beside them.
+3. A trainer the app has never heard of -- a toy that lives in THIS file, which
+   the app never imports -- is registered by deployment configuration alone and
+   driven through all four stages via the app's public methods.
+4. The allow-list refuses a registered trainer that is not on it, by name.
+5. Service resolution tells two pods on ONE Ray cluster (allowed) from two pods
+   on TWO clusters (refused), on the head address.
+"""
+
+import asyncio
+import io
+import json
+import pathlib
+import re
+import zipfile
+
+import numpy as np
+import pytest
+
+import trainers
+import training
+
+HERE = pathlib.Path(__file__).parent
+
+
+def _entry():
+    import entry
+
+    return entry, entry.EntryApp.func_or_class
+
+
+@pytest.fixture(autouse=True)
+def _sessions(tmp_path, monkeypatch):
+    monkeypatch.setattr(training, "sessions_root", lambda: tmp_path / "sessions")
+    monkeypatch.delenv(trainers.ENV_TRAINERS, raising=False)
+    monkeypatch.delenv(trainers.ENV_ALLOWLIST, raising=False)
+    yield
+
+
+# ── 1. no backend branch is left ─────────────────────────────────────────────
+
+# A two-valued "cellpose or else micro-SAM" decision, in each spelling the app
+# used before the interface existed.
+_BRANCH = re.compile(
+    r"""(==|!=)\s*["'](cellpose|microsam)["']"""
+    r"""|\bCELLPOSE_MODEL_TYPES\b"""
+    r"""|["']cpsam["']\s+if\b"""
+    r"""|self\.(runtime|cellpose_runtime)\.\w+\("""
+)
+
+
+def test_the_branch_pattern_CATCHES_the_shapes_it_is_for():
+    """The control: a scan that matches nothing reports a clean tree."""
+    for line in (
+        'backend = "cellpose" if model_type in CELLPOSE_MODEL_TYPES else "microsam"',
+        'if training.session_backend(session_id) == "cellpose":',
+        'if training.session_backend(session_id) != "cellpose":',
+        'probe = "cpsam" if backend == "cellpose" else None',
+        "return await self.runtime.encode(image=image)",
+        "await self.cellpose_runtime.train(session_id=s)",
+    ):
+        assert _BRANCH.search(line), line
+
+
+@pytest.mark.parametrize("name", ["entry.py", "training.py"])
+def test_NO_trainer_choosing_branch_remains(name):
+    src = (HERE / name).read_text()
+    hits = [
+        f"{i}: {line.strip()}"
+        for i, line in enumerate(src.splitlines(), 1)
+        if _BRANCH.search(line)
+    ]
+    assert not hits, f"{name} still chooses a trainer by branch:\n" + "\n".join(hits)
+
+
+def test_the_serving_schema_still_lists_exactly_the_built_in_model_types():
+    entry, _ = _entry()
+    assert entry.ModelType.__args__ == trainers.BUILTIN_MODEL_TYPES
+    assert trainers.BUILTIN_MODEL_TYPES == (
+        "vit_l_lm",
+        "vit_b_lm",
+        "vit_t_lm",
+        "vit_l_em_organelles",
+        "vit_b_em_organelles",
+        "vit_t_em_organelles",
+        "vit_b",
+        "vit_l",
+        "vit_h",
+        "cpsam",
+        "cpdino",
+        "cpdino-vitb",
+    )
+
+
+# ── 2. the built-ins are reached through the interface ───────────────────────
+
+
+class _FakeRuntime:
+    """A composed runtime handle: records every call it receives."""
+
+    def __init__(self, name):
+        self.name = name
+        self.calls = []
+
+    async def ping(self):
+        return {"ok": True}
+
+    async def store_status(self, *a, **k):
+        return {"writable": True}
+
+    async def gpu_memory_info(self):
+        return {"available": True, "total_mb": 80000, "device_name": "fake"}
+
+    async def train(self, **kw):
+        self.calls.append(("train", kw["model_type"]))
+        training.write_status(kw["session_id"], status="COMPLETED")
+
+    async def auto_segment(self, **kw):
+        self.calls.append(("auto_segment", kw["model_type"], kw.get("checkpoint")))
+        return {"masks": self.name}
+
+    async def export_bioimageio(self, **kw):
+        self.calls.append(("export_bioimageio", kw["session_id"]))
+        return {"package_dir": "/x", "zip": "/x.zip", "zip_size": 1, "files": []}
+
+
+@pytest.fixture
+def stage_spy(monkeypatch):
+    """Records every BuiltinTrainer stage call, then runs the real one."""
+    seen = []
+    for stage in trainers.STAGES:
+        real = getattr(trainers.BuiltinTrainer, stage)
+
+        def wrap(real=real, stage=stage):
+            async def spy(self, **kw):
+                seen.append((self.name, stage))
+                return await real(self, **kw)
+
+            return spy
+
+        monkeypatch.setattr(trainers.BuiltinTrainer, stage, wrap())
+    return seen
+
+
+def _builtin_app():
+    entry, cls = _entry()
+    inst = cls.__new__(cls)
+    inst._enabled_backends = {"microsam", "cellpose"}
+    inst.runtime = _FakeRuntime("microsam")
+    inst.cellpose_runtime = _FakeRuntime("cellpose")
+    inst._training_sem = asyncio.Semaphore(1)
+    inst._training_tasks = {}
+    return entry, cls, inst
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_type, trainer", [("vit_b_lm", "microsam"), ("cpsam", "cellpose")]
+)
+async def test_each_BUILT_IN_trains_through_prepare_data_and_train(
+    stage_spy, monkeypatch, model_type, trainer
+):
+    entry, cls, inst = _builtin_app()
+    # The built-ins' prepare_data stage is the shared pair layout; its own
+    # behaviour is covered elsewhere and needs tifffile, which this image lacks.
+    laid_out = []
+
+    def _materialize(sid, train, val, val_fraction, patch_shape):
+        laid_out.append((sid, len(train), patch_shape))
+        return {
+            "patch_shape": patch_shape,
+            "train_images": ["i"],
+            "train_labels": ["l"],
+            "val_images": [],
+            "val_labels": [],
+        }
+
+    monkeypatch.setattr(training, "materialize_pairs", _materialize)
+    sid = training.new_session_id()
+    training.write_status(
+        sid, status="PREPARING", backend=trainer, model_type=model_type
+    )
+    img = np.zeros((32, 32), np.uint8)
+    lbl = np.zeros((32, 32), np.uint16)
+    lbl[4:12, 4:12] = 1
+    await cls._run_training(
+        inst,
+        sid,
+        model_type,
+        [img],
+        [lbl],
+        [img],
+        [lbl],
+        {"model_type": model_type, "val_fraction": 0.2, "patch_shape": (16, 16)},
+    )
+    assert training.read_status(sid)["status"] == "COMPLETED", training.read_status(sid)
+    assert stage_spy == [(trainer, "prepare_data"), (trainer, "train")]
+    assert laid_out == [(sid, 1, (16, 16))]
+    composed = inst.runtime if trainer == "microsam" else inst.cellpose_runtime
+    other = inst.cellpose_runtime if trainer == "microsam" else inst.runtime
+    assert composed.calls == [("train", model_type)]
+    assert other.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_type, trainer", [("vit_b_lm", "microsam"), ("cpdino", "cellpose")]
+)
+async def test_each_BUILT_IN_evaluates_and_exports_through_the_interface(
+    stage_spy, monkeypatch, model_type, trainer
+):
+    entry, cls, inst = _builtin_app()
+    sid = training.new_session_id()
+    training.write_status(
+        sid, status="COMPLETED", backend=trainer, model_type=model_type
+    )
+    training.write_training_params(sid, {"model_type": model_type, "diam_mean": 17.0})
+    ckpt = training.checkpoint_path(sid)
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    ckpt.write_bytes(b"w")
+
+    out = await cls.infer(
+        inst,
+        input_arrays=[np.zeros((8, 8), np.uint8)],
+        embeddings=None,
+        model_type="vit_l_lm",
+        min_size=None,
+        session_id=sid,
+        model_id=None,
+        model_token=None,
+        postprocessing=None,
+    )
+    assert out == {"masks": trainer}
+    composed = inst.runtime if trainer == "microsam" else inst.cellpose_runtime
+    # cellpose serves the model type the session trained; micro-sam the caller's.
+    served = model_type if trainer == "cellpose" else "vit_l_lm"
+    assert composed.calls == [("auto_segment", served, str(ckpt))]
+
+    inst._s3 = _FakeS3()
+    inst._put_file = _ok_put
+    inst._get_download_url = _dl
+    await cls._run_export(inst, "e1", sid, {"name": "m"})
+    assert ("export_bioimageio", sid) in composed.calls
+    assert stage_spy == [(trainer, "evaluate"), (trainer, "export")]
+
+
+def test_the_registry_holds_the_built_ins_as_registered_trainers():
+    reg = trainers.build_registry(
+        handles={}, enabled={"microsam", "cellpose"}, environ={}
+    )
+    assert reg.names() == ["microsam", "cellpose"]
+    assert all(isinstance(t, trainers.BuiltinTrainer) for t in reg.trainers())
+    assert reg.for_model_type("cpsam").name == "cellpose"
+    assert reg.for_model_type("vit_h").name == "microsam"
+    assert reg.for_model_type(None).name == trainers.DEFAULT_TRAINER
+    with pytest.raises(trainers.UnknownModelType, match="no registered trainer owns"):
+        reg.for_model_type("nonexistent")
+
+
+def test_checkpoint_location_is_the_trainer_specs_answer(monkeypatch):
+    sid = training.new_session_id()
+    for backend, rel in (
+        ("cellpose", "models/model"),
+        ("microsam", f"checkpoints/{sid}/best.pt"),
+    ):
+        monkeypatch.setattr(
+            training, "session_backend", lambda s, status=None, b=backend: b
+        )
+        assert str(training.checkpoint_path(sid)).endswith(rel)
+    # A trainer with no local checkpoint (external) never reports one present.
+    monkeypatch.setattr(training, "session_backend", lambda s, status=None: "elsewhere")
+    assert not training.checkpoint_path(sid).exists()
+
+
+# ── 3. a trainer the app has never heard of ──────────────────────────────────
+
+
+class ToyTrainer:
+    """A third trainer, written only against the interface. It lives in this
+    test module, which the app never imports; it is reached exactly as a
+    stranger's trainer app would be -- named in MODEL_FINETUNE_TRAINERS and
+    found on Hypha."""
+
+    def __init__(self, head="ray://head-a:10001"):
+        self.head = head
+        self.calls = []
+        self.data = {}
+
+    async def describe(self):
+        return {"head_address": self.head, "name": "toy"}
+
+    async def prepare_data(self, session_id, train, val, params):
+        self.calls.append("prepare_data")
+        self.data[session_id] = [np.asarray(img).shape for img, _ in train]
+        return {"train_images": [f"toy://{session_id}/0"], "train_labels": ["l0"]}
+
+    async def train(self, session_id, model_type, params):
+        self.calls.append("train")
+        assert params["train_images"] == [f"toy://{session_id}/0"]
+        return {"checkpoint": f"toy-ckpt:{session_id}"}
+
+    async def evaluate(self, images, model_type, checkpoint, generate_kwargs):
+        self.calls.append("evaluate")
+        return [
+            {"masks": np.ones_like(np.asarray(images[0])), "checkpoint": checkpoint}
+        ]
+
+    async def export(self, session_id, request, checkpoint):
+        self.calls.append("export")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("rdf.yaml", f"name: {request['name']}\n")
+            zf.writestr("weights.bin", checkpoint or "")
+        return {"zip_bytes": buf.getvalue()}
+
+
+class FakeServer:
+    """Just the two Hypha calls resolution uses."""
+
+    def __init__(self, services):
+        self.services = services  # id -> service object
+
+    async def list_services(self, workspace):
+        return [{"id": sid} for sid in self.services if sid.startswith(workspace + "/")]
+
+    async def get_service(self, sid):
+        return self.services[sid]
+
+
+class _FakeS3:
+    async def put_file(self, file_path, ttl):
+        return f"https://up/{file_path}"
+
+
+class _Resp:
+    def raise_for_status(self):
+        return None
+
+
+async def _ok_put(url, path, timeout=None):
+    return _Resp()
+
+
+async def _dl(fp):
+    return f"https://dl/{fp}"
+
+
+TOY_CONFIG = json.dumps(
+    [{"name": "toy", "service": "lab-ws/toy-trainer", "model_types": ["toy-unet"]}]
+)
+
+START_KWARGS = dict(
+    val_images=None,
+    val_labels=None,
+    n_epochs=1,
+    n_objects_per_batch=8,
+    patch_size=16,
+    diam_mean=30.0,
+    train_tile_size=None,
+    batch_size=1,
+    learning_rate=1e-5,
+    val_fraction=0.2,
+    n_samples=None,
+    resume_session_id=None,
+    dataset_artifact_id=None,
+    init_checkpoint=None,
+    init_from_pool=None,
+    init_from_pool_version=None,
+    pool_token=None,
+    metrics=None,
+    label="",
+    context={"user": {"id": "u1", "is_anonymous": False}},
+)
+
+
+def _toy_app(monkeypatch, allow="microsam,cellpose,toy", toy=None):
+    monkeypatch.setenv(trainers.ENV_TRAINERS, TOY_CONFIG)
+    if allow is not None:
+        monkeypatch.setenv(trainers.ENV_ALLOWLIST, allow)
+    toy = toy or ToyTrainer()
+    entry, cls = _entry()
+    inst = cls.__new__(cls)
+    inst._enabled_backends = {"microsam", "cellpose"}
+    inst._hypha = FakeServer({"lab-ws/pod-123:toy-trainer": toy})
+    inst._training_sem = asyncio.Semaphore(1)
+    inst._training_tasks = {}
+    return cls, inst, toy
+
+
+@pytest.mark.asyncio
+async def test_a_TOY_THIRD_TRAINER_runs_all_four_stages_with_no_edit_to_entry(
+    monkeypatch,
+):
+    cls, inst, toy = _toy_app(monkeypatch)
+    img = np.zeros((24, 24), np.uint8)
+
+    st = await cls.start_training(
+        inst,
+        train_images=[img],
+        train_labels=[np.ones((24, 24), np.uint16)],
+        model_type="toy-unet",
+        **START_KWARGS,
+    )
+    sid = st["session_id"]
+    task = inst._training_tasks.get(sid)
+    if task is not None:
+        await task
+    for _ in range(50):
+        if training.read_status(sid).get("status") == "COMPLETED":
+            break
+        await asyncio.sleep(0.01)
+    status = training.get_status(sid)
+    assert status["status"] == "COMPLETED", status
+    assert status["checkpoint_available"] is True
+    assert training.read_status(sid)["backend"] == "toy"
+    assert toy.data[sid] == [(24, 24)]
+
+    out = await cls.infer(
+        inst,
+        input_arrays=[img],
+        embeddings=None,
+        model_type="vit_l_lm",
+        min_size=None,
+        session_id=sid,
+        model_id=None,
+        model_token=None,
+        postprocessing=None,
+    )
+    assert out[0]["checkpoint"] == f"toy-ckpt:{sid}"
+
+    inst._s3, inst._put_file, inst._get_download_url = _FakeS3(), _ok_put, _dl
+    training.write_export("ex1", status="PENDING")
+    await cls._run_export(inst, "ex1", sid, {"name": "toy model"})
+    rec = training.read_export("ex1")
+    assert rec["status"] == "READY", rec
+    assert sorted(rec["files"]) == ["rdf.yaml", "weights.bin"]
+
+    assert toy.calls == ["prepare_data", "train", "evaluate", "export"]
+    # By construction, and asserted: the app's own source never names it.
+    for name in ("entry.py", "training.py", "trainers.py"):
+        assert "toy" not in (HERE / name).read_text().lower(), name
+
+
+@pytest.mark.asyncio
+async def test_the_toy_is_OFFERED_by_capabilities_when_allow_listed(monkeypatch):
+    cls, inst, _ = _toy_app(monkeypatch)
+    inst.declared_gpu_memory_mb = 80000
+    inst.declared_gpu_device = "declared"
+    caps = await cls.get_training_capabilities(inst)
+    toy = [m for m in caps["models"] if m["model_type"] == "toy-unet"]
+    assert toy and toy[0]["backend"] == "toy" and toy[0]["trainable"] is True, toy
+    assert {
+        "name": "toy",
+        "builtin": False,
+        "enabled": True,
+        "allowlisted": True,
+        "model_types": ["toy-unet"],
+    } in caps["trainers"]
+
+
+# ── 4. the allow-list ────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_trainer_NOT_ON_THE_ALLOW_LIST_is_refused_by_name(monkeypatch):
+    cls, inst, toy = _toy_app(monkeypatch, allow=None)  # unset: built-ins only
+    with pytest.raises(trainers.TrainerNotAllowed) as exc:
+        await cls.start_training(
+            inst,
+            train_images=[np.zeros((8, 8))],
+            train_labels=[np.zeros((8, 8))],
+            model_type="toy-unet",
+            **START_KWARGS,
+        )
+    msg = str(exc.value)
+    assert "'toy'" in msg and "not allow-listed" in msg, msg
+    assert trainers.ENV_ALLOWLIST in msg
+    assert toy.calls == [], "a refused trainer was called anyway"
+    root = training.sessions_root()
+    assert not root.exists() or not any(root.iterdir()), "a refused run left a session"
+
+
+@pytest.mark.asyncio
+async def test_the_allow_list_greys_out_the_trainer_in_capabilities(monkeypatch):
+    cls, inst, _ = _toy_app(monkeypatch, allow="toy")  # built-ins NOT listed
+    inst.declared_gpu_memory_mb = 80000
+    inst.declared_gpu_device = "declared"
+    caps = await cls.get_training_capabilities(inst)
+    by_type = {m["model_type"]: m for m in caps["models"]}
+    assert by_type["toy-unet"]["trainable"] is True
+    assert by_type["cpsam"]["trainable"] is False
+    assert "'cellpose' is not allow-listed" in by_type["cpsam"]["reason"]
+
+
+def test_allowlist_parsing():
+    assert trainers.parse_allowlist(None) == frozenset(trainers.BUILTIN_NAMES)
+    assert trainers.parse_allowlist("") == frozenset(trainers.BUILTIN_NAMES)
+    assert trainers.parse_allowlist("*") is None
+    assert trainers.parse_allowlist(" toy , cellpose ") == frozenset(
+        {"toy", "cellpose"}
+    )
+
+
+# ── 5. service resolution ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_two_pods_on_ONE_cluster_resolve():
+    a, b = ToyTrainer("ray://head-a:10001"), ToyTrainer("ray://head-a:10001")
+    server = FakeServer(
+        {"lab-ws/pod-old:toy-trainer": a, "lab-ws/pod-new:toy-trainer": b}
+    )
+    svc = await trainers.resolve_trainer_service(
+        server, "lab-ws/toy-trainer", trainer="toy"
+    )
+    assert svc in (a, b)
+
+
+@pytest.mark.asyncio
+async def test_two_pods_on_TWO_clusters_are_REFUSED():
+    a, b = ToyTrainer("ray://head-a:10001"), ToyTrainer("ray://head-b:10001")
+    server = FakeServer({"lab-ws/pod-1:toy-trainer": a, "lab-ws/pod-2:toy-trainer": b})
+    with pytest.raises(trainers.TrainerResolutionError, match="DIFFERENT Ray clusters"):
+        await trainers.resolve_trainer_service(
+            server, "lab-ws/toy-trainer", trainer="toy"
+        )
+
+
+@pytest.mark.asyncio
+async def test_several_matches_WITHOUT_a_head_address_are_refused():
+    a, b = ToyTrainer("ray://head-a:10001"), ToyTrainer(None)
+    server = FakeServer({"lab-ws/pod-1:toy-trainer": a, "lab-ws/pod-2:toy-trainer": b})
+    with pytest.raises(trainers.TrainerResolutionError, match="head address"):
+        await trainers.resolve_trainer_service(server, "lab-ws/toy-trainer")
+
+
+@pytest.mark.asyncio
+async def test_resolution_matches_by_application_not_by_stored_id():
+    toy = ToyTrainer()
+    server = FakeServer(
+        {
+            "lab-ws/pod-9:toy-trainer": toy,
+            "lab-ws/pod-9:toy-trainer-v2": ToyTrainer("ray://elsewhere"),
+            "other-ws/pod-9:toy-trainer": ToyTrainer("ray://elsewhere"),
+        }
+    )
+    assert await trainers.resolve_trainer_service(server, "lab-ws/toy-trainer") is toy
+    with pytest.raises(trainers.TrainerResolutionError, match="no service"):
+        await trainers.resolve_trainer_service(server, "lab-ws/absent")
+
+
+@pytest.mark.parametrize(
+    "item, match",
+    [
+        (
+            {
+                "name": "toy",
+                "service": "lab-ws/pod-1:toy-trainer",
+                "model_types": ["t"],
+            },
+            "full service id",
+        ),
+        (
+            {"name": "cellpose", "service": "w/a", "model_types": ["t"]},
+            "already registered",
+        ),
+        ({"name": "toy", "service": "w/a", "model_types": ["cpsam"]}, "already owned"),
+        ({"name": "toy", "service": "w/a", "model_types": []}, "non-empty"),
+        ({"name": "Toy!", "service": "w/a", "model_types": ["t"]}, "identifier"),
+    ],
+)
+def test_bad_trainer_configuration_is_REFUSED(item, match):
+    with pytest.raises(trainers.TrainerConfigError, match=match):
+        trainers.parse_external(json.dumps([item]))

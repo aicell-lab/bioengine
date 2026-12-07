@@ -474,6 +474,83 @@ await worker.deploy_app(
 )
 ```
 
+### Trainers: the interface, external trainers and the allow-list
+
+Everything that trains is a **trainer**, reached through one interface
+(`trainers.py`) with four stages:
+
+| stage | called by | built-ins do |
+|---|---|---|
+| `prepare_data(session_id, train, val, params)` | `start_training`, after inputs are resolved | lay the pairs out on disk (`training.materialize_pairs`) |
+| `train(session_id, model_type, params)` | the run task, under the training slot | fine-tune in a subprocess on the GPU runtime |
+| `evaluate(images, model_type, checkpoint, generate_kwargs)` | `infer`, `evaluate_community` | run the checkpoint (`auto_segment`) |
+| `export(session_id, request)` | `export_model` | build the BioImage.IO package |
+
+micro-SAM (`microsam`) and Cellpose-SAM (`cellpose`) are the **built-in**
+trainers, registered like any other. What differs between them is data on each
+trainer's `TrainerSpec`: the model types it owns, the `start_training`
+parameters it honours, where its checkpoint lands, and the optional features it
+offers (embeddings and the ONNX prompt decoder for micro-SAM, pool
+contributions for Cellpose). `get_training_capabilities()` lists every
+registered trainer under `trainers`, and every model under `models` with its
+`backend` (the trainer name) and `allowlisted`.
+
+**Any other trainer is its own BioEngine app, called over Hypha RPC**, and is
+added by deployment configuration without editing this app. It cannot be a
+composed sub-deployment: BioEngine composes one named, concretely annotated
+`__init__` parameter per sub-deployment, so the composed set is fixed by this
+app's source. The trainer app registers a service exposing:
+
+| method | returns |
+|---|---|
+| `describe()` | `{head_address, gpu?: {available, total_mb, device_name}}` (`head_address` is the trainer's Ray head address) |
+| `prepare_data(session_id, train, val, params)` | a dict that may carry references in `train_images` / `train_labels` / `val_images` / `val_labels` |
+| `train(session_id, model_type, params)` | `{checkpoint: <reference>}` once training has finished; raise to fail the run |
+| `evaluate(images, model_type, checkpoint, generate_kwargs)` | masks |
+| `export(session_id, request, checkpoint)` | `{zip_bytes}` or `{download_url}` of a BioImage.IO package zip |
+
+`prepare_data` receives `[image, label]` array pairs this app has already
+resolved; `train` receives the run record (`training_params.json`, including
+what `prepare_data` returned). The app
+writes `TRAINING` before `train` and `COMPLETED` (with the returned
+`checkpoint_ref`) after it. `stop_training` does not reach an external trainer.
+
+Register it, and allow it to train, with two variables (on the worker or per
+deployment via `application_env_vars`):
+
+```python
+application_env_vars={"*": {
+    "MODEL_FINETUNE_TRAINERS": json.dumps([{
+        "name": "stardist",                       # lowercase identifier
+        "service": "my-workspace/stardist-trainer",  # <workspace>/<application_id>
+        "model_types": ["stardist-2d"],           # must not overlap another trainer
+        "training_params": ["n_epochs", "learning_rate"],   # optional
+        "min_gpu_memory_mb": 0,                   # optional
+    }]),
+    "MODEL_FINETUNE_TRAINER_ALLOWLIST": "microsam,cellpose,stardist",
+}}
+```
+
+- **`service` is never a full service id.** A BioEngine service id carries the
+  worker's client id, which on Kubernetes is the pod name, so a stored id goes
+  stale whenever the pod is replaced. The service is resolved on every call by
+  matching `<workspace>/…:<application_id>`. Several matches are accepted only
+  when every one reports the same `head_address`, which is the normal case
+  during a rolling replacement. Matches on different Ray clusters, or matches
+  that do not all report a head address, are refused rather than risk splitting
+  a run. A value containing `:` fails the deployment.
+- **The allow-list decides which registered trainers may train**, and so which
+  the training page may offer. Unset or empty means the built-ins only, so
+  registering a trainer does not by itself make it trainable; `*` allows every
+  registered trainer. `start_training` on a trainer that is not listed raises
+  `TrainerNotAllowed` naming the trainer, and its models read
+  `trainable: false, allowlisted: false` in `get_training_capabilities()`.
+  Serving is not gated by it, and the training switch above still wins over it.
+- A malformed `MODEL_FINETUNE_TRAINERS` fails the deployment at import with an
+  error naming the field.
+- `start_training`'s `model_type` accepts any registered model type, and refuses
+  one that no trainer owns.
+
 ### A replica whose `runtime_env` did not install now names the missing modules in its logs
 
 Each GPU runtime declares a `@bioengine.smoke_test` that imports its own ML stack

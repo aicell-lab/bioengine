@@ -1,0 +1,766 @@
+"""The trainer interface: how model-finetune reaches anything that trains.
+
+A *trainer* owns a set of ``model_type`` strings and implements four stages:
+
+    prepare_data(session_id, train, val, params) -> data   materialise the pairs
+    train(session_id, model_type, params)                   fit; terminal status
+    evaluate(images, model_type, checkpoint, generate_kwargs) -> masks
+    export(session_id, request) -> {zip, zip_size, files, package_dir}
+
+``entry.py`` reaches a trainer ONLY through `TrainerRegistry`, by model type
+(or by the trainer name a session recorded). Nothing in ``entry.py`` or
+``training.py`` asks "is this cellpose?"; what differs between trainers is
+DATA on the trainer's `TrainerSpec` -- which model types it owns, which
+``start_training`` parameters it honours, where it leaves its checkpoint,
+which optional features (embeddings, an ONNX prompt decoder, the base-
+checkpoint preflight, pool contributions) it offers.
+
+TWO KINDS OF TRAINER, ONE INTERFACE.
+
+* **Built-in** (`BuiltinTrainer`): micro-SAM and Cellpose-SAM. Each runs in its
+  own composed Ray deployment, because their dependency sets cannot share a
+  process (micro-sam needs ``numpy>=2``, cellpose pins ``numpy==1.26.4``).
+  BioEngine wires a sub-deployment from ONE named ``EntryApp.__init__``
+  parameter annotated with the concrete app class, and a container annotation
+  over an app class cannot even be constructed, so the composition graph cannot
+  hold a variable set of trainers. The built-ins are therefore the fixed set
+  the app is composed with; their handles are wrapped here and registered like
+  any other trainer.
+
+* **External** (`RemoteTrainer`): any other trainer is ITS OWN BioEngine app,
+  reached over Hypha RPC. It is registered by deployment configuration, never
+  by editing this app:
+
+      MODEL_FINETUNE_TRAINERS='[{"name": "stardist", "service": "my-ws/stardist-trainer",
+                                 "model_types": ["stardist-2d"]}]'
+      MODEL_FINETUNE_TRAINER_ALLOWLIST='microsam,cellpose,stardist'
+
+  ``service`` is ``<workspace>/<application_id>`` -- NEVER a full service id.
+  A BioEngine service id embeds the worker's client id, and on Kubernetes that
+  is the pod name, so a stored id goes stale the moment the pod is replaced
+  (three times on one site so far). The service is resolved AT CALL TIME by
+  `resolve_trainer_service`, which also refuses the one ambiguity that is not
+  harmless: two matching services on two different Ray clusters.
+
+THE ALLOW-LIST decides which registered trainers may TRAIN (and so which the
+training page may offer). Unset, it allows the built-ins and nothing else, so
+registering an external trainer is not by itself enough to make it trainable.
+``*`` allows every registered trainer. A trainer that is not on it is refused
+with `TrainerNotAllowed`, naming the trainer. Serving is not gated by it.
+
+This module imports nothing heavy at import time: ``training.py`` imports it,
+and ``training.py`` is imported by the GPU runtimes and their subprocesses.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import re
+import time
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+)
+
+#: The four stages every trainer implements, in the order a run uses them.
+STAGES: Tuple[str, ...] = ("prepare_data", "train", "evaluate", "export")
+
+ENV_TRAINERS = "MODEL_FINETUNE_TRAINERS"
+ENV_ALLOWLIST = "MODEL_FINETUNE_TRAINER_ALLOWLIST"
+
+# Optional features a trainer may offer beyond the four stages. Entry methods
+# that need one ask the trainer's spec, rather than asking which trainer it is.
+FEATURE_EMBEDDING = "embedding"  # compute_embedding / infer(embeddings=...)
+FEATURE_ONNX_DECODER = "onnx_decoder"  # get_onnx_model
+FEATURE_BASE_CHECKPOINT_PREFLIGHT = "base_checkpoint_preflight"
+FEATURE_POOL_CONTRIBUTION = "pool_contribution"  # contribute / aggregate
+
+
+class UnknownModelType(ValueError):
+    """No registered trainer owns the requested model type."""
+
+
+class TrainerNotAllowed(PermissionError):
+    """A registered trainer is not on this deployment's allow-list."""
+
+
+class TrainerResolutionError(RuntimeError):
+    """An external trainer's service could not be resolved unambiguously."""
+
+
+class TrainerConfigError(ValueError):
+    """``MODEL_FINETUNE_TRAINERS`` / ``..._ALLOWLIST`` is malformed."""
+
+
+@dataclass(frozen=True)
+class TrainerSpec:
+    """Everything the app needs to know about a trainer without calling it."""
+
+    name: str
+    model_types: Tuple[str, ...]
+    builtin: bool = False
+    features: FrozenSet[str] = frozenset()
+    #: Which ``start_training`` parameters this trainer honours (drives the UI).
+    training_params: Tuple[str, ...] = ()
+    #: model_type -> the only training tile size it accepts.
+    fixed_tile_size: Mapping[str, int] = field(default_factory=dict)
+    #: Where a finished run leaves its checkpoint, relative to the session
+    #: directory (``{session_id}`` is substituted). None: the trainer keeps the
+    #: checkpoint itself and returns a reference from `train`.
+    checkpoint_relpath: Optional[str] = None
+    #: Serving a session uses the model type the session TRAINED, not the one
+    #: the caller passed.
+    serve_session_model_type: bool = False
+    #: Training parameter -> generate kwarg, applied when serving a session, so
+    #: live masks match what the exported package does.
+    session_generate_kwargs: Mapping[str, str] = field(default_factory=dict)
+    #: Books a whole local GPU (composed runtime). External trainers do not.
+    local_gpu: bool = False
+    #: External trainers only.
+    service: Optional[str] = None
+    min_gpu_memory_mb: int = 0
+    family: str = "unknown"
+    size: str = "unknown"
+
+    def has(self, feature: str) -> bool:
+        return feature in self.features
+
+    def checkpoint_location(self, session_dir: Path, session_id: str) -> Optional[Path]:
+        if self.checkpoint_relpath is None:
+            return None
+        return session_dir / self.checkpoint_relpath.format(session_id=session_id)
+
+
+_COMMON_PARAMS = (
+    "n_epochs",
+    "batch_size",
+    "learning_rate",
+    "val_fraction",
+    "n_samples",
+)
+
+MICROSAM = TrainerSpec(
+    name="microsam",
+    model_types=(
+        "vit_l_lm",
+        "vit_b_lm",
+        "vit_t_lm",
+        "vit_l_em_organelles",
+        "vit_b_em_organelles",
+        "vit_t_em_organelles",
+        "vit_b",
+        "vit_l",
+        "vit_h",
+    ),
+    builtin=True,
+    features=frozenset(
+        {FEATURE_EMBEDDING, FEATURE_ONNX_DECODER, FEATURE_BASE_CHECKPOINT_PREFLIGHT}
+    ),
+    training_params=_COMMON_PARAMS + ("n_objects_per_batch", "patch_size"),
+    # torch_em writes <dir>/checkpoints/<name>/best.pt
+    checkpoint_relpath="checkpoints/{session_id}/best.pt",
+    local_gpu=True,
+)
+
+CELLPOSE = TrainerSpec(
+    name="cellpose",
+    model_types=("cpsam", "cpdino", "cpdino-vitb"),
+    builtin=True,
+    features=frozenset({FEATURE_POOL_CONTRIBUTION}),
+    training_params=_COMMON_PARAMS + ("diam_mean", "train_tile_size"),
+    # cpsam raises for any bsize != 256 (cellpose/train.py); cpdino is free.
+    fixed_tile_size={"cpsam": 256},
+    # cellpose's train_seg(save_path=<dir>, model_name='model')
+    checkpoint_relpath="models/model",
+    serve_session_model_type=True,
+    session_generate_kwargs={"diam_mean": "diameter"},
+    local_gpu=True,
+)
+
+#: The built-ins, in the order the app has always listed them.
+BUILTINS: Tuple[TrainerSpec, ...] = (MICROSAM, CELLPOSE)
+BUILTIN_NAMES: Tuple[str, ...] = tuple(s.name for s in BUILTINS)
+BUILTIN_MODEL_TYPES: Tuple[str, ...] = tuple(m for s in BUILTINS for m in s.model_types)
+#: The trainer a record with no ``backend`` field used (every record predating
+#: that field), and the one a call with no model type routes to.
+DEFAULT_TRAINER = MICROSAM.name
+
+
+def builtin_spec(name: str) -> Optional[TrainerSpec]:
+    return next((s for s in BUILTINS if s.name == name), None)
+
+
+def training_param_trainers(specs: Iterable[TrainerSpec]) -> Dict[str, List[str]]:
+    """``{param: [trainer names that honour it]}``, params in first-seen order."""
+    out: Dict[str, List[str]] = {}
+    for spec in specs:
+        for p in spec.training_params:
+            out.setdefault(p, []).append(spec.name)
+    return out
+
+
+# ── configuration ─────────────────────────────────────────────────────────────
+
+_NAME_RE = re.compile(r"\A[a-z][a-z0-9_-]{0,63}\Z")
+_SERVICE_RE = re.compile(r"\A[\w.-]+/[\w.-]+\Z")
+
+
+def parse_external(raw: Optional[str]) -> Tuple[TrainerSpec, ...]:
+    """External trainer specs from ``MODEL_FINETUNE_TRAINERS`` (a JSON list).
+
+    Raises `TrainerConfigError` on anything malformed, so a misconfigured
+    deployment fails at import instead of silently offering nothing.
+    """
+    if not raw or not raw.strip():
+        return ()
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise TrainerConfigError(f"{ENV_TRAINERS} is not valid JSON: {e}") from e
+    if not isinstance(items, list):
+        raise TrainerConfigError(f"{ENV_TRAINERS} must be a JSON list of objects")
+    seen_names = set(BUILTIN_NAMES)
+    seen_types = set(BUILTIN_MODEL_TYPES)
+    specs = []
+    for i, item in enumerate(items):
+        where = f"{ENV_TRAINERS}[{i}]"
+        if not isinstance(item, dict):
+            raise TrainerConfigError(f"{where} must be an object")
+        name = item.get("name")
+        if not isinstance(name, str) or not _NAME_RE.match(name):
+            raise TrainerConfigError(
+                f"{where}.name must be a lowercase identifier, got {name!r}"
+            )
+        if name in seen_names:
+            raise TrainerConfigError(
+                f"{where}.name {name!r} is already registered (built-in or duplicate)"
+            )
+        service = item.get("service")
+        if not isinstance(service, str) or ":" in service:
+            raise TrainerConfigError(
+                f"{where}.service must be '<workspace>/<application_id>', got "
+                f"{service!r}. A full service id embeds the worker's client id, "
+                "which changes whenever the worker pod is replaced, so it is "
+                "resolved at call time instead of stored."
+            )
+        if not _SERVICE_RE.match(service):
+            raise TrainerConfigError(
+                f"{where}.service must be '<workspace>/<application_id>', got {service!r}"
+            )
+        types = item.get("model_types")
+        if (
+            not isinstance(types, list)
+            or not types
+            or not all(isinstance(t, str) and t for t in types)
+        ):
+            raise TrainerConfigError(
+                f"{where}.model_types must be a non-empty list of strings"
+            )
+        clash = sorted(set(types) & seen_types)
+        if clash or len(set(types)) != len(types):
+            raise TrainerConfigError(
+                f"{where}.model_types {clash or types} are already owned by "
+                "another trainer; a model type routes to exactly one trainer"
+            )
+        params = item.get(
+            "training_params", ["n_epochs", "batch_size", "learning_rate"]
+        )
+        if not isinstance(params, list) or not all(isinstance(p, str) for p in params):
+            raise TrainerConfigError(
+                f"{where}.training_params must be a list of strings"
+            )
+        vram = item.get("min_gpu_memory_mb", 0)
+        if not isinstance(vram, int) or isinstance(vram, bool) or vram < 0:
+            raise TrainerConfigError(f"{where}.min_gpu_memory_mb must be an int >= 0")
+        seen_names.add(name)
+        seen_types.update(types)
+        specs.append(
+            TrainerSpec(
+                name=name,
+                model_types=tuple(types),
+                builtin=False,
+                training_params=tuple(params),
+                serve_session_model_type=True,
+                service=service,
+                min_gpu_memory_mb=vram,
+                family=str(item.get("family", "unknown")),
+                size=str(item.get("size", "unknown")),
+            )
+        )
+    return tuple(specs)
+
+
+def parse_allowlist(raw: Optional[str]) -> Optional[FrozenSet[str]]:
+    """Allowed trainer names, or None for every registered trainer (``*``).
+
+    Unset or empty means the built-ins only: registering an external trainer
+    must be followed by naming it here before it can train.
+    """
+    if raw is None or not raw.strip():
+        return frozenset(BUILTIN_NAMES)
+    names = {n.strip() for n in raw.split(",") if n.strip()}
+    if "*" in names:
+        return None
+    return frozenset(names)
+
+
+# ── service resolution ───────────────────────────────────────────────────────
+
+
+async def resolve_trainer_service(server, service: str, *, trainer: str = "?"):
+    """Find the external trainer's Hypha service, at call time.
+
+    Pattern copied from ``apps/federated-unet/workers.py``: match by
+    ``<workspace>/…:<application_id>`` instead of storing an id, because the
+    id carries the worker's client id and goes stale when the pod is replaced.
+    During a rolling replacement two pods are registered at once and they front
+    the SAME Ray cluster, so several matches with one head address are
+    harmless. Matches on DIFFERENT clusters would silently split a run, so they
+    are refused -- and so are several matches that do not all report a head
+    address, since then the harmless case cannot be told from the dangerous one.
+    """
+    if server is None:
+        raise TrainerResolutionError(
+            f"trainer {trainer!r}: no Hypha connection to resolve {service!r} through"
+        )
+    workspace, app_id = service.split("/", 1)
+    matches = [
+        s["id"]
+        for s in await server.list_services(workspace)
+        if str(s.get("id", "")).startswith(f"{workspace}/")
+        and str(s.get("id", "")).endswith(f":{app_id}")
+    ]
+    if not matches:
+        raise TrainerResolutionError(
+            f"trainer {trainer!r}: no service in workspace {workspace!r} for "
+            f"application {app_id!r} -- is the trainer app deployed?"
+        )
+    services = [await server.get_service(m) for m in matches]
+    if len(services) == 1:
+        return services[0]
+    heads = []
+    for svc in services:
+        try:
+            desc = await svc.describe()
+        except Exception:
+            desc = {}
+        heads.append((desc or {}).get("head_address"))
+    if any(not h for h in heads):
+        raise TrainerResolutionError(
+            f"trainer {trainer!r}: {service!r} matches {len(matches)} services "
+            f"and not all report their Ray head address, so whether they front one "
+            f"cluster cannot be told -- refusing rather than risk splitting a run: "
+            f"{matches}"
+        )
+    if len(set(heads)) != 1:
+        raise TrainerResolutionError(
+            f"trainer {trainer!r}: {service!r} matches services on DIFFERENT Ray "
+            f"clusters {sorted(set(heads))}: {matches} -- refusing rather than "
+            "silently splitting a run across them"
+        )
+    return services[0]
+
+
+# ── trainers ──────────────────────────────────────────────────────────────────
+
+
+class Trainer:
+    """Base class: the four stages plus the operational probes the app needs."""
+
+    def __init__(self, spec: TrainerSpec, *, enabled: bool = True) -> None:
+        self.spec = spec
+        self.enabled = enabled
+
+    @property
+    def name(self) -> str:
+        return self.spec.name
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.name}>"
+
+    # The four stages.
+    async def prepare_data(self, *, session_id, train, val, params) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    async def train(self, *, session_id, model_type, params) -> Any:
+        raise NotImplementedError
+
+    async def evaluate(
+        self, *, images, model_type, checkpoint=None, generate_kwargs=None
+    ):
+        raise NotImplementedError
+
+    async def export(self, *, session_id, request) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    # Operational probes.
+    async def ping(self) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    async def store_status(self, *args, **kwargs) -> Dict[str, Any]:
+        return {}
+
+    async def gpu_memory_info(self) -> Dict[str, Any]:
+        return {}
+
+    def min_training_vram_mb(self, model_type: str) -> int:
+        return self.spec.min_gpu_memory_mb
+
+    def model_family(self, model_type: str) -> str:
+        return self.spec.family
+
+    def model_size(self, model_type: str) -> str:
+        return self.spec.size
+
+
+class BuiltinTrainer(Trainer):
+    """A composed GPU runtime (micro-SAM or Cellpose) as a trainer.
+
+    The four stages map onto the runtime's verbs. Anything else the runtime
+    offers (``encode``, ``export_onnx``, ``base_checkpoint_status``, the pool
+    verbs ...) is forwarded as-is: those are trainer-specific FEATURES, and the
+    entry only reaches for one after the spec says the trainer has it.
+    """
+
+    def __init__(self, spec: TrainerSpec, handle: Any, *, enabled: bool = True) -> None:
+        super().__init__(spec, enabled=enabled)
+        self.handle = handle
+
+    def __getattr__(self, item: str):
+        # Only reached for names not defined on this class.
+        if item.startswith("_") or item in STAGES:
+            raise AttributeError(item)
+        handle = self.__dict__.get("handle")
+        if handle is None:
+            raise AttributeError(
+                f"the {self.__dict__['spec'].name!r} runtime is not composed here"
+            )
+        return getattr(handle, item)
+
+    async def prepare_data(self, *, session_id, train, val, params) -> Dict[str, Any]:
+        # Runs on the CPU entry, exactly as before the interface existed: both
+        # built-ins train from the same on-disk pair layout.
+        import training
+
+        return await asyncio.to_thread(
+            training.materialize_pairs,
+            session_id,
+            train,
+            val,
+            params["val_fraction"],
+            params["patch_shape"],
+        )
+
+    async def train(self, *, session_id, model_type, params) -> Any:
+        return await self.handle.train(
+            session_id=session_id, model_type=model_type, params=params
+        )
+
+    async def evaluate(
+        self, *, images, model_type, checkpoint=None, generate_kwargs=None
+    ):
+        return await self.handle.auto_segment(
+            images=images,
+            model_type=model_type,
+            checkpoint=checkpoint,
+            generate_kwargs=generate_kwargs or {},
+        )
+
+    async def export(self, *, session_id, request) -> Dict[str, Any]:
+        return await self.handle.export_bioimageio(
+            session_id=session_id, request=request
+        )
+
+    async def ping(self) -> Dict[str, Any]:
+        return await self.handle.ping()
+
+    async def store_status(self, *args, **kwargs) -> Dict[str, Any]:
+        return await self.handle.store_status(*args, **kwargs)
+
+    async def gpu_memory_info(self) -> Dict[str, Any]:
+        return await self.handle.gpu_memory_info()
+
+    def min_training_vram_mb(self, model_type: str) -> int:
+        import training
+
+        return training.min_training_vram_mb(model_type)
+
+    def model_family(self, model_type: str) -> str:
+        import training
+
+        return training.model_family(model_type)
+
+    def model_size(self, model_type: str) -> str:
+        import training
+
+        return training.model_size(model_type)
+
+
+class RemoteTrainer(Trainer):
+    """An external trainer app, reached over Hypha RPC.
+
+    The service it calls must expose ``describe``, ``prepare_data``, ``train``,
+    ``evaluate`` and ``export`` (see the README, "Adding a trainer"). The
+    service is resolved on EVERY call -- never cached -- so a replaced pod is
+    found again instead of answering from a stale id.
+    """
+
+    def __init__(
+        self, spec: TrainerSpec, server: Callable[[], Any], *, http=None
+    ) -> None:
+        super().__init__(spec, enabled=True)
+        self._server = server
+        self._http = http
+
+    async def _svc(self):
+        return await resolve_trainer_service(
+            self._server(), self.spec.service, trainer=self.name
+        )
+
+    async def ping(self) -> Dict[str, Any]:
+        desc = await (await self._svc()).describe()
+        return dict(desc or {})
+
+    async def gpu_memory_info(self) -> Dict[str, Any]:
+        desc = await self.ping()
+        gpu = desc.get("gpu")
+        if isinstance(gpu, dict) and gpu:
+            return gpu
+        if self.spec.min_gpu_memory_mb == 0:
+            # Needs no particular GPU, and the trainer reports none: it fits.
+            return {"available": True, "total_mb": 0, "device_name": "remote"}
+        return {}
+
+    async def prepare_data(self, *, session_id, train, val, params) -> Dict[str, Any]:
+        svc = await self._svc()
+        data = await svc.prepare_data(
+            session_id=session_id,
+            train=[[img, lbl] for img, lbl in train],
+            val=[[img, lbl] for img, lbl in val] if val else None,
+            params=_json_safe(params),
+        )
+        data = dict(data or {})
+        # The keys the app records for every run; a trainer may return opaque
+        # references (strings) in them.
+        data.setdefault("patch_shape", list(params.get("patch_shape") or ()))
+        for key in ("train_images", "train_labels", "val_images", "val_labels"):
+            data.setdefault(key, [])
+        return data
+
+    async def train(self, *, session_id, model_type, params) -> Any:
+        import training
+
+        svc = await self._svc()
+        training.write_status(
+            session_id,
+            status="TRAINING",
+            start_time=time.time(),
+            n_epochs=params.get("n_epochs"),
+            device=f"remote:{self.name}",
+        )
+        res = await svc.train(
+            session_id=session_id,
+            model_type=model_type,
+            params=_json_safe(training.read_training_params(session_id) or params),
+        )
+        res = dict(res or {})
+        training.write_status(
+            session_id,
+            status="COMPLETED",
+            message=str(res.get("message") or "completed"),
+            end_time=time.time(),
+            checkpoint_ref=str(res.get("checkpoint") or session_id),
+        )
+        return res
+
+    async def evaluate(
+        self, *, images, model_type, checkpoint=None, generate_kwargs=None
+    ):
+        svc = await self._svc()
+        return await svc.evaluate(
+            images=images,
+            model_type=model_type,
+            checkpoint=checkpoint,
+            generate_kwargs=generate_kwargs or {},
+        )
+
+    async def export(self, *, session_id, request) -> Dict[str, Any]:
+        """Ask the trainer for a package and land it locally, so the app stages
+        and pushes it exactly as it does a built-in's."""
+        import training
+
+        svc = await self._svc()
+        status = training.read_status(session_id)
+        res = dict(
+            await svc.export(
+                session_id=session_id,
+                request=_json_safe(request),
+                checkpoint=status.get("checkpoint_ref"),
+            )
+            or {}
+        )
+        if res.get("zip_bytes") is not None:
+            content = bytes(res["zip_bytes"])
+        elif res.get("download_url"):
+            import httpx
+
+            async with httpx.AsyncClient(timeout=600.0) as http:
+                resp = await http.get(res["download_url"])
+                resp.raise_for_status()
+                content = resp.content
+        else:
+            raise RuntimeError(
+                f"trainer {self.name!r} returned no package (expected "
+                "'zip_bytes' or 'download_url')"
+            )
+        out = training.session_dir(session_id) / "remote_export" / uuid.uuid4().hex
+        pkg = out / "package"
+        pkg.mkdir(parents=True, exist_ok=True)
+        zpath = out / f"{_safe_name(request.get('name') or self.name)}.zip"
+        zpath.write_bytes(content)
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            for member in zf.namelist():
+                target = (pkg / member).resolve()
+                if not str(target).startswith(str(pkg.resolve()) + os.sep):
+                    raise RuntimeError(
+                        f"trainer {self.name!r} package has an unsafe path {member!r}"
+                    )
+            zf.extractall(pkg)
+            files = [n for n in zf.namelist() if not n.endswith("/")]
+        return {
+            "package_dir": str(pkg),
+            "zip": str(zpath),
+            "zip_size": len(content),
+            "files": files,
+        }
+
+
+def _safe_name(name: str) -> str:
+    return re.sub(r"[^\w.-]", "_", str(name))[:80] or "package"
+
+
+def _json_safe(value: Any) -> Any:
+    """Params cross the RPC boundary; tuples become lists, the rest as-is."""
+    return json.loads(json.dumps(value, default=str))
+
+
+# ── the registry ──────────────────────────────────────────────────────────────
+
+
+class TrainerRegistry:
+    """Every trainer this deployment knows, and which of them may train."""
+
+    def __init__(
+        self,
+        trainers: Iterable[Trainer],
+        allowlist: Optional[FrozenSet[str]] = frozenset(BUILTIN_NAMES),
+    ) -> None:
+        self._trainers: Dict[str, Trainer] = {}
+        self._by_model_type: Dict[str, str] = {}
+        for t in trainers:
+            if t.name in self._trainers:
+                raise TrainerConfigError(f"trainer {t.name!r} registered twice")
+            for m in t.spec.model_types:
+                if m in self._by_model_type:
+                    raise TrainerConfigError(
+                        f"model type {m!r} claimed by both {self._by_model_type[m]!r} "
+                        f"and {t.name!r}"
+                    )
+                self._by_model_type[m] = t.name
+            self._trainers[t.name] = t
+        self._allowlist = allowlist
+
+    def trainers(self) -> List[Trainer]:
+        return list(self._trainers.values())
+
+    def names(self) -> List[str]:
+        return list(self._trainers)
+
+    def get(self, name: str) -> Optional[Trainer]:
+        return self._trainers.get(name)
+
+    def model_types(self) -> List[str]:
+        return list(self._by_model_type)
+
+    def for_model_type(self, model_type: Optional[str]) -> Trainer:
+        if model_type is None:
+            return self._trainers[DEFAULT_TRAINER]
+        name = self._by_model_type.get(model_type)
+        if name is None:
+            raise UnknownModelType(
+                f"no registered trainer owns model_type {model_type!r}; known model "
+                f"types: {', '.join(self._by_model_type)}"
+            )
+        return self._trainers[name]
+
+    def for_name(self, name: str) -> Trainer:
+        t = self._trainers.get(name)
+        if t is None:
+            raise UnknownModelType(
+                f"trainer {name!r} is not registered on this deployment "
+                f"(registered: {', '.join(self._trainers)})"
+            )
+        return t
+
+    def is_allowed(self, name: str) -> bool:
+        return self._allowlist is None or name in self._allowlist
+
+    def refusal(self, name: str) -> Optional[str]:
+        if self.is_allowed(name):
+            return None
+        listed = os.getenv(ENV_ALLOWLIST)
+        shown = (
+            repr(listed)
+            if listed is not None
+            else f"unset (built-ins only: {','.join(BUILTIN_NAMES)})"
+        )
+        return (
+            f"trainer {name!r} is not allow-listed on this deployment, so it may "
+            f"not train here ({ENV_ALLOWLIST} is {shown}). Add {name!r} to "
+            f"{ENV_ALLOWLIST} to offer it."
+        )
+
+    def require_allowed(self, name: str) -> None:
+        msg = self.refusal(name)
+        if msg is not None:
+            raise TrainerNotAllowed(msg)
+
+
+def build_registry(
+    *,
+    handles: Mapping[str, Any],
+    enabled: Iterable[str],
+    server: Callable[[], Any] = lambda: None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> TrainerRegistry:
+    """The registry for one app instance.
+
+    *handles* maps each built-in name to its composed runtime handle (None when
+    the built-in is not composed); *enabled* is the set the deployment composes.
+    External trainers and the allow-list come from the environment, read on
+    every build so a test or a redeploy changes them without a code edit.
+    """
+    env = os.environ if environ is None else environ
+    enabled = set(enabled)
+    trainers: List[Trainer] = [
+        BuiltinTrainer(spec, handles.get(spec.name), enabled=spec.name in enabled)
+        for spec in BUILTINS
+    ]
+    trainers += [
+        RemoteTrainer(spec, server) for spec in parse_external(env.get(ENV_TRAINERS))
+    ]
+    return TrainerRegistry(trainers, parse_allowlist(env.get(ENV_ALLOWLIST)))
