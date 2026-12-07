@@ -683,3 +683,264 @@ async def test_a_SHORT_split_listing_must_not_refresh_the_flag(monkeypatch, tmp_
     assert (
         stored[core.TRAINED_FLAG] is True
     ), f"a failed split listing overwrote a known True with False: {stored}"
+
+
+# ── the walk's failures must not escape the LISTING ──────────────────────────
+#
+# Found in review, and it was invisible to every arm above because they all
+# stub `_read_json_file`. The real one guards only the `get_file` call:
+# `resp.raise_for_status()` and `resp.json()` raise straight through it, and
+# `_list_files_or_none` re-raises a send failure on purpose. So ONE HTTP 503,
+# or one `.json` under `splits/` that is valid JSON but not an object, made
+# `list_my_datasets` raise for EVERY dataset in the call -- including the ones
+# that were perfectly readable -- because the walk runs inside the listing loop
+# for any dataset whose flag is not stored yet.
+#
+# These arms therefore run the REAL `_read_json_file` and the REAL
+# `_list_files_or_none` over a fake artifact manager and HTTP client. Stubbing
+# either is what hid the defect, so a stub here would hide it again.
+
+
+class _Resp:
+    def __init__(self, status_code, payload=None):
+        self.status_code = status_code
+        self._payload = payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        if isinstance(self._payload, Exception):
+            raise self._payload
+        return self._payload
+
+
+def _real_reads(b, monkeypatch, *, files, responses, list_raises=None):
+    """Re-arm *b* with its OWN `_read_json_file` and `_list_files_or_none`.
+
+    `files` maps a directory path to the filenames `list_files` reports.
+    `responses` maps a file path to the `_Resp` its download returns.
+    `list_raises` maps a directory path to an exception `list_files` raises.
+
+    Every key may also be a `(artifact_id, path)` pair, and that form wins over
+    the bare path. It is needed rather than decorative: two datasets with a
+    label of the same name have the SAME splits directory path, so a fake keyed
+    on the path alone gives the second dataset the first one's failure -- which
+    silently turned the "one broken dataset does not take out the others" arm
+    into an arm where both were broken.
+    """
+
+    def _pick(table, artifact_id, path, default=None):
+        table = table or {}
+        if (artifact_id, path) in table:
+            return table[(artifact_id, path)]
+        return table.get(path, default)
+
+    class _AM:
+        async def list_files(self, artifact_id, dir_path=None, stage=False, **kw):
+            exc = _pick(list_raises, artifact_id, dir_path)
+            if exc is not None:
+                raise exc
+            names = _pick(files, artifact_id, dir_path, [])
+            return [{"name": n, "type": "file"} for n in names]
+
+        async def get_file(self, artifact_id=None, file_path=None, stage=False, **kw):
+            return f"https://example.invalid/{artifact_id}//{file_path}"
+
+    class _HTTP:
+        async def get(self, url):
+            rest = url.split("https://example.invalid/", 1)[1]
+            artifact_id, _, path = rest.partition("//")
+            return _pick(responses, artifact_id, path, _Resp(404))
+
+    b._am = _AM()
+    b._http = _HTTP()
+    cls = type(b)
+    monkeypatch.setattr(b, "_read_json_file", cls._read_json_file.__get__(b))
+    monkeypatch.setattr(b, "_list_files_or_none", cls._list_files_or_none.__get__(b))
+    return b
+
+
+#: Derived, not written out: the folder name is `label_<name>` with an
+#: underscore and guessing it as `labels/cells/splits` made every arm in
+#: this section read an empty directory -- including the CONTROL, which is
+#: the only reason it was caught rather than shipped as six vacuous passes.
+_SPLITS = core.splits_dir_path("cells")
+
+
+async def test_a_REAL_read_of_a_trained_split_answers_True_and_caches_it(
+    monkeypatch, tmp_path
+):
+    """THE CONTROL FOR THIS SECTION.
+
+    Every arm below asserts that a failing real read answers "not known". If
+    the real read path could not find a checkpoint even when one is there --
+    a wrong URL, a wrong directory, a `get_file` signature that does not match
+    -- all of them would pass while measuring nothing. So assert the healthy
+    path through the same plumbing first.
+    """
+    b = _broker(monkeypatch, tmp_path, metas=[_shared_meta()])
+    _real_reads(
+        b,
+        monkeypatch,
+        files={_SPLITS: ["train.json"]},
+        responses={
+            f"{_SPLITS}/train.json": _Resp(200, {"checkpoint": {"path": "best.pt"}})
+        },
+    )
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is True, row
+    stored = core.read_metadata(ARTIFACT, root=tmp_path)
+    assert stored[core.TRAINED_FLAG] is True, stored
+
+
+async def test_an_HTTP_503_on_one_split_does_not_fail_the_whole_listing(
+    monkeypatch, tmp_path
+):
+    """The defect review reproduced. `raise_for_status()` is outside
+    `_read_json_file`'s guard, so this used to come out of `list_my_datasets`
+    as `RuntimeError: HTTP 503`."""
+    b = _broker(monkeypatch, tmp_path, metas=[_shared_meta()])
+    _real_reads(
+        b,
+        monkeypatch,
+        files={_SPLITS: ["train.json"]},
+        responses={f"{_SPLITS}/train.json": _Resp(503)},
+    )
+
+    payload = await b.list_my_datasets(context=None)
+
+    row = payload["shared"][0]
+    assert row["has_trained_model"] is None, (
+        f"a 503 on one split document produced {row['has_trained_model']!r}; it "
+        "must be 'not known', because a stored False is never looked behind again"
+    )
+    stored = core.read_metadata(ARTIFACT, root=tmp_path)
+    assert core.TRAINED_FLAG not in stored, (
+        f"an answer built on a failed read was cached: {stored}. The next "
+        "listing would then report a trained dataset as untrained for ever."
+    )
+
+
+async def test_a_BROKEN_dataset_does_not_take_out_the_OTHER_datasets(
+    monkeypatch, tmp_path
+):
+    """The part of the finding that makes it more than a per-row cosmetic.
+
+    The walk runs inside the listing loop, so before this fix a single
+    unreadable dataset raised out of the whole call and the page showed
+    nothing -- not even the datasets whose splits read fine.
+    """
+    other = core.new_metadata("ws/ok", OWNER)
+    other.update(managers=[MANAGER], labels=[{"name": "cells"}])
+    b = _broker(monkeypatch, tmp_path, metas=[_shared_meta(), other])
+    _real_reads(
+        b,
+        monkeypatch,
+        files={(ARTIFACT, _SPLITS): ["train.json"]},
+        responses={(ARTIFACT, f"{_SPLITS}/train.json"): _Resp(503)},
+    )
+
+    rows = {
+        r["artifact_id"]: r for r in (await b.list_my_datasets(context=None))["shared"]
+    }
+
+    assert set(rows) == {ARTIFACT, "ws/ok"}, rows
+    assert rows[ARTIFACT]["has_trained_model"] is None, rows[ARTIFACT]
+    assert rows["ws/ok"]["has_trained_model"] is False, (
+        f"the readable dataset did not get a finding: {rows['ws/ok']}. Its own "
+        "splits directory is absent, which is a CLEAN walk and caches False."
+    )
+    assert core.read_metadata("ws/ok", root=tmp_path)[core.TRAINED_FLAG] is False
+
+
+async def test_a_SEND_FAILURE_from_the_listing_is_not_known_rather_than_raised(
+    monkeypatch, tmp_path
+):
+    """`_list_files_or_none` re-raises a send failure deliberately, which is
+    right for a caller that can report it and wrong for one rendering a page.
+    Swallowing it here is the decision this arm records: a dead connection
+    surfaces on the next call anyway, and it must not cost the whole list."""
+    b = _broker(monkeypatch, tmp_path, metas=[_shared_meta()])
+    _real_reads(
+        b,
+        monkeypatch,
+        files={},
+        responses={},
+        list_raises={_SPLITS: RuntimeError("Failed to send the request")},
+    )
+    # CONTROL: the exception really is one the broker classifies as a send
+    # failure, or this arm would be re-measuring the ordinary path above.
+    assert bk._is_send_failure(RuntimeError("Failed to send the request"))
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is None, row
+    assert core.TRAINED_FLAG not in core.read_metadata(ARTIFACT, root=tmp_path)
+
+
+async def test_a_split_document_that_is_not_an_OBJECT_is_not_known(
+    monkeypatch, tmp_path
+):
+    """Valid JSON, wrong shape — a list rather than an object. `resp.json()`
+    succeeds, so no guard sees it, and `split_doc_is_trained` would raise on
+    it. This is also the one case that stays incomplete for good, which is why
+    the listing reports "not known" instead of caching either answer."""
+    b = _broker(monkeypatch, tmp_path, metas=[_shared_meta()])
+    _real_reads(
+        b,
+        monkeypatch,
+        files={_SPLITS: ["train.json"]},
+        responses={f"{_SPLITS}/train.json": _Resp(200, ["not", "an", "object"])},
+    )
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is None, row
+    assert core.TRAINED_FLAG not in core.read_metadata(ARTIFACT, root=tmp_path)
+
+
+async def test_UNPARSEABLE_json_is_not_known_rather_than_raised(monkeypatch, tmp_path):
+    """`resp.json()` itself raising — the other half of the unguarded pair."""
+    b = _broker(monkeypatch, tmp_path, metas=[_shared_meta()])
+    _real_reads(
+        b,
+        monkeypatch,
+        files={_SPLITS: ["train.json"]},
+        responses={f"{_SPLITS}/train.json": _Resp(200, ValueError("not json"))},
+    )
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is None, row
+    assert core.TRAINED_FLAG not in core.read_metadata(ARTIFACT, root=tmp_path)
+
+
+async def test_a_trained_split_found_BEFORE_an_unreadable_one_still_answers_True(
+    monkeypatch, tmp_path
+):
+    """The short circuit survives the restructure.
+
+    The walk now raises out of a per-label helper, so the ordering question is
+    live again: a checkpoint that WAS seen must win over a sibling that could
+    not be read, or a dataset with one broken split document loses a finding it
+    had already made.
+    """
+    b = _broker(monkeypatch, tmp_path, metas=[_shared_meta()])
+    _real_reads(
+        b,
+        monkeypatch,
+        files={_SPLITS: ["a_train.json", "b_val.json"]},
+        responses={
+            f"{_SPLITS}/a_train.json": _Resp(200, {"checkpoint": {"path": "best.pt"}}),
+            f"{_SPLITS}/b_val.json": _Resp(503),
+        },
+    )
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is True, row
+    assert core.read_metadata(ARTIFACT, root=tmp_path)[core.TRAINED_FLAG] is True

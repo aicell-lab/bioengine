@@ -99,6 +99,17 @@ def _is_send_failure(exc: Exception) -> bool:
 _UNREADABLE = object()
 
 
+class _IncompleteWalk(Exception):
+    """A splits walk could not see everything, for an EXPECTED reason.
+
+    Raised, rather than returned, so that the caller can cover a whole label's
+    listing and reads with one `try` and still tell "I looked and could not see
+    all of it" apart from "something unexpected went wrong". Both answers are
+    "not known" and neither may be cached; they are separated only so the
+    unexpected one gets logged.
+    """
+
+
 class _ReconnectingService:
     """Auto-re-resolving wrapper around a Hypha service proxy.
 
@@ -1013,28 +1024,75 @@ class AnnotationBroker:
             name = label.get("name") if isinstance(label, dict) else None
             if not name:
                 continue
-            dir_path = core.splits_dir_path(name)
-            entries = await self._list_files_or_none(artifact_id, dir_path)
-            if entries is None:
-                complete = False
-                continue
-            for entry in entries:
-                fname = entry.get("name", "") if isinstance(entry, dict) else str(entry)
-                if not fname.endswith(".json"):
-                    continue
-                doc = await self._read_json_file(
-                    artifact_id, f"{dir_path}/{fname}", default=_UNREADABLE
-                )
-                if doc is _UNREADABLE or not isinstance(doc, dict):
-                    # Includes a 404 on a file the listing just named, which is
-                    # a delete race rather than an error -- but it is still a
-                    # document this walk did not read, so the negative stays
-                    # uncacheable until a walk sees the whole dataset.
-                    complete = False
-                    continue
-                if core.split_doc_is_trained(doc):
+            try:
+                if await self._label_has_trained_split(artifact_id, name):
                     return True
+            except _IncompleteWalk:
+                complete = False
+            except Exception as exc:
+                # EVERY exception from the walk, send failures included, is
+                # "not known" rather than an error for the whole call. Found in
+                # review: `_read_json_file`'s own guard covers only `get_file`,
+                # so `raise_for_status()` and `json()` raised through, and
+                # `_list_files_or_none` re-raises a send failure on purpose. The
+                # consequence was that ONE HTTP 503, or one `.json` under
+                # `splits/` that is not a dict, made the whole dataset listing
+                # raise -- for every dataset, including the ones that were fine,
+                # because this walk runs inside the listing loop for any dataset
+                # whose flag is not stored yet.
+                #
+                # Swallowing a send failure here is deliberate and is the one
+                # part of this worth arguing about. A dead RPC connection will
+                # surface on the very next call either way; what it must not do
+                # is take out a rendering call that has nothing to do with the
+                # one broken dataset. `_cached_manifest_info` has always behaved
+                # this way. The flag is not stored, so nothing is cached on the
+                # strength of a failure, and the next listing walks again.
+                logger.warning(
+                    f"annotation-broker: walking splits of '{artifact_id}' "
+                    f"label '{name}' failed ({exc!r}); the trained-model answer "
+                    "for this dataset is NOT KNOWN and is not being cached"
+                )
+                complete = False
         return False if complete else None
+
+    async def _label_has_trained_split(self, artifact_id: str, name: str) -> bool:
+        """Whether any split under *name* is trained.
+
+        Split out of the walk so that ONE ``try`` in the caller covers the
+        listing and every document read for a label, however they fail. Raises
+        ``_IncompleteWalk`` for the two failures that are expected rather than
+        exceptional -- a listing that failed, and a document the listing named
+        that could not be read -- so the caller does not have to tell an
+        expected gap apart from an unexpected one by inspecting an exception.
+        """
+        dir_path = core.splits_dir_path(name)
+        entries = await self._list_files_or_none(artifact_id, dir_path)
+        if entries is None:
+            raise _IncompleteWalk(dir_path)
+        incomplete = False
+        for entry in entries:
+            fname = entry.get("name", "") if isinstance(entry, dict) else str(entry)
+            if not fname.endswith(".json"):
+                continue
+            doc = await self._read_json_file(
+                artifact_id, f"{dir_path}/{fname}", default=_UNREADABLE
+            )
+            if doc is _UNREADABLE or not isinstance(doc, dict):
+                # Includes a 404 on a file the listing just named, which is
+                # a delete race rather than an error -- but it is still a
+                # document this walk did not read, so the negative stays
+                # uncacheable until a walk sees the whole dataset.
+                incomplete = True
+                continue
+            if core.split_doc_is_trained(doc):
+                # Deliberately BEFORE the incompleteness check: the question is
+                # existential, so a checkpoint that WAS seen is a finding no
+                # unreadable sibling can take away.
+                return True
+        if incomplete:
+            raise _IncompleteWalk(dir_path)
+        return False
 
     def _store_trained_flag(self, artifact_id: str, trained: Optional[bool]) -> None:
         """Write the cached flag, or drop it when *trained* is None.
