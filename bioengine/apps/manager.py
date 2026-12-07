@@ -404,6 +404,23 @@ _ORPHAN_REPORT_COOLDOWN_SECONDS = 300.0
 _POST_DELETE_CONFIRM_POLLS = 5
 _POST_DELETE_CONFIRM_INTERVAL_SECONDS = 3.0
 
+# How long ONE application's status read may take before `get_app_status` gives up on
+# that application and keeps the rest.
+#
+# Chosen to be far too long to fire on a healthy app and still short enough that a
+# wedged one cannot hold the call open indefinitely. Measured on the largest live
+# site, 16 applications: the whole unfiltered call returns ~294 kB in 1.9-2.6 s, and
+# a 3-application site returns ~43 kB in ~1.0 s. So a single app's share of a healthy
+# call is well under a second, and 30 s is roughly two orders of magnitude above it --
+# margin that a large `logs_tail=-1` read can spend without being reported as
+# unavailable.
+#
+# Deliberately NOT a caller-settable parameter. The complaint this fixes is "the call
+# never returns", not "the call is slower than I would like", and a per-call bound
+# would add a service-API parameter that no caller has asked to vary while giving a
+# caller the power to mark healthy apps unavailable by passing something tight.
+APP_STATUS_TIMEOUT_S = 30.0
+
 # How long one monitor tick waits for the controller actor lookup. Measured
 # 0.10-0.12 s against a live head and 27.4 s against an unreachable one, so
 # this is ~100x the healthy case and still far inside the worker's 120 s
@@ -2326,6 +2343,50 @@ class AppsManager:
         if not checked:
             return running_version, None, None
         return running_version, verified, code_verified
+
+    def _unavailable_app_status(
+        self, application_id: str, error: BaseException
+    ) -> Dict[str, Any]:
+        """One application's status entry when its own status read did not finish.
+
+        Deliberately the SAME two-key shape as the ``NOT_RUNNING`` entry -- a
+        ``status`` string plus a human-readable ``message`` -- and not a new key
+        beside an existing status. The dashboard renders the raw status string and
+        every switch over it has a neutral default arm, so an unrecognised value
+        degrades to a neutral tint rather than to green or to a blank panel; and
+        everything that unlocks a control gates on the POSITIVE value
+        (``status == "RUNNING"``), so an unreadable status closes doors rather than
+        opening them. Reusing ``NOT_RUNNING`` plus a flag was the alternative and is
+        worse: a healthy app whose status merely could not be read would render as
+        stopped in every consumer that reads the status and not the flag.
+
+        ``STATUS_UNAVAILABLE`` is a pinned string, agreed with the owner of the
+        worker dashboard and the configuration wizard. Do not re-spell it: until a
+        label ships for it, a reader sees this token verbatim on screen.
+
+        The message carries the REASON and the BOUND, because the two-key shape has
+        nowhere else to say why, and "unavailable" with no cause is the same dead end
+        the bound exists to end. ``application_id`` is in it so a caller reading one
+        entry out of sixteen can tell which app it belongs to.
+        """
+        if isinstance(error, asyncio.TimeoutError):
+            reason = f"status read timed out after {APP_STATUS_TIMEOUT_S:g}s"
+        else:
+            reason = f"status read failed: {type(error).__name__}: {error}"
+        self.logger.error(
+            f"Could not read status for application '{application_id}': {reason}. "
+            f"Returning STATUS_UNAVAILABLE for it; the other applications' statuses "
+            f"are unaffected."
+        )
+        return {
+            "status": "STATUS_UNAVAILABLE",
+            "message": (
+                f"The status of application '{application_id}' could not be read "
+                f"({reason}). This says nothing about whether the application is "
+                f"healthy -- only that this worker could not determine it within the "
+                f"bound. Every other application's status in this reply is unaffected."
+            ),
+        }
 
     async def _get_app_status(
         self,
@@ -5303,6 +5364,17 @@ class AppsManager:
         For applications that are not deployed, returns a simplified status indicating
         the application is not running with instructions to deploy it.
 
+        Each application's status read is bounded independently. If one application's
+        read does not finish within the bound, that application's entry is replaced by
+        ``{"status": "STATUS_UNAVAILABLE", "message": <reason and bound>}`` and EVERY
+        OTHER application's status is still returned in full. So this call always
+        returns, and a caller can tell which application it could not read.
+
+        ``STATUS_UNAVAILABLE`` therefore means "this worker could not determine the
+        status", NOT "the application is unhealthy" — do not treat it as a fault of
+        the application. It is the only status value that says nothing about the
+        application itself.
+
         Consistency Validation:
         The method validates deployment state by comparing internal tracking with
         Ray Serve status, providing warnings for any inconsistencies found.
@@ -5551,23 +5623,43 @@ class AppsManager:
         if death_causes is None:
             death_cause_query_failed = True
 
-        # Iterate over applications to check
+        # Iterate over applications to check.
+        #
+        # Each app's status is BOUNDED and gathered with return_exceptions, so one
+        # app cannot cost the caller every other app's status. Without the bound this
+        # call is only as fast as the slowest tracked application, and an app that
+        # never returns hangs the whole call: the caller then gets nothing at all --
+        # no partial result and no indication of which app is stuck -- and so cannot
+        # tell a wedged application from a wedged worker. That ambiguity is not
+        # hypothetical; it is the inference drawn, and later withdrawn, during a live
+        # status incident on a site tracking sixteen applications.
         status_tasks = [
-            self._get_app_status(
-                application_id=application_id,
-                instance_details=instance_details,
-                n_previous_replica=n_previous_replica,
-                logs_tail=logs_tail,
-                deployment_logs_overrides=deployment_logs,
-                death_causes=death_causes,
-                death_cause_query_failed=death_cause_query_failed,
+            asyncio.wait_for(
+                self._get_app_status(
+                    application_id=application_id,
+                    instance_details=instance_details,
+                    n_previous_replica=n_previous_replica,
+                    logs_tail=logs_tail,
+                    deployment_logs_overrides=deployment_logs,
+                    death_causes=death_causes,
+                    death_cause_query_failed=death_cause_query_failed,
+                ),
+                timeout=APP_STATUS_TIMEOUT_S,
             )
             for application_id in apps_to_check
         ]
-        status_results = await asyncio.gather(*status_tasks)
+        status_results = await asyncio.gather(*status_tasks, return_exceptions=True)
 
         output = {}
         for application_id, status in zip(apps_to_check, status_results):
+            if isinstance(status, BaseException):
+                # A cancellation is NOT a degraded read. If this call itself is being
+                # cancelled, return_exceptions would otherwise hand the cancellation
+                # back as a per-app value and the caller would receive a cheerful
+                # partial reply instead of the cancellation it asked for.
+                if isinstance(status, asyncio.CancelledError):
+                    raise status
+                status = self._unavailable_app_status(application_id, status)
             if self._may_read_app_identity(context, application_id):
                 output[application_id] = status
             else:
