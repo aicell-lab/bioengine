@@ -344,6 +344,40 @@ class AnnotationBroker:
         parsed = core.parse_screening_grant(grant)
         return meta, {"id": parsed["annotator_id"], "email": None}, "screening"
 
+    async def _authorise_dataset(
+        self,
+        context: Optional[Dict[str, Any]],
+        artifact_id: str,
+        screening_token: Optional[str],
+        minimum: str,
+    ) -> tuple:
+        """`(metadata, caller, role)` for a request about the DATASET itself.
+
+        The same shape as `_authorise_image`, for the one request a screening
+        caller has to make that names no image: the annotate page reads the
+        dataset to learn which labels exist before it can annotate into one.
+
+        NO SCOPE IS CHECKED, because there is no image to check one against, so
+        a method using this must return nothing that is per-image. That is why
+        it calls the separately named `screening_grant_dataset_refusal` instead
+        of handing the per-image check a placeholder stem -- the permissive
+        question is asked by name, and shows up as such in a review.
+
+        With no screening token this is exactly `_require_role`, so every
+        existing caller is unaffected.
+        """
+        if not screening_token:
+            return self._require_role(context, artifact_id, minimum)
+        meta = self._metadata_or_raise(artifact_id)
+        grant = await self._screening_grant(artifact_id, screening_token)
+        code = core.screening_grant_dataset_refusal(
+            grant, artifact_id=artifact_id, now=time.time()
+        )
+        if code is not None:
+            raise PermissionError(f"{code}: {core.screening_refusal_message(code)}")
+        parsed = core.parse_screening_grant(grant)
+        return meta, {"id": parsed["annotator_id"], "email": None}, "screening"
+
     async def _finished_stems(
         self, artifact_id: str, user_folder: str, stems: List[str]
     ) -> Dict[str, float]:
@@ -907,19 +941,59 @@ class AnnotationBroker:
     async def get_dataset(
         self,
         artifact_id: str = Field(..., description="Dataset artifact id."),
+        screening_token: Optional[str] = Field(
+            None,
+            description=(
+                "A screening link's token. Authorises reading the dataset's "
+                "labels and nothing per-image, if the link is for this dataset "
+                "and is neither expired nor revoked."
+            ),
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Broker metadata + the caller's resolved role, for gating the
         dataset-overview route. Annotators get labels and their role but not
-        the member lists (those are for the manager-side sharing panel)."""
+        the member lists (those are for the manager-side sharing panel).
+
+        A SCREENING TOKEN IS ACCEPTED HERE, which looks at first like a hole in
+        the allow-list and is not. The annotate page cannot annotate before it
+        knows which labels the dataset has, and this is where that comes from;
+        refusing it would mean the page has to be told its label out of band,
+        and a link holder whose label had been renamed would get the save
+        refusal instead of the page. What makes it admissible is that this
+        payload names no image: broker metadata carries labels and members, and
+        the image manifest lives in the dataset's own files, reached only
+        through methods that take no screening token. So this grants the
+        dataset-level question and still leaves a link holder unable to find
+        out what else is in the dataset.
+
+        A SCREENING CALLER IS AN OUTSIDER and gets a PROJECTION, not the record
+        with the sensitive parts taken out. The member lists already fall away
+        for any non-manager, because `screening` is deliberately absent from
+        `ROLE_ORDER` and satisfies no minimum -- but `owner` does not, and it is
+        a stable account identifier for a named individual. The gallery card
+        refuses to publish exactly that field for exactly this reason: whoever
+        holds a link was sent one URL and never joined anything.
+
+        Projecting rather than popping is the same decision, and the same
+        reasoning, as `PUBLIC_DATASET_FIELDS`. A redaction has to be right about
+        every field the record carries now AND every field added to it later,
+        and nobody adding one will think about screening. An allow-list is only
+        ever wrong in the direction of serving too little, which the page
+        reports and a reviewer can read.
+        """
         artifact_id = self._canonical_id(artifact_id)
-        meta, _caller, role = self._require_role(context, artifact_id, "annotator")
+        meta, _caller, role = await self._authorise_dataset(
+            context, artifact_id, screening_token, "annotator"
+        )
         result = dict(meta)
         result["role"] = role
         if not core.role_at_least(role, "manager"):
             result.pop("managers", None)
             result.pop("annotators", None)
             result.pop("access_requests", None)
+        if role == "screening":
+            return {k: result.get(k) for k in core.SCREENING_DATASET_FIELDS}
         return result
 
     # ------------------------------------------------------------------
@@ -3638,12 +3712,30 @@ class AnnotationBroker:
         artifact_id: str = Field(..., description="Dataset artifact id."),
         label: str = Field(..., description="Label name."),
         image_stem: str = Field(..., description="Image stem."),
+        screening_token: Optional[str] = Field(
+            None,
+            description=(
+                "A screening link's token. Authorises reading back the link's "
+                "OWN latest annotation of this ONE image."
+            ),
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Presigned GET URL for the caller's LATEST geojson annotation of
-        one image under one label (the refine flow), minted on demand."""
+        one image under one label (the refine flow), minted on demand.
+
+        "The caller's" is load-bearing on the screening path and needs no extra
+        check to stay true. The folder read is derived from `caller["id"]`,
+        which `_authorise_image` sets to the grant's synthetic annotator -- so a
+        link holder reads back what that link saved and cannot reach a
+        colleague's work by passing a label they were not given. The identity
+        comes from the grant and is never supplied by the caller, so it is not
+        theirs to choose.
+        """
         artifact_id = self._canonical_id(artifact_id)
-        _meta, caller, _role = self._require_role(context, artifact_id, "annotator")
+        _meta, caller, _role = await self._authorise_image(
+            context, artifact_id, image_stem, screening_token, "annotator"
+        )
         dir_path = core.user_label_dir(label, caller["id"])
         entries = await self._list_files_safe(artifact_id, dir_path)
         filenames = [
@@ -3764,18 +3856,54 @@ class AnnotationBroker:
             ..., description="Image stem (filename without extension)."
         ),
         model_type: str = Field(..., description="μSAM model type, e.g. 'vit_l_lm'."),
+        screening_token: Optional[str] = Field(
+            None,
+            description=(
+                "A screening link's token. Authorises computing or reading the "
+                "embedding of this ONE image."
+            ),
+        ),
         context=None,
     ) -> Dict[str, Any]:
         artifact_id = self._canonical_id(artifact_id)
         """Existing embedding read URL, or URLs for the micro-sam app to
-        compute and upload a new one."""
-        self._require_role(context, artifact_id, "annotator")
+        compute and upload a new one.
+
+        A screening link READS this one and may not WRITE it. It has to reach
+        the read, because the embedding is what makes the interactive
+        segmentation the page offers work at all, and an embedding derived from
+        an image the grant already permits discloses nothing the holder may not
+        see.
+
+        THE UPLOAD IS A DIFFERENT ACT AND IS REFUSED. The write this mints is
+        keyed by (stem, model_type) and is NOT per-annotator: the embedding is a
+        property of the image, shared by everyone who opens it. So a link holder
+        who could mint it could plant a file that outlives the grant -- revoking
+        the link does not remove it -- and that every logged-in annotator who
+        opens the image afterwards is then served. A screening link authorises
+        annotating an image, not seeding the caches the dataset keeps beside it.
+        This is the same line already drawn at `start_materialise_image`, which
+        is also a shared write and which a screening token also cannot reach.
+
+        The cost is stated rather than hidden: a link holder sent to an image
+        whose embedding has never been computed gets `screening_no_embedding`
+        and has to draw by hand. Computing it on their behalf is a real option
+        and a larger one -- it spends GPU for an unauthenticated caller -- so it
+        is not decided here.
+        """
+        _meta, _caller, role = await self._authorise_image(
+            context, artifact_id, image_stem, screening_token, "annotator"
+        )
         emb_path = core.embedding_path(image_stem, model_type)
         if await self._file_exists(artifact_id, emb_path):
             read_url = await self._am.get_file(
                 artifact_id=artifact_id, file_path=emb_path, stage=True
             )
             return {"exists": True, "read_url": read_url}
+
+        if role == "screening":
+            code = core.SCREENING_REFUSED_NO_EMBEDDING
+            raise PermissionError(f"{code}: {core.screening_refusal_message(code)}")
 
         image_file_path = await self._image_file_path(artifact_id, image_stem)
         image_read_url = await self._am.get_file(

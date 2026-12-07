@@ -192,7 +192,9 @@ class RayCluster:
             dashboard_port: Port for Ray dashboard. Default 8265.
             client_server_port: Base port for Ray client services. Default 10001.
             ray_temp_dir: Temporary directory for Ray. Default '/home/<user>/.bioengine/ray'.
-            head_num_cpus: Number of CPUs for head node (single-machine mode). Default 0.
+            head_num_cpus: Number of CPUs for head node (single-machine mode). Default 0,
+                which is REFUSED in single-machine mode -- that mode runs tasks on the
+                head node, so it needs a value above 0 and has no usable default.
             head_num_gpus: Number of GPUs for head node (single-machine mode). Default 0.
             head_memory_in_gb: Memory limit for head node in GB. If not set, Ray will auto-detect available memory.
             head_memory_budget_fraction: Fraction of the host's MemTotal that the head
@@ -381,8 +383,22 @@ class RayCluster:
 
             # Check number of CPUs if in single-machine mode
             if self.mode == "single-machine" and head_num_cpus <= 0:
+                # Name the thing the caller has to change, not the attribute
+                # this code happens to read it from. The default is 0, and 0
+                # is refused here, so in this mode the value is required --
+                # which the old message did not say either. Both callers are
+                # addressed because both reach this line: `--head-num-cpus` on
+                # the command line, `head_num_cpus=` when constructing
+                # ``RayCluster`` directly.
                 raise ValueError(
-                    "When running on a single machine, 'head_num_cpus' must be greater than 0"
+                    "In single-machine mode the head node runs your tasks, so it "
+                    "needs CPUs: pass --head-num-cpus with a value above 0 "
+                    "(--head-num-cpus 2 is enough to start), or head_num_cpus="
+                    "<count> if you are constructing RayCluster directly. There "
+                    "is no usable default -- the default of 0 reserves the head "
+                    "node for coordination only, and in this mode there is no "
+                    "other node to run tasks. The other two modes get their "
+                    "workers elsewhere and are unaffected."
                 )
 
             # Set cluster configuration

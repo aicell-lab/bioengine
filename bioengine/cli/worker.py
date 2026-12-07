@@ -450,7 +450,7 @@ def worker_start(
     \b
     Examples:
       bioengine worker start -- --mode single-machine --head-num-cpus 4
-      bioengine worker start -d --no-gpus -- --mode single-machine
+      bioengine worker start -d --no-gpus -- --mode single-machine --head-num-cpus 2
       bioengine worker start --dry-run -- --mode single-machine
     """
     runtime = _resolve_runtime(runtime, require_available=not dry_run)

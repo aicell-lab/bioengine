@@ -6,7 +6,7 @@ Usage:
   bioengine apps deploy ./my-app/
   bioengine apps status
   bioengine cluster status
-  bioengine worker start -- --mode single-machine
+  bioengine worker start -- --mode single-machine --head-num-cpus 2
 
 Environment variables:
   BIOENGINE_SERVER_URL          Hypha server URL (default: https://hypha.aicell.io)

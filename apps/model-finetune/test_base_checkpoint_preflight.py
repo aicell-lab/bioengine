@@ -165,13 +165,20 @@ def test_the_PREFLIGHT_RUNS_BEFORE_THE_GPU_GATE():
 def test_the_preflight_is_SKIPPED_when_the_caller_brings_their_own_weights():
     """A caller supplying a checkpoint is not waiting on micro-sam's registry,
     so refusing them would refuse a run this site can actually do."""
+    # Re-aimed with the trainer interface: which trainer has the
+    # preflight is now the trainer spec's feature, not a model-type list in
+    # entry.py, so the condition is pinned in its new spelling and the spec
+    # half is pinned on the data it reads.
+    import trainers
+
     src = _start_training_source()
-    assert (
-        "if not init_checkpoint and model_type not in CELLPOSE_MODEL_TYPES:" in src
-    ), (
+    assert "if not init_checkpoint and trainer_spec.has(" in src, (
         "the preflight is no longer conditioned on the caller NOT supplying "
-        "weights and on the model type being a micro-sam one"
+        "weights and on the trainer having the preflight feature"
     )
+    assert "trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT" in src
+    assert trainers.MICROSAM.has(trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT)
+    assert not trainers.CELLPOSE.has(trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT)
 
 
 def test_the_runtime_probe_NEVER_DOWNLOADS():
