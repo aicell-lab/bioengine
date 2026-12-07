@@ -5356,7 +5356,7 @@ class AppsManager:
         ),
         logs_tail: int = Field(
             30,
-            description="Default number of log lines to retrieve for each deployment replica. Applied to every deployment unless overridden via deployment_logs. Set to 0 to retrieve no log lines at all — the replicas are still listed, with their timestamps and any death cause, so 0 is the value to use to shrink a reply. Set to -1 to retrieve all available logs.",
+            description="Default number of log lines to retrieve for each deployment replica. Applied to every deployment unless overridden via deployment_logs. Set to 0 to retrieve no log lines at all — the replicas are still listed, with their timestamps and any death cause, so 0 is the value to use to shrink a reply. Set to -1 to retrieve the whole stream. Note what that costs: -1 READS the entire log file off the replica's node, and a long-lived replica's log can be hundreds of megabytes, so -1 can be slow and transfers everything even though at most 4 MiB per stream is returned. Past 4 MiB the oldest bytes are dropped, the stream resumes at a whole line, and the first line returned says how many bytes went, so a truncated stream always says it is truncated. A stream whose transfer stops partway returns the lines that did arrive plus a final line saying it stopped early and why. A stream that could not be retrieved carries one error line in that stream only — the other stream, the timestamps and any death cause are still returned.",
         ),
         n_previous_replica: int = Field(
             0,

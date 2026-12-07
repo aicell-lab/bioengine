@@ -259,6 +259,7 @@ class _Scaler:
         self.worker_deletion_tasks = {}
         self.gpu_idle_nodes = set(gpu_idle_nodes)
         self.closed = []
+        self.gpu_probes = 0
         now = time.time()
         self.ray_cluster = SimpleNamespace(
             status={"nodes": nodes},
@@ -277,14 +278,15 @@ class _Scaler:
         return len(self.ray_cluster.status["nodes"])
 
     async def _find_gpu_idle_nodes(self, worker_nodes):
+        self.gpu_probes += 1
         return set(self.gpu_idle_nodes)
 
     async def _close_worker(self, node_id, job_id):
         self.closed.append((node_id, job_id))
 
 
-async def _scale_down(worker):
-    await SlurmWorkers._check_scale_down(worker)
+async def _scale_down(worker, **kwargs):
+    await SlurmWorkers._check_scale_down(worker, **kwargs)
     await asyncio.gather(*list(worker.worker_deletion_tasks.values()))
 
 
@@ -325,6 +327,61 @@ async def test_min_workers_blocks_scale_down():
     worker.min_workers = 1
     await _scale_down(worker)
     assert worker.closed == []
+
+
+async def test_the_hardware_probe_is_skipped_when_asked_not_to_probe():
+    """While the cluster has pending demand, a replica still building its runtime
+    environment holds a reservation and draws no power, so the hardware probe
+    cannot tell it from a parked one. Not probing is what protects that window."""
+    worker = _Scaler({"n1": _node("1", used_cpu=16, used_gpu=1)}, gpu_idle_nodes=["n1"])
+    await _scale_down(worker, probe_gpus=False)
+    assert worker.closed == []
+    assert worker.gpu_probes == 0
+
+
+async def test_the_reservation_check_still_closes_when_the_probe_is_skipped():
+    """The measured failure: pending demand nothing could satisfy suppressed the
+    whole scale-down check, so a node Ray itself reported idle was held until the
+    site reaped it. Suppressing the hardware probe must not suppress this."""
+    worker = _Scaler({"n1": _node("1", used_cpu=0, used_gpu=0)})
+    await _scale_down(worker, probe_gpus=False)
+    assert worker.closed == [("n1", "1")]
+    assert worker.gpu_probes == 0
+
+
+# --------------------------------------------------------------------------- #
+# check_scaling — which of the two checks runs
+# --------------------------------------------------------------------------- #
+
+
+class _Dispatcher:
+    def __init__(self, pending_total):
+        self.calls = []
+        self.ray_cluster = SimpleNamespace(
+            status={"cluster": {"pending_resources": {"total": pending_total}}}
+        )
+
+    async def _check_scale_up(self):
+        self.calls.append("up")
+
+    async def _check_scale_down(self, probe_gpus=True):
+        self.calls.append(("down", probe_gpus))
+
+
+async def test_scale_down_is_checked_even_while_something_is_pending():
+    """Pending demand that no permitted worker can satisfy — a request above
+    `max_workers`, or above what one node holds — never clears, and
+    `_check_scale_up` returns early at the cap, so gating scale-down on it held
+    an idle allocation indefinitely."""
+    worker = _Dispatcher(pending_total=1)
+    await SlurmWorkers.check_scaling(worker)
+    assert worker.calls == ["up", ("down", False)]
+
+
+async def test_scale_up_is_not_checked_when_nothing_is_pending():
+    worker = _Dispatcher(pending_total=0)
+    await SlurmWorkers.check_scaling(worker)
+    assert worker.calls == [("down", True)]
 
 
 # --------------------------------------------------------------------------- #
