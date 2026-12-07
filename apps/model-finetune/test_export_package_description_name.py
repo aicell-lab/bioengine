@@ -1,15 +1,27 @@
 """A built micro-SAM package must be readable under the name it actually has.
 
-micro-sam writes ``bioimageio.yaml``. Two of this worker's three readers
-hardcoded ``rdf.yaml`` — the provenance bake and the self-test gate — so an
-export that had already SUCCEEDED was reported as ``FileNotFoundError`` on a
-file the package never contained, with the built package sitting on disk beside
-it. Measured on a CPU export of the automatic path: the package held
-``bioimageio.yaml``, ``cover.jpeg``, ``documentation.md``, ``environment.yaml``,
-``predictor_adaptor.py``, the test tensors and both weight files, and no
-``rdf.yaml`` at all. The third reader, the resume-checkpoint filename, already
-tried both names, so the file disagreed with itself about what a package is
-called.
+WHICH NAME THAT IS DEPENDS ON THE BIOIMAGEIO STACK, and the two measurements
+say opposite things on purpose:
+
+* under the core 0.12.0 stack that broke the export, a completed CPU export of
+  the automatic path held ``bioimageio.yaml``, ``cover.jpeg``,
+  ``documentation.md``, ``environment.yaml``, ``predictor_adaptor.py``, the
+  test tensors and both weight files -- and no ``rdf.yaml`` at all;
+* under the capped stack this app now installs, both micro-sam paths wrote
+  ``rdf.yaml`` and no ``bioimageio.yaml``.
+
+Two of this worker's three readers hardcoded ``rdf.yaml`` -- the provenance
+bake and the self-test gate -- so under the first stack an export that had
+already SUCCEEDED was reported as ``FileNotFoundError`` on a file the package
+never contained, with the built package sitting on disk beside it. The third
+reader, the resume-checkpoint filename, already tried both names, so the file
+disagreed with itself about what a package is called.
+
+Under the caps those two readers would work, so this is NOT what keeps the
+micro-SAM export alive today. What it does is make the readers independent of
+the resolve: the caps are meant to be lifted, and lifting them moves the name
+back. A reader pinned to whichever name happens to be current is a defect
+waiting for the next upgrade.
 
 All three now go through ``_rdf_path``, which accepts either name and refuses —
 naming what the package does hold — when neither is there.

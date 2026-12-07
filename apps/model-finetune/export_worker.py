@@ -68,12 +68,22 @@ def _authors(raw):
     return out
 
 
-# The packaged description's filename. ``bioimageio.yaml`` is what micro-sam
-# actually writes — measured on a completed CPU export of the automatic path,
-# whose package held ``bioimageio.yaml`` and no ``rdf.yaml`` — and ``rdf.yaml``
-# is the older name still used by some packages. Both are accepted everywhere
-# this worker reads the description, because assuming one of them is how an
-# export that SUCCEEDED got reported as a failure.
+# The packaged description's filename, WHICH DEPENDS ON THE BIOIMAGEIO STACK.
+# Measured both ways on completed CPU exports of this app's own export path:
+# under the capped stack this app installs (core 0.11.0 / spec 0.5.12.0) both
+# micro-sam paths wrote ``rdf.yaml`` and no ``bioimageio.yaml``; under the
+# uncapped core 0.12.0 stack the same export wrote ``bioimageio.yaml`` and no
+# ``rdf.yaml``.
+#
+# So the reason BOTH are accepted is not that micro-sam writes one particular
+# name -- that statement has already been true in both directions within one
+# week. It is that the name moves with the version, while this file is read by
+# code that outlives any one resolve. Assuming a name is how an export that had
+# already SUCCEEDED, with the package on disk, got reported as a failure.
+#
+# Under the shipped caps the two readers that hardcoded ``rdf.yaml`` would in
+# fact work. Keep this anyway: the caps are meant to be lifted (see
+# requirements-runtime.txt), and lifting them moves the name back.
 _RDF_NAMES = ("bioimageio.yaml", "rdf.yaml")
 
 
