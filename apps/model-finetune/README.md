@@ -717,7 +717,7 @@ published contract and are only ever added to, never renamed:
 | `annotation_only_regions` | a GeoJSON label holds only region features (`properties.kind == "region"`), so there is no object to train on |
 | `ignore_mask_missing` | the run was prepared with an ignore mask and the mask for an image could not be read back |
 | `ignore_mask_shape_mismatch` | an ignore mask does not match the shape of the label it belongs to |
-| `ignore_mask_dtype_invalid` | an ignore mask is not a boolean array |
+| `ignore_mask_dtype_invalid` | an ignore mask is neither a boolean array nor an integer array holding only 0 and 1. A float mask, a 255-valued PNG or a label image passed by mistake is refused rather than thresholded, because guessing what it meant decides which pixels are trained |
 | `ignore_mask_not_applied` | the trainer was asked to honour an ignore mask and could not confirm it did, so the run is refused rather than reported as masked training that did not happen |
 
 Every code in that last group also carries `[feature:ignore_mask]`, and so does the `feature_unsupported` refusal a backend without the capability gives, so one `[feature:…]` read tells a page that a refusal is about ignored pixels whichever of the five it is.
