@@ -28,8 +28,10 @@ comes from one of four places:
 | `kalman` | Kalman tracker | yes, with a constant-velocity prediction | yes | no | no |
 
 Distances (`max_link_distance`, `gap_closing_max_distance`,
-`splitting_max_distance`, ...) are in **pixels**, and `max_frame_gap` is in
-frames. `pixel_size` and `frame_interval` only scale the exported features.
+`splitting_max_distance`, ...) are in **pixels**. `max_frame_gap` is
+TrackMate's "Max frame gap": the largest frame difference a link may span, so
+2 bridges one missing frame and 1 disables gap closing. Frame numbers the
+caller skips count as missing frames. `pixel_size` and `frame_interval` only scale the exported features.
 
 ## Streaming: one frame at a time
 
@@ -45,8 +47,10 @@ s = await tracker.start_session(
     max_frame_gap=2,
     segmentation={"type": "model-runner", "model_id": "<bioimage.io model id>"},
 )
-for image in microscope.frames():                      # one 2D (Y, X) array per frame
-    r = await tracker.add_frame(session_id=s["session_id"], image=image)
+for t, image in enumerate(microscope.frames()):         # one 2D (Y, X) array per frame
+    # Pass frame=: a retried call with the same frame number returns the
+    # stored answer (replayed: true) instead of adding the frame twice.
+    r = await tracker.add_frame(session_id=s["session_id"], image=image, frame=t)
     # r["label_to_track"]: {"<label in this frame's mask>": track_id}
     # r["mask_labels"]: the mask those labels refer to (an array, or a URL when large)
     # r["timing_ms"]: {"segment", "spots", "link", "total"}
@@ -62,13 +66,16 @@ With precomputed masks, pass `mask=` instead of `image=` and leave
 
 - **`kalman`**: the ids `add_frame` returns are final (`final: true`).
 - **`lap` and `simple_lap`**: the ids `add_frame` returns are **live** ids from
-  linking the new frame to tracks that ended in the last `max_frame_gap + 1`
-  frames. `get_tracks` and `end_session` then solve the whole sequence
+  linking the new frame to tracks whose last spot is at most `max_frame_gap`
+  frames earlier. `get_tracks` and `end_session` then solve the whole sequence
   globally, as TrackMate does. That solve can close a gap the live linker did
   not, or attach a daughter cell to its mother, so it can replace a live id.
-  The final id of a track is the live id of its earliest spot. Ids are kept
-  wherever the global solve agrees with the live links, and every replaced id
-  is listed in `id_changes` (`{live_id: final_id}`). A controller that needs
+  It can also break a live link, which splits one live track into two final
+  tracks. The final id of a track is the live id of its earliest spot, unless
+  an earlier track already holds that id; the later track then gets a new id
+  that no live track ever had. Every live id whose spots did not all keep it
+  is listed in `id_changes` as `{live_id: [final ids]}`. Final ids are unique
+  per track. A controller that needs
   ids that never change should use `tracker="kalman"`. Otherwise it should
   treat ids as provisional until `get_tracks`.
 
@@ -142,11 +149,14 @@ sequence's silver-truth masks as precomputed masks, `max_link_distance=25`,
 | | edges identical to TrackMate 8.1.6 | CTC TRA | TRA of TrackMate 8.1.6 on the same masks |
 |---|---|---|---|
 | `lap` | 8507 of 8517 (99.88%) | 0.9944 | 0.9944 |
-| `kalman` | 8418 of 8431 (99.85%) | 0.9924 | 0.9923 |
+| `kalman` | 8417 of 8429 (99.86%) | 0.9924 | 0.9923 |
 | `lap`, frames fed in shuffled order (control) | — | 0.8159 | — |
 
 TrackMate 8.1.6's own XML reader opens this app's XML export of that
-sequence, with the same spot, edge and track counts.
+sequence (8602 spots, 8514 edges, 84 tracks). Each Track element is one
+connected component of the edge graph, and track ids are unique per
+component; both are checked independently of the export, by counting
+components.
 
 ## Credits and licences
 

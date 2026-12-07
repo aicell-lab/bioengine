@@ -226,7 +226,7 @@ class TrackmateTracker:
             "'timeout_s' (default 300). None = the caller passes precomputed masks.",
         ),
         max_link_distance: float = Field(15.0, description="Largest frame-to-frame displacement linked, in pixels."),
-        max_frame_gap: int = Field(2, description="Largest number of missing frames a gap closing bridges."),
+        max_frame_gap: int = Field(2, description="TrackMate's Max frame gap: the largest frame difference a link may span. 2 bridges one missing frame; 1 disables gap closing."),
         gap_closing_max_distance: Optional[float] = Field(None, description="Largest displacement across a gap, pixels. Default: max_link_distance."),
         allow_splitting: bool = Field(True, description="LAP only: detect divisions (one spot linked to two)."),
         splitting_max_distance: Optional[float] = Field(None, description="Largest mother-daughter distance, pixels. Default: max_link_distance."),
@@ -292,14 +292,15 @@ class TrackmateTracker:
         "total"}}``. Keys of ``label_to_track`` are the labels of THIS frame's
         mask. With ``tracker='kalman'`` the ids are final (``final: true``).
         With the LAP trackers they are provisional: ``get_tracks`` re-solves
-        globally (gap closing, divisions) and may replace a live id; it then
-        reports the replacement in ``id_changes``. A label mask is returned
+        globally (gap closing, divisions) and may replace or split a live id;
+        it then reports it in ``id_changes``. A label mask is returned
         in ``mask_labels`` only when the provider produced it, so the caller
         can map ids to pixels.
 
-        Safe to retry: calling again with the same explicit ``frame`` as the
-        last added frame returns that frame's answer again (``replayed:
-        true``) instead of adding it twice.
+        Safe to retry only with an explicit ``frame``: calling again with the
+        same ``frame`` as the last added frame returns that frame's answer
+        again (``replayed: true``) instead of adding it twice. Without
+        ``frame`` a retry adds a second frame.
         """
         t0 = time.perf_counter()
         s = self._get_session(session_id)
@@ -353,8 +354,10 @@ class TrackmateTracker:
         splitting, merging) over every frame added so far. A table too large
         for one RPC message comes back complete as ``{"url": ..., "format":
         "json"}`` (valid 1 h). ``truncated`` is true only for a table that was
-        cut short, which happens only on a deployment without S3 access. ``id_changes`` maps a live id returned by add_frame
-        to the final id that replaced it.
+        cut short, which happens only on a deployment without S3 access.
+        ``id_changes`` maps every live id returned by add_frame whose spots
+        did not all keep it to the final ids they ended up with,
+        ``{live_id: [final ids]}``. Final ids are unique per track.
         """
         s = self._get_session(session_id)
         async with s["lock"]:
@@ -377,7 +380,7 @@ class TrackmateTracker:
             "n_single_spot_tracks": len(tabs["tracks"]) - n_tracks_with_edges,
             "n_segments": len(tabs["segments"]),
             "n_splits": int(sum(tr["NUMBER_SPLITS"] for tr in tabs["tracks"])),
-            "id_changes": {str(k): int(v) for k, v in fin["id_changes"].items()},
+            "id_changes": {str(k): [int(x) for x in v] for k, v in fin["id_changes"].items()},
             "truncated": {},
         }
         full: Dict[str, Any] = {}

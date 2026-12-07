@@ -96,15 +96,43 @@ def test_crossing_control_swaps_without_motion_model():
 
 @pytest.mark.parametrize("tracker", ["lap", "simple_lap", "kalman"])
 def test_gap_is_closed_within_max_frame_gap(tracker):
+    # max_frame_gap is TrackMate's: the largest frame DIFFERENCE a link may
+    # span. 3 bridges the two missing frames 4 and 5 (3 -> 6).
     shape = (40, 120)
     masks = []
     for t in range(10):
         centers = [(20, 10 + 5 * t)]
         masks.append(disc_mask(shape, centers) if t not in (4, 5) else np.zeros(shape, np.int32))
-    s, _ = run(masks, tracker=tracker, max_link_distance=8, max_frame_gap=2,
+    s, _ = run(masks, tracker=tracker, max_link_distance=8, max_frame_gap=3,
                gap_closing_max_distance=20)
     ids = {s.label_to_track(i)[1] for i in range(10) if i not in (4, 5)}
     assert len(ids) == 1, ids
+    _assert_one_id_per_track(s)
+
+
+@pytest.mark.parametrize("tracker", ["lap", "simple_lap", "kalman"])
+def test_gap_one_frame_too_long_is_not_closed(tracker):
+    # The same movie with max_frame_gap=2 must NOT bridge 3 -> 6.
+    shape = (40, 120)
+    masks = [disc_mask(shape, [(20, 10 + 5 * t)]) if t not in (4, 5) else np.zeros(shape, np.int32)
+             for t in range(10)]
+    s, _ = run(masks, tracker=tracker, max_link_distance=8, max_frame_gap=2, gap_closing_max_distance=20)
+    ids = {s.label_to_track(i)[1] for i in range(10) if i not in (4, 5)}
+    assert len(ids) == 2, ids
+
+
+@pytest.mark.parametrize("tracker", ["lap", "kalman"])
+def test_skipped_frame_numbers_count_as_gaps(tracker):
+    # Frame numbers 0, 1, 3, 4: the jump 1 -> 3 is a gap of 2 frames.
+    shape = (40, 120)
+    nums = [0, 1, 3, 4]
+    masks = [disc_mask(shape, [(20, 10 + 5 * t)]) for t in nums]
+    for gap, n_ids in ((2, 1), (1, 2)):
+        s = TrackingSession(TrackerParams(tracker=tracker, max_link_distance=8, max_frame_gap=gap,
+                                          gap_closing_max_distance=20))
+        for t, m in zip(nums, masks):
+            s.add_frame(m, frame=t)
+        assert len({s.label_to_track(i)[1] for i in range(4)}) == n_ids, (gap, tracker)
 
 
 def test_gap_longer_than_max_frame_gap_is_not_closed():
@@ -269,3 +297,78 @@ def test_fit_to_axes_grid_channels_and_fixed():
     # no channel axis
     assert fit_to_axes(np.zeros((70, 70)), [{"type": "batch"}, {"id": "y", "size": {"min": 16, "step": 16}},
                                             {"id": "x", "size": {"min": 16, "step": 16}}]).shape == (1, 80, 80)
+
+
+# ---------------------------------------------------------------- final ids
+
+
+def _components(fin, n):
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a, b in fin["edges"]:
+        parent[find(a)] = find(b)
+    return [find(i) for i in range(n)]
+
+
+def _assert_one_id_per_track(s):
+    fin = s.finalize()
+    n = len(fin["track"])
+    comp = _components(fin, n)
+    by_comp, by_id = {}, {}
+    for i in range(n):
+        by_comp.setdefault(comp[i], set()).add(int(fin["track"][i]))
+        by_id.setdefault(int(fin["track"][i]), set()).add(comp[i])
+    assert all(len(v) == 1 for v in by_comp.values()), "a track carries several ids"
+    shared = {k: v for k, v in by_id.items() if len(v) > 1}
+    assert not shared, f"ids shared by separate tracks: {shared}"
+    # every spot whose final id differs from its live id is reported
+    live = np.concatenate(s.live_ids)
+    for i in range(n):
+        if fin["track"][i] != live[i]:
+            assert int(fin["track"][i]) in fin["id_changes"][int(live[i])]
+
+
+@pytest.mark.parametrize("tracker", ["lap", "simple_lap", "kalman"])
+def test_final_ids_unique_per_track_random_walks(tracker):
+    # Random walks with births and deaths. The global solve regularly breaks
+    # live links here, which used to give both halves the same final id.
+    rng = np.random.default_rng(1)
+    shape = (120, 120)
+    broke = 0
+    for run_i in range(40):
+        n0 = int(rng.integers(5, 25))
+        pos = rng.uniform(10, 110, size=(n0, 2))
+        masks = []
+        for t in range(12):
+            alive = rng.random(len(pos)) > 0.05
+            pos = pos[alive] + rng.normal(0, 3, size=(alive.sum(), 2))
+            if rng.random() < 0.4:
+                pos = np.vstack([pos, rng.uniform(10, 110, size=(1, 2))])
+            pos = np.clip(pos, 5, 115)
+            masks.append(disc_mask(shape, [tuple(p) for p in pos], r=2))
+        s, _ = run(masks, tracker=tracker, max_link_distance=10)
+        _assert_one_id_per_track(s)
+        broke += any(len(v) > 1 for v in s.finalize()["id_changes"].values())
+    if tracker != "kalman":
+        # the case the fix is for must actually occur in this fuzz
+        assert broke > 0
+
+
+def test_final_ids_stable_across_repeated_get_tracks():
+    rng = np.random.default_rng(3)
+    shape = (120, 120)
+    pos = rng.uniform(10, 110, size=(20, 2))
+    s = TrackingSession(TrackerParams(tracker="lap", max_link_distance=10))
+    for t in range(12):
+        pos = pos + rng.normal(0, 3, size=pos.shape)
+        s.add_frame(disc_mask(shape, [tuple(p) for p in np.clip(pos, 5, 115)], r=2))
+    a = s.finalize()["track"].copy()
+    s.final = None
+    b = s.finalize()["track"].copy()
+    assert np.array_equal(a, b)

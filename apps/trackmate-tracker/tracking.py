@@ -53,6 +53,8 @@ class TrackerParams:
 
     tracker: str = "lap"
     max_link_distance: float = 15.0
+    # TrackMate's "Max frame gap": the largest FRAME DIFFERENCE a gap-closing
+    # link may span. 2 bridges one missing frame; 1 disables gap closing.
     max_frame_gap: int = 2
     gap_closing_max_distance: Optional[float] = None  # default: max_link_distance
     allow_splitting: bool = True
@@ -66,8 +68,8 @@ class TrackerParams:
             raise ValueError(f"tracker must be one of {TRACKERS}, got {self.tracker!r}")
         if not self.max_link_distance > 0:
             raise ValueError("max_link_distance must be > 0")
-        if self.max_frame_gap < 0:
-            raise ValueError("max_frame_gap must be >= 0")
+        if self.max_frame_gap < 1:
+            raise ValueError("max_frame_gap must be >= 1 (1 = no gap closing)")
         d = float(self.max_link_distance)
         self.gap_closing_max_distance = float(self.gap_closing_max_distance or d)
         self.splitting_max_distance = float(self.splitting_max_distance or d)
@@ -242,13 +244,13 @@ class _LiveTrack:
 class TrackingSession:
     """Incremental tracker: feed one label mask per frame, read track ids back.
 
-    ``add_frame`` links the new frame against tracks that ended in the last
-    ``max_frame_gap + 1`` frames and returns LIVE track ids at once. For the
+    ``add_frame`` links the new frame against tracks whose last spot is at
+    most ``max_frame_gap`` frames earlier and returns LIVE track ids at once. For the
     LAP trackers the live ids are provisional: ``finalize`` re-solves the
     whole sequence globally (gap closing, splitting, merging), which can join
     two live tracks or attach a daughter to its mother. Live ids are kept
     wherever the final solve agrees, so most ids survive; a revised id is
-    reported in ``finalize``'s ``id_changes``. Kalman results are final as
+    reported in ``finalize``'s ``id_changes`` as ``{live id: [final ids]}``. Kalman results are final as
     they are returned.
     """
 
@@ -262,6 +264,7 @@ class TrackingSession:
         self._next_track = 1
         self._next_spot = 0
         self._orphans: List[int] = []  # Kalman: spot indices of the previous frame without a track
+        self._fresh_ids: Dict[Tuple[int, int], int] = {}  # (frame index, spot) -> id given by finalize
         self.final: Optional[dict] = None
 
     # ---- streaming ----
@@ -300,18 +303,21 @@ class TrackingSession:
         self._tracks[tid] = _LiveTrack(tid, fi, si, kalman)
         return tid
 
+    def _dframe(self, fi_a: int, fi_b: int) -> int:
+        return int(self.frame_numbers[fi_b] - self.frame_numbers[fi_a])
+
     def _link_lap(self, fi: int) -> np.ndarray:
         p = self.params
         cur = self.frames[fi]
         ids = np.zeros(len(cur), np.int64)
-        # Candidate sources: tracks whose last spot is within the gap window.
+        # Candidate sources: tracks whose last spot is within max_frame_gap frames.
         cand = [
             tr for tr in self._tracks.values()
-            if fi - tr.last_frame_index <= p.max_frame_gap + 1
+            if self._dframe(tr.last_frame_index, fi) <= p.max_frame_gap
         ]
         if cand and len(cur):
             src = np.array([self.frames[tr.last_frame_index].yx[tr.last_spot] for tr in cand])
-            gaps = np.array([fi - tr.last_frame_index for tr in cand])
+            gaps = np.array([self._dframe(tr.last_frame_index, fi) for tr in cand])
             cost = _sqdist(src, cur.yx)
             # Direct links use max_link_distance; gap closings their own cutoff.
             lim = np.where(gaps == 1, p.max_link_distance ** 2, p.gap_closing_max_distance ** 2)
@@ -324,8 +330,8 @@ class TrackingSession:
                 tr.last_frame_index, tr.last_spot = fi, j
         for j in np.nonzero(ids == 0)[0]:
             ids[j] = self._new_track(fi, int(j))
-        # Retire tracks that can no longer be continued.
-        for tid in [t for t, tr in self._tracks.items() if fi - tr.last_frame_index > p.max_frame_gap]:
+        # Retire tracks that no later frame can continue.
+        for tid in [t for t, tr in self._tracks.items() if self._dframe(tr.last_frame_index, fi) >= p.max_frame_gap]:
             del self._tracks[tid]
         return ids
 
@@ -338,9 +344,13 @@ class TrackingSession:
         process_std = p.max_link_distance / 3.0
         measurement_std = max(radius / 10.0, 1e-3)
         # 1. Existing tracks: predict, then link predictions to spots.
+        # Tracks too long unseen for this frame cannot continue: retire them.
+        for tid in [t for t, tr in self._tracks.items() if self._dframe(tr.last_frame_index, fi) > p.max_frame_gap]:
+            del self._tracks[tid]
         active = list(self._tracks.values())
+        steps = self._dframe(fi - 1, fi) if fi > 0 else 1
         if active:
-            pred = np.array([tr.kalman.predict() for tr in active])
+            pred = np.array([[tr.kalman.predict() for _ in range(steps)][-1] for tr in active])
             if len(cur):
                 cost = _sqdist(pred, cur.yx)
                 for i, j in solve_lap(cost, p.max_link_distance ** 2):
@@ -351,12 +361,10 @@ class TrackingSession:
                     self.live_edges.append((tr.last_frame_index, tr.last_spot, fi, j, float(cost[i, j])))
                     tr.last_frame_index, tr.last_spot, tr.occluded = fi, j, 0
             for tr in active:
-                if tr.last_frame_index != fi:
-                    tr.occluded += 1
-                    if tr.occluded > p.max_frame_gap:
-                        del self._tracks[tr.track_id]
+                if tr.last_frame_index != fi and self._dframe(tr.last_frame_index, fi) >= p.max_frame_gap:
+                    del self._tracks[tr.track_id]
         # 2. Orphans of the previous frame: link to the remaining spots and seed a filter.
-        if fi > 0 and self._orphans and free.any():
+        if fi > 0 and self._orphans and free.any() and self._dframe(fi - 1, fi) <= p.max_frame_gap:
             prev = self.frames[fi - 1]
             js = np.nonzero(free)[0]
             cost = _sqdist(prev.yx[self._orphans], cur.yx[js])
@@ -402,15 +410,22 @@ class TrackingSession:
         from laptrack import LapTrack
 
         p = self.params
-        coords = [f.yx for f in self.frames]
-        if sum(len(c) for c in coords) == 0:
+        if sum(len(f) for f in self.frames) == 0:
             return []
+        # laptrack counts frames by list position, so lay the frames out by
+        # frame NUMBER, with empty frames where the caller skipped numbers.
+        first = self.frame_numbers[0]
+        slot = [fn - first for fn in self.frame_numbers]
+        coords = [np.zeros((0, 2))] * (slot[-1] + 1)
+        for k, f in zip(slot, self.frames):
+            coords[k] = f.yx
+        back = {k: fi for fi, k in enumerate(slot)}
         lt = LapTrack(
             metric="sqeuclidean",
             cutoff=p.max_link_distance ** 2,
             gap_closing_metric="sqeuclidean",
-            gap_closing_cutoff=(p.gap_closing_max_distance ** 2) if p.max_frame_gap > 0 else False,
-            gap_closing_max_frame_count=max(p.max_frame_gap, 1),
+            gap_closing_cutoff=(p.gap_closing_max_distance ** 2) if p.max_frame_gap >= 2 else False,
+            gap_closing_max_frame_count=p.max_frame_gap,
             splitting_metric="sqeuclidean",
             splitting_cutoff=(p.splitting_max_distance ** 2) if p.allow_splitting else False,
             merging_metric="sqeuclidean",
@@ -423,7 +438,7 @@ class TrackingSession:
         for (fa, sa), (fb, sb) in g.edges():
             if fa > fb:
                 fa, sa, fb, sb = fb, sb, fa, sa
-            out.append((int(fa), int(sa), int(fb), int(sb)))
+            out.append((back[int(fa)], int(sa), back[int(fb)], int(sb)))
         return out
 
     def _assemble(self, edges: List[Tuple[int, int, int, int]]) -> dict:
@@ -478,18 +493,35 @@ class TrackingSession:
                     d = [float(np.sum((yx[p_] - yx[i]) ** 2)) for p_ in ps]
                     seg_parent[nseg] = int(seg[ps[int(np.argmin(d))]])
 
-        # Track ids: keep the live id of the earliest spot of each component,
-        # so ids a controller already saw survive the final solve.
+        # Track ids. A component keeps the live id of its earliest spot, so
+        # ids a controller already saw survive the final solve -- unless an
+        # earlier component already holds that id. That happens when the
+        # global solve breaks a live link: both halves start with spots that
+        # carry the same live id. The later half then gets a fresh id from the
+        # same counter the live linker uses, so it can never collide with a
+        # live id, and it is cached per earliest spot so repeated finalize
+        # calls hand out the same fresh id.
         track_of_root: Dict[int, int] = {}
+        claimed: set = set()
         for i in order:
             r = int(roots[i])
-            if r not in track_of_root:
-                track_of_root[r] = int(live[i])
+            if r in track_of_root:
+                continue
+            tid = int(live[i])
+            if tid in claimed:
+                key = (int(frame_of[i]), int(local_of[i]))
+                if key not in self._fresh_ids:
+                    self._fresh_ids[key] = self._next_track
+                    self._next_track += 1
+                tid = self._fresh_ids[key]
+            claimed.add(tid)
+            track_of_root[r] = tid
         track = np.array([track_of_root[int(r)] for r in roots], np.int64) if n else np.zeros(0, np.int64)
-        changed = {}
+        # Every live id whose spots did not all keep it: {live id: [final ids]}.
+        finals: Dict[int, set] = {}
         for i in range(n):
-            if track[i] != live[i]:
-                changed.setdefault(int(live[i]), int(track[i]))
+            finals.setdefault(int(live[i]), set()).add(int(track[i]))
+        changed = {lid: sorted(f) for lid, f in finals.items() if f != {lid}}
         self._final_index = (offs, track, seg)
         return {
             "edges": [(gid(a, b), gid(c, d)) for a, b, c, d in edges],
