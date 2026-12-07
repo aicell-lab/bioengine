@@ -160,9 +160,7 @@ def _region_geojson() -> dict:
                 "properties": {},
                 "geometry": {
                     "type": "Polygon",
-                    "coordinates": [
-                        [[10, 10], [30, 10], [30, 30], [10, 30], [10, 10]]
-                    ],
+                    "coordinates": [[[10, 10], [30, 10], [30, 30], [10, 30], [10, 10]]],
                 },
             },
             {
@@ -242,9 +240,7 @@ async def test_a_staged_region_label_still_carries_its_ignore_mask() -> None:
         "assert nothing"
     )
 
-    back = await _method_of("_resolve_label_array", r)(
-        out["train_labels"][0], (64, 64)
-    )
+    back = await _method_of("_resolve_label_array", r)(out["train_labels"][0], (64, 64))
 
     mask = training.ignore_mask_of(back)
     assert mask is not None, (
@@ -252,12 +248,12 @@ async def test_a_staged_region_label_still_carries_its_ignore_mask() -> None:
         f"the {int(ignored.sum())} pixels nobody annotated will train as "
         "background and nothing will refuse"
     )
-    assert np.array_equal(mask, ignored), (
-        "the staged label's mask is not the one the entry rasterised"
-    )
-    assert np.array_equal(np.asarray(back), np.asarray(direct)), (
-        "the labels themselves changed on the way through staging"
-    )
+    assert np.array_equal(
+        mask, ignored
+    ), "the staged label's mask is not the one the entry rasterised"
+    assert np.array_equal(
+        np.asarray(back), np.asarray(direct)
+    ), "the labels themselves changed on the way through staging"
 
 
 # --- arm 2: polarity, which a present-but-inverted mask would pass ---------
@@ -270,9 +266,7 @@ async def test_the_staged_mask_keeps_its_polarity() -> None:
     r = _on_geojson()
 
     out = await _stage(r, f"{_BASE}ann.geojson")
-    back = await _method_of("_resolve_label_array", r)(
-        out["train_labels"][0], (64, 64)
-    )
+    back = await _method_of("_resolve_label_array", r)(out["train_labels"][0], (64, 64))
 
     mask = training.ignore_mask_of(back)
     assert mask is not None, "CONTROL: no mask survived, so polarity is untestable"
@@ -299,18 +293,18 @@ async def test_a_label_with_no_mask_still_stages_as_a_plain_npy() -> None:
     out = await _stage(r, f"{_BASE}dense.npy")
 
     assert out["ok"] is True, f"CONTROL: preflight did not succeed: {out}"
-    assert training.ignore_mask_of(_dense_label()) is None, (
-        "CONTROL: the dense fixture carries a mask, so this is not the dense case"
-    )
+    assert (
+        training.ignore_mask_of(_dense_label()) is None
+    ), "CONTROL: the dense fixture carries a mask, so this is not the dense case"
     staged = out["train_labels"][0]
     assert staged.split("?")[0].endswith(".npy"), (
         f"a label with no ignore mask was staged as {staged!r}; the dense case "
         "must keep the plain .npy every existing caller reads"
     )
     back = await _method_of("_resolve_label_array", r)(staged, (64, 64))
-    assert np.array_equal(np.asarray(back), _dense_label()), (
-        "the dense label did not survive the staging round trip unchanged"
-    )
+    assert np.array_equal(
+        np.asarray(back), _dense_label()
+    ), "the dense label did not survive the staging round trip unchanged"
 
 
 # --- arm 4: a staged bundle missing its mask is refused, not read ----------
@@ -333,9 +327,9 @@ async def test_a_staged_bundle_without_its_mask_is_refused_on_read() -> None:
             f"{_BASE}temp/broken.npz?X-Amz-Signature=stub", (64, 64)
         )
 
-    assert exc.value.code == training.REFUSAL_IGNORE_MASK_MISSING, (
-        f"refused with {exc.value.code!r}, not the stable missing-mask code"
-    )
+    assert (
+        exc.value.code == training.REFUSAL_IGNORE_MASK_MISSING
+    ), f"refused with {exc.value.code!r}, not the stable missing-mask code"
 
 
 # --- arm 5: end to end, the manifest the trainer reads --------------------
@@ -357,9 +351,7 @@ async def test_the_staged_route_puts_the_run_in_ignore_mode(
     r = _on_geojson()
 
     out = await _stage(r, f"{_BASE}ann.geojson")
-    back = await _method_of("_resolve_label_array", r)(
-        out["train_labels"][0], (64, 64)
-    )
+    back = await _method_of("_resolve_label_array", r)(out["train_labels"][0], (64, 64))
 
     sid = "2026-12-07-120000-abcdef12"
     training.session_dir(sid).mkdir(parents=True, exist_ok=True)
