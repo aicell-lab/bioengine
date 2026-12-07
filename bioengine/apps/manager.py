@@ -408,12 +408,19 @@ _POST_DELETE_CONFIRM_INTERVAL_SECONDS = 3.0
 # that application and keeps the rest.
 #
 # Chosen to be far too long to fire on a healthy app and still short enough that a
-# wedged one cannot hold the call open indefinitely. Measured on the largest live
-# site, 16 applications: the whole unfiltered call returns ~294 kB in 1.9-2.6 s, and
-# a 3-application site returns ~43 kB in ~1.0 s. So a single app's share of a healthy
-# call is well under a second, and 30 s is roughly two orders of magnitude above it --
-# margin that a large `logs_tail=-1` read can spend without being reported as
-# unavailable.
+# wedged one cannot hold the call open indefinitely.
+#
+# MEASURED, per application rather than per call, because the reads run concurrently
+# and a whole-call figure divided by the app count is not a per-app latency: 57 samples
+# across two live sites gave min 0.40 s, median 0.65 s, p95 1.06 s, max 1.19 s. So 30 s
+# is about 25x the slowest healthy read observed.
+#
+# NOT MEASURED, and the reason the margin is this wide rather than the ~12 s that 10x
+# would give: every one of those 57 apps was already warm, at the default log tail. A
+# cold app, an app whose replicas are still being created, a site under load, and a
+# large `logs_tail=-1` read are all absent from the sample. The figures above are
+# therefore a FLOOR on healthy latency and not a ceiling on legitimate latency, so the
+# bound is set from what has not been measured as much as from what has.
 #
 # Deliberately NOT a caller-settable parameter. The complaint this fixes is "the call
 # never returns", not "the call is slower than I would like", and a per-call bound
@@ -2369,22 +2376,36 @@ class AppsManager:
         the bound exists to end. ``application_id`` is in it so a caller reading one
         entry out of sixteen can tell which app it belongs to.
         """
-        if isinstance(error, asyncio.TimeoutError):
+        timed_out = isinstance(error, asyncio.TimeoutError)
+        if timed_out:
             reason = f"status read timed out after {APP_STATUS_TIMEOUT_S:g}s"
         else:
             reason = f"status read failed: {type(error).__name__}: {error}"
+        # A read that RAISED is a different event from one that ran out of time, and
+        # the log has to keep the difference. `exc_info` only on the non-timeout branch:
+        # a timeout's traceback is this bound firing and says nothing a reader wants,
+        # while a raising read is usually a programming error whose traceback is the
+        # whole diagnosis. Without it, a `KeyError` that used to surface with a stack
+        # became one line of `type: str` and the cause was unrecoverable.
         self.logger.error(
             f"Could not read status for application '{application_id}': {reason}. "
-            f"Returning STATUS_UNAVAILABLE for it; the other applications' statuses "
-            f"are unaffected."
+            f"Returning STATUS_UNAVAILABLE for it; every other application's status "
+            f"in the same reply is returned as normal.",
+            exc_info=None if timed_out else error,
         )
+        # The message says only what is true of THIS entry. It used to end "Every
+        # other application's status in this reply is unaffected", which describes
+        # nothing in a single-application reply, and it used to say the status could
+        # not be determined "within the bound" even for a read that raised at once and
+        # never approached the bound.
         return {
             "status": "STATUS_UNAVAILABLE",
             "message": (
                 f"The status of application '{application_id}' could not be read "
                 f"({reason}). This says nothing about whether the application is "
-                f"healthy -- only that this worker could not determine it within the "
-                f"bound. Every other application's status in this reply is unaffected."
+                f"healthy -- only that this worker could not determine it. The reason "
+                f"above is the whole of what is known here; the worker log carries the "
+                f"traceback when the read raised."
             ),
         }
 
@@ -5365,10 +5386,29 @@ class AppsManager:
         the application is not running with instructions to deploy it.
 
         Each application's status read is bounded independently. If one application's
-        read does not finish within the bound, that application's entry is replaced by
-        ``{"status": "STATUS_UNAVAILABLE", "message": <reason and bound>}`` and EVERY
-        OTHER application's status is still returned in full. So this call always
-        returns, and a caller can tell which application it could not read.
+        read does not finish within the bound, or raises, that application's entry is
+        replaced by ``{"status": "STATUS_UNAVAILABLE", "message": <reason>}`` and the
+        other applications' statuses are returned in full, so a caller can tell which
+        application could not be read instead of losing the whole reply.
+
+        WHAT THE BOUND DOES NOT COVER. It is a bound on each per-application read, not
+        a deadline on this method, and this call can still fail to return:
+
+        - The work before the gather is unbounded. ``check_connection()`` and the
+          cluster-wide ``get_serve_instance_details`` / death-cause reads run once for
+          the whole call and are not wrapped, so a hung head blocks every application
+          at a point this bound never sees.
+        - The per-application reads share one proxy actor, which Ray serialises. A read
+          stuck INSIDE that actor is not cancelled by the bound expiring here -- only
+          the local await is -- so the queued reads behind it can time out in turn and
+          every entry can come back unavailable. The bound isolates an application that
+          is slow on its own; it does not isolate contention on the shared actor.
+        - ``asyncio.wait_for`` waits for the cancelled inner task to finish unwinding,
+          so a read that absorbs its cancellation and keeps working delays this call
+          past the bound.
+
+        So the honest claim is that one slow application no longer costs the others
+        their status, NOT that this call always returns.
 
         ``STATUS_UNAVAILABLE`` therefore means "this worker could not determine the
         status", NOT "the application is unhealthy" — do not treat it as a fault of
@@ -5653,12 +5693,23 @@ class AppsManager:
         output = {}
         for application_id, status in zip(apps_to_check, status_results):
             if isinstance(status, BaseException):
-                # A cancellation is NOT a degraded read. If this call itself is being
-                # cancelled, return_exceptions would otherwise hand the cancellation
-                # back as a per-app value and the caller would receive a cheerful
-                # partial reply instead of the cancellation it asked for.
-                if isinstance(status, asyncio.CancelledError):
-                    raise status
+                # EVERY failed read becomes an unavailable entry, a cancelled one
+                # included. There is deliberately no `raise` for CancelledError here,
+                # and an earlier revision of this loop had one. It was wrong twice over.
+                #
+                # It did not do what it claimed. A cancellation of THIS call never
+                # reaches this loop: `asyncio.gather` re-raises CancelledError itself
+                # when the awaiting task is cancelled, whatever `return_exceptions` is
+                # set to, so the loop below never runs. Measured on 3.11: cancelling
+                # the outer task 50 ms in raises CancelledError and the result list is
+                # never produced.
+                #
+                # And the only case it COULD catch is one child cancelled on its own,
+                # where re-raising discards every other application's status -- the
+                # exact one-app-costs-all failure this bound exists to remove, moved
+                # to a different exception. Measured: three apps where one child
+                # raises CancelledError returned all three keys without the re-raise,
+                # and lost the two survivors with it.
                 status = self._unavailable_app_status(application_id, status)
             if self._may_read_app_identity(context, application_id):
                 output[application_id] = status
