@@ -221,9 +221,28 @@ async def test_the_delete_path_cannot_be_aimed_at_another_images_embedding(monke
     removed_from = []
 
     async def _remove_file(artifact_id=None, file_path=None, **_kw):
-        removed_from.append(file_path)
+        removed_from.append(posixpath.normpath(file_path))
+        files["embeddings"] = [
+            n
+            for n in files.get("embeddings", [])
+            if n != posixpath.basename(posixpath.normpath(file_path))
+        ]
 
     monkeypatch.setattr(b._am, "remove_file", _remove_file, raising=False)
+
+    # The double has to carry the WHOLE delete path, commit included. Without
+    # these the unfixed code dies at `commit` with an AttributeError — which
+    # fails the arm, so the mutation measurement looks right, but for the wrong
+    # reason: it would report "the double is incomplete", not "a file belonging
+    # to another image was deleted". The assertions below are the claim, so the
+    # run has to be able to reach them.
+    async def _noop(*_a, **_kw):
+        return None
+
+    for name in ("commit", "remove_file_or_dir"):
+        if not hasattr(b._am, name):
+            monkeypatch.setattr(b._am, name, _noop, raising=False)
+    monkeypatch.setattr(b, "_commit_tolerating_pending_uploads", _noop, raising=False)
 
     with pytest.raises(ValueError):
         await bk.AnnotationBroker.remove_embedding(
