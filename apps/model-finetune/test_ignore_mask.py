@@ -504,3 +504,34 @@ def test_masking_keeps_the_prediction_dtype():
     target = np.zeros((1, 4, 2, 2), np.float32)
     p, _ = training.apply_ignore_channel(pred, target)
     assert p.dtype == np.float16
+
+
+def test_the_sentinel_cannot_collide_with_a_label():
+    lb = np.zeros((4, 4), np.int32)
+    lb[0, 0] = -1
+    with pytest.raises(ValueError, match="non-negative"):
+        training.combine_labels_and_ignore(lb, np.zeros((4, 4), bool))
+
+
+def test_a_staged_label_keeps_its_mask_and_its_polarity():
+    """A label that crosses a file boundary keeps its mask, still out of band:
+    1 in ``ignore`` means IGNORED."""
+    lb = np.zeros((6, 6), np.uint16)
+    lb[1:3, 1:3] = 1
+    ign = np.zeros((6, 6), bool)
+    ign[:, 4:] = True
+    back = training.decode_staged_label(
+        training.encode_staged_label(training.LabelImage(lb, ign))
+    )
+    assert np.array_equal(np.asarray(back), lb)
+    assert np.array_equal(training.ignore_mask_of(back), ign)
+
+
+def test_a_staged_npz_without_its_mask_is_refused():
+    from io import BytesIO
+
+    buf = BytesIO()
+    np.savez(buf, labels=np.ones((4, 4), np.uint16))
+    with pytest.raises(training.IgnoreMaskRefused) as exc:
+        training.decode_staged_label(buf.getvalue())
+    assert exc.value.code == "ignore_mask_missing"

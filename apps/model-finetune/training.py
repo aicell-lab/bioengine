@@ -2674,6 +2674,58 @@ def load_ignore_masks(
     return out
 
 
+# A label that crosses a FILE boundary with its mask: ``preflight_training_
+# dataset(stage=True)`` re-uploads every prepared label, and ``np.save`` writes a
+# plain array, so a LabelImage saved that way arrives back without its mask --
+# every ignored pixel then trains as background and nothing refuses. A label
+# that carries a mask is therefore staged as an ``.npz`` holding BOTH arrays,
+# still out of band: ``labels`` (0 where ignored) and ``ignore`` (1 = IGNORED,
+# 0 = annotated). A label without a mask stays a plain ``.npy``.
+STAGED_LABEL_SUFFIX = ".npz"
+
+
+def encode_staged_label(label: Any) -> bytes:
+    """The ``.npz`` bytes for a label that carries an ignore mask."""
+    from io import BytesIO
+
+    ign = ignore_mask_of(label)
+    if ign is None:
+        raise ValueError("encode_staged_label needs a label that carries a mask")
+    labels = np.asarray(label)
+    buf = BytesIO()
+    np.savez(
+        buf,
+        labels=labels,
+        ignore=validated_ignore_mask(ign, labels.shape, "staged label").astype(
+            np.uint8
+        ),
+    )
+    return buf.getvalue()
+
+
+def decode_staged_label(data: bytes) -> "LabelImage":
+    """Read back what :func:`encode_staged_label` wrote, as a LabelImage.
+
+    An ``.npz`` without both arrays is refused rather than read as labels
+    alone, which would train its ignored pixels as background."""
+    from io import BytesIO
+
+    try:
+        with np.load(BytesIO(data), allow_pickle=False) as z:
+            names = set(z.files)
+            if not {"labels", "ignore"} <= names:
+                raise KeyError(f"has arrays {sorted(names)}")
+            labels, ignore = z["labels"], z["ignore"]
+    except Exception as exc:
+        raise IgnoreMaskRefused(
+            REFUSAL_IGNORE_MASK_MISSING,
+            f"a staged label .npz must hold 'labels' and 'ignore' arrays: {exc}",
+        ) from exc
+    return LabelImage(
+        labels, validated_ignore_mask(ignore, labels.shape, "staged label")
+    )
+
+
 #: The value an ignored pixel takes in the combined label array the micro-SAM
 #: worker builds for its dataset. Negative, so it can never be an object id,
 #: and it never reaches a sampler or a loss: the wrappers below strip it first.
@@ -2685,7 +2737,11 @@ def combine_labels_and_ignore(labels: Any, ignore: np.ndarray) -> np.ndarray:
 
     Exists so the mask goes through the dataset's random crop and augmentation
     as part of the labels, i.e. through exactly the same geometry."""
-    out = np.asarray(labels).astype(np.int32, copy=True)
+    labels = np.asarray(labels)
+    if labels.size and int(labels.min()) < 0:
+        # The sentinel is only unambiguous because no label is negative.
+        raise ValueError("labels must be non-negative to carry the ignore sentinel")
+    out = labels.astype(np.int32, copy=True)
     out[np.asarray(ignore, dtype=bool)] = IGNORE_SENTINEL
     return out
 
