@@ -75,7 +75,7 @@ class _FakeProcess:
         return self.info["cmdline"]
 
 
-def _cluster(temp_dir, port=6379, logger=None):
+def _cluster(temp_dir, port=6379, logger=None, ports_resolved=True):
     cluster = RayCluster.__new__(RayCluster)
     cluster.logger = logger or logging.getLogger("test")
     cluster.ray_cluster_config = {
@@ -83,6 +83,11 @@ def _cluster(temp_dir, port=6379, logger=None):
         "head_node_address": "10.0.0.1",
         "ports": {"head_node": port},
     }
+    # Stated explicitly rather than left to a default, because it decides
+    # whether the GCS address counts as this worker's identity. `True` is the
+    # state of a worker whose cluster is up, which is the shutdown path; the
+    # startup path is `False` and the tests that exercise it say so.
+    cluster._ports_resolved = ports_resolved
     return cluster
 
 
@@ -90,15 +95,37 @@ def _cluster(temp_dir, port=6379, logger=None):
 def process_table(monkeypatch, site):
     """Install a stubbed process table and return the claimed pids."""
 
-    def install(processes, temp_dir=None, port=6379, logger=None):
+    def install(processes, temp_dir=None, port=6379, logger=None, ports_resolved=True):
         monkeypatch.setattr(
             ray_cluster_module.psutil, "process_iter", lambda attrs: list(processes)
         )
-        cluster = _cluster(temp_dir or site.our_temp_dir, port=port, logger=logger)
+        cluster = _cluster(
+            temp_dir or site.our_temp_dir,
+            port=port,
+            logger=logger,
+            ports_resolved=ports_resolved,
+        )
         buckets = cluster._find_cluster_processes()
         return buckets, {p.pid for bucket in buckets for p in bucket}
 
     return install
+
+
+def _client_server(pid, port=6379, address="10.0.0.1"):
+    """Ray's client server, which identifies its cluster ONLY by GCS address.
+
+    Its real argv is `setup_worker.py -m ray.util.client.server --address=...
+    --host=... --port=... --mode=... --language=...` -- no temp dir and no
+    session (Ray's `start_ray_client_server`). So it is the one process the
+    session-directory discriminator cannot speak for.
+    """
+    return _FakeProcess(
+        pid,
+        "python3.11",
+        f"/usr/bin/python3.11 /sp/ray/_private/workers/setup_worker.py "
+        f"-m ray.util.client.server --address={address}:{port} "
+        f"--host=127.0.0.1 --port=10001 --mode=proxy --language=PYTHON",
+    )
 
 
 def _raylet(pid, session, ppid=1):
@@ -136,13 +163,18 @@ def test_leaves_another_clusters_processes_alone(process_table, site):
 
 
 def test_claims_the_client_server_by_gcs_address(process_table):
-    """``ray.util.client.server`` names the GCS address, never the temp dir."""
+    """``ray.util.client.server`` names the GCS address, never the temp dir.
+
+    This is the SHUTDOWN state: the cluster is up, so the ports are resolved
+    and the worker owns a session, and only then is the address this worker's
+    own. The startup state is a different answer and has its own tests below.
+    """
     client = _FakeProcess(
         11,
         "python3.11",
         "/usr/bin/python3.11 -m ray.util.client.server --address=10.0.0.1:6379 --port=10001",
     )
-    _, claimed = process_table([client])
+    _, claimed = process_table([client], ports_resolved=True)
     assert claimed == {11}
 
 
@@ -328,8 +360,14 @@ def test_a_starting_worker_claims_nothing_while_a_co_tenant_runs(
         _gcs(20, f"{fresh_temp_dir}/{THEIR_SESSION_NAME}"),
         _raylet(21, f"{fresh_temp_dir}/{THEIR_SESSION_NAME}"),
         _FakeProcess(22, "ray::Parked", "ray::Parked", ppid=21),
+        # The co-tenant's CLIENT SERVER, on the port a starting worker still
+        # has configured. Left out of this set, the test passed while a
+        # starting worker was terminating exactly this process.
+        _client_server(23, port=6379),
     ]
-    buckets, claimed = process_table(processes, temp_dir=str(fresh_temp_dir))
+    buckets, claimed = process_table(
+        processes, temp_dir=str(fresh_temp_dir), ports_resolved=False
+    )
     assert claimed == set()
     assert buckets == [[], [], []]
 
@@ -454,6 +492,15 @@ async def test_shutdown_reports_finding_nothing_rather_than_stopping_a_co_tenant
             "raylet",
             f"/sp/ray/core/src/ray/raylet/raylet --raylet_socket_name={their_session}/sockets/raylet",
         ),
+        # The co-tenant's client server on the default port. Omitting it is
+        # what let this test pass while the shutdown was still killing it.
+        _CoTenantProcess(
+            22,
+            "python3.11",
+            "/usr/bin/python3.11 /sp/ray/_private/workers/setup_worker.py "
+            "-m ray.util.client.server --address=10.0.0.1:6379 "
+            "--host=127.0.0.1 --port=10001 --mode=proxy --language=PYTHON",
+        ),
     ]
     monkeypatch.setattr(
         ray_cluster_module.psutil, "process_iter", lambda attrs: list(theirs)
@@ -461,7 +508,8 @@ async def test_shutdown_reports_finding_nothing_rather_than_stopping_a_co_tenant
 
     logger = logging.getLogger("test_shutdown_scoping")
     logger.propagate = True
-    cluster = _cluster(str(fresh_temp_dir), logger=logger)
+    # The startup state: forced cleanup runs before `_set_cluster_ports`.
+    cluster = _cluster(str(fresh_temp_dir), logger=logger, ports_resolved=False)
 
     with caplog.at_level(logging.INFO, logger="test_shutdown_scoping"):
         await cluster._shutdown_head_node(grace_period=1)
@@ -474,6 +522,113 @@ async def test_shutdown_reports_finding_nothing_rather_than_stopping_a_co_tenant
         "All Ray processes stopped successfully" in m for m in messages
     ), messages
     assert signalled == [], signalled
+
+
+def test_a_starting_worker_does_not_claim_a_co_tenants_client_server(
+    process_table, tmp_path
+):
+    """The hole the session discriminator does NOT close on its own.
+
+    The client server carries ``--address`` and nothing else that names a
+    cluster, so the session check cannot speak for it. Both halves of that
+    address are shared before ``_set_cluster_ports`` runs: the port is the
+    configured default, identical for every worker, and under Apptainer the
+    host network namespace is shared so the IP matches too. A starting worker
+    therefore builds character-for-character the address of whichever worker
+    already owns 6379 -- and its forced cleanup runs BEFORE the ports are
+    resolved.
+
+    So the address is only an identity once this worker has its own port AND
+    its own session. Here it has neither.
+    """
+    fresh_temp_dir = tmp_path / "fresh" / ".bioengine" / "ray"
+    fresh_temp_dir.mkdir(parents=True)
+    their_session = f"{fresh_temp_dir}/{THEIR_SESSION_NAME}"
+    processes = [
+        _gcs(20, their_session),
+        _raylet(21, their_session),
+        _client_server(22, port=6379),
+        # A child of the co-tenant's client server, which the ppid walk would
+        # adopt the moment its parent were claimed.
+        _FakeProcess(23, "ray::Theirs", "ray::Theirs", ppid=22),
+    ]
+    buckets, claimed = process_table(
+        processes, temp_dir=str(fresh_temp_dir), port=6379, ports_resolved=False
+    )
+    assert claimed == set(), f"claimed {sorted(claimed)} of a co-tenant's"
+    assert buckets == [[], [], []]
+
+
+def test_the_client_server_is_not_claimed_before_the_ports_are_resolved(
+    process_table, site
+):
+    """Owning a session is not enough on its own.
+
+    A RESTARTING worker does own sessions -- its own leftovers from the
+    previous run are still in its temp dir -- and its forced cleanup still
+    runs before ``_set_cluster_ports``. So "do we own a session" alone would
+    re-open the collision for exactly the worker most likely to hit it.
+    """
+    processes = [
+        _gcs(10, site.our_session),
+        _client_server(22, port=6379),
+    ]
+    _, claimed = process_table(processes, ports_resolved=False)
+    assert claimed == {10}, f"claimed {sorted(claimed)}"
+
+
+def test_the_unclaimed_client_server_is_logged_as_a_possible_leak(
+    process_table, site, caplog
+):
+    """Declining to claim it is right; declining silently is not.
+
+    One of these is a co-tenant's and must live. Another is this worker's own
+    client server orphaned by a previous run, which is then leaked -- it names
+    no session, so nothing can tell them apart. The port is recoverable and
+    another worker's process is not, so the tie is broken toward leaving it,
+    and the pid goes in the log so an operator can finish the job by hand.
+    """
+    logger = logging.getLogger("test_leak")
+    logger.propagate = True
+    with caplog.at_level(logging.WARNING, logger="test_leak"):
+        _, claimed = process_table(
+            [_client_server(22, port=6379)], logger=logger, ports_resolved=False
+        )
+    assert claimed == set()
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("[22]" in m for m in messages), messages
+    assert any("GCS address" in m for m in messages), messages
+
+
+def test_one_session_name_is_not_a_prefix_of_another(process_table, tmp_path):
+    """Ray names sessions ``session_<ts>_<usec>_<pid>``, so the only way one is
+    a prefix of another is a trailing-digit difference -- ``_5`` inside
+    ``_50``. Needing the same microsecond makes it vanishingly unlikely, but
+    an unanchored substring test is the kind of thing that is correct until
+    someone changes the name format.
+
+    The co-tenant here is in the one position the temp-dir gate cannot help
+    with: it is under the SAME temp dir, so the only thing standing between it
+    and being claimed is whether ``session_..._5`` is allowed to match inside
+    ``session_..._50``.
+    """
+    temp_dir = tmp_path / "anchor" / ".bioengine" / "ray"
+    short = "session_2026-10-25_08-41-39_029528_5"
+    longer = "session_2026-10-25_08-41-39_029528_50"
+    # We own the SHORT one only. The co-tenant's longer-named session is not
+    # on our disk, exactly as a bind-mounted co-tenant's would not be.
+    (temp_dir / short).mkdir(parents=True)
+
+    processes = [
+        _gcs(10, f"{temp_dir}/{short}"),
+        _raylet(11, f"{temp_dir}/{short}"),
+        # Unanchored, `short in cmdline` is TRUE for both of these, and a
+        # shutdown would then terminate them.
+        _gcs(20, f"{temp_dir}/{longer}"),
+        _raylet(21, f"{temp_dir}/{longer}"),
+    ]
+    _, claimed = process_table(processes, temp_dir=str(temp_dir))
+    assert claimed == {10, 11}, f"claimed {sorted(claimed)}"
 
 
 def test_the_fixture_really_withholds_the_co_tenants_session_directory(site):
