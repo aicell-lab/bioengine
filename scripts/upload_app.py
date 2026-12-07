@@ -13,11 +13,72 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 from hypha_rpc import connect_to_server, login
 
+import bioengine
 from bioengine.utils import (
     create_application_from_files,
     create_file_list_from_directory,
     create_logger,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def describe_packer() -> str:
+    """One line naming the `bioengine` that will assemble the upload.
+
+    Printed on EVERY run, success or refusal. Without it the two cases below are
+    indistinguishable in a log: the exclusions live in this repository, so when a
+    different copy does the packing the protection is present in the source and
+    absent at run time, and nothing in the output says so.
+    """
+    return (
+        f"packer: bioengine {getattr(bioengine, '__version__', '?')} "
+        f"from {getattr(bioengine, '__file__', '?')}"
+    )
+
+
+def assert_packer_is_this_checkout() -> None:
+    """Refuse to upload when the imported `bioengine` is not this checkout's.
+
+    WHY REFUSE RATHER THAN REORDER THE IMPORT. The append above is deliberate and
+    tested: an installed `bioengine` is meant to win, so that `pip install
+    "bioengine[cli]"` gives you the package you installed. Reordering it to an
+    insert would overturn that decision to fix a different problem. This check
+    leaves the import order exactly as it is and refuses afterwards.
+
+    WHY REFUSING IS SAFE FOR THE INSTALLED-ONLY USER. They do not run this file —
+    it only exists inside a checkout. They use the `bioengine` CLI, which is
+    unaffected.
+
+    WHY IT FAILS CLOSED. The exclusions that keep `.git`, `.env` and bytecode out
+    of an immutable artifact version live in this checkout's packer. An older
+    installed copy may not have them at all, and a published version can never be
+    edited or removed — so the cost of wrongly refusing is a re-run, and the cost
+    of wrongly proceeding is permanent.
+    """
+    packer = Path(getattr(bioengine, "__file__", "") or "").resolve()
+    if not packer:
+        raise SystemExit(
+            "Refusing to upload: cannot tell which `bioengine` was imported "
+            "(no __file__), so cannot confirm the packer excludes .git/.env.\n"
+            f"  {describe_packer()}"
+        )
+    try:
+        packer.relative_to(_REPO_ROOT)
+    except ValueError:
+        raise SystemExit(
+            "Refusing to upload: the imported `bioengine` is NOT this checkout's, "
+            "so the file-exclusion rules in this repository are not the ones that "
+            "would pack the upload. A published artifact version is immutable, so "
+            "a `.git`, `.env` or stale bytecode swept in now could never be "
+            "removed.\n"
+            f"  {describe_packer()}\n"
+            f"  this checkout: {_REPO_ROOT}\n"
+            "Re-run with this checkout first on the import path:\n"
+            f"  PYTHONPATH={_REPO_ROOT} python scripts/upload_app.py ...\n"
+            "or upgrade/remove the older `bioengine` installed in the environment "
+            "you are running from."
+        )
 
 
 async def upload_app(
@@ -173,6 +234,11 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+
+    # Named on every run, and checked BEFORE anything is read or uploaded, so a
+    # wrong-copy run cannot get as far as committing an immutable version.
+    print(describe_packer())
+    assert_packer_is_this_checkout()
 
     permissions = None
     if args.permissions:
