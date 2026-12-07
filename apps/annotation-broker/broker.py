@@ -3869,15 +3869,29 @@ class AnnotationBroker:
         """Existing embedding read URL, or URLs for the micro-sam app to
         compute and upload a new one.
 
-        A screening link has to reach this one. It is what makes the interactive
-        segmentation the page offers work at all, so without it a link holder
-        gets a page that loads the image and then cannot segment it -- and the
-        embedding is derived from an image the grant already permits, so it
-        discloses nothing the holder may not see. Note the write it mints is
-        keyed by (stem, model_type) and is not per-annotator: an embedding is a
-        property of the image, shared by everyone who opens it.
+        A screening link READS this one and may not WRITE it. It has to reach
+        the read, because the embedding is what makes the interactive
+        segmentation the page offers work at all, and an embedding derived from
+        an image the grant already permits discloses nothing the holder may not
+        see.
+
+        THE UPLOAD IS A DIFFERENT ACT AND IS REFUSED. The write this mints is
+        keyed by (stem, model_type) and is NOT per-annotator: the embedding is a
+        property of the image, shared by everyone who opens it. So a link holder
+        who could mint it could plant a file that outlives the grant -- revoking
+        the link does not remove it -- and that every logged-in annotator who
+        opens the image afterwards is then served. A screening link authorises
+        annotating an image, not seeding the caches the dataset keeps beside it.
+        This is the same line already drawn at `start_materialise_image`, which
+        is also a shared write and which a screening token also cannot reach.
+
+        The cost is stated rather than hidden: a link holder sent to an image
+        whose embedding has never been computed gets `screening_no_embedding`
+        and has to draw by hand. Computing it on their behalf is a real option
+        and a larger one -- it spends GPU for an unauthenticated caller -- so it
+        is not decided here.
         """
-        await self._authorise_image(
+        _meta, _caller, role = await self._authorise_image(
             context, artifact_id, image_stem, screening_token, "annotator"
         )
         emb_path = core.embedding_path(image_stem, model_type)
@@ -3886,6 +3900,10 @@ class AnnotationBroker:
                 artifact_id=artifact_id, file_path=emb_path, stage=True
             )
             return {"exists": True, "read_url": read_url}
+
+        if role == "screening":
+            code = core.SCREENING_REFUSED_NO_EMBEDDING
+            raise PermissionError(f"{code}: {core.screening_refusal_message(code)}")
 
         image_file_path = await self._image_file_path(artifact_id, image_stem)
         image_read_url = await self._am.get_file(

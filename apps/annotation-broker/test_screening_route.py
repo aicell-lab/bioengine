@@ -289,9 +289,9 @@ async def test_the_no_label_refusal_has_a_sentence_a_page_can_show(monkeypatch):
         "the no-label code has no sentence in the refusal table, so a page that "
         f"branches on the code has nothing to show: {msg!r}"
     )
-    assert "label" in msg.lower(), (
-        f"the sentence does not mention a label, so it does not say what to fix: {msg!r}"
-    )
+    assert (
+        "label" in msg.lower()
+    ), f"the sentence does not mention a label, so it does not say what to fix: {msg!r}"
 
 
 @pytest.mark.asyncio

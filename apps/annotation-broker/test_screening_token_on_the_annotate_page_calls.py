@@ -208,12 +208,10 @@ def test_reading_a_methods_parameters_sees_the_real_ones():
 
     # And the positive half, on a method that does take parameters: absence of
     # the catch-alls would also be satisfied by a signature of `()`.
-    index = list(
-        inspect.signature(bk.AnnotationBroker.get_dataset_index).parameters
-    )
-    assert "artifact_id" in index, (
-        f"get_dataset_index's real parameters are not visible: {index}"
-    )
+    index = list(inspect.signature(bk.AnnotationBroker.get_dataset_index).parameters)
+    assert (
+        "artifact_id" in index
+    ), f"get_dataset_index's real parameters are not visible: {index}"
 
 
 def test_the_annotate_pages_other_three_calls_accept_a_screening_token():
@@ -263,9 +261,9 @@ async def test_a_link_holder_is_told_its_role_by_name(monkeypatch):
 
     result = await _dataset(b, out["token"])
 
-    assert result.get("role") == "screening", (
-        f"the dataset read does not say the caller is a screening link: {result!r}"
-    )
+    assert (
+        result.get("role") == "screening"
+    ), f"the dataset read does not say the caller is a screening link: {result!r}"
 
 
 @pytest.mark.asyncio
@@ -281,9 +279,9 @@ async def test_the_datasets_record_is_not_handed_to_a_link_holder(monkeypatch):
 
     # CONTROL: the record really does carry all of this, so an absence below is
     # the projection and not an empty fixture.
-    assert all(k in FULL_METADATA for k in ("owner", "managers", "annotators")), (
-        "CONTROL: the fixture metadata lacks the fields this arm is about"
-    )
+    assert all(
+        k in FULL_METADATA for k in ("owner", "managers", "annotators")
+    ), "CONTROL: the fixture metadata lacks the fields this arm is about"
     full = await _dataset(b, None, context={"user": {"id": "m1"}})
     assert full.get("owner") == OWNER, (
         f"CONTROL: the manager read does not carry the owner either, so this "
@@ -293,18 +291,16 @@ async def test_the_datasets_record_is_not_handed_to_a_link_holder(monkeypatch):
     result = await _dataset(b, out["token"])
 
     leaked = [
-        k
-        for k in ("owner", "managers", "annotators", "access_requests")
-        if k in result
+        k for k in ("owner", "managers", "annotators", "access_requests") if k in result
     ]
     assert not leaked, (
         f"a screening link holder was handed {leaked} -- they were sent one URL "
         f"and joined nothing: {result!r}"
     )
     blob = repr(result)
-    assert OWNER["id"] not in blob and OWNER["email"] not in blob, (
-        f"the owner's identity reached a link holder by another route: {blob}"
-    )
+    assert (
+        OWNER["id"] not in blob and OWNER["email"] not in blob
+    ), f"the owner's identity reached a link holder by another route: {blob}"
 
 
 @pytest.mark.asyncio
@@ -319,9 +315,9 @@ async def test_an_annotator_still_gets_the_whole_record(monkeypatch):
 
     result = await _dataset(b, None, context={"user": {"id": "a1"}})
 
-    assert result.get("owner") == OWNER, (
-        f"an ordinary annotator lost the owner field: {result!r}"
-    )
+    assert (
+        result.get("owner") == OWNER
+    ), f"an ordinary annotator lost the owner field: {result!r}"
     assert result.get("role") == "annotator", result
     assert result.get("created_at") == FULL_METADATA["created_at"], result
     # Unchanged pre-existing behaviour, asserted so the projection cannot be
@@ -366,9 +362,9 @@ async def test_a_logged_in_annotator_is_unaffected_on_the_two_per_image_calls(
     assert mine in refine["geojson_read_url"], refine
 
     emb = await _embedding(b, stem, context=me)
-    assert emb.get("embedding_put_url"), (
-        f"a logged-in annotator can no longer get an embedding URL: {emb!r}"
-    )
+    assert emb.get(
+        "embedding_put_url"
+    ), f"a logged-in annotator can no longer get an embedding URL: {emb!r}"
 
     # And the refusal still works for somebody with no role at all, so this
     # fixture is not simply permitting everything.
@@ -501,19 +497,74 @@ async def test_a_link_holder_reads_back_its_own_annotation_and_not_a_colleagues(
 
 
 @pytest.mark.asyncio
-async def test_a_link_holder_can_get_an_embedding_for_a_granted_image(monkeypatch):
-    """Without this the page loads the image and cannot segment it."""
+async def test_a_link_holder_reads_an_existing_embedding(monkeypatch):
+    """The READ half. Without this the page loads the image and cannot segment it.
+
+    An embedding derived from an image the grant already covers discloses
+    nothing the holder may not see, so reading it is inside the grant.
+    """
     b, _docs, files = _screened(monkeypatch)
     out = await _mint(b)
+    files["embeddings"] = [f"{GRANTED[0]}_{MODEL}.npz"]
 
     result = await _embedding(b, GRANTED[0], out["token"])
 
-    # CONTROL: this is the compute-and-upload branch, so the assertion is about
-    # the mint and not about an embedding that happened to be cached.
+    assert result.get("exists") is True, result
+    assert result.get("read_url"), (
+        f"a cached embedding was not served to the link holder, so the page "
+        f"cannot segment an image it is allowed to segment: {result!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_link_holder_cannot_mint_an_upload_for_a_shared_embedding(monkeypatch):
+    """The WRITE half, and the finding this arm exists for.
+
+    The embedding is keyed by (stem, model_type) and is NOT per-annotator: it
+    is a property of the image, shared by everyone who opens it. An upload URL
+    handed to a link holder therefore lets an outsider plant a file that
+    REVOKING THE LINK DOES NOT REMOVE, and that every logged-in annotator who
+    opens the image afterwards is served. That is a shared write, not an
+    annotation, and the grant does not cover it -- the same line this change
+    already draws at `start_materialise_image`.
+
+    The earlier version of this file asserted the OPPOSITE: it required the
+    upload URL to be minted and so locked the defect in. It is replaced rather
+    than kept beside this one, because the two cannot both hold.
+    """
+    b, _docs, files = _screened(monkeypatch)
+    out = await _mint(b)
+    assert "embeddings" not in files, "CONTROL: this arm needs the uncached branch"
+
+    with pytest.raises(PermissionError) as e:
+        await _embedding(b, GRANTED[0], out["token"])
+
+    assert str(e.value).startswith(
+        core.SCREENING_REFUSED_NO_EMBEDDING
+    ), f"refused, but not under the code a page has to branch on: {e.value}"
+    # The refusal says the annotating still works, so a screener does not read
+    # it as "this link is dead".
+    assert "annotation" in str(e.value).lower(), str(e.value)
+
+
+@pytest.mark.asyncio
+async def test_a_logged_in_annotator_still_gets_the_upload_url(monkeypatch):
+    """MUST SURVIVE. Without it the arm above is satisfied by breaking the call.
+
+    Same dataset, same image, same uncached embedding — the only difference is
+    that this caller is authenticated rather than holding a link. The
+    compute-and-upload branch has to be intact for them, or the fix has closed
+    interactive segmentation for the people it was built for.
+    """
+    b, _docs, files = _screened(monkeypatch, role="annotator", user="a1")
+    assert "embeddings" not in files, "CONTROL: the uncached branch, as above"
+
+    result = await _embedding(b, GRANTED[0], context={"user": {"id": "a1"}})
+
     assert result.get("exists") is False, result
     assert result.get("embedding_put_url"), (
-        f"no upload URL was minted, so the micro-sam app has nowhere to put the "
-        f"embedding: {result!r}"
+        f"an authenticated annotator lost the upload URL, so the micro-sam app "
+        f"has nowhere to put the embedding: {result!r}"
     )
     assert result.get("image_read_url"), result
 
@@ -603,7 +654,10 @@ def test_the_two_checks_agree_about_a_dead_grant_and_differ_only_on_scope():
     assert both(grant, THIRD) == (None, core.SCREENING_REFUSED_OUT_OF_SCOPE)
 
     for doc, expected in (
-        (core.revoke_screening_grant(grant, revoked_at=now), core.SCREENING_REFUSED_REVOKED),
+        (
+            core.revoke_screening_grant(grant, revoked_at=now),
+            core.SCREENING_REFUSED_REVOKED,
+        ),
         ({"grant_version": -1}, core.SCREENING_REFUSED_UNKNOWN),
         (None, core.SCREENING_REFUSED_UNKNOWN),
     ):

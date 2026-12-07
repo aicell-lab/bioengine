@@ -3546,6 +3546,15 @@ SCREENING_REFUSED_WRONG_DATASET = "screening_wrong_dataset"
 # miss.
 SCREENING_REFUSED_NO_LABEL = "screening_no_label"
 
+# The second code in this table that is NOT about the link's validity. The link
+# is good and covers the image; what is refused is a WRITE that is not an
+# annotation. An embedding is keyed by (stem, model_type) and shared by everyone
+# who opens that image, so letting a link holder upload one lets an outsider
+# plant a file that survives revocation and is then served to every logged-in
+# annotator. The link authorises annotating the image, not seeding the caches
+# the dataset keeps beside it.
+SCREENING_REFUSED_NO_EMBEDDING = "screening_no_embedding"
+
 _SCREENING_REFUSAL_MESSAGES = {
     SCREENING_REFUSED_UNKNOWN: (
         "This screening link is not recognised. It may have been mistyped, or "
@@ -3569,6 +3578,14 @@ _SCREENING_REFUSAL_MESSAGES = {
         "This dataset has no label to annotate into, so a screening link for "
         "it could not save anything. Add a label to the dataset first, then "
         "mint the link."
+    ),
+    SCREENING_REFUSED_NO_EMBEDDING: (
+        "This image has no interactive-segmentation embedding computed yet, "
+        "and a screening link cannot compute one: the embedding is shared by "
+        "everyone who opens the image, so writing it is not part of annotating "
+        "it. Ask whoever sent the link to open the image once themselves, "
+        "which computes it; the link will work afterwards. Drawing and saving "
+        "annotations by hand is unaffected."
     ),
 }
 
