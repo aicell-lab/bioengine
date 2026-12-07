@@ -13,6 +13,7 @@ module stays introspectable with only ``bioengine[worker]`` + the stdlib.
 
 import contextlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -24,6 +25,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import trainers
+
+_log = logging.getLogger(__name__)
 
 STATUS_STALE_SECONDS = 600
 
@@ -194,10 +198,11 @@ def session_dir(session_id: str) -> Path:
 
 
 def session_backend(session_id: str, *, status: Optional[Dict[str, Any]] = None) -> str:
-    """Fine-tuning backend a session used — 'microsam' (default) or 'cellpose'.
+    """The trainer a session used, by name (``trainers.TrainerSpec.name``).
 
-    Recorded in status.json at session start; the two backends save their
-    checkpoint in different places, so this drives ``checkpoint_path``.
+    Recorded in status.json at session start; trainers save their checkpoint
+    in different places, so this drives ``checkpoint_path``. A record with no
+    ``backend`` field predates it and was trained by the default trainer.
 
     *status* lets a caller that has ALREADY read the record answer from it
     instead of reading it again. `get_status` does, and that one re-read was
@@ -206,7 +211,7 @@ def session_backend(session_id: str, *, status: Optional[Dict[str, Any]] = None)
     """
     if status is None:
         status = read_status(session_id)
-    return status.get("backend", "microsam")
+    return status.get("backend", trainers.DEFAULT_TRAINER)
 
 
 # Our public cpsam/cpdino model_type strings → the cellpose ``pretrained_model``
@@ -418,18 +423,23 @@ def detect_gpu_memory() -> Dict[str, Any]:
 def checkpoint_path(
     session_id: str, *, status: Optional[Dict[str, Any]] = None
 ) -> Path:
-    """Servable checkpoint for a finished session, by backend:
-    micro-sam's torch_em writes ``<dir>/checkpoints/<name>/best.pt``; cellpose's
-    ``train_seg`` (save_path=<dir>, model_name='model') writes ``<dir>/models/model``.
+    """Servable checkpoint for a finished session, where its trainer leaves it
+    (``TrainerSpec.checkpoint_relpath``: micro-sam's torch_em writes
+    ``<dir>/checkpoints/<name>/best.pt``, cellpose's ``train_seg`` writes
+    ``<dir>/models/model``).
+
+    An external trainer keeps its checkpoint itself, so its session has no
+    local file: the path returned then never exists, and ``checkpoint_ref`` on
+    the status record is the reference the trainer handed back.
 
     *status* is passed straight to `session_backend`, so a caller holding the
     record already does not pay for a second read of it. `get_status` calls
     this on every run it reports.
     """
     sdir = session_dir(session_id)
-    if session_backend(session_id, status=status) == "cellpose":
-        return sdir / "models" / "model"
-    return sdir / "checkpoints" / session_id / "best.pt"
+    spec = trainers.builtin_spec(session_backend(session_id, status=status))
+    location = spec.checkpoint_location(sdir, session_id) if spec else None
+    return location if location is not None else sdir / "remote_checkpoint.absent"
 
 
 #: The mode a run's `status.json` must carry. Named here, beside the writer,
@@ -1915,7 +1925,9 @@ def get_status(session_id: str, *, include_private: bool = False) -> Dict[str, A
         # `session_backend`, and without it the record this function has just
         # parsed is read a SECOND time, once per run in every listing. The read
         # count is pinned by a test, which is what caught it.
-        checkpoint_available=checkpoint_path(session_id, status=st).exists(),
+        # An external trainer keeps its checkpoint and hands back a reference.
+        checkpoint_available=checkpoint_path(session_id, status=st).exists()
+        or bool(st.get("checkpoint_ref")),
     )
     if not include_private:
         redact_private(st)
@@ -2352,7 +2364,9 @@ def polygon_coordinate_bounds(payload: Any) -> Optional[Dict[str, float]]:
 
     for feat in feats:
         geom = feat.get("geometry") if isinstance(feat, dict) else None
-        if not isinstance(geom, dict):
+        if not isinstance(geom, dict) or is_region_feature(feat):
+            # A region is not an object, so it is not counted among the
+            # polygons whose coordinates explain an empty mask.
             continue
         if str(geom.get("type") or "") not in ("Polygon", "MultiPolygon"):
             continue
@@ -2399,6 +2413,12 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
     is no runtime signal to notice, which is why the convention is written here,
     in both RPC schemas and in the README rather than only in this file.
 
+    A REGION FEATURE IS SKIPPED: one whose ``properties.kind`` is ``"region"``
+    marks an annotated AREA, not an object. Drawn, it would become one giant
+    training instance, silently. It is neither drawn nor given an id, and the
+    count skipped is logged once per image. What a region MEANS for training
+    (the area outside it is unannotated) is not applied here.
+
     Ported from cellpose-finetuning's ``_rasterize_geojson_to_tiff`` (the
     bioimage.io colab polygon convention).
     """
@@ -2410,8 +2430,12 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
     label_img = PILImage.new("I;16", (width, height), 0)
     draw = ImageDraw.Draw(label_img)
     instance_id = 0
+    regions_skipped = 0
     for feature in features:
         if not isinstance(feature, dict):
+            continue
+        if is_region_feature(feature):
+            regions_skipped += 1
             continue
         geom = feature.get("geometry") or {}
         gtype = geom.get("type")
@@ -2429,7 +2453,31 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
                 continue
             instance_id += 1
             draw.polygon(outer, fill=instance_id)
+    if regions_skipped:
+        _log.info(
+            "rasterize_geojson: skipped %d region feature(s) (properties.kind == "
+            "'region'); they are annotated areas, not objects",
+            regions_skipped,
+        )
     return np.array(label_img, dtype=np.uint16)
+
+
+#: ``properties.kind`` of a GeoJSON feature that marks an annotated AREA.
+REGION_KIND = "region"
+
+
+def is_region_feature(feature: Any) -> bool:
+    """Whether a GeoJSON feature is a region (an annotated area), not an object."""
+    props = feature.get("properties") if isinstance(feature, dict) else None
+    return isinstance(props, dict) and props.get("kind") == REGION_KIND
+
+
+def count_region_features(payload: Any) -> int:
+    """How many of a FeatureCollection's features are regions."""
+    feats = payload.get("features") if isinstance(payload, dict) else None
+    if not isinstance(feats, list):
+        return 0
+    return sum(1 for f in feats if is_region_feature(f))
 
 
 def _to_hwc_or_hw(image: np.ndarray) -> np.ndarray:

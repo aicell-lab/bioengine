@@ -145,7 +145,7 @@ pip install "bioengine[cli] @ git+https://github.com/aicell-lab/bioengine.git"
 
 bioengine call bioimage-io/bioengine-worker get_status
 bioengine apps list --worker bioimage-io/bioengine-worker
-bioengine worker start -- --mode single-machine
+bioengine worker start -- --mode single-machine --head-num-cpus 2
 ```
 
 ### Worker service API
@@ -212,6 +212,7 @@ source .env   # loads HYPHA_TOKEN
 
 python -m bioengine.worker \
     --mode single-machine \
+    --head-num-cpus 2 \
     --head-num-gpus 1 \
     --workspace-dir ~/.bioengine \
     --debug
