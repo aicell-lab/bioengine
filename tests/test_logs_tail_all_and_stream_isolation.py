@@ -156,6 +156,55 @@ assert (
     len(_NEWLINE_CUT_STDOUT) > 3 * _CHUNK
 ), "fewer than 4 chunks, so stopping after 3 would never happen and the case is vacuous"
 
+#: Chunk eviction ends on a newline, and THEN the byte-level overflow cut lands
+#: mid-line -- so the "already at a whole line" flag must be re-decided by the
+#: later cut, not left as the eviction set it.
+#:
+#: The two cuts can disagree, and only the last one describes where the retained
+#: region now begins. A flag recorded by the eviction and never revisited says
+#: "whole line" while the overflow cut has just sliced through one.
+#:
+#: This needs a cap that is NOT a chunk multiple, which is why the other
+#: fixtures here cannot reach it: with a chunk-multiple cap the retained total
+#: lands exactly on the limit and the overflow cut never runs at all.
+_OVERFLOW_CAP = _CHUNK + _CHUNK // 2
+_OVERFLOW_FIRST = b"x" * (_CHUNK - 1) + b"\n"
+_OVERFLOW_SPANNING = b"y" * 50_000
+_OVERFLOW_WHOLE = b"W" * 20_000
+_OVERFLOW_STDOUT = (
+    _OVERFLOW_FIRST
+    + _OVERFLOW_SPANNING
+    + b"\n"
+    + _OVERFLOW_WHOLE
+    + b"\n"
+    + b"z" * 100_000
+)
+#: Where the overflow cut falls: 3 chunks arrive, chunk 0 is evicted, and the
+#: remaining 2 chunks are cut back to the cap.
+_OVERFLOW_CUT_AT = 3 * _CHUNK - _OVERFLOW_CAP
+assert _OVERFLOW_CAP % _CHUNK != 0, (
+    "the cap is a chunk multiple, so the retained total lands exactly on it and "
+    "the overflow cut this fixture exists to exercise never runs"
+)
+assert _OVERFLOW_FIRST.endswith(b"\n") and len(_OVERFLOW_FIRST) == _CHUNK, (
+    "chunk 0 does not end on a newline, so eviction would not set the flag and "
+    "there would be nothing for the later cut to correct"
+)
+assert (
+    _CHUNK <= _OVERFLOW_CUT_AT - 1 < _CHUNK + len(_OVERFLOW_SPANNING)
+), "the overflow cut does not land inside a line, so the flag would rightly stay set"
+assert _CHUNK + len(_OVERFLOW_SPANNING) > _OVERFLOW_CUT_AT, (
+    "the spanning line's newline is before the cut, so there would be no line "
+    "break left for the trim to resume at"
+)
+assert (2 * _CHUNK) - _CHUNK < _OVERFLOW_CAP <= (3 * _CHUNK) - _CHUNK, (
+    "eviction does not drop exactly one chunk here, so the flag is not set by "
+    "the eviction and the case is not the one being pinned"
+)
+assert (
+    len(_OVERFLOW_STDOUT) > 3 * _CHUNK
+), "fewer than 4 chunks, so stopping after 3 would never happen and the case is vacuous"
+
 #: ONE line longer than the retained window, with no newline anywhere in it.
 #:
 #: This is the case the whole-line promise cannot cover: there is no line break
@@ -647,6 +696,41 @@ def test_a_cut_that_lands_after_a_newline_keeps_the_next_whole_line(monkeypatch)
     assert f"{_CHUNK} earlier bytes" in out[0], (
         "the omitted-bytes count is not the evicted chunk alone, so a line was "
         f"trimmed and counted as dropped: {out[0]!r}"
+    )
+
+
+def test_the_later_cut_decides_whether_the_front_is_mid_line(monkeypatch):
+    """Eviction ends on a newline, then the overflow cut slices through a line.
+
+    Two cuts happen, and only the LAST one describes where the retained region
+    now begins. A flag recorded by the whole-chunk eviction and never revisited
+    says "already at a whole line" while the byte-level cut has just sliced
+    through one, so no trim runs and the stream opens on a fragment.
+
+    Reaching this needs a cap that is not a chunk multiple: with one, the
+    retained total lands exactly on the limit and the overflow cut never runs,
+    which is why every other case in this file leaves the line that re-decides
+    the flag unexercised. Deleting that line keeps all of them green.
+    """
+    monkeypatch.setattr(
+        "bioengine.cluster.proxy_actor._MAX_LOG_BYTES_PER_STREAM",
+        _OVERFLOW_CAP,
+        raising=False,
+    )
+    _install(
+        monkeypatch,
+        stdout=_OVERFLOW_STDOUT,
+        stderr=b"",
+        fail_after={"out": (3, ConnectionError("Connection broken: IncompleteRead"))},
+    )
+    out = _call(_actor(), actor_id="a1", tail=-1)["stdout"]
+    assert "omitted" in out[0], (
+        "the front was cut without the stream saying so; first line was: " f"{out[0]!r}"
+    )
+    assert out[1] == _OVERFLOW_WHOLE.decode(), (
+        "the overflow cut landed mid-line and the stream was not trimmed to a "
+        f"line boundary, so it opens on a fragment: {out[1][:40]!r}... "
+        f"({len(out[1])} chars, expected {len(_OVERFLOW_WHOLE)})"
     )
 
 
