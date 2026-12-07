@@ -1804,14 +1804,30 @@ class EntryApp:
         quantize: bool = Field(
             True, description="Quantize for faster browser runtime."
         ),
+        session_id: Optional[str] = Field(
+            None, description="Serve a fine-tuned session's prompt decoder."
+        ),
     ) -> bytes:
-        """The interactive prompt decoder as ONNX bytes for onnxruntime-web."""
+        """The interactive prompt decoder as ONNX bytes for onnxruntime-web.
+
+        Pass the same ``session_id`` you passed to ``compute_embedding``. Both halves of
+        interactive annotation then come from one model: without it the embedding is
+        fine-tuned and the decoder is the base model's, and the browser builds every
+        mask from two models at once with nothing reporting it. Omitted, the base
+        decoder is returned exactly as before.
+        """
         if model_type in CELLPOSE_MODEL_TYPES:
             raise ValueError(
                 "get_onnx_model is micro-sam only; cpsam has no ONNX prompt decoder."
             )
         await self._check_runtime_available()
-        return await self.runtime.export_onnx(model_type=model_type, quantize=quantize)
+        # Raises if the session has no trained checkpoint, which is the same refusal
+        # compute_embedding gives — so a caller cannot be handed a base decoder while
+        # believing it asked for a fine-tuned one.
+        checkpoint = self._session_checkpoint(session_id) if session_id else None
+        return await self.runtime.export_onnx(
+            model_type=model_type, quantize=quantize, checkpoint=checkpoint
+        )
 
     # === fine-tuning orchestration (async-job model) ===
 

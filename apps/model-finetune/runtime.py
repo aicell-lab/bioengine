@@ -908,8 +908,16 @@ class RuntimeApp:
         instances = segmenter.generate(**generate_kwargs)
         return np.asarray(instances).astype(np.int32)
 
-    def _export_onnx(self, model_type: str, quantize: bool) -> bytes:
-        """Export the lightweight SAM prompt decoder to ONNX bytes. Blocking."""
+    def _export_onnx(
+        self, model_type: str, quantize: bool, checkpoint: Optional[str] = None
+    ) -> bytes:
+        """Export the lightweight SAM prompt decoder to ONNX bytes. Blocking.
+
+        With ``checkpoint`` the decoder comes from that fine-tuned session, so the
+        browser decodes embeddings with the same weights that produced them. This was
+        the only one of ``_ensure_model``'s call sites in this file that passed no
+        checkpoint, which is what made interactive annotation mix two models.
+        """
         import tempfile
         import warnings
 
@@ -920,7 +928,7 @@ class RuntimeApp:
         from segment_anything.utils.onnx import SamOnnxModel
 
         device = self._device()
-        predictor, _ = self._ensure_model(model_type)
+        predictor, _ = self._ensure_model(model_type, checkpoint)
         sam = predictor.model
         with tempfile.TemporaryDirectory() as tmp:
             onnx_path = Path(tmp) / f"{model_type}.onnx"
@@ -1117,15 +1125,29 @@ class RuntimeApp:
         self,
         model_type: str = "vit_l_lm",
         quantize: bool = True,
+        checkpoint: Optional[str] = None,
     ) -> bytes:
-        cache_key = f"{model_type}:{quantize}"
+        """The prompt decoder as ONNX bytes, from ``checkpoint`` when one is given.
+
+        ``checkpoint`` is PART OF THE CACHE KEY, not just an argument. The encoder side
+        (``compute_embedding``) already serves a fine-tuned session, so without the
+        checkpoint in the key a second session asking for its own decoder would be handed
+        the first session's bytes — the wrong weights, cached, for every later caller, and
+        with nothing raising. Widening the key is therefore the correctness change and
+        threading the argument is only the plumbing.
+        """
+        cache_key = f"{model_type}:{quantize}:{checkpoint or ''}"
         if cache_key in self._onnx_cache:
             return self._onnx_cache[cache_key]
-        logger.info(f"📦 Exporting ONNX prompt decoder for '{model_type}'...")
+        label = f"{model_type}" + (f" (finetuned: {checkpoint})" if checkpoint else "")
+        logger.info(f"📦 Exporting ONNX prompt decoder for '{label}'...")
+        # Unconditional, as before: a generalist export needs the pinned zoo files, and
+        # seeding is idempotent, so a session export paying for it is a cost rather than
+        # a behaviour change. Narrowing it is a separate question from this one.
         await self._seed_generalist_base(model_type)
         async with self._gpu_lock:
             onnx_bytes = await asyncio.to_thread(
-                self._export_onnx, model_type, quantize
+                self._export_onnx, model_type, quantize, checkpoint
             )
         self._onnx_cache[cache_key] = onnx_bytes
         return onnx_bytes
