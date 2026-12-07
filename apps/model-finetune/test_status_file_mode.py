@@ -53,8 +53,10 @@ REQUIRED_MODE = 0o600
 
 
 def test_THE_WRITER_NAMES_THE_MODE_ITSELF():
-    """There is ONE documented mode, and the document has to be where the
-    next change is made. A review found 0o600 appeared only in this test file
+    """The writer exposes ONE named mode constant, and its value is 0o600.
+
+    That is all this test asserts, and the paragraphs below are why it is all it
+    CAN assert. A review found 0o600 appeared only in this test file
     and in its docstring, while `training.py`'s long comment at the mkstemp call
     explained atomicity and said nothing about the mode.
 
@@ -217,7 +219,7 @@ def test_the_mode_is_NOT_dependent_on_the_process_umask(store, monkeypatch, umas
     So the umask-independence claim rests on the explicit `os.fchmod` in the
     writer plus the mutation arm that swaps the writer for `Path.write_text`,
     not on an owner-clearing umask. Making 0o222 reachable would mean changing
-    the mutex too, which is a different row.
+    the mutex too, which is a separate change and is not attempted here.
     """
     # The suffix must be 8 chars to satisfy the id validator, so the umask is
     # padded rather than printed at its natural width.
