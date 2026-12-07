@@ -5059,6 +5059,15 @@ class EntryApp:
             # sentence no client can branch on. The code is distinct from
             # `feature_unsupported` because the cause is distinct -- nothing is
             # wrong with the trainer.
+            #
+            # NOT only a plugin's path. The built-in cellpose trainer owns
+            # `cpsam`, `cpdino` AND `cpdino-vitb` and declares
+            # `pool_contribution`, so a completed cellpose cpdino session passes
+            # the feature check and lands here too. Only `cpsam` sessions ever
+            # reach the deposit below, which is why the live cpsam pools are
+            # unaffected -- but do not read this as "externals only": that was
+            # the wrong rule, and it is what the control case in
+            # test_external_trainer_pool_contribution.py pins.
             raise trainers.TrainingRequestRefused(
                 f"contributing session {session_id} to a pool needs model type "
                 f"'cpsam'; this session is '{model_type}'. The trainer can pool, "

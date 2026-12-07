@@ -305,6 +305,45 @@ async def test_a_declaring_trainer_gets_PAST_the_feature_gate(
 
 
 @pytest.mark.asyncio
+async def test_CONTROL_a_BUILT_IN_cellpose_cpdino_session_reaches_the_same_refusal(
+    monkeypatch, a_completed_session
+):
+    """The rule "only a plugged-in trainer reaches the model-type check" is
+    FALSE, and this case exists because it was believed and written down.
+
+    The built-in cellpose trainer owns `cpsam`, `cpdino` AND `cpdino-vitb`
+    (trainers.py, its BUILTINS spec) and declares `pool_contribution`, so a
+    completed cellpose cpdino session passes the feature check and lands on the
+    model-type check exactly as an external trainer does. Every other case in
+    this file uses an external trainer, so none of them exercised a built-in
+    reaching that line — the coverage hole that let the wrong rule stand.
+
+    It also pins the one user-visible change on a built-in path: a cellpose
+    cpdino session used to get uncoded prose here and now gets a code. Still
+    refused before any pool I/O, and still a `ValueError`.
+    """
+    entry, cls = _entry_class()
+    monkeypatch.delenv(trainers.ENV_TRAINERS, raising=False)
+    a_completed_session("cellpose", model_type="cpdino")
+    with pytest.raises(trainers.TrainingRequestRefused) as exc:
+        await _contribute(_bare(cls))
+    assert (
+        exc.value.code == trainers.RefusalCode.POOL_MODEL_TYPE_UNSUPPORTED
+    ), exc.value.code
+    assert exc.value.feature is None, exc.value.feature
+    text = str(exc.value)
+    assert "cpsam" in text and "cpdino" in text, text
+    assert isinstance(exc.value, ValueError)
+    # The premise, asserted rather than assumed: this trainer really is a
+    # built-in that declares the feature. If cellpose ever stopped owning a
+    # non-cpsam type, this case would pass vacuously instead of saying so.
+    spec = trainers.builtin_spec("cellpose")
+    assert spec is not None and spec.builtin
+    assert spec.has(trainers.FEATURE_POOL_CONTRIBUTION)
+    assert "cpdino" in spec.model_types and "cpsam" in spec.model_types
+
+
+@pytest.mark.asyncio
 async def test_the_pool_refusal_survives_the_WIRE_and_is_documented(
     monkeypatch, a_completed_session
 ):
