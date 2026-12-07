@@ -131,6 +131,170 @@ take_flag() {
     BIOENGINE_WORKER_ARGS=("${cleaned[@]}")
 }
 
+# Function: read a boolean flag that BOTH this launcher and the worker need.
+#
+# take_flag is for flags only this script understands, so it strips them. This
+# one is for a flag the worker ALSO declares, so it has to answer the question
+# here AND still hand python something argparse accepts. It writes "true"/"false"
+# into READ_SHARED_FLAG_RESULT and, like take_flag, mutates
+# BIOENGINE_WORKER_ARGS in place -- so it must be called WITHOUT command
+# substitution, or the parent shell never sees the rewrite.
+#
+# ⚠ WHY THIS EXISTS, MEASURED. `--debug` used to be read with
+# `get_arg_value "--debug" "false"`, which returns the NEXT TOKEN and does not
+# remove the flag. That made the flag's meaning depend on its POSITION, and it
+# failed in opposite directions on either side:
+#
+#   --debug true          the launcher saw "true" and enabled the bind, then
+#                         forwarded `--debug true` to a store_true argument, and
+#                         the worker died at argument parsing with
+#                         "unrecognized arguments: true" before constructing
+#                         anything.
+#   --debug (last arg)    get_arg_value's `i+1 < len` test failed, so the
+#                         default "false" won: the bind SILENTLY did not happen
+#                         while the worker started normally. That is the
+#                         dangerous one -- `--debug` is how a checkout is bound
+#                         over the image's own code, so a validation run that
+#                         spells it this way measures the PUBLISHED image and
+#                         reads as a pass for the branch. Measured on a real
+#                         site: no bind line, no argparse complaint, worker up,
+#                         and the file the branch's worker writes absent.
+#   --debug --next-flag   worked, because the following token happened to be
+#                         truthy.
+#
+# So every spelling below is accepted wherever it appears, and python is handed
+# exactly the bare flag when it is on and nothing at all when it is off. An
+# explicit `--debug false` is honoured as off rather than treated as presence.
+#
+# ⚠ THE THREE RULES THAT MATTER, each put here because the obvious version of
+# this function broke one of them:
+#
+# 1. THE SAME WORDS ON BOTH SIDES OF THE SEPARATOR. `--debug True` and
+#    `--debug=True` must agree. A first cut listed True|TRUE in the space
+#    branch and only =true|=1 in the equals branch, so `--debug=True` matched
+#    nothing, was forwarded verbatim, and the worker died with
+#    "argument --debug: ignored explicit argument True". One function, one word,
+#    two answers depending on punctuation. Both branches now fold case and share
+#    one word list.
+#
+# 2. AN UNRECOGNISED VALUE IS AN ERROR, NOT A SHRUG. `--debug yes` used to take
+#    the "bare flag" branch: the bind was enabled, `yes` was LEFT in the
+#    forwarded arguments, and the worker died with "unrecognized arguments: yes"
+#    -- a spelling this launcher had just accepted. The worker declares no
+#    positionals, so a bare word after `--debug` can never be valid, and
+#    guessing which side it belongs to is what produced that. It stops here,
+#    loudly, before the container starts.
+#
+# 3. AN ABBREVIATION IS WORSE THAN A TYPO. The worker's argparse runs with
+#    allow_abbrev, so `--deb` and `--debu` parse as debug=True there, while an
+#    exact match here reads them as absent. Debug logging comes on, the /app
+#    bind does NOT happen, and the published image runs while the operator
+#    believes they are testing a checkout -- the same silent substitution this
+#    whole function exists to remove, reached through a shorter spelling. A
+#    prefix of the tag is therefore refused rather than ignored.
+read_shared_flag() {
+    local tag="$1"
+    READ_SHARED_FLAG_RESULT=false
+    local cleaned=()
+    local i=0
+    local n=${#BIOENGINE_WORKER_ARGS[@]}
+    local accepted="true/1/yes/y/on or false/0/no/n/off (case-insensitive), or no value at all"
+
+    # One word list, folded to lower case, used by BOTH separators. Rule 1.
+    #
+    # ⚠ IT ANSWERS WITH ITS EXIT STATUS, SO EVERY CALL MUST CATCH IT. A bare
+    # `_shared_flag_word "$x"; w=$?` reads correctly and is one `set -e` away
+    # from being the silent failure this whole function exists to remove: this
+    # script sets no `-e` today, but under one, the "false" answer -- exit 1 --
+    # aborts the launcher before anything starts, with no message and no result.
+    # Measured on this function, driven with `--debug false`: under `set -e`,
+    # rc=1 and empty stdout; under `set +e`, rc=0 and `RESULT=false`. So both
+    # call sites below use `|| w=$?`, where the left-hand side of `||` is exempt
+    # from `-e` and the status is captured instead of propagating.
+    _shared_flag_word() {   # 0=true 1=false 2=not a boolean word
+        case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+            true|1|yes|y|on) return 0 ;;
+            false|0|no|n|off) return 1 ;;
+            *) return 2 ;;
+        esac
+    }
+
+    while [ $i -lt $n ]; do
+        local arg="${BIOENGINE_WORKER_ARGS[i]}"
+        local head="${arg%%=*}"
+
+        # Rule 3: a strict prefix of the tag. argparse would accept it; this
+        # would not; so neither does, and the operator is told.
+        if [[ "$head" == --?* && "$head" != "$tag" && "$tag" == "$head"* ]]; then
+            echo "Error: '$arg' is an abbreviation of $tag." >&2
+            echo "       The worker's argument parser accepts abbreviations and this script does" >&2
+            echo "       not, so this would turn the worker's debug logging on while silently" >&2
+            echo "       skipping the bind of the current checkout over the image -- the run would" >&2
+            echo "       then measure the published image. Spell it $tag." >&2
+            exit 1
+        fi
+
+        if [[ "$arg" == "$tag" ]]; then
+            # ⚠ "ABSENT" AND "EMPTY" ARE DIFFERENT ANSWERS, AND `-z` CONFLATES
+            # THEM. Asking `[ -z "$next" ]` read `--debug ""` as the trailing
+            # form: it turned the bind on, did NOT consume the empty token, and
+            # forwarded it, so the worker exited with `unrecognized arguments: `
+            # -- the exact death rule 2 exists to prevent, reached from a
+            # spelling this function had just accepted. A wrapper writing
+            # `--debug "$VAR"` with VAR unset hits it. So ask about the
+            # POSITION instead, and let an empty string fall through to the
+            # word check, which refuses it just as `--debug=` is refused.
+            local next="" has_next=0
+            if [ $((i+1)) -lt $n ]; then
+                has_next=1
+                next="${BIOENGINE_WORKER_ARGS[i+1]}"
+            fi
+            if [ $has_next -eq 0 ] || [[ "$next" == -* ]]; then
+                # Bare flag: nothing follows, or what follows is somebody
+                # else's argument. This is the trailing form, and it is ON.
+                READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue
+            fi
+            local w=0; _shared_flag_word "$next" || w=$?
+            if [ "$w" -eq 0 ]; then
+                READ_SHARED_FLAG_RESULT=true; i=$((i+2)); continue
+            elif [ "$w" -eq 1 ]; then
+                READ_SHARED_FLAG_RESULT=false; i=$((i+2)); continue
+            fi
+            # Rule 2.
+            echo "Error: $tag was given the value '$next', which is not a boolean." >&2
+            echo "       Accepted: $accepted." >&2
+            echo "       Leaving it in place would forward '$next' to the worker, which declares" >&2
+            echo "       no positional arguments and would exit with 'unrecognized arguments:" >&2
+            echo "       $next'. Refusing here instead of starting a container that cannot run." >&2
+            exit 1
+        elif [[ "$head" == "$tag" && "$arg" == *=* ]]; then
+            local val="${arg#*=}"
+            local w=0; _shared_flag_word "$val" || w=$?
+            if [ "$w" -eq 0 ]; then
+                READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue
+            elif [ "$w" -eq 1 ]; then
+                READ_SHARED_FLAG_RESULT=false; i=$((i+1)); continue
+            fi
+            # Rule 1 + rule 2: the equals form refuses exactly what the space
+            # form refuses, with the same word list.
+            echo "Error: $tag was given the value '$val', which is not a boolean." >&2
+            echo "       Accepted: $accepted." >&2
+            echo "       Forwarding '$arg' verbatim would make the worker exit with" >&2
+            echo "       'argument $tag: ignored explicit argument $val'." >&2
+            exit 1
+        fi
+        cleaned+=("$arg")
+        i=$((i+1))
+    done
+    BIOENGINE_WORKER_ARGS=("${cleaned[@]}")
+    # Re-added in the one spelling the worker's argparse accepts. Position is
+    # irrelevant to a store_true, and normalising here is what stops the
+    # forwarded form depending on how the operator typed it.
+    if [ "$READ_SHARED_FLAG_RESULT" = true ]; then
+        BIOENGINE_WORKER_ARGS+=("$tag")
+    fi
+}
+
 # Same pattern as take_flag but for value-bearing launcher-only flags
 # ("--tag value" or "--tag=value"). Writes the value into TAKE_VALUE_RESULT
 # (defaulting to $2) and strips the flag + its value from BIOENGINE_WORKER_ARGS
@@ -333,8 +497,14 @@ mkdir -p $WORKER_WORKSPACE_DIR
 add_bind $WORKER_WORKSPACE_DIR $WORKER_WORKSPACE_DIR
 
 # Check if the flag `--debug` is set
-DEBUG_MODE=$(get_arg_value "--debug" "false")
-if [[ ! "$DEBUG_MODE" == "false" ]]; then
+#
+# Called WITHOUT command substitution on purpose: read_shared_flag rewrites
+# BIOENGINE_WORKER_ARGS, and a subshell would discard that rewrite while still
+# returning the right answer -- so the bind would be decided correctly and the
+# worker would still receive the un-normalised form.
+read_shared_flag "--debug"
+DEBUG_MODE=$READ_SHARED_FLAG_RESULT
+if [[ "$DEBUG_MODE" == "true" ]]; then
     echo "Debug mode is enabled. Binding current working directory ($WORKING_DIR) to /app in the container."
     echo ""
 

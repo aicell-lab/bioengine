@@ -513,7 +513,7 @@ def list_apps(as_json, worker_service_id, token, server_url):
     default=10,
     show_default=True,
     metavar="N",
-    help="Number of log lines to show per replica. Use -1 for all.",
+    help="Number of log lines to show per replica. Use -1 for all, 0 for none.",
 )
 @click.option("--json", "as_json", is_flag=True, help="Output full status as JSON.")
 @add_worker_options
@@ -607,7 +607,7 @@ def _print_single_status(app_id: str, info: dict) -> None:
     default=100,
     show_default=True,
     metavar="N",
-    help="Number of log lines to retrieve. Use -1 for all available logs.",
+    help="Number of log lines to retrieve. Use -1 for all available logs, 0 for none.",
 )
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
 @add_worker_options
@@ -849,12 +849,19 @@ def stop(app_id, yes, wait, timeout, worker_service_id, token, server_url):
                 # can rather than the default 30 per stream per replica. At the 180s default
                 # that is up to ninety reads for one stop, none of which anything looks at.
                 #
-                # **1, NOT 0.** Zero does not mean "no logs" anywhere on this path: Ray's log
-                # agent computes `lines = request.lines if request.lines else 1000`, so a
-                # falsy value becomes ONE THOUSAND lines -- about 33x the default this is
-                # trying to reduce. Measured against ray 2.55.1: tail=30 -> 30 lines,
-                # tail=0 -> 1000, tail=-1 -> everything. Skipping log collection outright
-                # would need a worker-side change and belongs in its own PR.
+                # **1, NOT 0 -- and deliberately so even though 0 now works.** A worker
+                # carrying the `logs_tail == 0` short-circuit returns no log lines for 0,
+                # which is what this poll wants. An OLDER worker does not: it forwards the
+                # value to Ray's log agent, which computes
+                # `lines = request.lines if request.lines else 1000`, so a falsy value
+                # becomes ONE THOUSAND lines -- about 33x the default this is trying to
+                # reduce. Measured against ray 2.55.1: tail=30 -> 30 lines, tail=0 -> 1000,
+                # tail=-1 -> everything.
+                #
+                # This CLI talks to whatever worker is deployed, which is routinely older
+                # than the CLI, so 0 here would be fast against a new worker and 33x worse
+                # against an old one. 1 costs one line per stream and is correct against
+                # both. Revisit only when no supported worker predates that short-circuit.
                 result = await worker.get_app_status(
                     application_ids=[app_id], logs_tail=1
                 )

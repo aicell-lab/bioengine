@@ -520,10 +520,12 @@ for deployment_name, deployment_info in status["deployments"].items():
 **Log Parameters:**
 - **`logs_tail`**: Number of most recent log lines to retrieve per replica (default: 30)
   - Set to `-1` to retrieve all available logs
+  - Set to `0` to retrieve none at all — this is the value to use to shrink a reply. The replicas are still listed, with their timestamps and any death cause; only the log lines are left out. On workers older than this one `0` meant *one thousand* lines, so when talking to an older worker use `1` rather than `0`.
   - Higher values may slow down status requests
 - **`n_previous_replica`**: Number of previous (stopped) replicas to include logs from (default: 0)
   - Useful for debugging deployments that failed and restarted
   - Includes logs from replicas that are no longer running
+  - At the default `0` an abnormally-dead replica is still reported, with its death cause and `logs_omitted: true` — you learn that something died and why without paying for its logs
 
 ## Environment Variables and Built-in Classes
 
@@ -1277,7 +1279,7 @@ The `get_app_status()` method provides comprehensive information about your depl
 
 **Parameters:**
 - **`application_ids`** *(optional)*: List of application IDs to check. If `None`, returns all deployed applications. If a single-item list, returns status directly (not wrapped in a dictionary).
-- **`logs_tail`** *(optional, default: 30)*: Number of recent log lines to retrieve per replica. Set to `-1` for all logs.
+- **`logs_tail`** *(optional, default: 30)*: Number of recent log lines to retrieve per replica. Set to `-1` for all logs, or to `0` for none at all — `0` is the value to use to shrink a reply, and the replicas are still listed with their timestamps and any death cause. (`0` meant *one thousand* lines on workers older than this, because the value was handed to Ray's log API, which reads a falsy line count as its own default of 1000. If you are talking to an older worker, use `1` rather than `0`.)
 - **`n_previous_replica`** *(optional, default: 0)*: Number of previous (stopped/failed) replicas to include logs from.
 
 **Returned Information:**
