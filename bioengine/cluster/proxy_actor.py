@@ -64,6 +64,12 @@ _DEAD_ACTOR_QUERY_LIMIT = 10_000
 #: When it does bite, the OLDEST bytes are the ones dropped, the stream resumes
 #: at a whole line, and the first line says how many bytes went. It is a stated
 #: limit, not a silent one.
+#:
+#: The whole-line guarantee holds because the trim is keyed on whether any bytes
+#: were dropped, not on whether the retained total came out over this number.
+#: Those differ: the whole-chunk eviction stops at ``>=``, so it can leave the
+#: total exactly here, and a trim conditioned on ``> this`` would be skipped
+#: just when the front had in fact been cut.
 _MAX_LOG_BYTES_PER_STREAM = 4 * 1024 * 1024
 
 date_format = "%Y-%m-%d %H:%M:%S %Z"
@@ -1716,10 +1722,24 @@ class BioEngineProxyActor:
             overflow = len(raw) - _MAX_LOG_BYTES_PER_STREAM
             raw = raw[overflow:]
             dropped_bytes += overflow
+        if dropped_bytes:
             # Start at a whole line. The cut lands wherever the byte count falls,
             # so without this the first line is a fragment of one -- and, if the
             # cut split a multi-byte character, a fragment opening with U+FFFD.
             # A reader cannot tell that from a line the replica really wrote.
+            #
+            # ⚠ KEYED ON dropped_bytes, NOT ON len(raw) > the limit. The two are
+            # not the same condition, and the difference was a live defect. The
+            # fragment comes from dropping bytes off the FRONT, which the
+            # whole-chunk eviction above also does -- and that loop stops at
+            # ``>=``, so it can leave the retained bytes EXACTLY at the limit.
+            # ``len(raw) > limit`` is then false, no trim ran, and the stream
+            # opened on a fragment: with full 64 KiB chunks that is every
+            # stream over the limit whose read also stopped partway, not a rare
+            # boundary case. Keying on "did anything get dropped" also leaves a
+            # COMPLETE log of exactly the limit alone -- which a bare ``>=``
+            # here would have trimmed and then mislabelled as truncated, since
+            # the notice below fires on the same counter.
             newline = raw.find(b"\n")
             if newline != -1:
                 dropped_bytes += newline + 1

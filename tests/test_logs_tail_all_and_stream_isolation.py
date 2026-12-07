@@ -99,6 +99,40 @@ _INVALID_STDOUT = (
     b"before the bad byte\n" + b"a line with \xff in it\n" + b"after the bad byte"
 )
 
+#: A stream whose RETAINED bytes come out EXACTLY ON the limit.
+#:
+#: ``test_over_the_byte_limit_...`` below cannot reach this case, and that is why
+#: it passed while the case was broken. It sets the limit to 100,000, which is
+#: not a multiple of ``_CHUNK``, so whole-chunk eviction always leaves a total
+#: STRICTLY OVER the limit and the whole-line trim always runs. Make the limit a
+#: multiple of the chunk size and that stops holding: the eviction loop stops at
+#: ``>=``, so with full chunks it can leave the total EQUAL to the limit, and a
+#: trim guarded on ``len(raw) > limit`` is then skipped on a stream whose front
+#: has in fact been cut.
+#:
+#: 8 newline-separated records of 10,000 arrows. The arithmetic that makes the
+#: case bite is asserted here rather than left to the reader: byte ``_CHUNK`` --
+#: the first byte kept once the opening chunk is evicted -- lands inside a 3-byte
+#: character AND inside a record, so a skipped trim shows up twice over, as a
+#: leading U+FFFD and as a fragment of a line.
+_EXACT_RECORD = _ARROW * 10_000
+_EXACT_STDOUT = b"\n".join([_EXACT_RECORD] * 8)
+#: Byte offset where the third record starts: two records plus their newlines.
+_THIRD_RECORD_AT = (len(_EXACT_RECORD) + 1) * 2
+assert (
+    len(_EXACT_STDOUT) > 3 * _CHUNK
+), "fewer than 4 chunks, so stopping after 3 would never happen and the case is vacuous"
+assert (
+    _EXACT_STDOUT.find(b"\n", _CHUNK) > _CHUNK
+), "byte _CHUNK is a newline or past the last one, so a skipped trim would cut nothing"
+assert (
+    _THIRD_RECORD_AT < _CHUNK < _THIRD_RECORD_AT + len(_EXACT_RECORD)
+), "byte _CHUNK is not inside the third record, so the offset arithmetic below is wrong"
+assert (_CHUNK - _THIRD_RECORD_AT) % 3 != 0, (
+    "byte _CHUNK falls on a character boundary, so a skipped trim would leave no "
+    "U+FFFD and the case would only be half visible"
+)
+
 
 class _ChunkedLog:
     """Faithful stand-in for ``ray.util.state.get_log``.
@@ -418,6 +452,126 @@ def test_over_the_byte_limit_keeps_the_newest_and_says_what_it_dropped(monkeypat
     assert "�" not in logs["stdout"][1], (
         "the cut split a character and left a replacement char at the start of a "
         f"line the replica is supposed to have written: {logs['stdout'][1]!r}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The limit's EXACT boundary. The case above trims on every run because its
+# limit is not a multiple of the chunk size; these three cover the boundary it
+# therefore never visits, where the retained total comes out EQUAL to the limit.
+# ---------------------------------------------------------------------------
+
+
+def _at_the_limit(monkeypatch):
+    """A read whose retained bytes come out equal to the limit, stopped partway.
+
+    Stopping partway is not decoration: a stream read to the end finishes on a
+    SHORT chunk, which drags the retained total below the limit and lets the
+    trim run. Landing exactly on the limit needs every retained chunk to be
+    full, so the read has to end on a chunk boundary -- which is what a stream
+    that breaks does.
+    """
+    monkeypatch.setattr(
+        "bioengine.cluster.proxy_actor._MAX_LOG_BYTES_PER_STREAM",
+        2 * _CHUNK,
+        raising=False,
+    )
+    _install(
+        monkeypatch,
+        stdout=_EXACT_STDOUT,
+        stderr=b"",
+        fail_after={"out": (3, ConnectionError("Connection broken: IncompleteRead"))},
+    )
+    return _call(_actor(), actor_id="a1", tail=-1)["stdout"]
+
+
+def test_the_fixture_really_retains_exactly_the_limit():
+    """Passes in BOTH arms by design: a statement about the bytes, not the code.
+
+    It replays the eviction the code performs, on the fixture, with nothing
+    under test -- so the two cases below rest on something other than the
+    author's arithmetic. Without this, a fixture that quietly stopped landing on
+    the boundary would turn both of them into vacuous passes.
+    """
+    cap = 2 * _CHUNK
+    kept, kept_bytes, dropped = [], 0, 0
+    for sent, i in enumerate(range(0, len(_EXACT_STDOUT), _CHUNK)):
+        if sent >= 3:
+            break
+        kept.append(_EXACT_STDOUT[i : i + _CHUNK])
+        kept_bytes += len(kept[-1])
+        while kept and kept_bytes - len(kept[0]) >= cap:
+            dropped += len(kept[0])
+            kept_bytes -= len(kept[0])
+            kept.pop(0)
+    raw = b"".join(kept)
+    assert dropped > 0, "nothing was evicted, so no trim is owed and the case is empty"
+    assert len(raw) == cap, f"retained {len(raw)} bytes, not the limit {cap}"
+    assert not len(raw) > cap, (
+        "a `> limit` guard would fire on this fixture, so it is not exercising the "
+        "exact-boundary case at all"
+    )
+    assert raw.decode("utf-8", errors="replace").startswith("�"), (
+        "the retained region does not open mid-character, so a skipped trim would "
+        "leave no U+FFFD to detect"
+    )
+
+
+def test_a_stream_retained_at_exactly_the_limit_still_starts_at_a_whole_line(
+    monkeypatch,
+):
+    """The front was cut, so the stream still owes the reader a whole first line.
+
+    A trim conditioned on the retained total being OVER the limit is skipped
+    here, and the stream comes back opening on a fragment of a line the replica
+    never wrote that way, carrying U+FFFD from the split character. The
+    condition that holds is "were any bytes dropped", which is what produces the
+    fragment in the first place.
+    """
+    out = _at_the_limit(monkeypatch)
+    assert "omitted" in out[0], (
+        "the front was cut without the stream saying so; first line was: " f"{out[0]!r}"
+    )
+    assert (
+        "stopped early" in out[-1]
+    ), f"the read broke partway and the stream does not say so: {out[-1]!r}"
+    assert "�" not in out[1], (
+        "the retained region began inside a character and was not trimmed to a "
+        f"line, so the first line opens with a replacement char: {out[1]!r}"
+    )
+    assert out[1] == _EXACT_RECORD.decode(), (
+        "the first line after the notice is not a whole record, i.e. the stream "
+        f"resumed mid-line: {out[1][:40]!r}... ({len(out[1])} chars, expected "
+        f"{len(_EXACT_RECORD.decode())})"
+    )
+
+
+def test_a_complete_stream_of_exactly_the_limit_is_left_alone(monkeypatch):
+    """The control that separates the fix from relaxing the guard to ``>=``.
+
+    A stream that is exactly the limit and was read to the end had NOTHING
+    dropped, so it is not truncated and must come back whole, with no notice.
+    Relaxing the trim to ``len(raw) >= limit`` would fire here, eat the first
+    line, and then label an intact log as truncated -- because the notice is
+    driven by the same counter the trim increments. Keying the trim on
+    ``dropped_bytes`` leaves this case untouched.
+    """
+    monkeypatch.setattr(
+        "bioengine.cluster.proxy_actor._MAX_LOG_BYTES_PER_STREAM",
+        2 * _CHUNK,
+        raising=False,
+    )
+    whole = _EXACT_STDOUT[: 2 * _CHUNK]
+    assert len(whole) == 2 * _CHUNK, "the control's fixture is not exactly the limit"
+    _install(monkeypatch, stdout=whole, stderr=b"")
+    out = _call(_actor(), actor_id="a1", tail=-1)["stdout"]
+    assert "omitted" not in out[0], (
+        "an intact stream of exactly the limit was labelled truncated: "
+        f"{out[0][:80]!r}"
+    )
+    assert out[0] == _EXACT_RECORD.decode(), (
+        "the first line of an intact stream was trimmed away: "
+        f"{out[0][:40]!r}... ({len(out[0])} chars)"
     )
 
 
