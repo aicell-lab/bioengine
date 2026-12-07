@@ -45,7 +45,9 @@ reading of a FAIL is "fix the model". So the exit codes separate them:
 | 8 | polling could not reach the run | **no** |
 | 9 | could not connect, or the submit was refused | **no** |
 | 10 | the run was CANCELLED | **no** |
+| 11 | the HARNESS itself could not run | **no** |
 | 64 | bad usage (unknown flag, missing argument) | **no** |
+| 130 | interrupted (SIGINT, or cancelled from outside) | **no** |
 
 Everything in the right-hand "no" column is in `NOT_A_PACKAGE_VERDICT`, which
 this module exports so a caller can branch on "did this even run" without
@@ -54,6 +56,25 @@ re-deriving the list.
 64 rather than argparse's default of 2 on purpose: 2 already means "passed but
 the inference check was SKIPPED", so leaving argparse there would let a mistyped
 flag be read as a verdict about a model.
+
+11 and 130 exist for the same reason, one layer further down: **CPython exits 1
+for both a string `SystemExit` and an uncaught `CancelledError`**, and 1 is this
+script's code for "the package failed its test". So neither may be left to
+Python's default. Measured 2026-12-07 on CPython 3.8.10 and 3.11.18 (the CI
+image), out of `asyncio.run`:
+
+| raised | exit status |
+|---|---|
+| `SystemExit("HARNESS-BROKEN: …")` | **1** — the defect |
+| `SystemExit(11)` | 11 |
+| `KeyboardInterrupt` | 130 |
+| `asyncio.CancelledError` | **1** — the defect |
+
+Hence: the harness-broken check raises `SystemExit(EXIT_HARNESS_BROKEN)` and
+prints its explanation itself, `KeyboardInterrupt` is left to propagate (130 is
+already what CPython produces, and it is listed above so a caller branching on
+the set recognises it), and `CancelledError` is converted explicitly, because
+propagating *that* one is indistinguishable from a failed package.
 
 7 and 8 are the ones that bite. A run whose artifact does not exist comes back
 `state: failed` with `result={"error": ...}` — a non-empty dict, so a "no
@@ -143,12 +164,24 @@ EXIT_SUBMIT_FAILED = 9
 # good" are different things for a caller to do next, and stdout was the only
 # way to tell them apart.
 EXIT_CANCELLED = 10
+# The harness itself could not run: the service did not resolve to the dict of
+# callables this script calls. Its own code because it is not a statement about
+# any package. It MUST be an int passed to SystemExit -- a string SystemExit
+# makes CPython exit 1, which is "the package failed its test". That was this
+# path's behaviour until round 2 found it, and it is the same defect as F1 and
+# B1 reached through the one route those fixes did not cover.
+EXIT_HARNESS_BROKEN = 11
 # EX_USAGE from sysexits.h. NOT argparse's default of 2, because 2 is this
 # script's code for "passed but the inference check was SKIPPED" -- a verdict
 # about a package. Leaving argparse on 2 would let a mistyped flag be read as a
 # statement about a model, which is the same confusion the 7/8 split exists to
 # remove, one layer up.
 EXIT_USAGE = 64
+# 128 + SIGINT, which is already what CPython produces for an uncaught
+# KeyboardInterrupt (measured on 3.8.10 and 3.11.18), so that one is left to
+# propagate. An uncaught CancelledError exits 1 instead, so it is converted to
+# this code rather than propagated -- see the table in the module docstring.
+EXIT_INTERRUPTED = 130
 
 # Exit codes that are NOT a verdict on the package. Kept as data so a caller can
 # import it and branch on "did this even run" without duplicating the list.
@@ -158,7 +191,7 @@ EXIT_USAGE = 64
 NOT_A_PACKAGE_VERDICT = frozenset(
     {EXIT_UNTRUSTWORTHY, EXIT_TIMEOUT, EXIT_NO_REPORT,
      EXIT_RUN_FAILED, EXIT_POLL_UNREACHABLE, EXIT_SUBMIT_FAILED,
-     EXIT_CANCELLED, EXIT_USAGE}
+     EXIT_CANCELLED, EXIT_HARNESS_BROKEN, EXIT_USAGE, EXIT_INTERRUPTED}
 )
 
 
@@ -209,10 +242,15 @@ async def _connect(server_url: str, service_id: str):
     server = await connect_to_server({"server_url": server_url})
     svc = await server.get_service(service_id)
     if not hasattr(svc, "__getitem__"):
-        raise SystemExit(
-            "HARNESS-BROKEN: the service did not resolve to a dict of callables; "
-            "svc['test'] is how this service is called and that is not available"
-        )
+        # The message is printed here, and the SystemExit carries an INT.
+        # Passing this text to SystemExit instead -- which is what this did
+        # until round 2 -- makes CPython print it and exit 1, and 1 is this
+        # script's code for "the package failed its test".
+        print("VERDICT: UNKNOWN -- HARNESS-BROKEN: the service did not resolve "
+              "to a dict of callables; svc['test'] is how this service is "
+              "called and that is not available. No test was submitted, so "
+              "there is no verdict on the package.", file=sys.stderr)
+        raise SystemExit(EXIT_HARNESS_BROKEN)
     return server, svc
 
 
@@ -298,11 +336,25 @@ def _verdict(report: Dict[str, Any], allow_skipped: bool) -> tuple:
     return False, EXIT_INFERENCE_OTHER, lines
 
 
-def _report_submit_failure(what: str, exc: BaseException) -> int:
-    """Print a cause and return the non-verdict code for a failed submit."""
+def _report_submit_failure(what: str, exc: BaseException,
+                           may_be_queued: bool = False) -> int:
+    """Print a cause and return the non-verdict code for a failed submit.
+
+    ``may_be_queued`` exists because the two call sites can claim different
+    things. If the CONNECT failed, nothing reached the server and "no test was
+    ever submitted" is true. If the SUBMIT failed, it may have been an RPC that
+    timed out after the server already queued the run -- and with
+    ``cache=skip`` a queued run goes on to publish a report. Round 2 found the
+    old wording claiming the stronger thing in both cases.
+    """
     causes = _error_summary(exc) or [f"{type(exc).__name__}: {str(exc)[:400]}"]
-    print(f"VERDICT: UNKNOWN -- {what} failed, so no test was ever submitted "
-          f"and there is no verdict on the package.")
+    if may_be_queued:
+        print(f"VERDICT: UNKNOWN -- {what} failed, so there is no run id to "
+              f"poll and no verdict on the package. A run may nevertheless "
+              f"have been queued on the server.")
+    else:
+        print(f"VERDICT: UNKNOWN -- {what} failed, so no test was ever "
+              f"submitted and there is no verdict on the package.")
     for line in causes:
         print(f"  cause: {line}")
     return EXIT_SUBMIT_FAILED
@@ -318,7 +370,15 @@ async def main(argv=None) -> int:
     try:
         server, svc = await _connect(args.server_url, args.service_id)
     except SystemExit:
+        # Already carries a non-verdict int code (EXIT_HARNESS_BROKEN) and has
+        # printed its own reason.
         raise
+    except KeyboardInterrupt:
+        raise                                   # CPython exits 130 for this
+    except asyncio.CancelledError:
+        print("VERDICT: UNKNOWN -- cancelled while connecting; no test was "
+              "submitted and there is no verdict on the package.")
+        return EXIT_INTERRUPTED                 # propagating it would exit 1
     except BaseException as e:  # noqa: BLE001 - any failure here means the same
         return _report_submit_failure(
             f"connecting to {args.server_url} for service {args.service_id}", e)
@@ -338,8 +398,16 @@ async def main(argv=None) -> int:
     t0 = time.time()
     try:
         run_id = await svc["test"](**kwargs)
+    except KeyboardInterrupt:
+        raise                                   # CPython exits 130 for this
+    except asyncio.CancelledError:
+        print("VERDICT: UNKNOWN -- cancelled while submitting; there is no run "
+              "id to poll and no verdict on the package. A run may "
+              "nevertheless have been queued on the server.")
+        return EXIT_INTERRUPTED                 # propagating it would exit 1
     except BaseException as e:  # noqa: BLE001 - see above
-        return _report_submit_failure("submitting the test", e)
+        return _report_submit_failure("submitting the test", e,
+                                      may_be_queued=True)
     print(f"  test_run_id: {run_id}", flush=True)
 
     last: Optional[Dict[str, Any]] = None

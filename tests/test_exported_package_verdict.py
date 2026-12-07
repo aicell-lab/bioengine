@@ -33,6 +33,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import pathlib
+import sys
+import types
 
 import pytest
 
@@ -110,7 +112,8 @@ def test_the_exit_codes_are_all_distinct() -> None:
         MOD.EXIT_OK, MOD.EXIT_STATUS_NOT_PASSED, MOD.EXIT_INFERENCE_SKIPPED,
         MOD.EXIT_INFERENCE_OTHER, MOD.EXIT_UNTRUSTWORTHY, MOD.EXIT_TIMEOUT,
         MOD.EXIT_NO_REPORT, MOD.EXIT_RUN_FAILED, MOD.EXIT_POLL_UNREACHABLE,
-        MOD.EXIT_SUBMIT_FAILED, MOD.EXIT_CANCELLED, MOD.EXIT_USAGE,
+        MOD.EXIT_SUBMIT_FAILED, MOD.EXIT_CANCELLED, MOD.EXIT_HARNESS_BROKEN,
+        MOD.EXIT_USAGE, MOD.EXIT_INTERRUPTED,
     ]
     assert len(set(codes)) == len(codes), codes
     assert MOD.EXIT_OK == 0, "a caller treats 0 as success; it cannot move"
@@ -127,7 +130,18 @@ def test_not_a_package_verdict_names_exactly_the_non_verdicts() -> None:
         # set -- which exporting it invites -- would have read a mistyped flag
         # as a statement about a model.
         MOD.EXIT_USAGE,
+        # Round 2 added both of these, for one reason: CPython exits 1 -- "the
+        # package failed its test" -- for a string SystemExit and for an
+        # uncaught CancelledError. 11 is raised as an int so it cannot land on
+        # 1; 130 is what CPython gives an uncaught KeyboardInterrupt, left to
+        # propagate and named here so a caller still reads it as "no verdict".
+        MOD.EXIT_HARNESS_BROKEN,
+        MOD.EXIT_INTERRUPTED,
     }
+    assert MOD.EXIT_STATUS_NOT_PASSED not in MOD.NOT_A_PACKAGE_VERDICT, (
+        "1 is the code every defect in this class collapsed onto; it is a "
+        "verdict about the package and must never be in this set"
+    )
     for verdict_code in (MOD.EXIT_OK, MOD.EXIT_STATUS_NOT_PASSED,
                          MOD.EXIT_INFERENCE_SKIPPED, MOD.EXIT_INFERENCE_OTHER):
         assert verdict_code not in MOD.NOT_A_PACKAGE_VERDICT
@@ -346,20 +360,138 @@ def test_a_refused_submit_is_not_a_package_verdict(monkeypatch, capsys) -> None:
     assert code == MOD.EXIT_SUBMIT_FAILED
     out = capsys.readouterr().out
     assert "ValueError: model_id must not be empty" in out
+    # Round 2, R2-2: this site cannot claim nothing was submitted. A refusal
+    # may be an RPC that timed out after the server queued the run. The
+    # connect site, where nothing could have reached the server, still does.
+    assert "no test was ever submitted" not in out
+    assert "may nevertheless have been queued" in out
 
 
-def test_a_connect_systemexit_still_propagates(monkeypatch) -> None:
-    """``_connect`` raises SystemExit for a service that is not a dict.
+def test_the_real_connect_exits_harness_broken_not_a_package_verdict(
+        monkeypatch, capsys) -> None:
+    """The REAL ``_connect``, against a service that is not a dict of callables.
 
-    That is a HARNESS-BROKEN condition, not a submit failure, and must not be
-    swallowed into exit 9 as though the service had merely been unreachable.
+    Round 2 of review found this path exiting **1** — this script's code for
+    "the package failed its test" — because the ``SystemExit`` carried a
+    STRING, and CPython exits 1 for a string ``SystemExit``. Measured
+    2026-12-07 out of ``asyncio.run`` on CPython 3.8.10 and on 3.11.18 (the CI
+    image): ``SystemExit("HARNESS-BROKEN: …")`` → 1, ``SystemExit(11)`` → 11.
+
+    **The previous version of this arm is why the defect survived.** It
+    asserted only ``pytest.raises(SystemExit)``, which the defect satisfies
+    perfectly, so it pinned the broken behaviour instead of catching it. The
+    assertion that matters is on the CODE, and it is made against the real
+    function rather than a stub of it — a stub would only re-state what this
+    test already believes.
+    """
+    class _NotADict:
+        """What a service resolves to when it is not the dict of callables."""
+
+    fake = types.ModuleType("hypha_rpc")
+
+    async def _connect_to_server(config):
+        class _Server:
+            async def get_service(self, service_id):
+                return _NotADict()
+        return _Server()
+
+    fake.connect_to_server = _connect_to_server
+    monkeypatch.setitem(sys.modules, "hypha_rpc", fake)
+
+    with pytest.raises(SystemExit) as exc:
+        asyncio.run(MOD._connect("https://example.invalid", "ws/svc"))
+
+    assert exc.value.code == MOD.EXIT_HARNESS_BROKEN
+    assert exc.value.code in MOD.NOT_A_PACKAGE_VERDICT
+    assert exc.value.code != MOD.EXIT_STATUS_NOT_PASSED, \
+        "1 means the package failed its test; this is a broken harness"
+    assert isinstance(exc.value.code, int), \
+        "a string code makes CPython exit 1, which is the defect itself"
+    assert "HARNESS-BROKEN" in capsys.readouterr().err, \
+        "an int SystemExit prints nothing, so the reason must be printed here"
+
+
+def test_main_propagates_the_harness_broken_code_unchanged(monkeypatch) -> None:
+    """``main`` re-raises that SystemExit rather than folding it into exit 9.
+
+    The code has to survive the trip: a HARNESS-BROKEN condition is not a
+    submit failure, and it is not a verdict on any package either.
     """
     async def _sysexit(server_url, service_id):
-        raise SystemExit("HARNESS-BROKEN: not a dict of callables")
+        raise SystemExit(MOD.EXIT_HARNESS_BROKEN)
 
     monkeypatch.setattr(MOD, "_connect", _sysexit)
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc:
         asyncio.run(MOD.main(["some-model"]))
+    assert exc.value.code == MOD.EXIT_HARNESS_BROKEN
+    assert exc.value.code in MOD.NOT_A_PACKAGE_VERDICT
+
+
+def test_a_cancelled_connect_is_not_a_package_verdict(monkeypatch) -> None:
+    """A ``CancelledError`` must be converted, NOT propagated.
+
+    Review suggested letting ``KeyboardInterrupt`` and ``CancelledError`` both
+    propagate. Half of that is safe and half is the R2-1 defect again:
+    measured on 3.8.10 and 3.11.18, an uncaught ``KeyboardInterrupt`` out of
+    ``asyncio.run`` exits 130, but an uncaught ``CancelledError`` exits **1**.
+    So this one is converted explicitly.
+    """
+    async def _cancel(server_url, service_id):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(MOD, "_connect", _cancel)
+    code = asyncio.run(MOD.main(["some-model"]))
+    assert code == MOD.EXIT_INTERRUPTED
+    assert code in MOD.NOT_A_PACKAGE_VERDICT
+    assert code != MOD.EXIT_STATUS_NOT_PASSED, "1 is what propagating it gives"
+
+
+def test_a_cancelled_submit_says_a_run_may_be_queued(monkeypatch, capsys) -> None:
+    """And it must not claim nothing was submitted.
+
+    Cancelled mid-submit, the run may already be queued server-side — and with
+    ``cache=skip`` a queued run goes on to publish a report.
+    """
+    class _CancelSvc(dict):
+        def __init__(self):
+            async def _test(**kwargs):
+                raise asyncio.CancelledError()
+
+            async def _get(**kwargs):
+                raise AssertionError("must not be polled; no run id exists")
+
+            super().__init__(test=_test, get_test_status=_get)
+
+    code = _run_main(monkeypatch, _CancelSvc(), ["some-model"])
+    assert code == MOD.EXIT_INTERRUPTED
+    assert code in MOD.NOT_A_PACKAGE_VERDICT
+    out = capsys.readouterr().out
+    assert "may nevertheless have been queued" in out
+    assert "no test was ever submitted" not in out, "that is the overclaim"
+
+
+def test_keyboard_interrupt_propagates_rather_than_becoming_a_submit_failure(
+        monkeypatch) -> None:
+    """Ctrl-C is not a refused submit, and 130 is already in the set.
+
+    Left to propagate on purpose: CPython's own 130 is correct and is listed in
+    ``NOT_A_PACKAGE_VERDICT``, so a caller branching on the set still reads it
+    as "no verdict". Swallowing it into 9 would report a cause that never
+    happened.
+    """
+    class _KbSvc(dict):
+        def __init__(self):
+            async def _test(**kwargs):
+                raise KeyboardInterrupt()
+
+            async def _get(**kwargs):
+                raise AssertionError("must not be polled")
+
+            super().__init__(test=_test, get_test_status=_get)
+
+    with pytest.raises(KeyboardInterrupt):
+        _run_main(monkeypatch, _KbSvc(), ["some-model"])
+    assert MOD.EXIT_INTERRUPTED in MOD.NOT_A_PACKAGE_VERDICT
 
 
 def test_a_cancelled_run_is_not_a_package_verdict(monkeypatch) -> None:
