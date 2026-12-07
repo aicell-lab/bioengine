@@ -110,6 +110,7 @@ def test_the_exit_codes_are_all_distinct() -> None:
         MOD.EXIT_OK, MOD.EXIT_STATUS_NOT_PASSED, MOD.EXIT_INFERENCE_SKIPPED,
         MOD.EXIT_INFERENCE_OTHER, MOD.EXIT_UNTRUSTWORTHY, MOD.EXIT_TIMEOUT,
         MOD.EXIT_NO_REPORT, MOD.EXIT_RUN_FAILED, MOD.EXIT_POLL_UNREACHABLE,
+        MOD.EXIT_SUBMIT_FAILED, MOD.EXIT_CANCELLED, MOD.EXIT_USAGE,
     ]
     assert len(set(codes)) == len(codes), codes
     assert MOD.EXIT_OK == 0, "a caller treats 0 as success; it cannot move"
@@ -120,6 +121,12 @@ def test_not_a_package_verdict_names_exactly_the_non_verdicts() -> None:
     assert MOD.NOT_A_PACKAGE_VERDICT == {
         MOD.EXIT_UNTRUSTWORTHY, MOD.EXIT_TIMEOUT, MOD.EXIT_NO_REPORT,
         MOD.EXIT_RUN_FAILED, MOD.EXIT_POLL_UNREACHABLE,
+        MOD.EXIT_SUBMIT_FAILED, MOD.EXIT_CANCELLED,
+        # Review found this one missing while the documented table already
+        # called 64 "not a verdict on the package". A caller branching on this
+        # set -- which exporting it invites -- would have read a mistyped flag
+        # as a statement about a model.
+        MOD.EXIT_USAGE,
     }
     for verdict_code in (MOD.EXIT_OK, MOD.EXIT_STATUS_NOT_PASSED,
                          MOD.EXIT_INFERENCE_SKIPPED, MOD.EXIT_INFERENCE_OTHER):
@@ -272,9 +279,106 @@ def test_error_summary_is_empty_for_nothing_and_survives_junk() -> None:
     assert MOD._error_summary("just some prose with no exception in it") == []
 
 
+def test_error_summary_honours_its_limit() -> None:
+    """``limit`` was unexercised: setting it to 1 left the whole suite green.
+
+    The first version of this arm passed ``limit=`` on every call, so it tested
+    the parameter and never the DEFAULT — and the mutant that matters changes
+    the default. Measured: with every assertion passing ``limit`` explicitly,
+    flipping the default from 3 to 1 still gave 26 passed. The default is
+    asserted first now, which is the thing callers actually get.
+    """
+    many = "\n".join(
+        f"ValueError: distinct failure number {i}" for i in range(5)
+    )
+    assert len(MOD._error_summary(many)) == 3, (
+        "the DEFAULT limit is what every caller in this script relies on"
+    )
+    assert len(MOD._error_summary(many, limit=1)) == 1
+    assert len(MOD._error_summary(many, limit=99)) == 5, (
+        "a limit above the number of distinct causes must not pad or truncate"
+    )
+
+
+# --- connecting and submitting: nothing was queued, so nothing is a verdict ---
+
+
+def test_a_failure_to_connect_is_not_a_package_verdict(monkeypatch, capsys) -> None:
+    """An unreachable server exited 1, i.e. "the package failed its test".
+
+    Review measured this: `--server-url https://no-such-host.invalid` produced a
+    bare `socket.gaierror` traceback, exit 1, and no VERDICT line at all. Same
+    class of defect as round 1's F1.
+    """
+    async def _boom(server_url, service_id):
+        raise OSError("[Errno -2] Name or service not known")
+
+    monkeypatch.setattr(MOD, "_connect", _boom)
+    code = asyncio.run(MOD.main(["some-model"]))
+    assert code == MOD.EXIT_SUBMIT_FAILED
+    assert code in MOD.NOT_A_PACKAGE_VERDICT
+    assert code != MOD.EXIT_STATUS_NOT_PASSED, "this is the sign that flipped"
+    out = capsys.readouterr().out
+    assert "no test was ever submitted" in out
+    assert "Name or service not known" in out, "the cause must be printed"
+
+
+def test_a_refused_submit_is_not_a_package_verdict(monkeypatch, capsys) -> None:
+    """``test()`` raising synchronously must not read as a model verdict.
+
+    This is the exact shape of round 1's F1 (`TypeError` from an unknown kwarg).
+    Removing the flag that triggered it did not close the path.
+    """
+    class _RaisingSvc(dict):
+        def __init__(self):
+            async def _test(**kwargs):
+                raise RuntimeError(
+                    "RemoteError:Traceback (most recent call last):\n"
+                    "ValueError: model_id must not be empty"
+                )
+
+            async def _get(**kwargs):
+                raise AssertionError("must not be polled; nothing was submitted")
+
+            super().__init__(test=_test, get_test_status=_get)
+
+    code = _run_main(monkeypatch, _RaisingSvc(), ["some-model"])
+    assert code == MOD.EXIT_SUBMIT_FAILED
+    out = capsys.readouterr().out
+    assert "ValueError: model_id must not be empty" in out
+
+
+def test_a_connect_systemexit_still_propagates(monkeypatch) -> None:
+    """``_connect`` raises SystemExit for a service that is not a dict.
+
+    That is a HARNESS-BROKEN condition, not a submit failure, and must not be
+    swallowed into exit 9 as though the service had merely been unreachable.
+    """
+    async def _sysexit(server_url, service_id):
+        raise SystemExit("HARNESS-BROKEN: not a dict of callables")
+
+    monkeypatch.setattr(MOD, "_connect", _sysexit)
+    with pytest.raises(SystemExit):
+        asyncio.run(MOD.main(["some-model"]))
+
+
 def test_a_cancelled_run_is_not_a_package_verdict(monkeypatch) -> None:
-    svc = _StubSvc({"state": "cancelled", "result": {}})
+    """The payload must be the one the service really sends.
+
+    This arm used ``result: {}``, which is NOT what a cancel produces. The app
+    does ``update(job, state="cancelled", result={"error": "cancelled"})``, a
+    NON-EMPTY dict -- the same shape that made F3 a defect. With the empty stub
+    the cancelled branch was unfenced: deleting it left the whole suite green,
+    because an empty result fell through to the no-report branch and still
+    landed in NOT_A_PACKAGE_VERDICT by accident. With the real payload, deleting
+    the branch exits 1 and prints "status is None".
+    """
+    svc = _StubSvc({"state": "cancelled", "result": {"error": "cancelled"}})
     code = _run_main(monkeypatch, svc, ["whatever"])
+    assert code == MOD.EXIT_CANCELLED, (
+        "a cancelled run has its own code, and must not be reachable only by "
+        "falling through to the no-report branch"
+    )
     assert code in MOD.NOT_A_PACKAGE_VERDICT
 
 

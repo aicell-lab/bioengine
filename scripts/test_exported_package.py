@@ -43,7 +43,13 @@ reading of a FAIL is "fix the model". So the exit codes separate them:
 | 6 | terminal state carrying no report at all | no |
 | 7 | the RUN failed (`state: failed`) | **no** |
 | 8 | polling could not reach the run | **no** |
+| 9 | could not connect, or the submit was refused | **no** |
+| 10 | the run was CANCELLED | **no** |
 | 64 | bad usage (unknown flag, missing argument) | **no** |
+
+Everything in the right-hand "no" column is in `NOT_A_PACKAGE_VERDICT`, which
+this module exports so a caller can branch on "did this even run" without
+re-deriving the list.
 
 64 rather than argparse's default of 2 on purpose: 2 already means "passed but
 the inference check was SKIPPED", so leaving argparse there would let a mistyped
@@ -125,6 +131,18 @@ EXIT_TIMEOUT = 5
 EXIT_NO_REPORT = 6
 EXIT_RUN_FAILED = 7
 EXIT_POLL_UNREACHABLE = 8
+# Could not reach the service, or the submit itself was refused. Separate from 8
+# because nothing was ever queued: there is no run to come back to. Review found
+# this path exiting 1 -- an uncaught exception from `_connect` or from `test()`
+# propagated out of `main` and Python exited 1, which is this script's code for
+# "the package failed its test". That is the same defect round 1 refused as F1;
+# removing the one flag that triggered it left the path open.
+EXIT_SUBMIT_FAILED = 9
+# A cancelled run gets its own code rather than sharing 7. Both mean "no verdict
+# was produced", but "someone cancelled this, retry" and "it failed, perhaps for
+# good" are different things for a caller to do next, and stdout was the only
+# way to tell them apart.
+EXIT_CANCELLED = 10
 # EX_USAGE from sysexits.h. NOT argparse's default of 2, because 2 is this
 # script's code for "passed but the inference check was SKIPPED" -- a verdict
 # about a package. Leaving argparse on 2 would let a mistyped flag be read as a
@@ -134,9 +152,13 @@ EXIT_USAGE = 64
 
 # Exit codes that are NOT a verdict on the package. Kept as data so a caller can
 # import it and branch on "did this even run" without duplicating the list.
+# EXIT_USAGE belongs here: the documented table calls 64 "not a verdict on the
+# package", and a caller branching on this set -- which is what exporting it
+# invites -- would otherwise read a mistyped flag as a statement about a model.
 NOT_A_PACKAGE_VERDICT = frozenset(
     {EXIT_UNTRUSTWORTHY, EXIT_TIMEOUT, EXIT_NO_REPORT,
-     EXIT_RUN_FAILED, EXIT_POLL_UNREACHABLE}
+     EXIT_RUN_FAILED, EXIT_POLL_UNREACHABLE, EXIT_SUBMIT_FAILED,
+     EXIT_CANCELLED, EXIT_USAGE}
 )
 
 
@@ -244,8 +266,9 @@ def _verdict(report: Dict[str, Any], allow_skipped: bool) -> tuple:
     if ic.get("error"):
         lines.append(f"  inference reason : {str(ic['error'])[:300]}")
     if report.get("report_is_trustworthy") is False:
-        lines.append("  report_is_trustworthy: FALSE -- the report itself is not "
-                     "reliable; treat this as a failure whatever the status says")
+        lines.append("  report_is_trustworthy: FALSE -- the report disowns "
+                     "itself, so it is not a verdict about the package either "
+                     "way. Do NOT read it as 'the model is bad'; re-run it.")
         return False, EXIT_UNTRUSTWORTHY, lines
 
     if status != "passed":
@@ -275,9 +298,30 @@ def _verdict(report: Dict[str, Any], allow_skipped: bool) -> tuple:
     return False, EXIT_INFERENCE_OTHER, lines
 
 
+def _report_submit_failure(what: str, exc: BaseException) -> int:
+    """Print a cause and return the non-verdict code for a failed submit."""
+    causes = _error_summary(exc) or [f"{type(exc).__name__}: {str(exc)[:400]}"]
+    print(f"VERDICT: UNKNOWN -- {what} failed, so no test was ever submitted "
+          f"and there is no verdict on the package.")
+    for line in causes:
+        print(f"  cause: {line}")
+    return EXIT_SUBMIT_FAILED
+
+
 async def main(argv=None) -> int:
     args = _parse_args(argv)
-    server, svc = await _connect(args.server_url, args.service_id)
+
+    # WRAPPED, because an uncaught exception here exits 1 -- which this script
+    # uses to mean "the package failed its test". An unreachable server, a
+    # service id that does not resolve, or a synchronous refusal from test()
+    # would all have been reported as a verdict about the model.
+    try:
+        server, svc = await _connect(args.server_url, args.service_id)
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001 - any failure here means the same
+        return _report_submit_failure(
+            f"connecting to {args.server_url} for service {args.service_id}", e)
 
     kwargs: Dict[str, Any] = {"model_id": args.model_id}
     if args.stage:
@@ -292,7 +336,10 @@ async def main(argv=None) -> int:
           f"env={'declared' if args.custom_environment else 'service default'}, "
           f"cache={args.cache}) on {args.service_id}")
     t0 = time.time()
-    run_id = await svc["test"](**kwargs)
+    try:
+        run_id = await svc["test"](**kwargs)
+    except BaseException as e:  # noqa: BLE001 - see above
+        return _report_submit_failure("submitting the test", e)
     print(f"  test_run_id: {run_id}", flush=True)
 
     last: Optional[Dict[str, Any]] = None
@@ -345,9 +392,17 @@ async def main(argv=None) -> int:
         return EXIT_RUN_FAILED
 
     if state == "cancelled":
+        # The real payload is {"error": "cancelled"} -- NON-EMPTY, so without
+        # this branch it would fall through to the no-report check, miss it, and
+        # land in the verdict function printing "status is None". Verified
+        # against `cancel_request` in the app's entry.py, which does
+        # `update(job, state="cancelled", result={"error": "cancelled"})`.
         print("VERDICT: UNKNOWN -- the test run was cancelled, so it produced "
               "no verdict on the package.")
-        return EXIT_RUN_FAILED
+        for line in _error_summary(report.get("error")
+                                   if isinstance(report, dict) else None):
+            print(f"  cause: {line}")
+        return EXIT_CANCELLED
 
     if not isinstance(report, dict) or not report:
         print(f"VERDICT: UNKNOWN -- state {state!r} carried no report. error: "
