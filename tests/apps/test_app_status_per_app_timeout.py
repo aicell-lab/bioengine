@@ -842,10 +842,14 @@ def test_the_proxy_actor_is_still_serialised():
     THE SHAPE-3 HALF ASKS RAY RATHER THAN RE-DERIVING ITS RULE, and it took
     three attempts to get there, each of which looked finished:
 
-    1. `iscoroutinefunction(getattr(cls, name))` -- decoration. Every public
-       method is wrapped by `_touch_on_call`, which returns a plain `def
-       wrapper`, so this answered False whatever the method was and all 24
-       methods went unchecked.
+    1. `iscoroutinefunction(getattr(cls, name))` -- SOUND for coroutines,
+       blind to async generators. It is worth being exact about this, because
+       the first version of this list called it decoration and that is false:
+       measured, attempt 1 goes RED on the async-aware-wrapper mutant, the one
+       where Ray's predicate is True. It saw every coroutine widening Ray
+       recognises. What it missed was the async generator below -- and it also
+       stayed green on an `async def` behind the sync wrapper, which is correct
+       rather than a miss, since Ray does not widen there either.
     2. the same, with `inspect.unwrap` first -- RED on the wrong thing. It
        reddens where Ray still serialises (see the table's last row), and said
        so in words that claimed the opposite.
@@ -867,10 +871,11 @@ def test_the_proxy_actor_is_still_serialised():
     stream_cluster_state(self): yield ...` widens the actor for real, and every
     `iscoroutinefunction`-based version of this check passed with one present.
 
-    Measured at the time of writing: no `max_concurrency` and no
-    `concurrency_groups` in the decorator's options, neither of them at the
-    construction site, and 24 public methods of which 0 are coroutines **after
-    unwrapping**.
+    Measured at the time of writing, and these are the three things the arm
+    actually reads: no `max_concurrency` and no `concurrency_groups` in the
+    decorator's options; neither of them at the construction site; and Ray's
+    `has_async_methods` False with 0 public async members. Nothing unwraps any
+    more -- the class is read as Ray reads it.
     """
     import inspect
 
@@ -953,9 +958,13 @@ def test_the_proxy_actor_is_still_serialised():
         "`_default_options` understates it. Re-read the pair rather than "
         "trusting it."
     )
-    # And the mirror must agree with Ray, so that a future Ray release which
-    # widens its own rule is noticed here rather than silently narrowing this
-    # check to whatever `inspect` happened to cover when it was written.
+    # And the mirror must agree with Ray. Note WHICH direction this can catch,
+    # because the obvious reading is backwards: if Ray WIDENS its rule, the
+    # assert above fires and this line is never reached. This one can only fire
+    # when `inspect` sees an async member and Ray says the actor is not asyncio
+    # -- i.e. when Ray NARROWS its rule, or when the two stop meaning the same
+    # thing. That is still worth catching, because it is the case where this
+    # arm would otherwise go quiet while believing itself covered.
     assert not async_members, (
         f"{async_members} look async to `inspect` while Ray's own predicate "
         "says this actor is not asyncio. One of the two is now wrong: either "
