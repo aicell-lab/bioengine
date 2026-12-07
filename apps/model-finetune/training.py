@@ -2514,8 +2514,11 @@ def is_region_feature(feature: Any) -> bool:
 
 
 #: The optional capability "this trainer excludes ignored pixels from its loss
-#: and its validation metric".
-FEATURE_IGNORE_MASK = "ignore_mask"
+#: and its validation metric". From ``trainers`` for the same reason the codes
+#: below are: ``trainers.refusal_feature_of`` only resolves a name listed in
+#: ``trainers.FEATURES``, so a feature name only this module knew about made the
+#: ``[feature:...]`` half of an ignore-mask refusal unreadable too.
+FEATURE_IGNORE_MASK = trainers.FEATURE_IGNORE_MASK
 
 #: Optional capabilities per training backend. Positively declared: a backend
 #: that is not listed, or a feature that is not in its set, is "cannot say",
@@ -2542,13 +2545,22 @@ def backend_supports(backend: str, feature: str) -> bool:
 # a contract: add codes, never rename or reuse one. They travel in the message
 # as ``[refusal:<code>]`` (an exception crossing RPC arrives as a string) and,
 # for a missing capability, ``[feature:<name>]`` beside it.
-REFUSAL_FEATURE_UNSUPPORTED = "feature_unsupported"
-REFUSAL_IGNORE_MASK_MISSING = "ignore_mask_missing"
-REFUSAL_IGNORE_MASK_SHAPE = "ignore_mask_shape_mismatch"
-REFUSAL_IGNORE_MASK_DTYPE = "ignore_mask_dtype_invalid"
+#
+# TAKEN FROM ``trainers``, not restated here, so there is ONE source. These
+# started as local strings while the app had no shared enumeration; it now has
+# one (``trainers.RefusalCode``), and the published contract in README.md is
+# written from it. A code only this module knew about parsed as NO code at all
+# through ``trainers.refusal_code_of``, which is the function the README tells a
+# caller to use -- so a page reading an ignore-mask refusal got "cannot say"
+# while the message plainly carried a code. Aliases rather than a rename because
+# these names are used throughout this module and in its tests.
+REFUSAL_FEATURE_UNSUPPORTED = trainers.RefusalCode.FEATURE_UNSUPPORTED
+REFUSAL_IGNORE_MASK_MISSING = trainers.RefusalCode.IGNORE_MASK_MISSING
+REFUSAL_IGNORE_MASK_SHAPE = trainers.RefusalCode.IGNORE_MASK_SHAPE_MISMATCH
+REFUSAL_IGNORE_MASK_DTYPE = trainers.RefusalCode.IGNORE_MASK_DTYPE_INVALID
 # The trainer was asked to honour a mask and could not confirm it did (its
 # loss hook is gone, or a target reached the loss without the mask).
-REFUSAL_IGNORE_MASK_NOT_APPLIED = "ignore_mask_not_applied"
+REFUSAL_IGNORE_MASK_NOT_APPLIED = trainers.RefusalCode.IGNORE_MASK_NOT_APPLIED
 IGNORE_MASK_REFUSAL_CODES = frozenset(
     {
         REFUSAL_FEATURE_UNSUPPORTED,
@@ -2582,7 +2594,17 @@ class LabelImage(np.ndarray):
     array of the same shape, True where a pixel was never annotated, or None.
     Methods keep the mask (``astype``, ``copy``, ``np.squeeze``); converting to
     a base ndarray drops it (``np.asarray``, ``np.array``, and anything written
-    with ``np.save``), so read it with :func:`ignore_mask_of` before converting."""
+    with ``np.save``), so read it with :func:`ignore_mask_of` before converting.
+
+    ⚠ "Keeps the mask" is literal and is NOT the same as "keeps a mask that
+    still describes the labels". ``__array_finalize__`` copies the attribute
+    across unchanged, so anything that MOVES pixels — ``transpose``, ``rot90``,
+    ``flip``, a reshape — returns a ``LabelImage`` carrying the ORIGINAL mask,
+    which no longer lines up and for a non-square transpose does not even have
+    the right shape. Nothing here reorients a mask, because no production path
+    does that to a label: the pairs are materialised and consumed in the
+    orientation they were read in. Reorient a label and you must reorient the
+    mask yourself, or drop it."""
 
     def __new__(cls, labels: Any, ignore_mask: Optional[np.ndarray]) -> "LabelImage":
         obj = np.asarray(labels).view(cls)
