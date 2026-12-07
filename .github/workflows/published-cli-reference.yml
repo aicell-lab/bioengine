@@ -5,18 +5,28 @@ name: Published CLI reference matches the CLI
 # can tell is the CLI itself, which is why the check lives here: `bioengine`
 # is importable in this repository and is a new dependency anywhere else.
 #
-# WHY A SCHEDULE AND NOT A PULL-REQUEST GATE. The two repositories legitimately
-# disagree for a while after every CLI change. Measured over seven commits that
-# changed a flag declaration, the page was updated between 5 hours and 5 days
-# afterwards — and those are lower bounds, because the measurement counted the
-# NEXT edit to the page rather than the edit that reconciled that flag. A gate
-# on push would therefore be red as a matter of routine, and a check that is
-# normally red is a check people learn to ignore.
+# WHY A SCHEDULE AND NOT A PULL-REQUEST GATE -- and what that does NOT buy.
+# This job installs and introspects THIS checkout, so it compares the page
+# against `main`. It is therefore red in exactly the same windows a push gate
+# would be red: between a flag change landing here and the page being updated
+# there. The schedule does not avoid those reds, and claiming it did would be
+# false. What it changes is only that a red blocks no merge in this repository.
 #
-# On this schedule a red means "the published page is stale right now", which
-# is true whenever it fires and is worth a notification. A failure here is NOT
-# a reason to block a merge in this repository; the fix belongs in the website
-# repository.
+# Measured 2026-12-08 over every commit since 2026-09-01 that changed the set
+# of flags the CLI declares -- ten of them -- the page caught up after 5 hours
+# (twice), 18 hours, 120 hours, and, for four flags reconciled in a single
+# later edit, between 406 and 476 hours. One flag that landed on 2026-12-07 is
+# undocumented as this is written, so the job's first scheduled run is expected
+# to be red and correct. A flag REMOVED from the CLI stayed on the page for a
+# further 19 days. Reds measured in days, not minutes, are the normal shape of
+# this signal, and a page that is stale for 19 days is the thing worth seeing.
+#
+# WHO SEES A FAILURE. Be clear-eyed about this: GitHub emails a scheduled
+# workflow's failure only to the account that last changed its `cron` line, so
+# there is no team notification here and nobody is paged. The run is in the
+# Actions tab, and `workflow_dispatch` below runs it on demand against any
+# page. A failure is NOT a reason to block a merge in this repository; the page
+# lives in the website repository and that is the only place the fix belongs.
 
 on:
   schedule:
@@ -51,9 +61,20 @@ jobs:
 
       - name: Compare the published page with this CLI
         # Exit 2 means NOTHING was checked — the CLI would not import, the page
-        # could not be retrieved, or it yielded no command blocks. The step
-        # fails either way, and the log says which, because a retrieval failure
-        # reported as success is the one outcome this check must never produce.
+        # could not be retrieved or read, it yielded no command blocks, or the
+        # comparison itself crashed. The step fails either way, and the log
+        # says which, because a retrieval failure reported as success is the
+        # one outcome this check must never produce.
+        env:
+          # Through the environment, NOT interpolated into `run:`. A `${{ }}`
+          # expression is pasted into the shell script before the shell sees
+          # it, so a dispatch input is executable text at that point; and
+          # unquoted, a page path containing a space would split into two
+          # arguments. Quoting `"$PAGE"` below settles both.
+          PAGE: ${{ inputs.page }}
         run: |
-          python3 scripts/check_published_cli_reference.py \
-            ${{ inputs.page && format('--page {0}', inputs.page) || '' }}
+          if [ -n "$PAGE" ]; then
+            python3 scripts/check_published_cli_reference.py --page "$PAGE"
+          else
+            python3 scripts/check_published_cli_reference.py
+          fi

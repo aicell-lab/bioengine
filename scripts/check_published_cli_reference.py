@@ -7,28 +7,49 @@ no longer existed, once with argument lists the CLI never had. Both times the
 page looked plausible and nothing noticed, because the only reader who could
 tell is the CLI itself.
 
-This check reads the page as published, extracts its `Usage: bioengine ...`
-command blocks, and compares each block's flags and argument names against what
-click declares for that command. It reads the page's stated conventions FROM
-the page, so a convention the page does not declare is not granted.
+This check reads the page as published and compares it against what the code
+declares, on all THREE surfaces the page documents:
 
-WHY THIS LIVES IN THIS REPOSITORY. The comparison needs `bioengine` importable,
-which is free here and is a new dependency anywhere else.
+  1. `Usage: bioengine ...` fenced blocks, against click, flag by flag and
+     argument by argument. The page's stated conventions are read FROM the
+     page, so a convention the page does not declare is not granted.
+  2. the option TABLES for `bioengine worker start`, `stop` and `logs`, which
+     the page writes as tables rather than blocks, against click.
+  3. the option tables for `python -m bioengine.worker`, against that module's
+     own argparse parser.
 
-WHY IT IS NOT A UNIT TEST, and not a pull-request gate. It needs the network,
-and the two repositories legitimately disagree for a while after every CLI
-change: measured over seven flag-changing commits, the page was updated between
-5 hours and 5 days later. A gate on push would therefore be red as a matter of
-routine, and a check that is normally red teaches people to ignore it. So this
-runs on a schedule and on demand, where a red means "the published page is
-stale now", which is exactly true whenever it fires.
+It then asserts COVERAGE both ways: every command this CLI declares must be
+documented somewhere on the page, and every command the page announces in a
+heading must have been compared by one of the three. Knowing what the parser
+found cannot tell you what it missed, and "a command the page documents and
+this check cannot read" is an unchecked page, not a clean one -- so that
+refuses rather than passes.
+
+WHY THIS LIVES IN THIS REPOSITORY. The comparison needs `bioengine`
+importable, which is free here and is a new dependency anywhere else.
+
+WHY IT IS NOT A UNIT TEST, and not a pull-request gate -- stated carefully,
+because the obvious version of this claim is false. It needs the network, so it
+is not a unit test. It introspects THIS checkout, so it compares the page
+against `main`, and it is red in exactly the windows a push gate would be red:
+between a flag change landing here and the page being updated there. Running
+on a schedule does not avoid those reds. All it changes is that a red blocks no
+merge here, and the fix belongs in the website repository either way.
+
+Measured 2026-12-08 over all ten commits since 2026-09-01 that changed the set
+of flags this CLI declares, the page caught up after 5 hours (twice), 18 hours,
+120 hours, and -- for four flags reconciled in one later edit -- 406 to 476
+hours. One flag that landed on 2026-12-07 is undocumented as this is written,
+and a flag REMOVED from the CLI stayed on the page a further 19 days. Reds
+lasting days are the normal shape of this signal.
 
 EXIT CODES, and the middle one is the point:
 
-    0   every block agrees with the CLI
+    0   every surface agrees with the CLI
     1   a disagreement, with each one named
     2   NOTHING WAS CHECKED -- the CLI could not be imported, the page could
-        not be retrieved, or the page yielded no command blocks
+        not be retrieved or read, it yielded no command blocks, a surface the
+        page announces could not be parsed, or the comparison itself crashed
 
 A retrieval failure must never be a 0. The failure mode this check exists to
 prevent is a confident silence, so it refuses rather than passing when it
@@ -79,8 +100,15 @@ def fetch(page: str, timeout: float, attempts: int) -> str:
     if not page.startswith(("http://", "https://")):
         if not os.path.exists(page):
             refuse(f"no such local page: {page}")
-        with open(page, encoding="utf-8") as handle:
-            return handle.read()
+        # `exists` is not `readable`. A directory and a non-UTF-8 file both pass
+        # it and then raise, and an unhandled raise here used to exit 1 -- the
+        # code that means "the page disagrees with the CLI". That is the exact
+        # collapse this function exists to prevent, so the read refuses instead.
+        try:
+            with open(page, encoding="utf-8") as handle:
+                return handle.read()
+        except (OSError, UnicodeDecodeError) as err:
+            refuse(f"cannot read local page {page} ({type(err).__name__}: {err})")
 
     last = ""
     for attempt in range(1, attempts + 1):
@@ -182,6 +210,13 @@ def command_blocks(lines: list) -> dict:
     The fence rules follow CommonMark where it matters here: an opener may be
     indented up to three spaces, and a closer must carry nothing after its
     marker, or a block's own example fence closes it early.
+
+    Maps a command name to a LIST of occurrences, never to one. An earlier
+    version keyed a dict by name, so a second block for the same command
+    silently replaced the first — and a planted flag in the overwritten block
+    was then never reported. Every occurrence is compared, and the duplication
+    is itself reported, because a page documenting one command twice can
+    disagree with itself in the half nobody reads.
     """
     blocks, fence, buf, start = {}, None, [], 0
     for number, line in enumerate(lines, 1):
@@ -198,11 +233,280 @@ def command_blocks(lines: list) -> dict:
                 fence = None
                 if buf and buf[0].startswith("Usage: bioengine "):
                     name = buf[0][len("Usage: bioengine ") :].split(" [")[0].strip()
-                    blocks[name] = (start, list(buf))
+                    blocks.setdefault(name, []).append((start, list(buf)))
             continue
         if fence is not None:
             buf.append(line)
     return blocks
+
+
+HEADING = re.compile(r"^(#{2,4}) +(.*?)\s*$")
+
+
+def announced_sections(lines: list) -> dict:
+    """What the page ANNOUNCES it documents, and where each announcement ends.
+
+    Returns `{command name: (heading line number, [section lines])}`. A heading
+    may name more than one command (`` `bioengine worker stop` / `bioengine
+    worker logs` ``), in which case every name maps to the same section.
+
+    WHY THIS EXISTS. Knowing only what the parser FOUND cannot tell you what it
+    MISSED, and the refusal that matters is "this page documents a command I did
+    not compare". Measured on the previous version: deleting a single opening
+    fence took a block out of the parser's view and the check printed OK with
+    three commands silently unchecked. The headings are the page's own statement
+    of its scope, so they are the thing to hold the parser against.
+    """
+    out = {}
+    for number, _level, title, body in heading_sections(lines):
+        for name in re.findall(r"`bioengine ([a-z][a-z ]*?)`", title):
+            out[" ".join(name.split())] = (number, body)
+    return out
+
+
+def heading_sections(lines: list) -> list:
+    """`(line number, level, title, body)` for every ATX heading, body = its span.
+
+    A section runs to the next heading at the same or a higher level, so a `##`
+    section contains its `###` children. Written once and shared, because the
+    two surfaces below both need it and a second copy of a parser is the defect
+    class this whole check exists to catch.
+    """
+    heads = []
+    for number, line in enumerate(lines, 1):
+        match = HEADING.match(line)
+        if match:
+            heads.append((number, len(match.group(1)), match.group(2)))
+
+    out = []
+    for index, (number, level, title) in enumerate(heads):
+        end = len(lines)
+        for later_number, later_level, _ in heads[index + 1 :]:
+            if later_level <= level:
+                end = later_number - 1
+                break
+        out.append((number, level, title, lines[number - 1 : end]))
+    return out
+
+
+WORKER_PROCESS = "python -m bioengine.worker"
+
+
+def _compare_worker_process_surface(lines: list) -> list:
+    """Findings for the `python -m bioengine.worker` flag tables.
+
+    This is the THIRD documented surface and the previous version compared none
+    of it. It is not a click command, so it never appears as a `Usage:` block:
+    the page documents it as option tables grouped into `### … options`
+    sections, and the flags come from the worker's own argparse parser.
+
+    Measured 2026-12-08, which is why this exists: the parser declares 48 flags
+    and the page documents 47. `--enable-gpu-churn-brake` has been user-facing
+    since the commit that added it and the page has never mentioned it — and the
+    old check printed OK, because it could not see this surface at all.
+
+    The launcher-only table is EXCLUDED, and the page is what excludes it: its
+    heading says the flags belong to the SLURM launcher script rather than to
+    this module, so comparing them against argparse would be comparing the page
+    against the wrong program. Renaming that heading makes them compared and
+    turns the run red, which is the loud failure and the one to prefer.
+    """
+    sections = heading_sections(lines)
+    top = [s for s in sections if WORKER_PROCESS in s[2]]
+    if not top:
+        if WORKER_PROCESS in "\n".join(lines):
+            refuse(
+                f"the page mentions `{WORKER_PROCESS}` but has no heading for "
+                "it, so its flag tables could not be located. The page was "
+                "restructured and this parser no longer sees that surface"
+            )
+        return [
+            (
+                WORKER_PROCESS,
+                0,
+                "the page documents no section for the worker process's own "
+                "flags, which it declares and users pass",
+            )
+        ]
+
+    number, level, _title, body = top[0]
+    declared = worker_process_flags()
+
+    page, where, excluded = {}, {}, []
+    for sub_number, sub_level, sub_title, sub_body in heading_sections(body):
+        if sub_level <= level:
+            continue
+        if "Launcher-only" in sub_title:
+            excluded.append(sub_title)
+            continue
+        table = option_table_flags(sub_body)
+        for flag, row in table.items():
+            page.setdefault(flag, row)
+            where.setdefault(flag, number + sub_number - 1)
+
+    print(
+        f"worker-process flags: page {len(page)}, declared {len(declared)}"
+        + (f"; excluded by the page's own heading: {excluded}" if excluded else "")
+    )
+    if not page:
+        refuse(
+            f"the `{WORKER_PROCESS}` section yielded no option table rows. Its "
+            "table format changed and this parser no longer reads it, which is "
+            "a reason to refuse rather than report a clean page"
+        )
+
+    findings = []
+    for flag in sorted(set(page) - set(declared)):
+        findings.append(
+            (
+                WORKER_PROCESS,
+                where.get(flag, number),
+                f"documents `{flag}`, which the worker does not declare",
+            )
+        )
+    for flag in sorted(set(declared) - set(page)):
+        findings.append(
+            (
+                WORKER_PROCESS,
+                number,
+                f"omits `{flag}`, which the worker declares",
+            )
+        )
+    return findings
+
+
+FLAG_ONLY = re.compile(r"^--?[a-zA-Z][-\w]*$")
+
+
+def option_table_flags(section: list) -> dict:
+    """Flags DECLARED by a Markdown option table, keyed to the row that did it.
+
+    Only the first cell of each row is read: the other cells are prose about
+    defaults and behaviour and mention flags freely, so reading them would
+    invent declarations the page never made.
+
+    Within that cell this reads the DECLARATION rather than scanning for
+    flag-shaped text, because two measured cases make a scan wrong in both
+    directions:
+
+      `--mode {single-machine,slurm,external-cluster}`
+          an unanchored scan reports `-machine` and `-cluster`, which are
+          substrings of the choice values and not flags at all;
+      `--gpu-slurm-flag '--gres=gpu:{n}'`
+          the cell carries a DEFAULT VALUE that is itself a flag of another
+          program, and a scan reports `--gres` as declared here.
+
+    A left word boundary fixes the first and not the second. So: take the first
+    backticked span, split it on the separators the page uses between aliases
+    (`,` and `/`), and keep each piece's leading token when that token is
+    nothing but a flag. `-d, --detach` and `--census / --no-census` both yield
+    their pair; a choice list or a quoted default yields nothing. A trailing
+    `=METAVAR` is dropped, because a flag the page says to join with `=` is
+    written `--further-slurm-args=STR` and is the same flag. The quoted default
+    above survives that: its token still carries the opening quote, so it is not
+    a flag by this definition and never reaches the `=`.
+
+    Rows are split on UNESCAPED pipes only. A plain `split("|")` cuts
+    `` `--runtime [auto\|docker\|podman]` `` in half at the first escaped pipe,
+    leaving an unterminated backtick span and no flags at all — measured: both
+    worker tables then reported `--runtime` as omitted when the page documents
+    it.
+    """
+    out = {}
+    for line in section:
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = re.split(r"(?<!\\)\|", line)
+        if len(cells) < 3:
+            continue
+        if set(cells[1].strip()) <= {"-", ":", " "}:  # the header's rule row
+            continue
+        span = re.search(r"`([^`]+)`", cells[1])
+        if not span:
+            continue
+        for piece in re.split(r"[,/]", span.group(1)):
+            token = piece.strip().split(" ")[0].split("=")[0].strip()
+            if FLAG_ONLY.match(token):
+                out.setdefault(token, line.strip())
+    return out
+
+
+def worker_process_flags() -> dict:
+    """Every flag `python -m bioengine.worker` declares, from argparse.
+
+    Read from the parser object rather than from `--help` text or a regex over
+    the source: `--help` wraps long names across lines, and a source scan both
+    misses pairs written as `"--gpus/--no-gpus"`-style declarations and invents
+    flags from the `--rm`/`--nv`/`--bind` arguments this module builds for
+    docker and apptainer, which are not BioEngine flags at all.
+
+    Imported the ordinary way when the `worker` extra is installed. With only
+    the `cli` extra, `bioengine.worker.__init__` pulls in ray, which is not
+    there — so the module is then loaded BY PATH with that package stubbed,
+    which reaches `create_parser` without importing ray.
+
+    FAILS CLOSED. If neither route yields a parser, this refuses: the surface is
+    either compared or the run says nothing was checked. It is never skipped
+    quietly, which is what let a flag live undocumented for as long as it did.
+    """
+    try:
+        from bioengine.worker.__main__ import create_parser
+    except Exception:  # noqa: BLE001 - fall back to the stubbed path load
+        import importlib.util
+        import types
+
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(here, "bioengine", "worker", "__main__.py")
+        if not os.path.exists(path):
+            try:
+                import bioengine as _pkg
+
+                path = os.path.join(
+                    os.path.dirname(_pkg.__file__), "worker", "__main__.py"
+                )
+            except Exception:  # noqa: BLE001
+                refuse("cannot locate bioengine/worker/__main__.py")
+        if not os.path.exists(path):
+            refuse(f"cannot locate the worker entry point (looked at {path})")
+
+        package = sys.modules.setdefault("bioengine", types.ModuleType("bioengine"))
+        if not hasattr(package, "__path__"):
+            package.__path__ = []
+        worker = types.ModuleType("bioengine.worker")
+        worker.__path__ = []
+        # `__main__.py` imports this name at module level; the parser never uses
+        # it, so a placeholder is enough to reach `create_parser` without ray.
+        worker.BioEngineWorker = type("BioEngineWorker", (), {})
+        saved = sys.modules.get("bioengine.worker")
+        sys.modules["bioengine.worker"] = worker
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "bioengine.worker.__main__", path
+            )
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            create_parser = module.create_parser
+        except Exception as err:  # noqa: BLE001
+            refuse(
+                "cannot read the worker process's own flags "
+                f"({type(err).__name__}: {err}). That surface is documented on "
+                "the page, so a run that cannot read it has not checked the page"
+            )
+        finally:
+            if saved is not None:
+                sys.modules["bioengine.worker"] = saved
+
+    parser = create_parser()
+    out = {}
+    for action in parser._actions:
+        for flag in action.option_strings:
+            if flag in ("-h", "--help"):
+                continue
+            out[flag] = getattr(action, "help", "") or ""
+    if not out:
+        refuse("the worker argument parser declared no flags, which cannot be right")
+    return out
 
 
 def compare(decl: dict, text: str) -> list:
@@ -238,6 +542,7 @@ def compare(decl: dict, text: str) -> list:
         shared = set(re.findall(r"`(--?[-\w]+)", match.group(2)))
 
     blocks = command_blocks(lines)
+    announced = announced_sections(lines)
     if not blocks:
         refuse(
             "the page yielded no `Usage: bioengine ...` command blocks. Either "
@@ -252,96 +557,195 @@ def compare(decl: dict, text: str) -> list:
     print(
         f"  shared options {sorted(shared) or 'NONE'} scoped to {list(shared_scope) or 'NOTHING'}"
     )
-    print(f"blocks found: {len(blocks)}\n")
+    print(
+        f"blocks found: {sum(len(v) for v in blocks.values())} "
+        f"for {len(blocks)} command(s); page announces "
+        f"{len(set(announced) & set(decl))} command(s) this CLI has\n"
+    )
 
     findings = []
-    for cmd, (start, buf) in sorted(blocks.items()):
-        declared = decl.get(cmd)
-        if declared is None:
-            findings.append((cmd, start, "names a command this CLI does not have"))
+    compared = set()
+    for cmd, occurrences in sorted(blocks.items()):
+        if len(occurrences) > 1:
+            findings.append(
+                (
+                    cmd,
+                    occurrences[1][0],
+                    f"is documented by {len(occurrences)} separate `Usage:` "
+                    "blocks. Each is compared below, but one command described "
+                    "twice can disagree with itself in the copy nobody reads",
+                )
+            )
+        for start, buf in occurrences:
+            findings += _compare_usage_block(
+                cmd,
+                start,
+                buf,
+                decl,
+                conv_arguments,
+                conv_brackets,
+                shared,
+                shared_scope,
+            )
+            if cmd in decl:
+                compared.add(cmd)
+
+    # SURFACE 2 — commands the page announces but documents as an option TABLE
+    # rather than a `Usage:` block. `bioengine worker start`, `stop` and `logs`
+    # are written that way, and the previous version never compared any of them:
+    # it compared 10 of the CLI's 13 commands, did not say which 3 it skipped,
+    # and still printed OK. A planted row in the `worker start` table passed.
+    #
+    # A single heading may serve several commands (`stop` / `logs` share one
+    # table), so commands are grouped BY SECTION and the group's declared
+    # options are unioned. Holding each command to the shared table on its own
+    # would report `logs`-only flags as undeclared for `stop`.
+    groups = {}
+    for cmd in set(announced) & set(decl) - compared:
+        number, section = announced[cmd]
+        groups.setdefault(number, (section, []))[1].append(cmd)
+
+    for number, (section, cmds) in sorted(groups.items()):
+        table = option_table_flags(section)
+        label = " / ".join(sorted(cmds))
+        if not table:
+            refuse(
+                f"the page announces `bioengine {label}` at line {number}, but "
+                "this check found neither a `Usage:` block nor an option table "
+                "in that section. A command the page documents and this check "
+                "cannot read is not a clean page — it is an unchecked one"
+            )
+        options = set()
+        for cmd in cmds:
+            options |= set(decl[cmd]["options"])
+            compared.add(cmd)
+        shared_note = f" (table shared by {label}, compared against the union)"
+        for flag in sorted(set(table) - options):
+            findings.append(
+                (
+                    label,
+                    number,
+                    f"its option table documents `{flag}`, which the CLI does "
+                    f"not declare{shared_note if len(cmds) > 1 else ''}",
+                )
+            )
+        for flag in sorted(options - set(table)):
+            findings.append(
+                (
+                    label,
+                    number,
+                    f"its option table omits `{flag}`, which the CLI declares"
+                    f"{shared_note if len(cmds) > 1 else ''}",
+                )
+            )
+
+    # COVERAGE — every command this CLI has must be documented somewhere, and
+    # every command the page announces must have been compared by one of the
+    # surfaces above. Neither statement was made before, which is why a flag
+    # could be added to the CLI and the page stay green.
+    uncompared = sorted(set(decl) - compared)
+    if uncompared:
+        findings.append(
+            (
+                "coverage",
+                0,
+                f"the CLI declares {sorted(decl)} but this page documents no "
+                f"section for {uncompared}. A command absent from the page is "
+                "drift the page cannot show you",
+            )
+        )
+    print(f"commands compared: {len(compared)} of {len(decl)} the CLI declares")
+    return findings + _compare_worker_process_surface(lines)
+
+
+def _compare_usage_block(
+    cmd, start, buf, decl, conv_arguments, conv_brackets, shared, shared_scope
+) -> list:
+    """Findings for one `Usage:` block, against what click declares for it."""
+    findings = []
+    declared = decl.get(cmd)
+    if declared is None:
+        return [(cmd, start, "names a command this CLI does not have")]
+
+    options, seen = set(declared["options"]), page_flags(buf)
+    in_scope = shared if cmd.startswith(shared_scope) else set()
+    for flag in sorted(set(seen) - options):
+        findings.append(
+            (cmd, start, f"documents `{flag}`, which the CLI does not declare")
+        )
+    for flag in sorted(options - set(seen) - in_scope):
+        findings.append((cmd, start, f"omits `{flag}`, which the CLI declares"))
+
+    # ARGUMENT NAMES, from the page's two sources, compared SEPARATELY --
+    # a removal in either hides behind the other when they are unioned.
+    # They are held to different claims because they make different ones:
+    # the `Usage:` line reproduces click's metavars and so carries
+    # optionality, while the `Arguments:` section is a glossary the page
+    # adds and lists bare names. Optionality is therefore pinned on the
+    # Usage line only, and that is deliberate rather than an oversight.
+    want = set(declared["arguments"])
+    optional = set(declared["optional"])
+    variants = {}
+    if conv_brackets:
+        for arg in declared["arguments"]:
+            if arg in optional and "[" not in arg:
+                # The page may wrap the whole metavar or just the name;
+                # both say the same thing, and neither is accepted for an
+                # argument click reports as required.
+                variants[f"[{arg}]"] = arg
+                variants[re.sub(r"^(\w+)", r"[\1]", arg)] = arg
+
+    usage = re.sub(r"^Usage: bioengine \S+(?: \S+)?\s*", "", buf[0])
+    usage_got = {
+        variants.get(token, token) for token in usage.split() if token != "[OPTIONS]"
+    }
+    if usage_got != want:
+        findings.append(
+            (
+                cmd,
+                start,
+                "the `Usage:` line's arguments disagree with the CLI: page "
+                f"{sorted(usage_got) or 'none'}, CLI {sorted(want) or 'none'}",
+            )
+        )
+
+    args_got, in_args = set(), False
+    for line in buf[1:]:
+        if re.match(r"^\s*Arguments:", line):
+            in_args = True
             continue
+        if re.match(r"^\s*[A-Za-z][\w ]*:", line) or line.strip() == "":
+            in_args = False
+            continue
+        if not in_args:
+            continue
+        token = re.match(r"^\s*(\[?[A-Z][A-Z_]{1,}(?:\.\.\.)?\]?)(?:\s|$)", line)
+        if token:
+            args_got.add(token.group(1))
 
-        options, seen = set(declared["options"]), page_flags(buf)
-        in_scope = shared if cmd.startswith(shared_scope) else set()
-        for flag in sorted(set(seen) - options):
-            findings.append(
-                (cmd, start, f"documents `{flag}`, which the CLI does not declare")
+    def bare(token: str) -> str:
+        return token.replace("[", "").replace("]", "")
+
+    has_section = any(re.match(r"^\s*Arguments:", line) for line in buf)
+    if has_section and {bare(a) for a in args_got} != {bare(a) for a in want}:
+        findings.append(
+            (
+                cmd,
+                start,
+                "the `Arguments:` section disagrees with the CLI: page "
+                f"{sorted(bare(a) for a in args_got) or 'none'}, "
+                f"CLI {sorted(bare(a) for a in want) or 'none'}",
             )
-        for flag in sorted(options - set(seen) - in_scope):
-            findings.append((cmd, start, f"omits `{flag}`, which the CLI declares"))
-
-        # ARGUMENT NAMES, from the page's two sources, compared SEPARATELY --
-        # a removal in either hides behind the other when they are unioned.
-        # They are held to different claims because they make different ones:
-        # the `Usage:` line reproduces click's metavars and so carries
-        # optionality, while the `Arguments:` section is a glossary the page
-        # adds and lists bare names. Optionality is therefore pinned on the
-        # Usage line only, and that is deliberate rather than an oversight.
-        want = set(declared["arguments"])
-        optional = set(declared["optional"])
-        variants = {}
-        if conv_brackets:
-            for arg in declared["arguments"]:
-                if arg in optional and "[" not in arg:
-                    # The page may wrap the whole metavar or just the name;
-                    # both say the same thing, and neither is accepted for an
-                    # argument click reports as required.
-                    variants[f"[{arg}]"] = arg
-                    variants[re.sub(r"^(\w+)", r"[\1]", arg)] = arg
-
-        usage = re.sub(r"^Usage: bioengine \S+(?: \S+)?\s*", "", buf[0])
-        usage_got = {
-            variants.get(token, token)
-            for token in usage.split()
-            if token != "[OPTIONS]"
-        }
-        if usage_got != want:
-            findings.append(
-                (
-                    cmd,
-                    start,
-                    "the `Usage:` line's arguments disagree with the CLI: page "
-                    f"{sorted(usage_got) or 'none'}, CLI {sorted(want) or 'none'}",
-                )
+        )
+    if has_section and not conv_arguments:
+        findings.append(
+            (
+                cmd,
+                start,
+                "uses an `Arguments:` section, which click never prints, "
+                "without the page declaring that convention",
             )
-
-        args_got, in_args = set(), False
-        for line in buf[1:]:
-            if re.match(r"^\s*Arguments:", line):
-                in_args = True
-                continue
-            if re.match(r"^\s*[A-Za-z][\w ]*:", line) or line.strip() == "":
-                in_args = False
-                continue
-            if not in_args:
-                continue
-            token = re.match(r"^\s*(\[?[A-Z][A-Z_]{1,}(?:\.\.\.)?\]?)(?:\s|$)", line)
-            if token:
-                args_got.add(token.group(1))
-
-        def bare(token: str) -> str:
-            return token.replace("[", "").replace("]", "")
-
-        has_section = any(re.match(r"^\s*Arguments:", line) for line in buf)
-        if has_section and {bare(a) for a in args_got} != {bare(a) for a in want}:
-            findings.append(
-                (
-                    cmd,
-                    start,
-                    "the `Arguments:` section disagrees with the CLI: page "
-                    f"{sorted(bare(a) for a in args_got) or 'none'}, "
-                    f"CLI {sorted(bare(a) for a in want) or 'none'}",
-                )
-            )
-        if has_section and not conv_arguments:
-            findings.append(
-                (
-                    cmd,
-                    start,
-                    "uses an `Arguments:` section, which click never prints, "
-                    "without the page declaring that convention",
-                )
-            )
+        )
     return findings
 
 
@@ -372,7 +776,23 @@ def main(argv: list) -> int:
     print(f"page: {args.page}")
 
     text = fetch(args.page, args.timeout, args.attempts)
-    findings = compare(declared_flags(cli), text)
+    # Any unexpected failure inside the comparison is "nothing was checked",
+    # never "the page disagrees". Without this the two outcomes share exit 1 and
+    # a crash in the parser reads as a stale page -- someone would go and edit a
+    # page that was fine. `SystemExit` is re-raised so `refuse`'s own exit 2
+    # still travels.
+    try:
+        findings = compare(declared_flags(cli), text)
+    except SystemExit:
+        raise
+    except Exception as err:  # noqa: BLE001 - a crash here checked nothing
+        import traceback
+
+        traceback.print_exc()
+        refuse(
+            f"the comparison itself failed ({type(err).__name__}: {err}). The "
+            "page may be fine; this run did not establish either way"
+        )
 
     if not findings:
         print(
