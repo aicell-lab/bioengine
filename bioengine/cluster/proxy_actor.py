@@ -240,9 +240,35 @@ class BioEngineProxyActor:
     # for ~3 missed Serve health cadences (~10s each).
     GPU_SAMPLE_STALE_SECONDS: float = 30
 
-    # Guards every attribute mutated after construction. Full rationale, and
-    # why it is HERE rather than assigned in __init__, is in __init__.
-    _state_lock = threading.RLock()
+    def __getattr__(self, name: str):
+        """Supply `_state_lock` to an instance whose `__init__` never ran.
+
+        Python calls this only when normal attribute lookup has already failed,
+        so a constructed actor never reaches it: `__init__` puts the lock in
+        the instance dict. It exists for the 55 test files that build this
+        actor with `object.__new__` to avoid needing a live Ray cluster.
+
+        ⚠ WHY NOT A CLASS ATTRIBUTE, MEASURED on Ray 2.55.1 (the shipping pin).
+        Ray cloudpickles the actor class BY VALUE to export it, and a
+        `threading.RLock` in the class dict cannot be pickled, so
+        `BioEngineProxyActor.remote(...)` dies with "Could not serialize the
+        actor class ... cannot pickle '_thread.RLock' object" -- the whole
+        status path, not just this lock. A module-level lock referenced from a
+        method body fails the SAME way, also measured, because cloudpickle
+        captures the globals a by-value class reaches. Only a per-instance
+        lock survives export, and only this fallback keeps `object.__new__`
+        construction working alongside it.
+
+        `dict.setdefault` rather than a check-then-set: it is atomic under the
+        GIL, so concurrent first touches all get the SAME lock object (measured:
+        24 threads, one object). A check-then-set would hand out several locks,
+        each serialising against nothing.
+        """
+        if name == "_state_lock":
+            return self.__dict__.setdefault(name, threading.RLock())
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
 
     def __init__(
         self,
@@ -403,26 +429,26 @@ class BioEngineProxyActor:
         #      holding the lock across either would serialise every reader
         #      behind exactly the stall this group exists to prevent, turning a
         #      liveness fix back into a liveness bug with extra steps.
-        #   2. It is an RLock, not a Lock, because get_cluster_state holds it
-        #      and calls a helper that takes it again. A plain Lock would
-        #      self-deadlock the actor on the FIRST status read.
+        #   2. No lock body may call another method of this actor. That is what
+        #      keeps invariant 1 checkable by reading one method at a time, and
+        #      it currently holds: of the methods that take this lock, none
+        #      calls a `self.` method inside a lock body. RLock rather than Lock
+        #      so that adding such a call is a bug to find later rather than an
+        #      immediate self-deadlock — it is insurance, NOT a path anything
+        #      takes today. (An earlier version of this comment claimed
+        #      `get_cluster_state` re-enters it via a helper. That was wrong:
+        #      `_get_per_node_gpu_info()` is called OUTSIDE the lock.)
         #
         # _last_called_at is deliberately NOT guarded: it is a lone float whose
         # store and load are each atomic, and concurrent writers racing to the
         # newest timestamp is the correct outcome, since any call counts as
         # activity.
         #
-        # DECLARED AS A CLASS ATTRIBUTE (above), NOT ASSIGNED HERE. Ray runs one
-        # instance of this actor per process, so a lock shared by the class and
-        # a lock per instance are the same lock in production — but only the
-        # class attribute exists when `__init__` has not run, and 55 test files
-        # build this actor with `object.__new__` to avoid needing a live Ray
-        # cluster. MEASURED: assigning it here instead put 52 tests across 9
-        # files on `AttributeError: 'BioEngineProxyActor' object has no
-        # attribute '_state_lock'`, none of them about concurrency. The cost of
-        # the class attribute is that several instances in one process share a
-        # lock, which only ever adds contention and cannot produce a wrong
-        # answer.
+        # Assigned HERE, per instance, and NOT as a class attribute: Ray
+        # cloudpickles the actor class by value, and an RLock in the class dict
+        # makes the class unexportable. See `__getattr__` above for the measured
+        # failure and for how `object.__new__` instances still get a lock.
+        self._state_lock = threading.RLock()
 
         # Idle self-eviction state. Counts construction as "activity" so
         # the actor is not killed before any worker has a chance to call it.

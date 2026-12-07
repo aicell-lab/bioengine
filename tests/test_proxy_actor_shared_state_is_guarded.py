@@ -20,6 +20,7 @@ thought about yet, including ones added after it was written.
 
 import ast
 import inspect
+import threading
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -135,43 +136,168 @@ def _actor_methods() -> Dict[str, ast.AST]:
     return methods
 
 
-def test_the_lock_exists_and_is_reachable_without_running_init():
-    """The lock is a CLASS attribute, so it survives `object.__new__`.
+def test_ray_can_still_export_the_actor_class():
+    """The class must stay cloudpicklable, which a lock in the class dict breaks.
+
+    ⚠ THIS ARM EXISTS BECAUSE ITS ABSENCE SHIPPED A DEAD ACTOR. An earlier
+    version of this change put `_state_lock = threading.RLock()` in the class
+    body, so that instances built with `object.__new__` would find it. Ray
+    exports an actor class by cloudpickling it BY VALUE, and an RLock cannot be
+    pickled, so `BioEngineProxyActor.remote(...)` died with "Could not serialize
+    the actor class ... cannot pickle '_thread.RLock' object" -- taking down the
+    whole status path, not just this lock. MEASURED on Ray 2.55.1, the shipping
+    pin.
+
+    The entire suite passed anyway: 55 test files construct this actor with
+    `object.__new__` and none of them, nor any other test, ever creates the real
+    actor in Ray. This arm is the cheapest check that would have caught it --
+    milliseconds, no cluster -- so it runs unconditionally rather than behind an
+    `integration` marker nothing in CI selects.
+
+    A behavioural proof (actor created on a live Ray, one read answering while
+    another is stalled inside it) is NOT in the suite: this repository's tests
+    start no Ray cluster today, and making this change the first one to do so
+    puts that cost and that flake risk on every contributor. That proof was
+    measured and recorded with this change's review instead. This arm is deliberately
+    the narrow invariant, and it is honest about being narrow: it says the class
+    can be EXPORTED, not that the actor behaves correctly once it is.
+    """
+    from ray import cloudpickle
+
+    from bioengine.cluster.proxy_actor import BioEngineProxyActor
+
+    cls = BioEngineProxyActor.__ray_metadata__.modified_class
+
+    # Positive control FIRST, on a stand-in rather than on the product: if
+    # cloudpickle in this environment happened to tolerate a class-dict lock,
+    # the assertion below would pass for the wrong reason and this arm would be
+    # a permanent silent pass.
+    class WithAClassLevelLock:
+        _state_lock = threading.RLock()
+
+    try:
+        cloudpickle.dumps(WithAClassLevelLock)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError(
+            "cloudpickle in this environment serialised a class with an RLock "
+            "in its class dict, so this arm cannot detect the defect it exists "
+            "to detect. Treat it as CANTRUN, not as a pass."
+        )
+
+    try:
+        cloudpickle.dumps(cls)
+    except TypeError as e:
+        raise AssertionError(
+            f"Ray cannot export BioEngineProxyActor: {e}. Something unpicklable "
+            "was added to the class body -- a lock, an event, a client, a "
+            "thread. `.remote()` will die at export and the worker will have no "
+            "proxy actor at all. Keep such objects per-instance (see "
+            "`__getattr__`/`__init__` in proxy_actor.py)."
+        ) from e
+
+
+def test_the_lock_is_reachable_without_running_init():
+    """An `object.__new__` instance still gets one working, re-entrant lock.
 
     55 test files in this suite build this actor with `object.__new__` to avoid
     needing a live Ray cluster, so `__init__` never runs for them. MEASURED:
-    with the lock assigned in `__init__` instead, 52 tests across 9 files failed
-    on `AttributeError: 'BioEngineProxyActor' object has no attribute
-    '_state_lock'` -- none of them about concurrency.
+    with the lock assigned ONLY in `__init__`, 52 tests across 9 files failed on
+    `AttributeError: 'BioEngineProxyActor' object has no attribute
+    '_state_lock'` -- none of them about concurrency. The `__getattr__` fallback
+    is what reconciles that with the export constraint in the arm above.
 
-    Ray runs one instance of this actor per process, so a class-level lock and a
-    per-instance lock are the same lock in production. Several instances in one
-    process sharing it only adds contention and cannot give a wrong answer.
+    It must be re-entrant: no lock body calls another method of this actor
+    today (asserted mechanically below), and RLock keeps adding such a call a
+    bug to find rather than an instant self-deadlock.
     """
     from bioengine.cluster.proxy_actor import BioEngineProxyActor
 
     cls = BioEngineProxyActor.__ray_metadata__.modified_class
-    lock = inspect.getattr_static(cls, LOCK_ATTRIBUTE, None)
-    assert lock is not None, (
-        f"`{LOCK_ATTRIBUTE}` is not a class attribute of BioEngineProxyActor. "
-        "If it moved into `__init__`, every test that builds this actor with "
-        "`object.__new__` will fail on AttributeError as soon as it touches "
-        "shared state."
+
+    assert inspect.getattr_static(cls, LOCK_ATTRIBUTE, None) is None, (
+        f"`{LOCK_ATTRIBUTE}` is a CLASS attribute again. If it holds a lock, Ray "
+        "can no longer export this actor at all -- see the arm above."
     )
-    # An RLock specifically: get_cluster_state holds it and calls a helper that
-    # takes it again, so a plain Lock self-deadlocks on the first status read.
-    # There is no public class to isinstance against, so this checks the
-    # behaviour that distinguishes them.
+
+    instance = object.__new__(cls)
+    lock = getattr(instance, LOCK_ATTRIBUTE)
+    assert lock is not None, (
+        f"an `object.__new__` instance has no `{LOCK_ATTRIBUTE}`. Every test "
+        "that builds this actor that way will fail on AttributeError as soon as "
+        "it touches shared state."
+    )
+    assert lock is getattr(instance, LOCK_ATTRIBUTE), (
+        "two accesses returned DIFFERENT lock objects, so each caller would "
+        "serialise against a lock of its own and the guard would protect "
+        "nothing. The fallback must use an atomic `setdefault`, not a "
+        "check-then-set."
+    )
+
     assert lock.acquire(blocking=False), "the actor's lock was already held"
     try:
-        assert lock.acquire(
-            blocking=False
-        ), f"`{LOCK_ATTRIBUTE}` is not re-entrant. `get_cluster_state` takes it "
-        "and calls `_get_per_node_gpu_info`, which takes it again, so a plain "
-        "Lock deadlocks the actor on the first status read."
+        assert lock.acquire(blocking=False), (
+            f"`{LOCK_ATTRIBUTE}` is not re-entrant. Nothing re-enters it today, "
+            "but RLock is what keeps a future nested acquisition a findable bug "
+            "rather than a hang with no traceback."
+        )
         lock.release()
     finally:
         lock.release()
+
+
+def test_no_lock_body_calls_another_method_of_this_actor():
+    """Invariant 2 from `__init__`, asserted rather than asserted-in-a-comment.
+
+    It is what keeps "never hold the lock across I/O" checkable by reading one
+    method at a time: if a lock body could call a sibling, the I/O could be two
+    frames away. It also records the honest reason the lock is an RLock -- there
+    is no re-entrant path today.
+    """
+    methods = _actor_methods()
+    offences: List[str] = []
+    for name, func in sorted(methods.items()):
+        for node in ast.walk(func):
+            if not (isinstance(node, ast.With) and _is_state_lock_with(node)):
+                continue
+            for inner in ast.walk(node):
+                if (
+                    isinstance(inner, ast.Call)
+                    and isinstance(inner.func, ast.Attribute)
+                    and isinstance(inner.func.value, ast.Name)
+                    and inner.func.value.id == "self"
+                ):
+                    offences.append(
+                        f"{name} calls self.{inner.func.attr}() at line {inner.lineno}"
+                    )
+
+    assert not offences, (
+        "a lock body calls another method of this actor:\n  "
+        + "\n  ".join(offences)
+        + "\n\nThat makes the 'never hold the lock across I/O' invariant "
+        "unreadable from one method, because the I/O can now be in the callee. "
+        "Snapshot what you need under the lock, release it, then call."
+    )
+
+    # Positive control: the walker must find such a call when there is one.
+    planted = ast.parse(
+        "def m(self):\n" f"    with self.{LOCK_ATTRIBUTE}:\n" "        self.helper()\n"
+    ).body[0]
+    found = [
+        inner
+        for node in ast.walk(planted)
+        if isinstance(node, ast.With) and _is_state_lock_with(node)
+        for inner in ast.walk(node)
+        if isinstance(inner, ast.Call)
+        and isinstance(inner.func, ast.Attribute)
+        and isinstance(inner.func.value, ast.Name)
+        and inner.func.value.id == "self"
+    ]
+    assert len(found) == 1, (
+        "the walker did not find a planted `self.helper()` inside a lock body, "
+        "so the assertion above is vacuous."
+    )
 
 
 def test_every_shared_attribute_is_touched_only_under_the_lock():
