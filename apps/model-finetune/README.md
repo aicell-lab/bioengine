@@ -715,9 +715,11 @@ published contract and are only ever added to, never renamed:
 | `trainer_status_invalid` | an external trainer's `status` answer had no valid state word (recorded on the run) |
 | `trainer_no_checkpoint` | an external trainer answered `COMPLETED` without a `checkpoint` (recorded on the run) |
 | `annotation_only_regions` | a GeoJSON label holds only region features (`properties.kind == "region"`), so there is no object to train on |
+| `pool_model_type_unsupported` | `contribute` was given a session whose trainer **can** pool, but whose model type the pool's merge and scoring do not accept yet (today: anything but `cpsam`). Distinct from `feature_unsupported`, which says the trainer cannot pool at all |
 
-The last four are not raised by `start_training`. They appear in a run's
-`message` (`get_training_status`), where the same pattern finds them.
+`trainer_lost_run`, `trainer_status_invalid`, `trainer_no_checkpoint` and
+`annotation_only_regions` are not raised by `start_training`. They appear in a
+run's `message` (`get_training_status`), where the same pattern finds them.
 
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 

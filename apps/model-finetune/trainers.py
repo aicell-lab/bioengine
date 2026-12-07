@@ -150,6 +150,12 @@ class RefusalCode:
     # A GeoJSON label whose only features are regions (properties.kind ==
     # "region"): regions are not drawn, so there is no object to train on.
     ANNOTATION_ONLY_REGIONS = "annotation_only_regions"
+    # The TRAINER can pool, but the pool side cannot take this model type yet:
+    # the merge and the scoring in `aggregate` are cellpose's. Distinct from
+    # `feature_unsupported`, which says the trainer cannot pool at all -- a page
+    # that cannot tell them apart would send the user to change their trainer
+    # when nothing about their trainer is the problem.
+    POOL_MODEL_TYPE_UNSUPPORTED = "pool_model_type_unsupported"
 
 
 REFUSAL_CODES: FrozenSet[str] = frozenset(

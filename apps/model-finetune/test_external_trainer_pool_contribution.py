@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import sys
 import types
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -276,14 +277,58 @@ async def test_a_declaring_trainer_gets_PAST_the_feature_gate(
     than about the trainer being external: the same external trainer, declaring
     the feature, is refused by the model-type gate behind it instead — the pool
     side, not the trainer side. Removing the feature check makes this arm pass
-    for the wrong reason, which is why it asserts the refusal it reaches."""
+    for the wrong reason, which is why it asserts the refusal it reaches.
+
+    And it asserts that refusal is CODED. This is the only refusal a trainer
+    that legitimately declares the feature can reach, so an uncoded one here
+    would reproduce, one check later, the exact defect the feature check above
+    removes: capabilities advertise `pool_contribution`, a page offers
+    `contribute`, and the user gets prose no client can branch on. The code
+    must also be a DIFFERENT one from the feature refusal, because the cause is
+    different — nothing is wrong with the trainer."""
     entry, cls = _entry_class()
     monkeypatch.setenv(trainers.ENV_TRAINERS, _config(["pool_contribution"]))
     a_completed_session("toy")
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(trainers.TrainingRequestRefused) as exc:
         await _contribute(_bare(cls))
-    assert not isinstance(exc.value, trainers.TrainerRefusal), exc.value
-    assert "cpsam-only" in str(exc.value), exc.value
+    assert (
+        exc.value.code == trainers.RefusalCode.POOL_MODEL_TYPE_UNSUPPORTED
+    ), exc.value.code
+    assert exc.value.code != trainers.RefusalCode.FEATURE_UNSUPPORTED
+    # No feature tag: the trainer HAS the feature, so naming one would send an
+    # operator to fix a capability that is not missing.
+    assert exc.value.feature is None, exc.value.feature
+    text = str(exc.value)
+    assert "cpsam" in text and "toy-small" in text, text
+    # Still a ValueError, so any caller that caught the old refusal still does.
+    assert isinstance(exc.value, ValueError)
+
+
+@pytest.mark.asyncio
+async def test_the_pool_refusal_survives_the_WIRE_and_is_documented(
+    monkeypatch, a_completed_session
+):
+    """What a caller actually receives. An exception does not survive Hypha RPC,
+    so `.code` is gone and the only thing left is the string — and a code the
+    published enumeration does not list parses as None through
+    `trainers.refusal_code_of`, which is the function the README tells a caller
+    to use. Both halves are asserted, plus the README naming it: a code nothing
+    documents is a code no consumer knows to handle."""
+    entry, cls = _entry_class()
+    monkeypatch.setenv(trainers.ENV_TRAINERS, _config(["pool_contribution"]))
+    a_completed_session("toy")
+    with pytest.raises(trainers.TrainingRequestRefused) as exc:
+        await _contribute(_bare(cls))
+    as_a_caller_sees_it = str(exc.value)
+    assert (
+        trainers.refusal_code_of(as_a_caller_sees_it)
+        == trainers.RefusalCode.POOL_MODEL_TYPE_UNSUPPORTED
+    )
+    assert trainers.refusal_feature_of(as_a_caller_sees_it) is None
+    code = trainers.RefusalCode.POOL_MODEL_TYPE_UNSUPPORTED
+    assert code in trainers.REFUSAL_CODES
+    readme = (Path(__file__).parent / "README.md").read_text()
+    assert f"`{code}`" in readme, f"{code} is not documented in README.md"
 
 
 @pytest.mark.asyncio

@@ -5050,7 +5050,22 @@ class EntryApp:
             # still cpsam-only: `aggregate`'s merge and scoring are cellpose's.
             # Lifting this is a separate change, and until then the six live
             # cpsam pools must behave exactly as they do today.
-            raise ValueError(f"contribute is cpsam-only for now, not '{model_type}'.")
+            #
+            # CODED, not prose. This is the only refusal a trainer that
+            # legitimately declares `pool_contribution` can reach, so leaving it
+            # as a bare ValueError would reproduce one check later exactly the
+            # defect the feature check above removes: a page offers `contribute`
+            # because capabilities advertise the feature, and the user gets a
+            # sentence no client can branch on. The code is distinct from
+            # `feature_unsupported` because the cause is distinct -- nothing is
+            # wrong with the trainer.
+            raise trainers.TrainingRequestRefused(
+                f"contributing session {session_id} to a pool needs model type "
+                f"'cpsam'; this session is '{model_type}'. The trainer can pool, "
+                "but the pool's merge and scoring do not accept this model type "
+                "yet.",
+                code=trainers.RefusalCode.POOL_MODEL_TYPE_UNSUPPORTED,
+            )
 
         provenance = params.get("pool_provenance")
         if provenance:
