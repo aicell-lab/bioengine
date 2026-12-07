@@ -624,30 +624,101 @@ def _proxy_actor_read_concurrency() -> int:
     return int(declared) if declared else 1
 
 
+#: Every option that can stop the proxy actor serialising reads onto one thread.
+#: `max_concurrency` is the obvious one; `concurrency_groups` is the other, and
+#: it is arguably the SAFER fix here, because it can widen the read methods while
+#: leaving the registration methods serialised. An oracle that watches only
+#: `max_concurrency` reports a `concurrency_groups` fix as "nothing changed".
+_WIDENING_OPTIONS = ("max_concurrency", "concurrency_groups")
+
+
+def _proxy_actor_options_call_kwargs() -> List[str]:
+    """Keyword names passed to `BioEngineProxyActor.options(...)` in the product.
+
+    WHY SOURCE AND NOT RUNTIME. The actor's width can be set in two places, and
+    only one of them is readable off the class. The decorator's options land in
+    `_default_options`; the ones passed to `.options(...)` at the construction
+    site do not exist until that line runs, which needs a live Ray cluster. So
+    this reads the call out of the source with `ast`.
+
+    RAISES rather than returning empty when the call cannot be found. An empty
+    list would make the assertions below vacuously true, which is the exact
+    failure mode these arms exist to prevent: a check that could not run is not
+    a pass.
+    """
+    import ast
+    from pathlib import Path
+
+    import bioengine.cluster.ray_cluster as ray_cluster_module
+
+    source_path = Path(ray_cluster_module.__file__)
+    tree = ast.parse(source_path.read_text())
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        # Matches `BioEngineProxyActor.options(...)` and nothing else.
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "options"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "BioEngineProxyActor"
+        ):
+            return [kw.arg for kw in node.keywords if kw.arg is not None]
+    raise AssertionError(
+        "could not find a `BioEngineProxyActor.options(...)` call in "
+        f"{source_path.name}, so the construction-site half of this check did "
+        "NOT run. Treat this as CANTRUN, not as a pass: if that call was "
+        "renamed or removed, re-point this probe before reading the pair below."
+    )
+
+
 def test_the_proxy_actor_is_still_serialised():
     """THE PRODUCT FACT the limitation arm's width is derived from.
 
-    `_proxy_actor_read_concurrency` returns 1 for two reasons at once, and only
-    one of them is the option: Ray serialises a SYNC actor onto one worker
-    thread at `max_concurrency=1`, and an actor whose methods are `async def`
-    is not serialised that way even then. So if someone takes the async route
-    to fixing the limitation, the option would still read absent and the derived
-    width would still say 1 while the real actor had stopped serialising.
+    THREE WAYS THE ACTOR CAN STOP SERIALISING, and the derived width sees only
+    the first:
 
-    This arm fails in that case and says so, which is the signal to re-read the
-    pair rather than to trust it. Measured at the time of writing: 24 public
-    methods, 0 of them coroutines, and no `max_concurrency` in the actor's
-    options.
+    1. `max_concurrency` in the `@ray.remote` decorator -> lands in
+       `_default_options`, which is what the width is read from.
+    2. `max_concurrency` or `concurrency_groups` passed to
+       `BioEngineProxyActor.options(...)` at the construction site -> never
+       reaches `_default_options` at all.
+    3. Public methods becoming `async def` -> not serialised onto one thread
+       even at `max_concurrency=1`.
+
+    Measured: with shapes 2 and 3 applied to the real actor, all three arms in
+    this file stayed GREEN. A fix taking either route would land against a suite
+    still asserting the limitation it removed, and this row's whole point is
+    that such a fix must not be invisible. So this arm asserts all three
+    directly, and failing it is the signal to re-read the pair rather than to
+    trust it.
+
+    Measured at the time of writing: no `max_concurrency` and no
+    `concurrency_groups` in the decorator's options, neither of them at the
+    construction site, and 24 public methods of which 0 are coroutines.
     """
     import inspect
 
     from bioengine.cluster.proxy_actor import BioEngineProxyActor
 
     options = getattr(BioEngineProxyActor, "_default_options", None) or {}
-    assert "max_concurrency" not in options or not options["max_concurrency"], (
-        "the proxy actor now declares max_concurrency="
-        f"{options.get('max_concurrency')!r}. The limitation these arms pin may "
-        "be gone; read the pair below rather than trusting it."
+    declared = {k: options[k] for k in _WIDENING_OPTIONS if options.get(k)}
+    assert not declared, (
+        f"the proxy actor's decorator now declares {declared!r}. The limitation "
+        "these arms pin may be gone; read the pair below rather than trusting it."
+    )
+    # SHAPE 2. The construction site sets every other option of this actor, so it
+    # is the natural place for an implementer to add a width -- and nothing in
+    # `_default_options` would show it.
+    call_kwargs = _proxy_actor_options_call_kwargs()
+    widened_at_call = [k for k in call_kwargs if k in _WIDENING_OPTIONS]
+    assert not widened_at_call, (
+        f"`BioEngineProxyActor.options(...)` now passes {widened_at_call!r}, so "
+        "the actor is widened at its construction site. That does NOT appear in "
+        "`_default_options`, so the width these arms derive still reads 1 and "
+        "the limitation arm would keep passing against an actor that no longer "
+        "serialises. Re-read the pair rather than trusting it."
     )
     metadata = getattr(BioEngineProxyActor, "__ray_metadata__", None)
     cls = getattr(metadata, "modified_class", None)
@@ -786,18 +857,33 @@ async def test_a_stall_inside_the_shared_actor_is_not_fixed(bound):
     changed, instead of letting a real improvement land silently against a suite
     that never described the gap.
 
-    ITS WIDTH COMES FROM THE SHIPPED ACTOR, so that sentence is true. Giving the
-    real actor a ``max_concurrency`` reddens this arm; editing the harness
-    cannot, because there is no literal here to edit. The companion arm below
-    asserts the opposite outcome and must stay GREEN through all of it: a real
-    fix moves THIS arm only.
+    ITS WIDTH COMES FROM THE SHIPPED ACTOR by default, which is what makes a
+    decorator-level ``max_concurrency`` redden it. That is NOT the same as saying
+    a harness edit cannot move it: ``_SharedActorStandIn.concurrency`` is a class
+    attribute and setting it overrides the derived width, which is exactly what
+    the companion arm below does on purpose. What stops such an edit being READ
+    as a product fix is the ordering assertion below and
+    ``test_the_proxy_actor_is_still_serialised``, not an absence of anything
+    editable. The companion arm must stay GREEN through a real fix: that fix
+    moves THIS arm and the product-fact arm together.
     """
     limit = bound(0.3)
     m = _SharedActorStandIn(["stuck", "alpha", "omega"])
-    assert m.width == 1, (
-        "this arm describes the SERIALISED actor, and the width derived from the "
-        f"shipped actor is now {m.width}. If that is a deliberate fix, this arm "
-        "is correct to fail -- see test_the_proxy_actor_is_still_serialised."
+    # The message has to distinguish the two ways a width of 1 can be lost,
+    # because only ONE of them says anything about the product.
+    overridden = type(m).concurrency is not None
+    assert (
+        m.width == 1
+    ), "this arm describes the SERIALISED actor and its width is " f"{m.width}. " + (
+        "That width came from a STAND-IN OVERRIDE "
+        f"(_SharedActorStandIn.concurrency = {type(m).concurrency!r}), not "
+        "from the shipped actor -- so this is a HARNESS failure and says "
+        "nothing about the product."
+        if overridden
+        else "That width was derived from the shipped actor, so the actor "
+        "itself widened. If that is a deliberate fix, this arm is correct "
+        "to fail -- see test_the_proxy_actor_is_still_serialised, which "
+        "names which of the three widening shapes was taken."
     )
     started = time.monotonic()
     try:
