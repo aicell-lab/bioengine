@@ -354,6 +354,30 @@ def _spec_for(app, model_type: Optional[str]) -> "trainers.TrainerSpec":
     return _trainer_registry(app).for_model_type(model_type).spec
 
 
+def _prepared_extras(data: Dict[str, Any]) -> Dict[str, Any]:
+    """The keys of a ``prepare_data`` return beyond the five the app always
+    records, for the run record. Only JSON values: the record is JSON, and a
+    value it cannot hold must not fail the run after the data was prepared."""
+    import json
+
+    out = {}
+    for key, value in (data or {}).items():
+        if key in _PREPARED_KEYS or not isinstance(key, str):
+            continue
+        try:
+            json.dumps(value)
+        except (TypeError, ValueError):
+            logger.warning(f"prepare_data key {key!r} is not JSON; not recorded")
+            continue
+        out[key] = value
+    return out
+
+
+_PREPARED_KEYS = frozenset(
+    {"patch_shape", "train_images", "train_labels", "val_images", "val_labels"}
+)
+
+
 _FEATURE_NEEDS = {
     trainers.FEATURE_EMBEDDING: "an encoder embedding",
     trainers.FEATURE_ONNX_DECODER: "an ONNX prompt decoder",
@@ -2227,6 +2251,11 @@ class EntryApp:
             training.write_training_params(
                 session_id,
                 {
+                    # Everything else prepare_data returned reaches `train` in
+                    # the run record (an external trainer's own references or
+                    # statistics). Listed FIRST, so a key the app writes below,
+                    # or one the caller passed, is never overridden by it.
+                    **_prepared_extras(data),
                     **params,
                     "model_type": model_type,
                     "patch_shape": list(data["patch_shape"]),

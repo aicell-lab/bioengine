@@ -351,7 +351,13 @@ environment variable at deploy time to run only the backend you need:
 
 - unset (default) → **both** backends (`microsam` + `cellpose`) → two GPUs;
 - `cellpose` → only the Cellpose runtime (cpsam / cpdino / cpdino-vitb) → **one GPU**;
-- `microsam` → only the micro-sam runtime (all `vit_*`) → **one GPU**.
+- `microsam` → only the micro-sam runtime (all `vit_*`, and the
+  `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**.
+
+There is no "no built-in" value: an empty value means both, and every value
+must name a runtime. So a worker that trains only with external trainers still
+composes, and reserves a GPU for, at least one built-in runtime it may never
+use.
 
 A disabled backend is dropped from the app's composition graph, so it reserves no
 GPU and never builds its (multi-GB) pip env. Its model types are reported
@@ -560,7 +566,10 @@ trainer must answer `{"status": "UNKNOWN"}`, never `TRAINING`: the run then
 ends `FAILED` with `trainer_lost_run`. Any other answer — `{}`, `None`, a word
 not in the table — ends the run `FAILED` with `trainer_status_invalid`, and
 `COMPLETED` without a `checkpoint` ends it `FAILED` with
-`trainer_no_checkpoint`; nothing is substituted for a missing checkpoint.
+`trainer_no_checkpoint`; nothing is substituted for a missing checkpoint. A
+trainer with no `status` method at all is refused before its job is started,
+with `trainer_status_invalid` (and if the method disappears mid-run, the run
+ends at once with the same code rather than reading as unreachable).
 
 **`evaluate(images, model_type, checkpoint, generate_kwargs)`** receives a list
 of images (each a 2D `HxW` or `HxWxC` numpy array), the model type, the
@@ -613,8 +622,15 @@ Deployed as a BioEngine app with `application_id="stardist-trainer"`, it is
 found as `<workspace>/stardist-trainer`.
 
 `prepare_data` receives `[image, label]` array pairs this app has already
-resolved; `train` receives the run record (`training_params.json`, including
-what `prepare_data` returned). Training is **start, then poll**: the app
+resolved; `train` receives the run record (`training_params.json`): the
+`start_training` parameters, the five data keys (`patch_shape`,
+`train_images`, `train_labels`, `val_images`, `val_labels`) from
+`prepare_data`'s return, and every OTHER key `prepare_data` returned whose value
+is JSON. An extra key never overrides a key the app writes or a parameter
+the caller passed, so name yours distinctly (e.g. `stardist_stats`).
+`training_params` in the registration below is what the training page offers
+for this trainer; it does not filter what is passed, so `train` receives every
+`start_training` parameter and should ignore the ones it does not use. Training is **start, then poll**: the app
 writes `TRAINING`, calls `train`, then calls `status` every 30 s until it
 answers anything but `TRAINING`, recording `COMPLETED` (with `checkpoint` as the
 run's `checkpoint_ref`), `FAILED` or `STOPPED`. An external run never takes

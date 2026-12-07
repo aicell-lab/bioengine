@@ -801,6 +801,11 @@ class RemoteTrainer(Trainer):
         import training
 
         svc = await self._svc()
+        # Checked BEFORE the job starts: training is start-then-poll, so a
+        # trainer without `status` would start a job nobody can ever see
+        # finish, and read as unreachable for the whole stale window.
+        if not callable(getattr(svc, "status", None)):
+            raise self._no_status(session_id)
         training.write_status(
             session_id,
             status="TRAINING",
@@ -833,6 +838,10 @@ class RemoteTrainer(Trainer):
                 last_answer = time.time()
             except asyncio.CancelledError:
                 raise
+            except AttributeError as exc:
+                # The method is MISSING (e.g. the trainer was redeployed
+                # without it): a contract error, not an unanswered call.
+                raise self._no_status(session_id) from exc
             except Exception as exc:
                 if time.time() - last_answer > training.STATUS_STALE_SECONDS:
                     raise TrainerUnavailable(
@@ -887,6 +896,14 @@ class RemoteTrainer(Trainer):
     #: a run alive; anything else ends it, so an answer this app cannot read
     #: never refreshes the record and never holds a run open for ever.
     STATES = ("TRAINING", "COMPLETED", "FAILED", "STOPPED", "UNKNOWN")
+
+    def _no_status(self, session_id: str) -> "TrainingRequestRefused":
+        return TrainingRequestRefused(
+            f"trainer {self.name!r} has no status() method, which is required: "
+            f"training is start-then-poll, so session {session_id} could never "
+            "be seen to finish",
+            code=RefusalCode.TRAINER_STATUS_INVALID,
+        )
 
     def _state_of(self, session_id: str, st: Any) -> str:
         """The state word in a ``status`` answer, refusing anything else."""

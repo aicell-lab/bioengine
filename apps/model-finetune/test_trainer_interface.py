@@ -330,11 +330,19 @@ class ToyTrainer:
     async def prepare_data(self, session_id, train, val, params):
         self.calls.append("prepare_data")
         self.data[session_id] = [np.asarray(img).shape for img, _ in train]
-        return {"train_images": [f"toy://{session_id}/0"], "train_labels": ["l0"]}
+        return {
+            "train_images": [f"toy://{session_id}/0"],
+            "train_labels": ["l0"],
+            # The trainer's own key: must reach `train` (README), and must
+            # NOT override what the app or the caller set.
+            "toy_stats": {"mean": 0.5},
+            "n_epochs": 999,
+        }
 
     async def train(self, session_id, model_type, params):
         """Starts the job and returns; the outcome comes from `status`."""
         self.calls.append("train")
+        self.train_params = params
         assert params["train_images"] == [f"toy://{session_id}/0"]
         self.jobs[session_id] = {"status": "TRAINING", "n_epochs_completed": 0}
         if self.finish_at_once:
@@ -1328,3 +1336,83 @@ def test_a_feature_refusal_without_a_listed_feature_is_rejected():
     with pytest.raises(ValueError):
         trainers.TrainingRequestRefused("x", code="feature_unsupported", feature="nope")
     assert trainers.refusal_feature_of("[refusal:feature_unsupported] x") is None
+
+
+# ── 11. the run record carries prepare_data's own keys; status() is required ─
+
+
+@pytest.mark.asyncio
+async def test_what_prepare_data_RETURNED_reaches_train(monkeypatch):
+    """The README says `train` receives what `prepare_data` returned. An
+    outsider's trainer relied on exactly that and found its extra key gone."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    for _ in range(300):
+        if getattr(toy, "train_params", None) is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert toy.train_params["toy_stats"] == {"mean": 0.5}, toy.train_params
+    # ...but it never overrides what the caller asked for.
+    assert toy.train_params["n_epochs"] == START_KWARGS["n_epochs"]
+    toy.finish(sid)
+    await asyncio.wait_for(inst._training_tasks[sid], 5)
+
+
+def test_prepared_extras_keeps_only_JSON_and_never_the_app_keys():
+    entry, _ = _entry()
+    out = entry._prepared_extras(
+        {
+            "train_images": ["x"],
+            "patch_shape": [1, 1],
+            "mine": [1, "a"],
+            "blob": object(),
+        }
+    )
+    assert out == {"mine": [1, "a"]}
+
+
+class _NoStatusToy(ToyTrainer):
+    """A trainer written against the old contract: no status() at all."""
+
+    status = None  # what a Hypha service without the method gives getattr
+
+
+@pytest.mark.asyncio
+async def test_a_trainer_WITHOUT_status_is_refused_before_its_job_starts(monkeypatch):
+    cls, inst, toy = _toy_app(monkeypatch, toy=_NoStatusToy(finish_at_once=False))
+    st = await cls.start_training(
+        inst,
+        train_images=[np.zeros((16, 16), np.uint8)],
+        train_labels=[np.ones((16, 16), np.uint16)],
+        model_type="toy-unet",
+        **START_KWARGS,
+    )
+    sid = st["session_id"]
+    for _ in range(300):
+        if training.read_status(sid).get("status") in ("FAILED", "STOPPED"):
+            break
+        await asyncio.sleep(0.01)
+    rec = training.read_status(sid)
+    assert rec["status"] == "FAILED", rec
+    assert trainers.refusal_code_of(rec["message"]) == "trainer_status_invalid", rec
+    assert "train" not in toy.calls, "a job was started that nobody could watch"
+
+
+@pytest.mark.asyncio
+async def test_status_VANISHING_mid_run_ends_it_at_once_not_after_the_stale_window(
+    monkeypatch,
+):
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+
+    async def _gone(session_id):
+        raise AttributeError("status")
+
+    toy.status = _gone
+    for _ in range(300):
+        if training.read_status(sid).get("status") != "TRAINING":
+            break
+        await asyncio.sleep(0.01)
+    rec = training.read_status(sid)
+    assert rec["status"] == "FAILED", rec
+    assert trainers.refusal_code_of(rec["message"]) == "trainer_status_invalid", rec
