@@ -1,0 +1,390 @@
+"""Publishing a community checkpoint is a coordinator's act, and it was anybody's.
+
+A community pool has two roles that look alike and are not. A contributor
+deposits one fine-tune for somebody else to judge. A coordinator merges: picks
+which deposits survive, scores them against held-out images, and publishes the
+checkpoint every later contributor builds on. The merge was guarded by nothing
+but the ability to write the pool artifact -- and depositing writes the pool
+index, so every contributor already held exactly that permission. The two roles
+were indistinguishable at the only place they could have been distinguished.
+
+The intent was documented and unenforced: one parameter description called the
+token a "COORDINATOR token". A caller is not obliged to read it.
+
+THE ARM THAT MATTERS IS THE PAIR, not either half. "The merge refuses a
+contributor" is satisfiable by breaking the merge, and "a deposit still works"
+is satisfiable by checking nothing at all. Only asserting both on the SAME
+caller in the same run distinguishes a fix from either kind of damage -- which
+is why `test_the_same_caller_cannot_merge_but_can_still_deposit` exists and why
+it drives both real coroutines rather than two helpers.
+
+Plain pytest: no Ray, no GPU, no Hypha, no pool artifact. The pure allow-list
+functions are driven directly, and for the two entry methods only the transport
+either side of the check is stubbed -- the authorisation path itself is real.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import pool_authority
+
+COORDINATOR = "github|49943582"
+CONTRIBUTOR = "github|11112222"
+
+
+# --- the allow-list itself -------------------------------------------------
+
+
+def test_an_unset_allow_list_refuses_everybody_rather_than_anybody():
+    """UNSET MEANS NOBODY, and this is the arm that pins the direction.
+
+    The opposite reading -- "unconfigured means unrestricted" -- is the more
+    natural default and leaves exactly the hole this closes, silently, on every
+    deployment that has not been told about the setting. A refusal is visible
+    and is undone by one environment variable.
+    """
+    for raw in (None, "", "   ", ",", " , "):
+        assert pool_authority.parse_env(raw) == frozenset(), raw
+
+    code = pool_authority.refusal_code(COORDINATOR, pool_authority.parse_env(None))
+    assert code == pool_authority.REFUSED_NO_COORDINATORS_CONFIGURED, (
+        f"an unconfigured deployment answered {code!r} for a merge. Anything "
+        "other than a refusal here means the pre-fix behaviour is still live "
+        "wherever nobody has set the variable"
+    )
+
+
+def test_a_wildcard_is_refused_loudly_instead_of_honoured():
+    """`*` is how somebody in a hurry reinstates the old behaviour.
+
+    It would read as configured while permitting precisely what the setting
+    exists to prevent, so it fails the deployment instead. Checked in company,
+    too: a wildcard hidden among real ids must not slip through.
+    """
+    for raw in ("*", " * ", f"{COORDINATOR},*", f"*,{CONTRIBUTOR}"):
+        with pytest.raises(ValueError) as e:
+            pool_authority.parse_env(raw)
+        assert pool_authority.ENV_VAR in str(e.value), (
+            f"the refusal does not name the setting, so an operator cannot tell "
+            f"what to fix: {e.value}"
+        )
+
+
+def test_a_configured_coordinator_may_merge_and_a_contributor_may_not():
+    """The discrimination arm. Without it every other arm is satisfied by a
+    check that refuses everybody."""
+    allowed = pool_authority.parse_env(f"  {COORDINATOR} , other|1 ")
+    assert COORDINATOR in allowed and "other|1" in allowed, allowed
+
+    assert pool_authority.refusal_code(COORDINATOR, allowed) is None, (
+        "a configured coordinator was refused, so the merge is simply broken"
+    )
+    assert (
+        pool_authority.refusal_code(CONTRIBUTOR, allowed)
+        == pool_authority.REFUSED_NOT_A_COORDINATOR
+    )
+
+
+def test_an_unidentified_caller_is_refused_under_its_own_code():
+    """Anonymous and no-context are both "not a coordinator", and both get a
+    code of their own: an operator reading "you are not on the list" would go
+    looking at the list, when the real answer is that no identity arrived."""
+    allowed = pool_authority.parse_env(COORDINATOR)
+    for caller in (None, "", 0, False, {"id": COORDINATOR}, [COORDINATOR]):
+        assert (
+            pool_authority.refusal_code(caller, allowed)
+            == pool_authority.REFUSED_CALLER_NOT_IDENTIFIED
+        ), f"an unusable caller id {caller!r} was not refused as unidentified"
+
+
+def test_an_unconfigured_deployment_says_so_even_to_an_unidentified_caller():
+    """Order of reporting, and it is the operator-actionable one that wins.
+
+    Both conditions hold at once on a fresh deployment reached anonymously.
+    Reporting "you are not identified" there sends an operator to look at a
+    token when the thing to fix is that no coordinator exists anywhere.
+    """
+    assert (
+        pool_authority.refusal_code(None, frozenset())
+        == pool_authority.REFUSED_NO_COORDINATORS_CONFIGURED
+    )
+
+
+def test_the_three_codes_are_distinct_and_none_of_them_names_a_coordinator():
+    """A refusal that enumerates the allow-list hands an unauthorised caller the
+    set of identities worth acquiring."""
+    codes = {
+        pool_authority.REFUSED_NOT_A_COORDINATOR,
+        pool_authority.REFUSED_NO_COORDINATORS_CONFIGURED,
+        pool_authority.REFUSED_CALLER_NOT_IDENTIFIED,
+    }
+    assert len(codes) == 3, f"the refusal codes collide: {codes}"
+
+    allowed = pool_authority.parse_env(COORDINATOR)
+    with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
+        pool_authority.check(CONTRIBUTOR, allowed)
+    text = str(e.value)
+    assert pool_authority.REFUSED_NOT_A_COORDINATOR in text, text
+    assert COORDINATOR not in text, (
+        f"the refusal names a configured coordinator: {text}"
+    )
+    # And it says that depositing is unaffected, so a refused contributor does
+    # not read this as "the pool has stopped accepting my work".
+    assert "deposit" in text.lower(), text
+
+
+def test_the_refusal_is_a_permission_error_carrying_its_code():
+    """So a caller already handling this app's other authorisation refusals
+    handles this one, and can branch on the code without parsing a sentence."""
+    with pytest.raises(PermissionError) as e:
+        pool_authority.check(CONTRIBUTOR, pool_authority.parse_env(COORDINATOR))
+    assert isinstance(e.value, pool_authority.NotAPoolCoordinator)
+    assert e.value.code == pool_authority.REFUSED_NOT_A_COORDINATOR
+
+    # CONTROL: `check` is not raising unconditionally.
+    pool_authority.check(COORDINATOR, pool_authority.parse_env(COORDINATOR))
+
+
+def test_the_allow_list_is_read_from_the_environment(monkeypatch):
+    """Operator-controlled means it comes from the environment, not the call."""
+    monkeypatch.setenv(pool_authority.ENV_VAR, f"{COORDINATOR},{CONTRIBUTOR}")
+    assert pool_authority.configured_coordinators() == frozenset(
+        {COORDINATOR, CONTRIBUTOR}
+    )
+    monkeypatch.delenv(pool_authority.ENV_VAR, raising=False)
+    assert pool_authority.configured_coordinators() == frozenset()
+
+
+# --- the merge call itself -------------------------------------------------
+
+
+class _Sentinel(RuntimeError):
+    """Raised by the stub the moment the real work is reached, so an arm can
+    tell "got past the check" from "was refused" without a pool or a GPU."""
+
+
+class _Replica:
+    """Just enough replica to run `aggregate` up to its first real step.
+
+    Everything here is transport AFTER the authorisation check. Each stub
+    records that it was called and then raises, which is what lets an arm
+    assert the refusal happened BEFORE any of them -- a check that ran late
+    would still refuse, but only once an unauthorised caller had made this
+    worker read the pool and take a GPU.
+    """
+
+    def __init__(self):
+        self.reached: list = []
+
+    async def _check_runtime_available(self, model_type):
+        self.reached.append(("runtime", model_type))
+        raise _Sentinel("reached the merge work")
+
+    async def _pool_service(self, pool_token):
+        self.reached.append(("pool", pool_token))
+        raise _Sentinel("reached the pool")
+
+    def _runtime_for(self, model_type):
+        self.reached.append(("runtime_for", model_type))
+        raise _Sentinel("reached the runtime")
+
+
+def _entry_cls():
+    import entry
+
+    return getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
+
+
+async def _aggregate(replica, context, **kw):
+    """The REAL coroutine, bound to the stub. Only the splits are shaped; every
+    value below is a placeholder, because no arm here gets far enough to use
+    one -- which is itself part of what is being asserted."""
+    fn = getattr(_entry_cls(), "aggregate")
+    args = dict(
+        pool_artifact_id="ws/pool",
+        pool_token="tok",
+        gate_val_images=["a"],
+        gate_val_labels=["a"],
+        witness_val_images=["b"],
+        witness_val_labels=["b"],
+        gate_split={"artifact_id": "ws/A", "sha256": "0" * 64},
+        witness_split={"artifact_id": "ws/B", "sha256": "1" * 64},
+        context=context,
+    )
+    args.update(kw)
+    return await fn(replica, **args)
+
+
+def _ctx(user_id):
+    return {"user": {"id": user_id, "is_anonymous": False}} if user_id else {}
+
+
+@pytest.mark.asyncio
+async def test_a_contributor_cannot_publish_the_next_checkpoint(monkeypatch):
+    """The finding, driven through the real method.
+
+    This is the arm that goes red when the check is removed, and the `reached`
+    assertion is what makes it about authorisation rather than about any later
+    error: the refusal has to land before the pool is opened and before a GPU
+    is claimed.
+    """
+    import entry
+
+    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    r = _Replica()
+
+    with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
+        await _aggregate(r, _ctx(CONTRIBUTOR))
+
+    assert e.value.code == pool_authority.REFUSED_NOT_A_COORDINATOR, e.value
+    assert r.reached == [], (
+        f"the merge was refused only AFTER doing work: {r.reached}. An "
+        "unauthorised caller still made this worker open the pool or take a GPU"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unconfigured_worker_publishes_nothing(monkeypatch):
+    """The default state of every deployment that has not been configured yet.
+
+    Deliberately a refusal, and deliberately a different code.
+    """
+    import entry
+
+    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset())
+    r = _Replica()
+
+    with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
+        await _aggregate(r, _ctx(COORDINATOR))
+
+    assert e.value.code == pool_authority.REFUSED_NO_COORDINATORS_CONFIGURED
+    assert r.reached == [], r.reached
+
+
+@pytest.mark.asyncio
+async def test_an_anonymous_caller_cannot_publish(monkeypatch):
+    """A pool reachable over an anonymous HTTP route must not be mergeable by
+    one. Both the no-context and the explicitly-anonymous shapes."""
+    import entry
+
+    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    for context in (None, {}, {"user": {}}, {"user": {"id": ""}}):
+        r = _Replica()
+        with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
+            await _aggregate(r, context)
+        assert e.value.code == pool_authority.REFUSED_CALLER_NOT_IDENTIFIED, (
+            f"context {context!r} was not refused as unidentified: {e.value}"
+        )
+        assert r.reached == [], (context, r.reached)
+
+
+@pytest.mark.asyncio
+async def test_a_configured_coordinator_gets_past_the_check(monkeypatch):
+    """MUST NOT REFUSE EVERYBODY — the control without which every arm above is
+    satisfied by `raise PermissionError` at the top of the method.
+
+    Getting past the check is the whole assertion; the sentinel that follows is
+    the stub announcing the real work was reached, and no arm here goes further
+    because a real merge is minutes of exclusive GPU.
+    """
+    import entry
+
+    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    r = _Replica()
+
+    with pytest.raises(_Sentinel):
+        await _aggregate(r, _ctx(COORDINATOR))
+
+    assert r.reached, (
+        "a configured coordinator reached none of the work, so the merge is "
+        "refusing everybody and the arms above prove nothing"
+    )
+
+
+def test_the_merge_is_declared_as_wanting_the_injected_context():
+    """Without `context=True` the proxy forwards nothing, the identity is absent,
+    and the check would refuse every caller as unidentified -- a fence that reads
+    as present and is absent. Nothing raises when this is wrong, which is why it
+    is asserted here on the published schema and on the flag, exactly as the
+    run-mutating calls already are."""
+    fn = getattr(_entry_cls(), "aggregate")
+
+    schema = getattr(fn, "__schema__", None)
+    assert schema, "aggregate carries no __schema__ to check"
+    props = (schema.get("parameters") or {}).get("properties") or {}
+    assert props, f"the schema exposes no properties at all: {schema!r}"
+    # CONTROL: this is aggregate's schema and not some other method's.
+    assert "pool_artifact_id" in props, (
+        f"reading the wrong schema -- no pool_artifact_id: {sorted(props)[:8]}"
+    )
+    assert "context" not in props, (
+        "`context` is a PUBLISHED parameter of aggregate, which means it was "
+        "not declared @bioengine.method(context=True). A caller could then "
+        "supply its own identity, and the coordinator check would be deciding "
+        "on a value the caller chose"
+    )
+
+    flags = [
+        getattr(fn, name)
+        for name in dir(fn)
+        if "context" in name.lower() and isinstance(getattr(fn, name, None), bool)
+    ]
+    assert flags and any(flags), (
+        f"aggregate is not flagged as wanting the injected context; attrs: "
+        f"{[n for n in dir(fn) if not n.startswith('__')][:12]}"
+    )
+
+
+# --- the pair: refused the merge, still allowed the deposit ----------------
+
+
+@pytest.mark.asyncio
+async def test_the_same_caller_cannot_merge_but_can_still_deposit(monkeypatch):
+    """BOTH HALVES, ONE CALLER, ONE RUN. The arm this change is really about.
+
+    Closing the merge by closing the pool would satisfy every refusal arm above.
+    So this takes one caller who is not a coordinator and asserts the merge is
+    refused AND the deposit is not -- the deposit's own authorisation (does this
+    caller own the run being contributed?) is a different question, already
+    enforced, and is stubbed here so that what remains under test is only
+    whether the coordinator list reaches a call it must not reach.
+    """
+    import entry
+    import training
+
+    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    context = _ctx(CONTRIBUTOR)
+
+    # Half one: this caller may not merge.
+    with pytest.raises(pool_authority.NotAPoolCoordinator):
+        await _aggregate(_Replica(), context)
+
+    # Half two: the same caller may still deposit. The run-ownership check and
+    # the status read are the deposit's own gate and its first real step; both
+    # are stubbed, so reaching the second means the coordinator list did not
+    # intervene.
+    monkeypatch.setattr(training, "require_caller_may_mutate", lambda *a, **k: None)
+    seen: list = []
+
+    def _status(session_id):
+        seen.append(session_id)
+        raise _Sentinel("reached the deposit work")
+
+    monkeypatch.setattr(training, "get_status", _status)
+
+    fn = getattr(_entry_cls(), "contribute")
+    with pytest.raises(_Sentinel):
+        await fn(
+            _Replica(),
+            session_id="2026-01-02-030405-abcdef12",
+            pool_artifact_id="ws/pool",
+            pool_token="tok",
+            context=context,
+        )
+
+    assert seen == ["2026-01-02-030405-abcdef12"], (
+        f"the deposit never reached its first real step: {seen}. Closing the "
+        "merge must not close depositing -- that would 'fix' this by removing "
+        "the thing contributors are for"
+    )

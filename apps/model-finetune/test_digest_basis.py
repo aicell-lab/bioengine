@@ -1246,6 +1246,24 @@ def _pool_index() -> Dict[str, Any]:
     }
 
 
+COORDINATOR = "github|merge-coordinator"
+
+
+@pytest.fixture(autouse=True)
+def _a_coordinator_is_configured(monkeypatch):
+    """Publishing a community checkpoint is a coordinator's act, and the merges
+    in this file are driven as one.
+
+    NOT a convenience. With no coordinator configured, ``aggregate`` refuses
+    before it does anything, so every arm here would fail on authorisation
+    rather than on the digest-basis behaviour it is about. Who may merge is
+    covered in ``test_pool_coordinator_authority.py``.
+    """
+    import entry
+
+    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+
+
 async def _run_merge(f1: float):
     """Drive the real aggregate() to completion. Returns ``(result, index)``.
 
@@ -1263,6 +1281,7 @@ async def _run_merge(f1: float):
         witness_val_labels=[],
         gate_split=dict(GATE_SPLIT),
         witness_split=dict(WITNESS_SPLIT),
+        context={"user": {"id": COORDINATOR, "is_anonymous": False}},
     )
     return result, index
 

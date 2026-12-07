@@ -29,6 +29,7 @@ import httpx
 
 import ngff_region
 import numpy as np
+import pool_authority
 import training_switch
 import yaml
 from hypha_rpc import connect_to_server
@@ -67,6 +68,12 @@ _TRAINING_ENV_ALLOWS = training_switch.env_allows_training()
 _MAX_CONCURRENT_TRAINING = max(
     1, int(os.getenv("MODEL_FINETUNE_MAX_CONCURRENT_TRAINING", "1") or "1")
 )
+# Who may PUBLISH a community pool's next checkpoint, from
+# ``MODEL_FINETUNE_POOL_COORDINATORS``. Depositing into a pool is a different
+# act and is NOT gated by this. Parsed at import, like the two settings above,
+# so a wildcard or other malformed value fails the deployment rather than being
+# discovered at the first merge. UNSET MEANS NOBODY — see ``pool_authority``.
+_POOL_COORDINATORS = pool_authority.configured_coordinators()
 
 # How much of a failure message is kept in a session's status document. Named
 # because the failure path has to fit two things inside it -- the underlying
@@ -5027,13 +5034,13 @@ class EntryApp:
         ]
         return imgs, gts
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def aggregate(
         self,
         pool_artifact_id: str = Field(..., description="Community pool artifact id."),
         pool_token: str = Field(
             ...,
-            description="COORDINATOR token with WRITE access to the pool. Scoped to the pool, never the app's own HYPHA_TOKEN.",
+            description="Token with WRITE access to the pool, for the artifact I/O. Scoped to the pool, never the app's own HYPHA_TOKEN. NOT what authorises the merge — see the coordinator allow-list.",
         ),
         gate_val_images: List[Union[np.ndarray, str]] = Field(
             ...,
@@ -5078,9 +5085,26 @@ class EntryApp:
             gt=0,
             description="Mean object diameter in pixels for auto-segmentation.",
         ),
+        context=None,
     ) -> Dict[str, Any]:
         """Coordinator-only greedy merge — grow the community soup by full-weight
         uniform mean, gated on split A, reported on witness split B.
+
+        "Coordinator-only" is now ENFORCED and not merely described. It used to
+        be neither: the only boundary was the ability to write the pool
+        artifact, and depositing writes the pool index, so every contributor
+        already held it. A site that contributed one fine-tune could therefore
+        publish the next shared checkpoint and supply the validation data that
+        decided what went into it. The allow-list is operator-controlled, read
+        from the environment at import, and the caller is taken from Hypha's
+        injected identity — so neither half is anything a caller can set. See
+        ``pool_authority`` for why unset means nobody and why a workspace
+        administrator is not implicitly a coordinator.
+
+        ``context=True`` is load-bearing here for the same reason it is on the
+        run-mutating calls: without it the proxy forwards no context, the
+        injected identity is absent, and the check above would refuse every
+        caller as unidentified.
 
         A candidate joins iff the mean of ``{current members} ∪ {candidate}`` does
         not degrade mean instance F1 (IoU>=0.5, the paper's matcher) on split A
@@ -5105,6 +5129,15 @@ class EntryApp:
         were reused; anything else — different splits, a different ``diam_mean``, a
         schema bump — discards the journal and scores from scratch."""
         import pool
+        import training
+
+        # FIRST, before any pool I/O, any GPU reservation and any scoring pass.
+        # A check that ran later would still refuse, but only after an
+        # unauthorised caller had already made this worker read the pool and
+        # take a GPU — and after a partially written journal existed.
+        pool_authority.check(
+            training.caller_identity(context).get("owner"), _POOL_COORDINATORS
+        )
 
         model_type = "cpsam"
         await self._check_runtime_available(model_type)
