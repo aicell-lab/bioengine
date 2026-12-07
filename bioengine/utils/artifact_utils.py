@@ -147,6 +147,54 @@ def latest_committed_version(artifact: Dict[str, Any]) -> Optional[str]:
     return max(versions, key=lambda v: v["created_at"])["version"]
 
 
+def _never_packed(relative_path: Path) -> Optional[str]:
+    """Why ``relative_path`` must never be packed, or ``None`` if it may be.
+
+    This is the UNCONDITIONAL half of the exclusion rule, and it exists because
+    the conditional half cannot be relied on. ``_git_ignored`` below answers
+    only inside a work tree, so every protection that comes from it silently
+    disappears when the uploaded directory is not a repository, or is one whose
+    ignore rules do not happen to cover the file.
+
+    Measured 2026-12-07 against the three states a directory can be in, with
+    ``.env``, ``.env.local``, ``pkg/mod.pyc`` and ``secrets.txt`` planted:
+
+        directory state              .env       pkg/mod.pyc
+        not a git repo               PUBLISHED  PUBLISHED
+        git repo, .gitignore covers  excluded   excluded
+        git repo, no .gitignore      PUBLISHED  PUBLISHED
+
+    So ``.env`` was never protected by this function's own rules -- it was
+    protected by whichever repository the caller happened to be standing in.
+    An app uploaded from a temporary directory, from a staging copy, or from a
+    checkout whose ignore file does not list it published the credential, and a
+    committed artifact version is immutable, so it could not be taken back.
+
+    ``secrets.txt`` is deliberately NOT covered: this is a fixed list of
+    machine-generated and credential-conventional names, not a secret scanner,
+    and pretending otherwise would be the more dangerous claim.
+    """
+    parts = relative_path.parts
+    if "__pycache__" in parts:
+        return "a bytecode cache directory"
+    if ".git" in parts:
+        # `git check-ignore` never reports `.git` as ignored, so uploading a
+        # directory that is itself a repository root would otherwise publish
+        # `.git/config` and any token in a remote URL.
+        return "git metadata"
+    for part in parts:
+        # `.env*` as the gate states it: `.env`, `.env.local`, `.env.production`,
+        # and direnv's `.envrc`, which conventionally holds `export SECRET=`.
+        # Prefix-matching also catches `.environment`; that is accepted, because
+        # a dropped file is REPORTED (below) while a published credential cannot
+        # be withdrawn.
+        if part.startswith(".env"):
+            return "a credential file by convention"
+    if relative_path.suffix == ".pyc":
+        return "compiled bytecode"
+    return None
+
+
 def _git_ignored(directory_path: Path, relative_paths: List[Path]) -> Dict[Path, str]:
     """``relative_paths`` git would ignore, mapped to the rule that matched; empty if it cannot say.
 
@@ -213,9 +261,15 @@ def create_file_list_from_directory(
     format expected by create_application_from_files. It automatically handles text
     and binary files, and can modify the manifest ID with a suffix for testing.
 
-    ``__pycache__`` and ``.git`` are always skipped, and so is anything git would
-    ignore when the directory is inside a work tree — a committed version is
-    immutable, so a local leftover swept in here is permanent and absent from git.
+    ``__pycache__``, ``.git``, ``.env*`` and ``*.pyc`` are always skipped — see
+    ``_never_packed`` — and so is anything git would ignore when the directory is
+    inside a work tree. A committed version is immutable, so a local leftover
+    swept in here is permanent and absent from git.
+
+    The distinction between the two halves matters: the unconditional list holds
+    whatever the directory is, while the git half answers nothing outside a work
+    tree. ``.env`` used to be in the second group only, which meant it was
+    protected by the caller's repository rather than by this function.
 
     Args:
         directory_path: Path to the directory containing application files
@@ -252,6 +306,7 @@ def create_file_list_from_directory(
     relatives = [p.relative_to(directory_path) for p in candidates]
     ignored = _git_ignored(directory_path, relatives)
     skipped_by_git: List[Tuple[Path, str]] = []
+    skipped_as_secret: List[Tuple[Path, str]] = []
 
     for file_path, relative_path in zip(candidates, relatives):
         # A committed artifact version is immutable, so a local leftover swept in
@@ -261,7 +316,8 @@ def create_file_list_from_directory(
         # no work tree for git to answer from, and `git check-ignore` never reports
         # `.git` as ignored, so uploading a directory that is itself a repository
         # root would otherwise publish `.git/config` and any token in a remote URL.
-        if "__pycache__" in relative_path.parts or ".git" in relative_path.parts:
+        never = _never_packed(relative_path)
+        if never is not None:
             # Unconditional and FIRST. These are excluded whatever git thinks, so they must not
             # be reported as git-ignored drops: `__pycache__/` is in this repo's own .gitignore
             # and in most global excludes, and checking git first turned every .pyc into a
@@ -270,6 +326,11 @@ def create_file_list_from_directory(
             # weights file would have been one line among a hundred identical ones, which is not
             # a caller learning what was skipped. Ordering it first also stops a
             # __pycache__-only directory raising "git ignores every file in it".
+            #
+            # Only the credential class is reported, for that same reason: a dropped `.env*` is
+            # rare and surprising and a caller needs to see it, while a dropped `.pyc` is neither.
+            if "credential" in never:
+                skipped_as_secret.append((relative_path, never))
             continue
         if relative_path in ignored:
             # Recorded, not silently dropped. A single ignored asset is the dangerous case:
@@ -314,6 +375,19 @@ def create_file_list_from_directory(
         files.append(
             {"name": str(relative_path), "content": content, "type": file_type}
         )
+
+    if skipped_as_secret:
+        # Louder than the git class and never silent: a caller who meant to ship a file
+        # named like a credential has to be told, because the alternative to dropping it
+        # is publishing it into a version that can never be edited or removed.
+        logger = create_logger("ArtifactUtils")
+        for relative_path, reason in skipped_as_secret:
+            logger.warning(
+                f"Not packing '{relative_path}': it is {reason}, which is never packed "
+                f"whatever git says about it. A committed artifact version is immutable, "
+                f"so a credential published here could not be withdrawn. Rename the file "
+                f"if it genuinely belongs in the application."
+            )
 
     if skipped_by_git:
         # One line per path, so a reader sees WHICH files and WHICH rule, not a count.
