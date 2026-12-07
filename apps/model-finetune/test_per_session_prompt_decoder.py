@@ -509,3 +509,221 @@ def test_two_sessions_whose_checkpoints_have_IDENTICAL_stats_stay_apart(
 
     assert len(record) == 2, f"two sessions shared one cache entry: {record}"
     assert first != second
+
+
+# ---------------------------------------------------------------- the RESIDENCY key
+#
+# Found in review round 2, and it is the half the bytes-cache fix missed. `export_onnx`'s
+# key carried the checkpoint's stamp, so a rewritten `best.pt` correctly MISSED and asked
+# for a re-export -- and the re-export went through `_ensure_model`, whose resident-model
+# key was still `(model_type, path)`. So the load was a HIT, the stale weights were
+# re-exported, and they were stored under the NEW stamp: a stale decoder behind a key that
+# looks fresh, which is harder to see than no key at all. `_encode` reads the same
+# residency, so the claim that the embedding side "goes on reloading the newest best.pt"
+# was false for the same reason.
+#
+# These arms run the REAL `export_onnx`, the REAL `_checkpoint_stamp` and the REAL
+# `_ensure_model`, with only micro-sam's loader and the ONNX conversion stood in for. The
+# arms above cannot see this, because they replace `_export_onnx` whole and so never
+# reach the loader at all -- which is exactly why the defect survived a round.
+
+
+def _residency_instance(monkeypatch, loads):
+    """``RuntimeApp`` with the real residency logic and a loader that READS THE FILE.
+
+    The loader returning the checkpoint's own bytes is what makes these arms about
+    weights rather than about call counts: a stale answer is detected as the WRONG
+    CONTENT coming back, not as a number of loads being off by one.
+    """
+    import sys
+    import types
+
+    cls = _runtime_class()
+    inst = object.__new__(cls)
+    inst._onnx_cache = {}
+    inst._gpu_lock = asyncio.Lock()
+    inst._loaded_key = None
+    inst._predictor = None
+    inst._segmenter = None
+    inst._loaded_model_type = None
+
+    def _get_predictor_and_segmenter(model_type=None, checkpoint=None, **kw):
+        loads.append(checkpoint)
+        payload = Path(checkpoint).read_bytes() if checkpoint else b"BASE"
+        return types.SimpleNamespace(weights=payload), object()
+
+    mod = types.ModuleType("micro_sam.automatic_segmentation")
+    mod.get_predictor_and_segmenter = _get_predictor_and_segmenter
+    pkg = types.ModuleType("micro_sam")
+    pkg.automatic_segmentation = mod
+    monkeypatch.setitem(sys.modules, "micro_sam", pkg)
+    monkeypatch.setitem(sys.modules, "micro_sam.automatic_segmentation", mod)
+
+    monkeypatch.setattr(cls, "_device", lambda self: "cpu")
+
+    # The real one calls gc and torch; the residency bookkeeping it also does is
+    # reproduced here, because dropping `_loaded_key` is part of what is under test.
+    def _release(self):
+        self._predictor = None
+        self._segmenter = None
+        self._loaded_key = None
+
+    monkeypatch.setattr(cls, "_release_model", _release)
+
+    async def _seed(self, model_type):
+        return None
+
+    monkeypatch.setattr(cls, "_seed_generalist_base", _seed)
+
+    # ONLY the ONNX conversion is stood in for. `_ensure_model` is the real one, and
+    # the bytes are derived from the weights it hands back, so a residency hit on
+    # stale weights shows up as stale BYTES.
+    def _convert(self, model_type, quantize, checkpoint=None):
+        predictor, _ = self._ensure_model(model_type, checkpoint)
+        return b"ONNX-from:" + predictor.weights
+
+    monkeypatch.setattr(cls, "_export_onnx", _convert)
+    return cls, inst
+
+
+def test_a_REWRITTEN_checkpoint_exports_the_NEW_weights_not_just_a_new_key(
+    monkeypatch, tmp_path
+) -> None:
+    """The round-2 finding, as an arm.
+
+    Before the residency key carried the stamp this returned ``b'ONNX-from:EPOCH-3'``
+    twice with ONE load: two cache entries, two different stamps, the same stale
+    weights. The bytes cache looked correct and was serving the wrong model.
+    """
+    import os
+
+    loads: list = []
+    cls, inst = _residency_instance(monkeypatch, loads)
+    path = tmp_path / "best.pt"
+    path.write_bytes(b"EPOCH-3")
+
+    first = asyncio.run(
+        cls.export_onnx.__get__(inst)(
+            model_type="vit_b_lm", quantize=True, checkpoint=str(path)
+        )
+    )
+    path.write_bytes(b"EPOCH-9-FINAL")
+    os.utime(path, ns=(1_000_000_000, 2_000_000_000))
+    second = asyncio.run(
+        cls.export_onnx.__get__(inst)(
+            model_type="vit_b_lm", quantize=True, checkpoint=str(path)
+        )
+    )
+
+    assert first == b"ONNX-from:EPOCH-3", first
+    assert second == b"ONNX-from:EPOCH-9-FINAL", (
+        f"the second export returned {second!r}. The bytes cache missed and asked for a "
+        "re-export, but the re-export was a residency HIT and re-exported the weights "
+        "that were already loaded -- then stored them under the NEW stamp, so the "
+        "staleness is now hidden behind a key that looks fresh."
+    )
+    assert loads == [str(path), str(path)], (
+        f"the loader was called {len(loads)} time(s): {loads}. A rewritten checkpoint "
+        "must be LOADED again, not just re-exported from the resident model."
+    )
+
+
+def test_an_UNCHANGED_checkpoint_does_NOT_reload_the_model(
+    monkeypatch, tmp_path
+) -> None:
+    """The control for the arm above, and the property it must not break.
+
+    Reloading a SAM encoder is seconds of GPU work, and the residency cache is why
+    interactive annotation is usable at all. A fix that stamped the key with something
+    that moves on every call -- a clock, a counter, `time.time()` -- would pass the arm
+    above and destroy the thing the cache exists for, while every other arm in this
+    file stayed green.
+    """
+    loads: list = []
+    cls, inst = _residency_instance(monkeypatch, loads)
+    path = tmp_path / "best.pt"
+    path.write_bytes(b"EPOCH-3")
+    call = cls.export_onnx.__get__(inst)
+
+    asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=str(path)))
+    # A SECOND model type, so the bytes cache misses and the load is actually
+    # attempted -- otherwise this arm would be satisfied by the bytes cache alone and
+    # would say nothing about residency.
+    asyncio.run(call(model_type="vit_b_lm", quantize=False, checkpoint=str(path)))
+
+    assert loads == [str(path)], (
+        f"an unchanged checkpoint was loaded {len(loads)} times: {loads}. The stamp "
+        "must identify the FILE, not the moment it was asked about."
+    )
+
+
+def test_the_resident_model_is_dropped_when_the_checkpoint_CHANGES(
+    monkeypatch, tmp_path
+) -> None:
+    """A reload has to RELEASE first, or the replica holds two models' VRAM.
+
+    `_ensure_model` calls `_release_model` on a key change, and that is what makes a
+    reload safe on a GPU that fits one model. Asserted because the new third element in
+    the key is a new way for a reload to be triggered, and a reload that skipped the
+    release would show up only as an out-of-memory failure on a real device.
+    """
+    import os
+
+    loads: list = []
+    cls, inst = _residency_instance(monkeypatch, loads)
+    released: list = []
+    real_release = type(inst)._release_model
+
+    def _counting_release(self):
+        released.append(self._loaded_key)
+        real_release(self)
+
+    monkeypatch.setattr(cls, "_release_model", _counting_release)
+
+    path = tmp_path / "best.pt"
+    path.write_bytes(b"EPOCH-3")
+    call = cls.export_onnx.__get__(inst)
+    asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=str(path)))
+    path.write_bytes(b"EPOCH-9-FINAL")
+    os.utime(path, ns=(1_000_000_000, 2_000_000_000))
+    asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=str(path)))
+
+    assert len(released) == 2, f"releases: {released}"
+    assert released[1] is not None, (
+        "the second load did not release a resident model, so the replica held the "
+        f"old weights and the new ones at once: {released}"
+    )
+
+
+def test_the_residency_key_and_the_BYTES_key_use_ONE_definition_of_a_checkpoint(
+    monkeypatch,
+) -> None:
+    """Both keys call ``_checkpoint_stamp``; neither re-implements it.
+
+    Two independent notions of "the same checkpoint" is how this defect happened in the
+    first place -- one key was widened and the other was not. A structural arm, because
+    the behavioural arms above would also pass if the two agreed by coincidence today
+    and drifted tomorrow.
+    """
+    src = _runtime_source()
+    calls = src.count("self._checkpoint_stamp(checkpoint)")
+    assert calls >= 2, (
+        f"_checkpoint_stamp is called {calls} time(s) with the checkpoint. Both the "
+        "resident-model key in _ensure_model and the bytes key in export_onnx must use "
+        "it: widening one alone makes the other serve a stale answer under a fresh key."
+    )
+    start = src.index("    def _ensure_model")
+    rest = src[start:]
+    end = min(
+        o
+        for o in (rest.find("\n    def ", 1), rest.find("\n    async def ", 1))
+        if o != -1
+    )
+    body = rest[:end]
+    assert (
+        "SAM model" in body or "get_predictor_and_segmenter" in body
+    ), "CONTROL: the slice is not _ensure_model's body"
+    assert "self._checkpoint_stamp(checkpoint)" in body, (
+        "_ensure_model's resident-model key does not carry the checkpoint's stamp, so a "
+        "rewritten best.pt is a residency hit and the stale weights are re-exported"
+    )

@@ -127,8 +127,10 @@ For the per-caller run listing, and what an id does and does not grant, see `lis
   derived from the run's fine-tuned weights — a caller who is neither is
   refused whether or not the run exists. Cached per model type, per
   quantization and, with a `session_id`, per state of the run's checkpoint
-  file, so a decoder fetched while a run is still training is replaced once
-  the run writes better weights. `compute_embedding` and `get_onnx_model`
+  file — the same identity the resident model is keyed on, so a decoder
+  fetched while a run is still training is re-exported from reloaded weights
+  on the first request after the run writes better ones, rather than served
+  from either cache. `compute_embedding` and `get_onnx_model`
   are **micro-sam only** — cpsam has no encoder embedding or ONNX prompt
   decoder.
 - **`get_upload_url(file_type)`** Presigned S3 PUT URL for staging an input image
