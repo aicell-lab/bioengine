@@ -92,7 +92,11 @@ class SlurmWorkers:
             default_mem_in_gb_per_cpu: Default memory (GB) to allocate per CPU
             default_time_limit: Default SLURM job time limit (HH:MM:SS format)
             further_slurm_args: Additional SLURM arguments to include in job submissions
-                (e.g. ["--account=my-acct", "--partition=gpu", "-C", "thin"]).
+                (e.g. ["--account=<project>", "--partition=<partition>", "-C",
+                "<constraint>"]). Every token is a placeholder on purpose: partition
+                and constraint names are site-specific, so a concrete one reads as a
+                value that works everywhere and fails on any cluster that does not
+                happen to define it.
             gpu_slurm_flag: Template for the SLURM GPU directive. The literal token
                 "{n}" is replaced with the requested GPU count. Common values:
                 "--gpus={n}" (default; Berzelius, generic clusters) or

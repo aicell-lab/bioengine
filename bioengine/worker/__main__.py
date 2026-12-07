@@ -22,7 +22,7 @@ Key Features:
 
 Usage:
     python -m bioengine.worker --mode slurm --admin-users admin@institution.edu
-    python -m bioengine.worker --mode single-machine --debug
+    python -m bioengine.worker --mode single-machine --head-num-cpus 2 --debug
     python -m bioengine.worker --mode external-cluster --server-url https://custom.hypha.io
 
 Authentication:
@@ -46,7 +46,7 @@ Example Deployment:
     # 1. Start a datasets server in one terminal:
     #    python -m bioengine.datasets --data-dir /path/to/datasets --workspace-dir /shared/bioengine/workspace
     # 2. Start the worker with the same workspace directory to auto-detect the server:
-    #    python -m bioengine.worker --mode single-machine --workspace-dir /shared/bioengine/workspace
+    #    python -m bioengine.worker --mode single-machine --head-num-cpus 2 --workspace-dir /shared/bioengine/workspace
 
 Author: BioEngine Development Team
 License: MIT
@@ -91,8 +91,9 @@ Examples:
   # SLURM HPC deployment with autoscaling
   %(prog)s --mode slurm --max-workers 10 --admin-users admin@institution.edu
 
-  # Single-machine development deployment  
-  %(prog)s --mode single-machine --debug --workspace-dir ./workspace
+  # Single-machine development deployment
+  # (--head-num-cpus is required in this mode: the head node runs the tasks)
+  %(prog)s --mode single-machine --head-num-cpus 2 --debug --workspace-dir ./workspace
 
   # Connect to existing Ray cluster
   %(prog)s --mode external-cluster --head-node-address 10.0.0.100
@@ -336,7 +337,9 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         type=int,
         metavar="COUNT",
         help="Number of CPU cores allocated to the head node for task execution. "
-        "Set to 0 to reserve head node for coordination only.",
+        "Set to 0 to reserve head node for coordination only. REQUIRED above 0 "
+        "in --mode single-machine, where the head node is the only node that "
+        "can run tasks; the default of 0 is refused there.",
     )
     ray_cluster_group.add_argument(
         "--head-num-gpus",
@@ -439,7 +442,7 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "passed as a single shell-style string attached with '='. Quoting alone does "
         "not work: the shell strips the quotes and a lone dash-leading value is then "
         "read as the next flag. "
-        'Example: --further-slurm-args="--reservation=safe --partition=gpu"',
+        'Example: --further-slurm-args="-A <project> --reservation=<name>"',
     )
     slurm_job_group.add_argument(
         "--gpu-slurm-flag",
