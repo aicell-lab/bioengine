@@ -136,7 +136,7 @@ This runs the worker image in a container. It picks the first of `docker`, `podm
 
 ```bash
 bioengine worker start --dry-run -- --mode single-machine  # print the command, run nothing
-bioengine worker start -d -- --mode single-machine          # run in the background
+bioengine worker start -d -- --mode single-machine --head-num-cpus 2   # run in the background
 bioengine worker logs -f
 bioengine worker stop
 ```
