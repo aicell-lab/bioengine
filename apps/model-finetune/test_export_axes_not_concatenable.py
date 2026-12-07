@@ -43,6 +43,7 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -245,8 +246,12 @@ def test_the_export_itself_runs_with_the_patch_active(worker, tmp_path, monkeypa
             "a-sample", skip_preprocessing=True
         )
         with __import__("zipfile").ZipFile(output_path, "w") as z:
+            # bioimageio.yaml, NOT rdf.yaml: that is the name micro-sam
+            # actually writes, measured on a completed CPU export. The worker
+            # used to hardcode rdf.yaml in two places, which turned a
+            # successful export into a FileNotFoundError.
             z.writestr(
-                "rdf.yaml",
+                "bioimageio.yaml",
                 "name: t\nweights:\n  pytorch_state_dict:\n    source: best.pt\n",
             )
             z.writestr("best.pt", "x")
@@ -657,3 +662,85 @@ def test_micro_sams_interactive_path_is_rejected_unpatched_and_accepted_patched(
         _build_through_micro_sam(tmp_path / "green", with_decoder=False, patched=True)
         is not None
     )
+
+
+# --------------------------------------------------------------------------
+# arms 17-20: the packaged description's FILENAME
+#
+# micro-sam writes bioimageio.yaml. Two of this worker's three readers used to
+# hardcode rdf.yaml, so a completed export — package built, 123 MB of weights
+# and test tensors on disk — was reported as FileNotFoundError on rdf.yaml.
+# Measured on a CPU export of the automatic path, whose package held
+# bioimageio.yaml and no rdf.yaml at all.
+# --------------------------------------------------------------------------
+
+
+def _package_with(tmp_path, name):
+    pkg = tmp_path / "package"
+    pkg.mkdir(parents=True)
+    (pkg / name).write_text(
+        "name: t\nweights:\n  pytorch_state_dict:\n    source: best.pt\n"
+    )
+    return pkg
+
+
+@pytest.mark.parametrize("name", ["bioimageio.yaml", "rdf.yaml"])
+def test_provenance_is_baked_under_either_description_name(worker, tmp_path, name):
+    pkg = _package_with(tmp_path, name)
+    worker.ew._bake_provenance(pkg, {"run": "r1"})
+    import yaml
+
+    baked = yaml.safe_load((pkg / name).read_text())
+    assert baked["config"]["microsam_provenance"] == {"run": "r1"}
+
+
+@pytest.mark.parametrize("name", ["bioimageio.yaml", "rdf.yaml"])
+def test_the_gate_reads_the_description_under_either_name(
+    worker, tmp_path, name, monkeypatch
+):
+    pkg = _package_with(tmp_path, name)
+    seen = {}
+
+    core = types.ModuleType("bioimageio.core")
+
+    def _test_model(path):
+        seen["path"] = Path(path)
+        return types.SimpleNamespace(status="passed", format=lambda: "")
+
+    core.test_model = _test_model
+    monkeypatch.setitem(sys.modules, "bioimageio.core", core)
+
+    worker.ew._test_model_gate(pkg)
+    assert seen["path"] == pkg / name, (
+        f"the gate was handed {seen.get('path')!r} rather than the description "
+        "the package actually contains"
+    )
+
+
+def test_a_package_with_no_description_is_refused_and_says_what_is_there(
+    worker, tmp_path
+):
+    pkg = tmp_path / "package"
+    pkg.mkdir()
+    (pkg / "weights.pt").write_bytes(b"x")
+    with pytest.raises(FileNotFoundError, match="export_package_has_no_description"):
+        worker.ew._rdf_path(pkg)
+    try:
+        worker.ew._rdf_path(pkg)
+    except FileNotFoundError as exc:
+        assert "weights.pt" in str(exc), (
+            "the refusal does not name what the package holds, which is the "
+            "whole reason it is easier to diagnose than a bare FileNotFoundError"
+        )
+
+
+def test_the_resume_filename_is_read_under_either_name_and_absent_is_not_fatal(
+    worker, tmp_path
+):
+    for name in ("bioimageio.yaml", "rdf.yaml"):
+        pkg = _package_with(tmp_path / name, name)
+        assert worker.ew._resume_checkpoint_file(pkg) == "best.pt"
+
+    empty = tmp_path / "empty" / "package"
+    empty.mkdir(parents=True)
+    assert worker.ew._resume_checkpoint_file(empty) is None
