@@ -609,12 +609,31 @@ def compare(decl: dict, text: str) -> list:
         table = option_table_flags(section)
         label = " / ".join(sorted(cmds))
         if not table:
-            refuse(
-                f"the page announces `bioengine {label}` at line {number}, but "
-                "this check found neither a `Usage:` block nor an option table "
-                "in that section. A command the page documents and this check "
-                "cannot read is not a clean page — it is an unchecked one"
+            # A FINDING, not a refusal — and the distinction was measured rather
+            # than assumed. Refusing here printed "NO command block was checked"
+            # after ten blocks HAD been compared, which is simply false, and it
+            # exited before the `Usage:` block naming an unknown command could be
+            # reported. Renaming a block's command then produced exit 2 with no
+            # mention of the bogus name, where the previous version produced exit
+            # 1 and named it: a strictly worse answer.
+            #
+            # Exit 1 still fails the run, so the defect this guards against — a
+            # partial parse reporting a CLEAN page — stays fixed either way. The
+            # only outcome that would be wrong is 0, and "nothing was checked" is
+            # reserved for when nothing actually was: see the `compared` check
+            # below.
+            findings.append(
+                (
+                    label,
+                    number,
+                    "is announced by the page, but this check found neither a "
+                    "`Usage:` block nor an option table in that section, so this "
+                    "command was NOT compared. Either the page's format changed "
+                    "under the parser, or it documents the command somewhere this "
+                    "check cannot see",
+                )
             )
+            continue
         options = set()
         for cmd in cmds:
             options |= set(decl[cmd]["options"])
@@ -643,6 +662,17 @@ def compare(decl: dict, text: str) -> list:
     # every command the page announces must have been compared by one of the
     # surfaces above. Neither statement was made before, which is why a flag
     # could be added to the CLI and the page stay green.
+    if not compared:
+        # The one place "nothing was checked" is literally true. Reaching here
+        # means the page yielded blocks but not one of them matched a command this
+        # CLI has, which is what a wholesale format change or a moved page looks
+        # like — as opposed to one command going unread, which is a finding above.
+        refuse(
+            "not one command on this page could be compared against this CLI. "
+            f"The CLI declares {sorted(decl)} and none of them was matched, so "
+            "the page moved or its format changed wholesale"
+        )
+
     uncompared = sorted(set(decl) - compared)
     if uncompared:
         findings.append(
