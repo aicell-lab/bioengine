@@ -15,6 +15,34 @@ import traceback
 
 import training
 
+# Objects smaller than this many pixels are dropped from a crop's labels by
+# default_sam_loader's label transform, and they must also be ignored by the
+# sampler that accepts the crop. The two use ONE value on purpose: a sampler
+# that counts an object the transform then deletes accepts a crop that reaches
+# train_sam with no foreground, and micro_sam raises
+# "No foreground objects were found" on it.
+SAM_MIN_OBJECT_SIZE = 25
+
+
+def make_sampler():
+    """The crop sampler for both loaders: accept a crop only if it holds at least
+    ONE real object of SAM_MIN_OBJECT_SIZE pixels or more.
+
+    torch_em's MinInstanceSampler counts ``np.unique(y)``, and the background
+    label 0 is one of those values. So ``min_num_instances=1`` — what this worker
+    used to pass — is met by a background-only crop and rejects nothing, and the
+    first empty crop crashed training. ``exclude_ids=[0]`` takes background out
+    of the count, so 1 now means one object. (micro_sam's own default,
+    ``MinInstanceSampler(2, min_size=25)``, gets the same effect by counting
+    background as one of the two whenever a crop has any, which it nearly
+    always does; excluding it says what is meant.)
+    """
+    from torch_em.data import MinInstanceSampler
+
+    return MinInstanceSampler(
+        min_num_instances=1, exclude_ids=[0], min_size=SAM_MIN_OBJECT_SIZE
+    )
+
 
 def _epochs_completed(session_id: str):
     """Actual epochs done, from torch_em's per-epoch ``latest.pt``. train_sam has
@@ -60,7 +88,6 @@ def _heartbeat(session_id: str, stop: threading.Event, interval: float = 60.0) -
 def main(session_id: str) -> None:
     import torch
     from micro_sam.training import default_sam_loader, train_sam
-    from torch_em.data import MinInstanceSampler
 
     p = training.read_training_params(session_id)
     sdir = training.session_dir(session_id)
@@ -80,7 +107,9 @@ def main(session_id: str) -> None:
         patch_shape=patch,
         with_segmentation_decoder=True,
         batch_size=p["batch_size"],
-        sampler=MinInstanceSampler(min_num_instances=1),
+        sampler=make_sampler(),
+        # The label transform's size filter — kept equal to the sampler's.
+        min_size=SAM_MIN_OBJECT_SIZE,
         num_workers=p.get("num_workers", 0),
     )
     try:

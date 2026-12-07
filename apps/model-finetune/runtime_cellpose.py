@@ -1086,6 +1086,14 @@ class CellposeRuntime:
         resident inference model first so the subprocess owns the GPU; the
         subprocess (``train_worker_cellpose.py``) writes COMPLETED/FAILED."""
         import training
+        import training_switch
+
+        # THE TRAINING SWITCH, enforced here too and not only at the entry. The
+        # entry refuses first (and is the only surface published to callers),
+        # but a Ray handle that reaches this runtime directly must not train on
+        # a worker whose environment forbids it. Only the environment half is
+        # visible here: the per-application deploy argument lives on the entry.
+        training_switch.check(training_switch.env_allows_training(), None)
 
         # THE REPLICA THAT WILL WRITE, asked here. The entry refuses up front
         # using a verdict from whichever replica its handle routed to, which

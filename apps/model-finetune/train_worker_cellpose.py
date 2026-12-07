@@ -168,6 +168,110 @@ def _evaluate_validation(
     return pixel, instance
 
 
+# --- How a requested epoch maps onto cellpose epochs ------------------------
+#
+# train_seg warms the learning rate up over its first TEN EPOCHS,
+# ``LR = np.linspace(0, learning_rate, 10)`` (cellpose/train.py:412 at 4.2.1.1),
+# whatever an epoch's size. Passing a small requested n_epochs straight through
+# therefore spends the whole run in warm-up: at the default 5, epoch 0 trains at
+# lr 0, the last at 4/9 of the requested rate, and the requested rate is never
+# reached. The requested work is instead re-expressed as MORE, SHORTER cellpose
+# epochs (``nimg_per_epoch``), so the warm-up is a bounded fraction of the run,
+# while the total number of images trained on stays as close as possible to
+# n_epochs x n_train. The per-epoch curve is folded back afterwards, so callers
+# still see exactly n_epochs epochs.
+#
+# A split epoch is no longer one pass over the data. Once nimg_per_epoch differs
+# from n_train, train_seg draws each cellpose epoch's images WITH replacement
+# (``np.random.choice``, cellpose/train.py:444), so in one requested epoch of
+# about n_train draws roughly 1/e (~37%) of the training images go unseen, and
+# others are seen twice. Over the whole run every image is still drawn about
+# n_epochs times on average.
+CELLPOSE_WARMUP_EPOCHS = 10
+# At least this many cellpose epochs, so the warm-up is at most 10/50 = 20%.
+CELLPOSE_MIN_EPOCHS = 50
+# Never more than this when the run had to be split. Above 99 epochs train_seg
+# switches on an end-of-run learning-rate decay (``elif n_epochs > 99``), and
+# from 100 it writes intermediate checkpoints (``save_every=100``), which would
+# break "a truncated run never checkpoints". A caller who asks for that many
+# epochs gets it unsplit, as before.
+CELLPOSE_MAX_SPLIT_EPOCHS = 99
+# How far the images per requested epoch may drift from n_train when splitting.
+CELLPOSE_WORK_TOLERANCE = 0.25
+
+
+def cellpose_schedule(n_epochs, n_train):
+    """``(k, nimg_per_epoch)``: run ``n_epochs * k`` cellpose epochs of
+    ``nimg_per_epoch`` images each. ``(1, None)`` means unchanged — cellpose's
+    own one-pass-over-the-data epoch.
+
+    An epoch holds a whole number of images, so ``k * nimg_per_epoch`` (images
+    per requested epoch) can only approximate n_train. The choice, in order:
+
+    1. stay within CELLPOSE_WORK_TOLERANCE of n_train images per requested
+       epoch — ``k == 1`` is always exact, so there is always a candidate;
+    2. reach CELLPOSE_MIN_EPOCHS cellpose epochs, or get as close as the data
+       allows: an epoch cannot hold less than one image, so a dataset smaller
+       than ``CELLPOSE_MIN_EPOCHS / n_epochs`` is split into one-image epochs
+       and the warm-up takes a larger share (the requested rate is still reached
+       whenever ``n_epochs * n_train >= CELLPOSE_WARMUP_EPOCHS``);
+    3. the fewest images missed, then the smaller k.
+
+    Never more than CELLPOSE_MAX_SPLIT_EPOCHS cellpose epochs.
+    """
+    n_epochs, n_train = int(n_epochs), int(n_train)
+    if n_epochs <= 0 or n_train <= 0 or n_epochs >= CELLPOSE_MIN_EPOCHS:
+        return 1, None
+    k_lo = -(-CELLPOSE_MIN_EPOCHS // n_epochs)
+    k_hi = min(CELLPOSE_MAX_SPLIT_EPOCHS // n_epochs, n_train)
+    best = None
+    for k in range(1, k_hi + 1):
+        per_epoch = max(1, round(n_train / k))
+        miss = abs(k * per_epoch - n_train)
+        score = (
+            miss > CELLPOSE_WORK_TOLERANCE * n_train,
+            max(0, k_lo - k),
+            miss,
+            k,
+        )
+        if best is None or score < best[0]:
+            best = (score, k, per_epoch)
+    _score, k, per_epoch = best
+    return (1, None) if k == 1 else (k, per_epoch)
+
+
+def fold_epochs(losses, k, how):
+    """Fold a per-cellpose-epoch curve into one value per requested epoch.
+
+    ``how='mean'`` for the training loss: every cellpose epoch holds the same
+    number of images and train_seg divides each by that number, so the mean of k
+    of them is exactly the per-image loss over the requested epoch — the same
+    number EpochLossTracker computes live with a k-times-larger boundary.
+    ``how='last'`` for the validation loss: the last cellpose epoch in the group
+    that validated (None entries did not), or None when none did. A trailing
+    partial group (a run that ended early) is dropped, as it is not an epoch.
+
+    That validation value is NOT measured at the end of its requested epoch.
+    train_seg validates only at ``iepoch == 5 or iepoch % 10 == 0``, so with
+    k = 10 requested epoch i reports the loss taken after cellpose epoch 10*i
+    (epoch 0 after cellpose epoch 5), i.e. near the START of epoch i. With
+    k < 10 some requested epochs contain no validated cellpose epoch and report
+    None, exactly as an unvalidated epoch did before the split.
+    """
+    if k <= 1:
+        return list(losses)
+    out = []
+    for start in range(0, len(losses) - k + 1, k):
+        group = losses[start : start + k]
+        if how == "mean":
+            vals = [v for v in group if v is not None]
+            out.append(sum(vals) / len(vals) if len(vals) == len(group) else None)
+        else:
+            vals = [v for v in group if v is not None]
+            out.append(vals[-1] if vals else None)
+    return out
+
+
 def _heartbeat(session_id: str, stop: threading.Event, interval: float = 60.0) -> None:
     """Refresh status.json's ``updated_at`` while train_seg runs, so a long epoch
     doesn't trip the stale-window check (get_status marks TRAINING → STOPPED after
@@ -295,8 +399,24 @@ def main(session_id: str) -> None:
     # caller can raise that. Add a min_train_masks parameter and every live epoch
     # boundary moves, with only the end-of-run reconciliation to notice — so if
     # that parameter ever appears, this count has to come from the filtered set.
+    #
+    # When the run is split into k cellpose epochs per requested epoch (see
+    # cellpose_schedule), the count IS passed, so a requested epoch is exactly
+    # k * cp_nimg_per_epoch images and the boundary no longer rests on the
+    # unfiltered count; the tracker then counts requested epochs directly.
+    n_train = len(p.get("train_images") or [])
+    k, cp_nimg_per_epoch = cellpose_schedule(p["n_epochs"], n_train)
+    cp_n_epochs = p["n_epochs"] * k
+    print(
+        f"cellpose schedule: requested n_epochs={p['n_epochs']}, n_train={n_train}"
+        f" -> {cp_n_epochs} cellpose epochs of nimg_per_epoch={cp_nimg_per_epoch}"
+        f" ({k} per requested epoch)",
+        flush=True,
+    )
     tracker = epoch_progress.EpochLossTracker(
-        nimg_per_epoch=max(1, len(p.get("train_images") or [])),
+        nimg_per_epoch=(
+            max(1, n_train) if cp_nimg_per_epoch is None else k * cp_nimg_per_epoch
+        ),
         on_epoch=(
             _publish_epoch(session_id, bool(p.get("val_images")))
             if "loss" in metrics_requested
@@ -315,6 +435,10 @@ def main(session_id: str) -> None:
         last_reported_epoch=None,
         epoch_report_cadence=EPOCH_REPORT_CADENCE,
         n_epochs=p["n_epochs"],
+        # What train_seg is actually asked to run, so a reader of cellpose's own
+        # log (whose epoch numbers are cellpose epochs) can map it back.
+        cellpose_n_epochs=cp_n_epochs,
+        cellpose_nimg_per_epoch=cp_nimg_per_epoch,
     )
     stop = threading.Event()
     heartbeat = threading.Thread(
@@ -346,7 +470,8 @@ def main(session_id: str) -> None:
             test_labels_files=p["val_labels"],
             save_path=str(sdir),
             model_name="model",
-            n_epochs=p["n_epochs"],
+            n_epochs=cp_n_epochs,
+            nimg_per_epoch=cp_nimg_per_epoch,
             learning_rate=p["learning_rate"],
             weight_decay=p.get("weight_decay", 0.1),
             batch_size=p.get("batch_size", 1),
@@ -384,6 +509,11 @@ def main(session_id: str) -> None:
             test_losses = [
                 None if (v is not None and v == 0.0) else v for v in test_losses
             ]
+            # Back to one value per REQUESTED epoch (a no-op when k == 1), so the
+            # reconciliation below compares like with like and every consumer of
+            # status.json keeps seeing n_epochs entries.
+            train_losses = fold_epochs(train_losses, k, "mean")
+            test_losses = fold_epochs(test_losses, k, "last")
         ok = training.checkpoint_path(session_id).exists()
         cell_diameters = None
         pixel_metrics = instance_metrics = None
