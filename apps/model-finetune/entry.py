@@ -2914,7 +2914,20 @@ class EntryApp:
                 elif not gpu:
                     rec["trainable"], rec["reason"] = None, "runtime unavailable"
                     rec["reason_code"] = trainers.RefusalCode.TRAINER_UNAVAILABLE
-                elif not gpu.get("available"):
+                elif not gpu.get("available") and required > 0:
+                    # `and required > 0`: a trainer that asks for NO video memory
+                    # does not need a GPU, so having none is not a reason to
+                    # refuse it -- and `start_training` never refused it, so
+                    # without this the page greyed out a model that trains to
+                    # COMPLETED and `reason_code`'s published contract ("the code
+                    # start_training would refuse with") was false.
+                    #
+                    # It only ever bit a trainer declaring 0 MB, and only for one
+                    # of the two `describe()` shapes the README allows: omitting
+                    # `gpu` is synthesised into `available: True` by
+                    # `RemoteTrainer.gpu_memory_info`, while honestly reporting
+                    # `gpu: {available: false}` arrived here and was refused. The
+                    # honest shape was the broken one.
                     rec["trainable"], rec["reason"] = (
                         False,
                         "no GPU detected on the runtime",
