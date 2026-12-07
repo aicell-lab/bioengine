@@ -439,7 +439,7 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "passed as a single shell-style string attached with '='. Quoting alone does "
         "not work: the shell strips the quotes and a lone dash-leading value is then "
         "read as the next flag. "
-        'Example: --further-slurm-args="--reservation=safe --partition=gpu"',
+        'Example: --further-slurm-args="-A <project> --reservation=<name>"',
     )
     slurm_job_group.add_argument(
         "--gpu-slurm-flag",
