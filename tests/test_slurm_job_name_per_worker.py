@@ -20,6 +20,7 @@ a stub executable on PATH, so the real subprocess path runs.
 """
 
 import asyncio
+import logging
 import os
 import shutil
 import subprocess
@@ -155,6 +156,59 @@ def test_the_worker_records_its_job_name_for_the_launcher(tmp_path):
     worker = _worker(tmp_path / "worker-a")
     recorded = (tmp_path / "worker-a" / SLURM_JOB_NAME_FILE).read_text().strip()
     assert recorded == worker.job_name
+
+
+def test_two_workers_sharing_a_workspace_dir_still_collide(tmp_path):
+    """The PRECONDITION this fix rests on, pinned so it is not a claim in prose.
+
+    Distinctness comes from the workspace directory, so two workers given the
+    SAME `--worker-workspace-dir` still get the same name and still share a job
+    set. Both flags default to `~/.bioengine`, so two workers started with
+    default flags on one account hit this.
+
+    Asserted rather than fixed, deliberately: the alternatives each cost more
+    than the row asks for. A per-process token would break restart re-adoption
+    (see the stability test above), and refusing to start on a shared directory
+    is a new failure mode for a configuration that is merely unwise -- such
+    workers already fight over Ray session state, SLURM logs and the image
+    cache in that directory. Enforcing it is a design question raised on the
+    row rather than something to decide silently here.
+    """
+    shared = tmp_path / "shared-workspace"
+    assert _worker(shared).job_name == _worker(shared).job_name
+
+
+def test_an_unrecordable_job_name_is_an_error_not_a_warning(tmp_path, caplog):
+    """A failed write orphans GPU jobs, so it must not whisper.
+
+    The launcher reads the name from this file; if it is absent the launcher
+    cancels nothing, and jobs the worker really did submit bill until their
+    time limit. That is an ERROR-level event, and the message has to name the
+    job name so leftovers can be cancelled by hand.
+    """
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("this is a file, so mkdir of a child path must fail")
+
+    with caplog.at_level(logging.ERROR):
+        worker = _worker(blocked / "workspace")
+
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert errors, "a workspace directory that cannot be written was not reported"
+    message = " ".join(r.getMessage() for r in errors)
+    assert worker.job_name in message, (
+        "the error does not name the job name, so leftover jobs cannot be "
+        f"cancelled by hand from it: {message}"
+    )
+
+
+def test_the_launcher_binds_the_worker_workspace_dir(tmp_path):
+    """Otherwise the write above fails on any site that binds neither $HOME
+    nor the workspace path, and the failure is invisible to the launcher."""
+    source = LAUNCHER.read_text(encoding="utf-8")
+    assert "add_bind $WORKER_WORKSPACE_DIR" in source, (
+        "the launcher does not bind the worker workspace directory, so the "
+        "worker cannot record its job name and cleanup silently cancels nothing"
+    )
 
 
 def test_the_submitted_script_carries_the_same_name_it_claims_by(tmp_path):
@@ -330,6 +384,17 @@ def test_a_launcher_that_recorded_no_name_cancels_nothing(tmp_path):
     assert cancelled == "", (
         "a launcher with no recorded job name cancelled something anyway — "
         f"it logged {cancelled!r}"
+    )
+    # And it must not ASSERT that nothing was submitted. That sentence is false
+    # exactly when it is most dangerous: a worker that submitted jobs and then
+    # failed to record its name leaves them billing to their time limit.
+    assert "submitted no jobs" not in result.stdout, (
+        "the launcher claims this worker submitted no jobs, which it cannot "
+        f"know: {result.stdout!r}"
+    )
+    assert "STILL RUNNING" in result.stdout, (
+        "the launcher does not warn that jobs may still be running: "
+        f"{result.stdout!r}"
     )
 
 

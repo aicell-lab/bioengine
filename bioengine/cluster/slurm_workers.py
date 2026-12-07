@@ -227,21 +227,31 @@ class SlurmWorkers:
         can drift apart. So it is computed here only, and the launcher reads
         this file.
 
-        Best effort on purpose: a worker that cannot write its workspace
-        directory has worse problems than cleanup, and failing to start over it
-        would be a regression. If the file is missing the launcher cancels
-        nothing, which is the safe direction -- the old behaviour was to cancel
-        every ``ray_worker`` on the account.
+        Non-fatal, but logged as an ERROR rather than a warning, because the
+        consequence is not cosmetic: if the launcher cannot read this name it
+        cancels nothing, and GPU jobs this worker really did submit run on to
+        their time limit and bill for it.
+
+        It is not fatal because the head worker is otherwise perfectly
+        functional without it -- refusing to start would turn a degraded
+        cleanup path into an outage. The launcher now binds this directory
+        explicitly (``add_bind $WORKER_WORKSPACE_DIR``), which is what makes the
+        write work on a site that binds neither ``$HOME`` nor the workspace
+        path; before that, this failed silently on such a site.
         """
         path = Path(self.worker_workspace_dir) / SLURM_JOB_NAME_FILE
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"{self.job_name}\n")
         except OSError as e:
-            self.logger.warning(
-                f"Could not record the SLURM job name at '{path}': {e}. The "
-                "launcher will not be able to clean up this worker's jobs on "
-                "exit; cancel them by name if it exits uncleanly."
+            self.logger.error(
+                f"Could not record the SLURM job name at '{path}': {e}. "
+                f"This worker submits its jobs as '{self.job_name}', and the "
+                "launcher reads that name from this file to cancel them when it "
+                "exits. Without it NOTHING will be cancelled on exit and any "
+                "GPU jobs will run to their time limit. Make sure the worker "
+                "workspace directory is writable and bound into the container, "
+                f"then cancel leftovers by hand: scancel -n {self.job_name}"
             )
 
     def _create_sbatch_script(
