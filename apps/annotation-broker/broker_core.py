@@ -987,6 +987,44 @@ def is_valid_image_stem(stem: Any) -> bool:
     return stem not in (".", "..")
 
 
+def stem_can_aim_a_storage_key(stem: Any) -> bool:
+    """True if *stem* could point a key built from it at a different file.
+
+    DELIBERATELY NARROWER THAN :func:`is_valid_image_stem`, and the difference
+    is the whole point. That function is the rule for a stem this app *creates*
+    -- the upload and import routes apply it to a name before anything is
+    written. It is NOT a rule every stem in a dataset satisfies: a listing is
+    merged from whatever is under ``images/``, and ``merge_image_manifest``
+    takes ``Path(name).stem`` with no syntax check at all. Measured on this
+    module: ``merge_image_manifest({}, ['cell 01.png', 'img(1).png'], ...)``
+    yields the index keys ``cell 01`` and ``img(1)``, and neither passes
+    ``is_valid_image_stem``. Those images can be annotated and saved, because
+    ``annotation_save_paths`` never checked a stem either.
+
+    So applying the create-time rule when BUILDING a key refuses real members
+    of a real index, and takes interactive segmentation away from every caller
+    who holds them -- a logged-in annotator with no screening token included.
+    An earlier revision of :func:`embedding_path` did exactly that.
+
+    What a stem can still do is aim: a separator or a dot-dot climbs out of
+    ``embeddings/``, because the storage service resolves a key before it looks
+    anything up. That is the only property worth refusing here, and refusing it
+    costs no legitimate image, since a stem came from a single path component
+    and cannot contain a separator unless somebody put one there.
+
+    On the screening path this is a second fence rather than the first:
+    ``_authorise_image`` has already required the stem to be in the grant
+    before a key is built. A caller who is not screened has no grant to climb
+    out of, which is why the aimed exploit this guard answers came through the
+    model type.
+    """
+    if not isinstance(stem, str):
+        return True
+    if stem.strip() in ("", ".", ".."):
+        return True
+    return any(char in stem for char in ("/", "\\", "\0"))
+
+
 def default_stem_from_store_root(root: str) -> str:
     """A stem guessed from the last meaningful segment of a store root.
 
@@ -2555,10 +2593,12 @@ def embedding_path(stem: str, model_type: str) -> str:
     Raising rather than sanitising, on this module's existing rule: quietly
     turning ``../x`` into something harmless hides the bug that produced it.
     """
-    if not is_valid_image_stem(stem):
+    if stem_can_aim_a_storage_key(stem):
         raise ValueError(
-            f"{REFUSED_UNKNOWN_IMAGE_STEM}: {stem!r} is not a usable image "
-            "name. Use letters, digits, dot, dash or underscore only."
+            f"{REFUSED_UNKNOWN_IMAGE_STEM}: {stem!r} cannot be used as an "
+            "image name here, because it would point this key outside the "
+            "dataset's embeddings. Pass the image's name as the listing gives "
+            "it."
         )
     return f"embeddings/{stem}_{validate_model_type(model_type)}.npz"
 
@@ -3658,10 +3698,11 @@ REFUSED_UNKNOWN_LABEL = "unknown_label"
 # down.
 REFUSED_UNKNOWN_MODEL_TYPE = "unknown_model_type"
 
-# The stem half of the same filename. `is_valid_image_stem` has been this app's
-# rule for a stem since images were added, and the message at
-# `split_image_filename` has always said it -- what was missing is a code, so a
-# page could not tell this refusal from any other failed read.
+# The stem half of the same filename, and NOT this app's create-time rule for
+# an image name: it refuses only a stem that could aim the key somewhere else.
+# `is_valid_image_stem` is stricter and belongs at the upload and import
+# routes; applying it here refused images a listing legitimately contains, for
+# every caller. :func:`stem_can_aim_a_storage_key` records the measurement.
 REFUSED_UNKNOWN_IMAGE_STEM = "unknown_image_stem"
 
 

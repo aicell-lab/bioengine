@@ -42,7 +42,7 @@ import pytest
 
 import broker_core as core
 from test_broker_ngff import bk
-from test_screening_route import ARTIFACT, GRANTED, THIRD, _mint
+from test_screening_route import ARTIFACT, GRANTED, IMAGES, THIRD, _mint
 from test_screening_token_on_the_annotate_page_calls import ANON, MODEL, _kw, _screened
 
 # The exploit: a model_type that climbs out of its own filename and lands on a
@@ -259,12 +259,13 @@ async def test_the_delete_path_cannot_be_aimed_at_another_images_embedding(monke
 
 @pytest.mark.asyncio
 async def test_a_traversing_image_stem_is_refused_too(monkeypatch):
-    """The OTHER half of the same filename.
+    """The OTHER half of the same filename can climb too.
 
-    `is_valid_image_stem` has been this app's rule for a stem all along, but
-    `embedding_path` did not apply it, so the stem could climb exactly as the
-    model type could. It now carries a code, which is what lets a page tell
-    this refusal from any other failed read.
+    What is refused is AIMING, not an unusual name — see the arms below, which
+    pin that distinction. A stem came from one path component, so a separator
+    in it was put there by the caller; refusing it costs no real image. The
+    refusal carries a code, which is what lets a page tell it from any other
+    failed read.
     """
     b, _docs, files = _screened(monkeypatch, role="annotator", user="a1")
     _normalising(monkeypatch, b, files)
@@ -273,6 +274,141 @@ async def test_a_traversing_image_stem_is_refused_too(monkeypatch):
         core.embedding_path(f"x/../{THIRD}", MODEL)
 
     assert core.REFUSED_UNKNOWN_IMAGE_STEM in str(e.value), str(e.value)
+
+
+# --- the regression an over-wide stem check caused -------------------------
+#
+# An earlier revision of this fix applied `is_valid_image_stem` -- the app's
+# CREATE-time rule, `^[A-Za-z0-9._-]+$` -- when building the key. That refused
+# images a dataset legitimately contains, for every caller including a
+# logged-in annotator holding no screening token at all, and took interactive
+# segmentation away from them. The arms below are the ones that would have
+# caught it. They are written against the listing merge rather than against a
+# name invented here, so they cannot drift away from what the app admits.
+
+LISTED_ONLY = "cell 01"
+
+
+def _dataset_holds_the_listed_stem(monkeypatch, b):
+    """Put `LISTED_ONLY` in the dataset the way the listing merge would.
+
+    The shared fixture's manifest is built from `IMAGES`, all three of which
+    satisfy the create-time rule, so without this the call fails at
+    `_image_entry` with FileNotFoundError and the arm never reaches the key
+    builder at all -- red, but for a reason that says nothing about the check.
+    """
+
+    entries = {
+        s: {"state": "local", "path": f"images/{s}.png"} for s in (*IMAGES, LISTED_ONLY)
+    }
+
+    async def _image_manifest(_a, dims=None, require_stem=None):
+        return entries
+
+    async def _image_entry(_a, stem):
+        if stem not in entries:
+            raise FileNotFoundError(f"Image '{stem}' is not in dataset '{_a}'.")
+        return entries[stem]
+
+    monkeypatch.setattr(b, "_image_manifest", _image_manifest)
+    monkeypatch.setattr(b, "_image_entry", _image_entry)
+
+
+def test_the_listing_merge_really_admits_such_a_stem():
+    """CONTROL, and it is the load-bearing part of the two arms below.
+
+    If `merge_image_manifest` ever started validating stems, `LISTED_ONLY`
+    would stop being a name any real dataset can hold, and the arms below would
+    be asserting about an impossible input -- passing, while covering nothing.
+    Measured here instead of asserted from memory.
+    """
+    index, _ = core.merge_image_manifest(
+        {}, [f"{LISTED_ONLY}.png", "img(1).png", "img-001.png"], withheld_paths=()
+    )
+
+    assert LISTED_ONLY in index, index
+    assert "img(1)" in index, index
+    assert not core.is_valid_image_stem(LISTED_ONLY), (
+        "LISTED_ONLY no longer violates the create-time rule, so these arms no "
+        "longer distinguish the two rules"
+    )
+    assert not core.stem_can_aim_a_storage_key(
+        LISTED_ONLY
+    ), "LISTED_ONLY is now treated as aimable, which is the regression itself"
+
+
+@pytest.mark.asyncio
+async def test_an_image_the_listing_admits_still_gets_an_upload_url(monkeypatch):
+    """MUST SURVIVE. A logged-in annotator, NO token, a space in the name.
+
+    This is the no-token path the change promised to leave alone. A dataset
+    whose files were put under `images/` directly, rather than through the
+    upload route, holds stems like this one, and every user who opens such an
+    image needs the embedding call to work.
+    """
+    b, _docs, files = _screened(monkeypatch, role="annotator", user="a1")
+    _normalising(monkeypatch, b, files)
+    _dataset_holds_the_listed_stem(monkeypatch, b)
+
+    result = await _embedding_as(b, LISTED_ONLY, MODEL, context={"user": {"id": "a1"}})
+
+    assert result.get("exists") is False, result
+    assert result.get(
+        "embedding_put_url"
+    ), f"an image the listing admits can no longer be segmented: {result!r}"
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_path_still_works_for_such_an_image(monkeypatch):
+    """MUST SURVIVE. `remove_embedding` builds the same key.
+
+    So an over-wide stem rule breaks the way out of a bad cached embedding for
+    exactly the images it breaks segmentation for -- the annotator can neither
+    use the cache nor clear it.
+    """
+    b, _docs, files = _screened(monkeypatch, role="annotator", user="a1")
+    _normalising(monkeypatch, b, files)
+    _dataset_holds_the_listed_stem(monkeypatch, b)
+    files["embeddings"] = [f"{LISTED_ONLY}_{MODEL}.npz"]
+    removed_from = []
+
+    async def _remove_file(artifact_id=None, file_path=None, **_kw):
+        removed_from.append(posixpath.normpath(file_path))
+
+    async def _noop(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(b._am, "remove_file", _remove_file, raising=False)
+    for name in ("commit", "remove_file_or_dir"):
+        if not hasattr(b._am, name):
+            monkeypatch.setattr(b._am, name, _noop, raising=False)
+    monkeypatch.setattr(b, "_commit_tolerating_pending_uploads", _noop, raising=False)
+
+    await bk.AnnotationBroker.remove_embedding(
+        b,
+        artifact_id=ARTIFACT,
+        image_stem=LISTED_ONLY,
+        model_type=MODEL,
+        context={"user": {"id": "a1"}},
+    )
+
+    assert removed_from == [
+        f"embeddings/{LISTED_ONLY}_{MODEL}.npz"
+    ], f"the delete did not reach the image's own embedding: {removed_from}"
+
+
+def test_the_upload_route_keeps_the_stricter_create_time_rule():
+    """The two rules must not be collapsed into one in the other direction.
+
+    Narrowing the key-building check is not a licence to let the upload route
+    CREATE a name with a space in it: that rule exists so a stem is usable as a
+    filename and as a manifest key everywhere. This arm fails if somebody
+    points `split_local_image_filename` at the narrow predicate.
+    """
+    with pytest.raises(ValueError):
+        core.split_local_image_filename(f"{LISTED_ONLY}.png")
+
+    assert core.split_local_image_filename("img-001.png") == ("img-001", ".png")
 
 
 # --- must-survive controls -------------------------------------------------
