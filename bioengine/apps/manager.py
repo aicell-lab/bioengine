@@ -690,6 +690,96 @@ def _validate_scaling_map(
 _DEPLOYMENT_LOG_KEYS = ("logs_tail", "n_previous_replica")
 
 
+def _validate_log_count(key: str, value: object, where: str) -> None:
+    """Refuse a log line / replica count that no code path can honour.
+
+    ``-1``, ``0`` and any positive integer all mean something. Everything
+    below ``-1`` means nothing, and this is where it stops.
+
+    ⚠ A VALUE BELOW -1 IS NOT A BIGGER TAIL -- IT IS AN HTTP 500.
+
+    Measured against ray 2.55.1 (worker image 0.16.163), on a real local
+    cluster, an actor printing 200 lines to each stream, calling
+    ``ray.util.state.get_log`` exactly as ``proxy_actor._read_log_stream``
+    does. ``tail=-2``, ``-5`` and ``-10`` each returned zero chunks and
+    raised ``RayStateApiException: 500 Internal Server Error / Server got
+    itself in trouble``, on stdout AND stderr, while the controls in the
+    same run were all correct: ``1`` -> 1 line, ``30`` -> 30 lines,
+    ``-1`` and ``1000`` -> the whole 202-line file.
+
+    The chain, each link read in the shipped source:
+
+    1. ``log_agent.StreamLog`` opens with
+       ``lines = request.lines if request.lines else 1000``, so -5 is
+       TRUTHY and survives; only 0 is replaced.
+    2. ``-5 != -1``, so it reaches
+       ``find_start_offset_last_n_lines_from_offset(n=-5)``, whose
+       ``while lines_more >= 0`` loop never runs. Called directly, that
+       helper returns ``start_offset == end_offset`` -- 0 bytes -- for
+       every ``n <= 0``, on a newline-terminated file and on one without.
+    3. ``_stream_log_in_chunk`` then reads ``b""`` first time and yields
+       no reply at all.
+    4. ``state_head.get_logs`` only starts the aiohttp response when a
+       first chunk arrives, so its ``await response.write_eof()`` raises
+       ``AssertionError: Response has not been started`` -- read verbatim
+       out of ``dashboard_StateHead.log`` -- which aiohttp serves as 500.
+
+    So the old "no lower bound" comment here was half right and half
+    wrong. It was right that ``-1`` is a real feature a ``>= 0`` check
+    would have broken. It was wrong to conclude from that that anything
+    below -1 is also somebody's feature: what a caller got for ``-5`` was
+    one ``Error retrieving stdout logs: 500 Internal Server Error`` line
+    in each stream, with nothing in the reply, the worker log or the CLI
+    saying their own argument was the problem.
+
+    Documenting it instead of refusing it was the alternative, and it is
+    worse: the behaviour is an assertion firing inside Ray's dashboard,
+    not an interface Ray offers, so it is not a thing to promise and it
+    can change in a patch release. Refusing is also what lets a test
+    assert on a message this repo controls rather than on a 500 string
+    that belongs to someone else.
+
+    ``where`` names the surface for the message -- the top-level argument
+    or a particular ``deployment_logs`` entry -- so one validator serves
+    both and they cannot drift apart.
+    """
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"{where} has {key}={value!r}; must be an int.")
+    if value < -1:
+        raise ValueError(
+            f"{where} has {key}={value}, which is not a value the worker can "
+            f"honour: it reaches Ray's log agent as a line count below -1, "
+            f"which returns no bytes and then fails the HTTP response with a "
+            f"500. Use -1 "
+            + (
+                "for the whole stream"
+                if key == "logs_tail"
+                else "for every dead replica"
+            )
+            + f", 0 for none, or a positive count."
+        )
+
+
+def _validate_log_counts(logs_tail: object, n_previous_replica: object) -> None:
+    """Reject the TOP-LEVEL log counts of ``get_app_status``.
+
+    Separate from ``_validate_deployment_logs_map`` because the two arrive
+    separately: a caller can pass a bad ``logs_tail`` and no
+    ``deployment_logs`` at all. Both funnel into ``_validate_log_count``,
+    so the rule is stated once.
+
+    This is the only gate. ``bioengine apps status`` and ``bioengine apps
+    logs`` both reach the worker through ``get_app_status``, so neither CLI
+    command re-checks the bound locally -- a second copy of the rule in the
+    CLI would be a second thing to keep in step, and it would still not
+    cover an RPC caller. The cost is that the refusal arrives as a remote
+    error rather than a local one; the CLI already prints it, prefixed with
+    the command that failed.
+    """
+    _validate_log_count("logs_tail", logs_tail, "get_app_status")
+    _validate_log_count("n_previous_replica", n_previous_replica, "get_app_status")
+
+
 def _validate_deployment_logs_map(
     deployment_logs: Optional[Dict[str, Dict[str, int]]],
 ) -> None:
@@ -717,14 +807,11 @@ def _validate_deployment_logs_map(
                 f"keys: {list(_DEPLOYMENT_LOG_KEYS)}."
             )
         for key, value in override.items():
-            # No lower bound: proxy_actor.get_deployment_logs documents -1 as
-            # "the entire log" for tail and "all dead replicas" for
-            # n_previous_replica, so a >= 0 check would refuse a real feature.
-            if not isinstance(value, int) or isinstance(value, bool):
-                raise ValueError(
-                    f"deployment_logs entry for '{dep_name}' has {key}="
-                    f"{value!r}; must be an int."
-                )
+            # -1 is a real feature on both keys -- "the entire log" for tail,
+            # "all dead replicas" for n_previous_replica -- so the bound is
+            # >= -1 and not >= 0. Why it is a bound at all rather than no
+            # bound: see _validate_log_count.
+            _validate_log_count(key, value, f"deployment_logs entry for '{dep_name}'")
 
 
 class AppsManager:
@@ -5356,15 +5443,15 @@ class AppsManager:
         ),
         logs_tail: int = Field(
             30,
-            description="Default number of log lines to retrieve for each deployment replica. Applied to every deployment unless overridden via deployment_logs. Set to 0 to retrieve no log lines at all — the replicas are still listed, with their timestamps and any death cause, so 0 is the value to use to shrink a reply. Set to -1 to retrieve the whole stream. Note what that costs: -1 READS the entire log file off the replica's node, and a long-lived replica's log can be hundreds of megabytes, so -1 can be slow and transfers everything even though at most 4 MiB per stream is returned. Past 4 MiB the oldest bytes are dropped and the first line returned says how many bytes went, so a truncated stream always says it is truncated. The stream resumes at a whole line whenever one survives the cut; the exception is a single log line longer than 4 MiB, which leaves no line break to resume at, so the output opens mid-line. A stream whose transfer stops partway returns the lines that did arrive plus a final line saying it stopped early and why. A stream that could not be retrieved carries one error line in that stream only — the other stream, the timestamps and any death cause are still returned.",
+            description="Default number of log lines to retrieve for each deployment replica. Applied to every deployment unless overridden via deployment_logs. Set to 0 to retrieve no log lines at all — the replicas are still listed, with their timestamps and any death cause, so 0 is the value to use to shrink a reply. Set to -1 to retrieve the whole stream. Note what that costs: -1 READS the entire log file off the replica's node, and a long-lived replica's log can be hundreds of megabytes, so -1 can be slow and transfers everything even though at most 4 MiB per stream is returned. Past 4 MiB the oldest bytes are dropped and the first line returned says how many bytes went, so a truncated stream always says it is truncated. The stream resumes at a whole line whenever one survives the cut; the exception is a single log line longer than 4 MiB, which leaves no line break to resume at, so the output opens mid-line. A stream whose transfer stops partway returns the lines that did arrive plus a final line saying it stopped early and why. A stream that could not be retrieved carries one error line in that stream only — the other stream, the timestamps and any death cause are still returned. A value below -1 is REFUSED, with a message naming the allowed ones: it reaches Ray's log agent as a line count below -1, which returns no bytes and then fails the HTTP response with a 500, in both streams, with nothing saying the argument was the problem.",
         ),
         n_previous_replica: int = Field(
             0,
-            description="Default number of previous replicas to include in the status for each deployment. Applied to every deployment unless overridden via deployment_logs. Set to -1 to retrieve all previous replicas.",
+            description="Default number of previous replicas to include in the status for each deployment. Applied to every deployment unless overridden via deployment_logs. Set to -1 to retrieve all previous replicas. A value below -1 is REFUSED, for the same reason as on logs_tail.",
         ),
         deployment_logs: Optional[Dict[str, Dict[str, int]]] = Field(
             None,
-            description="Per-deployment overrides for logs_tail and n_previous_replica, keyed by the user @bioengine.app class name (e.g. {'RuntimeApp': {'logs_tail': 200, 'n_previous_replica': 3}}). Each entry may set either or both keys; missing keys fall back to the top-level defaults. Overrides naming a deployment that doesn't exist in any queried app are ignored silently — the dashboard may carry stale overrides while the user mutates the app's class set.",
+            description="Per-deployment overrides for logs_tail and n_previous_replica, keyed by the user @bioengine.app class name (e.g. {'RuntimeApp': {'logs_tail': 200, 'n_previous_replica': 3}}). Each entry may set either or both keys; missing keys fall back to the top-level defaults. Each value is bounded exactly as the top-level argument of the same name is, so a value below -1 in an override is refused too. Overrides naming a deployment that doesn't exist in any queried app are ignored silently — the dashboard may carry stale overrides while the user mutates the app's class set.",
             examples=[
                 {"RuntimeApp": {"logs_tail": 200, "n_previous_replica": 3}},
                 {"ProxyDeployment": {"logs_tail": 0}},
@@ -5637,6 +5724,7 @@ class AppsManager:
             dep = app["deployments"]["MyApp"]
             dep.get("deliberately_stopped_replicas"), dep.get("death_causes_unavailable")
         """
+        _validate_log_counts(logs_tail, n_previous_replica)
         _validate_deployment_logs_map(deployment_logs)
 
         # Determine which applications to check
