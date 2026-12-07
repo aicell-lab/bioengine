@@ -1,0 +1,20 @@
+name: TrackMate-compatible Tracker
+id: trackmate-tracker
+id_emoji: "🧭"
+description: TrackMate-compatible cell tracking (TrackMate's LAP and Kalman trackers re-implemented in Python, LAP via laptrack) for smart microscopy. Streams frames one at a time or tracks a whole 2D+t stack, with segmentation from model-runner, model-finetune, another service, or precomputed masks.
+documentation: README.md
+authors:
+  - {affiliation: KTH, github_user: nilsmechtel, name: Nils Mechtel}
+maintainers: []
+license: MIT
+format_version: 0.6.0
+git_repo: https://github.com/aicell-lab/bioengine
+links:
+  - https://imagej.net/plugins/trackmate/
+  - https://github.com/yfukai/laptrack
+tags: [tracking, cell-tracking, smart-microscopy, trackmate-compatible]
+type: ray-serve
+version: 0.1.0
+entry: entry:TrackmateTracker
+authorized_users:
+  - "*"
