@@ -163,6 +163,17 @@ async def test_worker_retries_the_initial_hypha_connection(monkeypatch):
         workspace="ws",
         client_id="worker",
     )
+    # _connect_to_server now also asks itself whether the credential has already
+    # expired, so the stand-in has to answer. It gets the REAL method bound to
+    # itself rather than a stub, so this test still runs the production code
+    # path: "token" is not a JWT, the expiry is therefore unreadable, and the
+    # note comes back None -- which is the quiet case this test wants.
+    worker._expired_credential_note = lambda: BioEngineWorker._expired_credential_note(
+        worker
+    )
+    assert (
+        worker._expired_credential_note() is None
+    ), "the stand-in's credential reads as expired, which would add a warning this test does not expect"
 
     with pytest.raises(_Connected):
         await BioEngineWorker._connect_to_server(worker)
