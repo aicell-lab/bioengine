@@ -783,6 +783,10 @@ class RemoteTrainer(Trainer):
 
     async def prepare_data(self, *, session_id, train, val, params) -> Dict[str, Any]:
         svc = await self._svc()
+        # Before any data leaves: a trainer that could never report a run
+        # finishing is refused here, not after the dataset was sent to it.
+        if not callable(getattr(svc, "status", None)):
+            raise self._no_status(session_id)
         data = await svc.prepare_data(
             session_id=session_id,
             train=[[img, lbl] for img, lbl in train],
@@ -834,14 +838,19 @@ class RemoteTrainer(Trainer):
         last_answer = time.time()
         while True:
             try:
-                st = await (await self._svc()).status(session_id=session_id)
+                svc = await self._svc()
+                status = getattr(svc, "status", None)
+                if not callable(status):
+                    # The method is MISSING from a service that did resolve
+                    # (e.g. redeployed without it): a contract error, not an
+                    # unanswered call. Checked on its own, so an exception from
+                    # resolution or transport -- whatever its type -- is still
+                    # retried for the stale window below.
+                    raise self._no_status(session_id)
+                st = await status(session_id=session_id)
                 last_answer = time.time()
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, TrainingRequestRefused):
                 raise
-            except AttributeError as exc:
-                # The method is MISSING (e.g. the trainer was redeployed
-                # without it): a contract error, not an unanswered call.
-                raise self._no_status(session_id) from exc
             except Exception as exc:
                 if time.time() - last_answer > training.STATUS_STALE_SECONDS:
                     raise TrainerUnavailable(

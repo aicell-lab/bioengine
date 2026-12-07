@@ -1396,6 +1396,7 @@ async def test_a_trainer_WITHOUT_status_is_refused_before_its_job_starts(monkeyp
     assert rec["status"] == "FAILED", rec
     assert trainers.refusal_code_of(rec["message"]) == "trainer_status_invalid", rec
     assert "train" not in toy.calls, "a job was started that nobody could watch"
+    assert "prepare_data" not in toy.calls, "the dataset was sent before refusing"
 
 
 @pytest.mark.asyncio
@@ -1405,10 +1406,7 @@ async def test_status_VANISHING_mid_run_ends_it_at_once_not_after_the_stale_wind
     cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
     sid = await _start_toy(cls, inst)
 
-    async def _gone(session_id):
-        raise AttributeError("status")
-
-    toy.status = _gone
+    toy.status = None  # redeployed without the method
     for _ in range(300):
         if training.read_status(sid).get("status") != "TRAINING":
             break
@@ -1416,3 +1414,30 @@ async def test_status_VANISHING_mid_run_ends_it_at_once_not_after_the_stale_wind
     rec = training.read_status(sid)
     assert rec["status"] == "FAILED", rec
     assert trainers.refusal_code_of(rec["message"]) == "trainer_status_invalid", rec
+
+
+@pytest.mark.asyncio
+async def test_a_TRANSIENT_AttributeError_while_resolving_is_retried_not_a_contract_error(
+    monkeypatch,
+):
+    """The control for the test above: only a MISSING method is a contract
+    error. A hiccup in resolution that happens to be an AttributeError (a
+    closed connection's None) is an unanswered poll, retried like any other."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    real = inst._hypha.list_services
+    calls = {"n": 0}
+
+    async def _hiccup(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise AttributeError("'NoneType' object has no attribute 'emit_message'")
+        return await real(*a, **k)
+
+    monkeypatch.setattr(inst._hypha, "list_services", _hiccup)
+    await asyncio.sleep(0.1)  # several polls, the first one failing
+    assert calls["n"] >= 2, calls
+    assert training.read_status(sid)["status"] == "TRAINING", training.read_status(sid)
+    toy.finish(sid)
+    await asyncio.wait_for(inst._training_tasks[sid], 5)
+    assert training.read_status(sid)["status"] == "COMPLETED"
