@@ -1135,8 +1135,20 @@ class RuntimeApp:
         the first session's bytes — the wrong weights, cached, for every later caller, and
         with nothing raising. Widening the key is therefore the correctness change and
         threading the argument is only the plumbing.
+
+        THE PATH IS NOT A VERSION, which is why the key carries the file's identity as
+        well. ``best.pt`` is rewritten in place every time validation improves, so one
+        path names a different set of weights at different moments. Asked for a session's
+        decoder while that session is still training, a path-only key would cache one
+        intermediate decoder for the life of the replica — while ``compute_embedding``
+        goes on reloading the newest ``best.pt`` — and the mixed-weights pairing this
+        whole change removes would quietly come back, now between two fine-tuned states
+        instead of between fine-tuned and base.
         """
-        cache_key = f"{model_type}:{quantize}:{checkpoint or ''}"
+        cache_key = (
+            f"{model_type}:{quantize}:{checkpoint or ''}:"
+            f"{self._checkpoint_stamp(checkpoint)}"
+        )
         if cache_key in self._onnx_cache:
             return self._onnx_cache[cache_key]
         label = f"{model_type}" + (f" (finetuned: {checkpoint})" if checkpoint else "")
@@ -1151,6 +1163,38 @@ class RuntimeApp:
             )
         self._onnx_cache[cache_key] = onnx_bytes
         return onnx_bytes
+
+    @staticmethod
+    def _checkpoint_stamp(checkpoint: Optional[str]) -> str:
+        """What identifies a checkpoint FILE, for the ONNX cache key.
+
+        Modification time and size, both from one ``stat``. Not a content hash: these
+        files are hundreds of megabytes and this runs on the request path, while a
+        rewrite by the trainer always moves ``st_mtime_ns`` and almost always the size
+        too.
+
+        REFUSING AN UNFINISHED SESSION WAS THE OTHER OPTION AND IS NOT WHAT THIS DOES.
+        ``compute_embedding`` already serves a still-training session's encoder, and it
+        reloads as the checkpoint advances, so refusing the decoder for the same session
+        would put the two halves back out of step — in the opposite direction, and
+        without telling the caller anything they could act on. Keying on the file's
+        identity keeps them in step instead: each state of the checkpoint gets its own
+        entry, and a session that has stopped training has a stable one.
+
+        A rewrite landing between this ``stat`` and the export leaves an entry keyed to
+        the state the file was in when the export started, which is the same one-request
+        window every reader of a file being rewritten has. The next request stats the
+        new file, misses, and exports again.
+        """
+        if not checkpoint:
+            return ""
+        try:
+            stat = os.stat(checkpoint)
+        except OSError:
+            # The export below will raise on the same missing file, and the cache is
+            # only written after it returns, so nothing is stored under this.
+            return "unstattable"
+        return f"{stat.st_mtime_ns}:{stat.st_size}"
 
     def _subprocess_env(self) -> Dict[str, str]:
         """Inherit the replica env (incl. Ray's CUDA_VISIBLE_DEVICES) minus secrets."""

@@ -27,8 +27,10 @@ a "fix" that widens nothing and simply stops caching.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import inspect
+import textwrap
 from pathlib import Path
 
 import entry
@@ -69,6 +71,35 @@ def _export_stub(record):
         return b"ONNX:" + tag
 
     return fake
+
+
+def _ensure_model_arguments(body: str):
+    """Every ``_ensure_model`` call in *body*, as the NAMES it was handed.
+
+    Returns one tuple per call: positional arguments and keyword values that are plain
+    names come out as those names, and anything else -- a constant, an attribute, a
+    call -- comes out as the literal text ``<not a name>``. That is what distinguishes
+    forwarding the parameter from passing `None` under the parameter's own keyword,
+    which a substring match cannot do.
+    """
+    body = textwrap.dedent(body)
+    tree = ast.parse(body)
+    out = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+        if name != "_ensure_model":
+            continue
+        names = []
+        for arg in node.args:
+            names.append(arg.id if isinstance(arg, ast.Name) else "<not a name>")
+        for kw in node.keywords:
+            names.append(
+                kw.value.id if isinstance(kw.value, ast.Name) else "<not a name>"
+            )
+        out.append(tuple(names))
+    return out
 
 
 def _instance(monkeypatch, record):
@@ -132,11 +163,21 @@ def test_the_export_loads_the_session_checkpoint_before_exporting() -> None:
         "so a checkpoint found below might be the WRAPPER's and not the exporter's"
     )
 
-    assert "_ensure_model(model_type, checkpoint" in body, (
-        "_export_onnx calls _ensure_model without a checkpoint, so the decoder it "
-        "exports is always the BASE model's. It is the only one of four _ensure_model "
-        "call sites in runtime.py that passes no checkpoint -- the other three "
-        "(infer, embedding, segmenter) all do."
+    # PARSED, not substring-matched. `_ensure_model(model_type, checkpoint=None)`
+    # contains the substring `_ensure_model(model_type, checkpoint` and would have
+    # satisfied the string form of this assertion while passing no checkpoint at all --
+    # which is the defect itself, reported green. So read the argument.
+    passed = _ensure_model_arguments(body)
+    assert passed, (
+        "_export_onnx makes no call to _ensure_model at all, so this arm has nothing "
+        "to check; the export cannot be loading any model"
+    )
+    assert any(args == ("model_type", "checkpoint") for args in passed), (
+        "_export_onnx calls _ensure_model without forwarding its own `checkpoint` "
+        f"parameter -- the calls found pass {passed}. The decoder it exports is then "
+        "always the BASE model's. It is the only one of four _ensure_model call sites "
+        "in runtime.py that passed no checkpoint; the other three (infer, embedding, "
+        "segmenter) all do."
     )
 
 
@@ -209,3 +250,262 @@ def test_a_request_with_no_session_still_gets_the_base_decoder_from_cache(
         "decoder is no longer what a caller without a session receives"
         % (record[0]["checkpoint"],)
     )
+
+
+# ---------------------------------------------------------------- clause 1, the ENTRY half
+#
+# Found in review: the runtime half was pinned and the entry half was not. Two mutants of
+# `get_onnx_model` -- dropping `checkpoint=` from the `export_onnx` call, and replacing the
+# `_session_checkpoint` lookup so `None` is always sent -- left every arm in this file and
+# in the two capability files green. So the method could silently go back to serving the
+# base decoder to a caller who asked for a session's, which is exactly today's defect.
+#
+# These arms call the real method with its collaborators stubbed, so what they assert is
+# what the method DID, not what its source looks like.
+
+
+def _entry_instance(monkeypatch, order, *, checkpoint="/sessions/S/best.pt"):
+    """``EntryApp`` with everything `get_onnx_model` touches recorded rather than real.
+
+    ``order`` receives one entry per collaborator call, in the order they happen, which
+    is what lets an arm assert the gate runs BEFORE the checkpoint lookup -- the property
+    the code's own comment claims and nothing pinned.
+    """
+    import training
+
+    cls = _entry_class()
+    inst = object.__new__(cls)
+    sent = {}
+
+    monkeypatch.setattr(entry, "_spec_for", lambda *a, **k: object(), raising=True)
+    monkeypatch.setattr(entry, "_require_feature", lambda *a, **k: None, raising=True)
+
+    async def _runtime_available(self, model_type):
+        return None
+
+    monkeypatch.setattr(cls, "_check_runtime_available", _runtime_available)
+
+    def _gate(session_id, context):
+        order.append(("gate", session_id, context))
+
+    monkeypatch.setattr(training, "require_caller_may_mutate", _gate, raising=True)
+
+    def _lookup(self, session_id):
+        order.append(("lookup", session_id))
+        return checkpoint
+
+    monkeypatch.setattr(cls, "_session_checkpoint", _lookup)
+
+    class _Runtime:
+        async def export_onnx(self, **kwargs):
+            order.append(("export", kwargs.get("checkpoint")))
+            sent.update(kwargs)
+            return b"ONNX"
+
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, model_type: _Runtime())
+    return inst, sent
+
+
+def test_a_session_decoder_request_SENDS_that_sessions_checkpoint(monkeypatch) -> None:
+    """The arm the review found missing. Dropping `checkpoint=` from the export call, or
+    never looking the checkpoint up, both leave every other arm green."""
+    order: list = []
+    inst, sent = _entry_instance(monkeypatch, order)
+
+    out = asyncio.run(
+        _entry_class().get_onnx_model(
+            inst, model_type="vit_b_lm", quantize=True, session_id="S", context={}
+        )
+    )
+
+    assert out == b"ONNX"
+    assert sent.get("checkpoint") == "/sessions/S/best.pt", (
+        f"the export was handed checkpoint={sent.get('checkpoint')!r}, so the decoder "
+        "comes from the base model while the caller asked for a session's"
+    )
+
+
+def test_a_request_with_NO_session_sends_no_checkpoint(monkeypatch) -> None:
+    """The other half of the same statement, and the one that keeps the open path open."""
+    order: list = []
+    inst, sent = _entry_instance(monkeypatch, order)
+
+    # session_id is passed EXPLICITLY as None. Leaving it out would hand the method
+    # its own `Field(None, ...)` default, a FieldInfo object, which is truthy -- so the
+    # arm would take the session branch and pass for the wrong reason.
+    asyncio.run(
+        _entry_class().get_onnx_model(
+            inst, model_type="vit_b_lm", quantize=True, session_id=None, context={}
+        )
+    )
+
+    assert sent.get("checkpoint", "<absent>") is None, sent
+    assert [step[0] for step in order] == ["export"], (
+        f"a session-less request touched {[s[0] for s in order]}; it must neither gate "
+        "nor look a checkpoint up, because there is no run to check a caller against"
+    )
+
+
+def test_the_GATE_runs_BEFORE_the_checkpoint_is_looked_up(monkeypatch) -> None:
+    """The ordering the code comments claim, asserted.
+
+    A refusal must say nothing about whether the session exists. Looking the checkpoint
+    up first would leak exactly that: a caller who is not the owner would learn a session
+    id is real by getting a different error for it. Nothing pinned the order, and swapping
+    the two lines is an easy thing to do while tidying.
+    """
+    order: list = []
+    inst, _sent = _entry_instance(monkeypatch, order)
+
+    asyncio.run(
+        _entry_class().get_onnx_model(
+            inst, model_type="vit_b_lm", quantize=True, session_id="S", context={"x": 1}
+        )
+    )
+
+    steps = [step[0] for step in order]
+    assert steps == ["gate", "lookup", "export"], steps
+    assert order[0] == ("gate", "S", {"x": 1}), (
+        f"the gate was called as {order[0]!r}; it must receive the session id being "
+        "asked for and the caller's context, or it judges the wrong thing"
+    )
+
+
+def test_a_REFUSED_caller_never_reaches_the_checkpoint_lookup(monkeypatch) -> None:
+    """The consequence of that order, rather than the order itself.
+
+    This is the arm that still holds if the implementation is restructured: a gate that
+    raises must leave the lookup unreached, whatever shape the code takes.
+    """
+    order: list = []
+    inst, _sent = _entry_instance(monkeypatch, order)
+    import training
+
+    def _refuse(session_id, context):
+        order.append(("gate", session_id, context))
+        raise PermissionError("not yours")
+
+    monkeypatch.setattr(training, "require_caller_may_mutate", _refuse, raising=True)
+
+    try:
+        asyncio.run(
+            _entry_class().get_onnx_model(
+                inst, model_type="vit_b_lm", quantize=True, session_id="S", context={}
+            )
+        )
+    except PermissionError:
+        pass
+    else:  # pragma: no cover - the gate is stubbed to raise
+        raise AssertionError("the refusal did not propagate to the caller")
+
+    assert [step[0] for step in order] == ["gate"], (
+        f"a refused caller still reached {[s[0] for s in order]}; the error a session "
+        "that does not exist produces would then differ from the error one that does, "
+        "which tells an unauthorised caller whether it is real"
+    )
+
+
+# ---------------------------------------------------------------- the cache and TIME
+#
+# Raised in review as plausible and not run, confirmed here: the key held the checkpoint
+# PATH, and `best.pt` is rewritten in place whenever validation improves. So a decoder
+# exported while a session was still training stayed cached for the life of the replica
+# while `compute_embedding` went on reloading the newest weights -- the mixed-weights
+# pairing again, now between two fine-tuned states.
+
+
+def _ckpt(tmp_path, name, payload):
+    path = tmp_path / name
+    path.write_bytes(payload)
+    return str(path)
+
+
+def test_a_REWRITTEN_checkpoint_at_the_same_path_exports_again(
+    monkeypatch, tmp_path
+) -> None:
+    import os
+
+    record: list = []
+    cls, inst = _instance(monkeypatch, record)
+    path = _ckpt(tmp_path, "best.pt", b"weights-1")
+    call = cls.export_onnx.__get__(inst)
+
+    first = asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=path))
+    # A rewrite the way the trainer does it: same path, new contents. The explicit
+    # mtime bump stands in for the clock, because a test that writes twice inside one
+    # filesystem timestamp tick would pass for the wrong reason -- and `st_size` alone
+    # would hide a rewrite that happened to keep the length.
+    Path(path).write_bytes(b"weights-2")
+    os.utime(path, ns=(1_000_000_000, 2_000_000_000))
+    second = asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=path))
+
+    assert len(record) == 2, (
+        "the second request was served from cache even though the checkpoint had been "
+        f"rewritten; exports={record}"
+    )
+    assert [c["checkpoint"] for c in record] == [path, path], (
+        f"the two exports did not both carry {path!r}: {record}. The arm would also go "
+        "green if the path had changed, which is not what is being asserted -- what is, "
+        "is that ONE path with two contents is two cache entries."
+    )
+    # Deliberately no claim about `first` vs `second`. The stub derives its bytes from
+    # the arguments, and both calls are handed the same path, so equal bytes here are an
+    # artefact of the stub rather than a statement about the cache. Making the stub count
+    # calls instead would make equal bytes impossible and so would void arm 2, whose
+    # whole point is that a genuine cache hit returns the SAME bytes.
+    assert first == second == b"ONNX:" + f"vit_b_lm|{path}|True".encode(), (
+        first,
+        second,
+    )
+
+
+def test_an_UNCHANGED_checkpoint_is_still_served_from_cache(
+    monkeypatch, tmp_path
+) -> None:
+    """The control for the arm above, and the property it must not break. Keying on the
+    file's identity has to leave a settled session's decoder cached -- otherwise every
+    request re-exports and the fix has traded one defect for the cost the cache exists
+    to avoid."""
+    record: list = []
+    cls, inst = _instance(monkeypatch, record)
+    path = _ckpt(tmp_path, "best.pt", b"weights-1")
+    call = cls.export_onnx.__get__(inst)
+
+    first = asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=path))
+    second = asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=path))
+
+    assert len(record) == 1, f"an unchanged checkpoint exported twice: {record}"
+    assert first == second
+
+
+def test_two_sessions_whose_checkpoints_have_IDENTICAL_stats_stay_apart(
+    monkeypatch, tmp_path
+) -> None:
+    """The stamp is ADDED to the key, not substituted for the path.
+
+    Two sessions' `best.pt` files can easily share a size and -- after a copy, or inside
+    one timestamp tick -- a modification time. If the stamp replaced the path rather than
+    extending it, those two would collide and one session would be served the other's
+    decoder, which is the original defect with extra steps.
+    """
+    import os
+
+    record: list = []
+    cls, inst = _instance(monkeypatch, record)
+    (tmp_path / "A").mkdir()
+    (tmp_path / "B").mkdir()
+    a = _ckpt(tmp_path / "A", "best.pt", b"weights-A")
+    b = _ckpt(tmp_path / "B", "best.pt", b"weights-B")
+    for path in (a, b):
+        os.utime(path, ns=(1_000_000_000, 2_000_000_000))
+    assert os.stat(a).st_size == os.stat(b).st_size, "CONTROL: sizes must match"
+    assert (
+        os.stat(a).st_mtime_ns == os.stat(b).st_mtime_ns
+    ), "CONTROL: mtimes must match"
+
+    call = cls.export_onnx.__get__(inst)
+    first = asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=a))
+    second = asyncio.run(call(model_type="vit_b_lm", quantize=True, checkpoint=b))
+
+    assert len(record) == 2, f"two sessions shared one cache entry: {record}"
+    assert first != second
