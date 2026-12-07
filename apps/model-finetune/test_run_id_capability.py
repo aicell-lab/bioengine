@@ -114,6 +114,31 @@ OWNER_OR_ADMIN = frozenset(
 # rather than to loosen the first.
 OWNER_MANAGER_OR_ADMIN = frozenset({"start_training"})
 
+# A FIFTH ANSWER, and the reason it is not a sixth "undecided" category.
+#
+# The four sets above classify a METHOD. `get_onnx_model` cannot be classified
+# that way, because who may call it depends on what they pass: with a
+# `session_id` the bytes are derived from that run's fine-tuned weights and
+# only its owner or an admin may have them; without one the bytes are the
+# published base model, which any holder could already fetch, and nothing about
+# that call has changed. Forcing it into either set would make a declaration
+# that is false half the time -- the same failure the retired
+# UNGATED_UNTIL_RESTRICTED set caused, where a set outlived the statement it
+# was making.
+#
+# So the classification is recorded as what it is, and three arms below hold it
+# to that rather than letting it be a place to put anything awkward: the method
+# must carry the OWNER gate, every call to that gate must be INSIDE a branch on
+# the run-key parameter, and the parameter must be optional. A method gated
+# unconditionally belongs in OWNER_OR_ADMIN; one that never gates belongs in
+# OPEN_TO_ANY_HOLDER. Only a method that genuinely does both can sit here.
+GATED_ONLY_WHEN_RUN_KEYED = frozenset({"get_onnx_model"})
+
+#: Which run-key parameter decides the gate, per method of the set above. Named
+#: rather than inferred, because "it branches on something" is not the claim --
+#: the claim is that it branches on the identifier that makes the answer private.
+CONDITIONAL_ON = {"get_onnx_model": "session_id"}
+
 
 def _public_methods():
     """Every public async method of the app class, with its params and body."""
@@ -218,19 +243,25 @@ def test_EVERY_run_keyed_method_is_on_exactly_one_side():
     which is what happened: the restriction shipped and the set did not move.
     """
     declared = (
-        OPEN_TO_ANY_HOLDER | OWNER_OR_ADMIN | OWNER_MANAGER_OR_ADMIN | CREATOR_OR_ADMIN
+        OPEN_TO_ANY_HOLDER
+        | OWNER_OR_ADMIN
+        | OWNER_MANAGER_OR_ADMIN
+        | CREATOR_OR_ADMIN
+        | GATED_ONLY_WHEN_RUN_KEYED
     )
     undeclared = set(RUN_KEYED) - declared
     assert undeclared == set(), (
         f"these methods take a run identifier and are on neither side: "
         f"{sorted(undeclared)}. Decide, then add each to OPEN_TO_ANY_HOLDER, "
-        "OWNER_OR_ADMIN, OWNER_MANAGER_OR_ADMIN or CREATOR_OR_ADMIN above."
+        "OWNER_OR_ADMIN, OWNER_MANAGER_OR_ADMIN, CREATOR_OR_ADMIN or "
+        "GATED_ONLY_WHEN_RUN_KEYED above."
     )
     sets = {
         "OPEN_TO_ANY_HOLDER": OPEN_TO_ANY_HOLDER,
         "OWNER_OR_ADMIN": OWNER_OR_ADMIN,
         "OWNER_MANAGER_OR_ADMIN": OWNER_MANAGER_OR_ADMIN,
         "CREATOR_OR_ADMIN": CREATOR_OR_ADMIN,
+        "GATED_ONLY_WHEN_RUN_KEYED": GATED_ONLY_WHEN_RUN_KEYED,
     }
     for a_name, a in sets.items():
         for b_name, b in sets.items():
@@ -244,7 +275,11 @@ def test_EVERY_run_keyed_method_is_on_exactly_one_side():
 def test_the_declared_sets_do_not_name_methods_that_no_longer_EXIST():
     """The other direction, so a rename cannot leave a set asserting nothing."""
     missing = (
-        OPEN_TO_ANY_HOLDER | OWNER_OR_ADMIN | OWNER_MANAGER_OR_ADMIN | CREATOR_OR_ADMIN
+        OPEN_TO_ANY_HOLDER
+        | OWNER_OR_ADMIN
+        | OWNER_MANAGER_OR_ADMIN
+        | CREATOR_OR_ADMIN
+        | GATED_ONLY_WHEN_RUN_KEYED
     ) - set(METHODS)
     assert (
         missing == set()
@@ -294,6 +329,178 @@ def test_an_OPEN_method_does_NOT_carry_the_gate(name):
         "model. EVERY require_caller_* call counts, not a fixed list of them: a "
         "tightening is a tightening whichever rule it uses, including one this "
         "file has never heard of."
+    )
+
+
+def _gate_calls(node):
+    """Every `require_caller_*` call node inside *node*, as nodes not names."""
+    out = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            nm = getattr(sub.func, "attr", None) or getattr(sub.func, "id", None)
+            if isinstance(nm, str) and nm.startswith(GATE_PREFIX):
+                out.append(sub)
+    return out
+
+
+def _gate_calls_guarded_by(node, param: str):
+    """Split *node*'s gate calls into (guarded, all) on whether each one sits
+    inside an `if` whose test names *param*.
+
+    This is what makes the conditional category mean something. A method that
+    gated unconditionally would be indistinguishable, by name alone, from one
+    in OWNER_OR_ADMIN -- and a method that gated on something else entirely
+    (a truthy checkpoint, a config flag) would read as conditional while
+    refusing a caller for an unrelated reason. Matching the *parameter* named
+    in the declaration is the only form of the check that can tell those
+    apart.
+    """
+    every = _gate_calls(node)
+    by_id = {id(c): c for c in every}
+    guarded = {}
+    for sub in ast.walk(node):
+        if not isinstance(sub, ast.If):
+            continue
+        names = {n.id for n in ast.walk(sub.test) if isinstance(n, ast.Name)}
+        if param not in names:
+            continue
+        for stmt in sub.body:
+            for inner in ast.walk(stmt):
+                if id(inner) in by_id:
+                    guarded[id(inner)] = inner
+    return list(guarded.values()), every
+
+
+def _declared_default(node, param: str):
+    """The default expression for *param*, or the string "<none declared>".
+
+    `Field(...)` is UNWRAPPED to the value it defaults to, because that is the
+    default the caller actually gets. Reading the annotation's wrapper whole
+    would make the check satisfiable by any `Field(None, ...)` appearing
+    anywhere in the signature, including another parameter's description.
+    """
+    args = node.args
+    positional = args.posonlyargs + args.args
+    tail = positional[len(positional) - len(args.defaults) :]
+    found = "<none declared>"
+    for arg, default in zip(tail, args.defaults):
+        if arg.arg == param:
+            found = default
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+        if arg.arg == param and default is not None:
+            found = default
+    if isinstance(found, ast.Call):
+        fn = getattr(found.func, "attr", None) or getattr(found.func, "id", None)
+        if fn == "Field":
+            for kw in found.keywords:
+                if kw.arg == "default":
+                    return kw.value
+            return found.args[0] if found.args else "<none declared>"
+    return found
+
+
+@pytest.mark.parametrize("name", sorted(GATED_ONLY_WHEN_RUN_KEYED))
+def test_a_CONDITIONALLY_gated_method_carries_the_OWNER_gate(name):
+    """Leg one of three: when it is gated, it is gated the OWNER way.
+
+    The decision was that a session's decoder belongs to the caller who holds
+    that session, so the narrow `require_caller_may_mutate` is the right rule
+    and the wider resume rule is not. Dropping the call -- the always-allow
+    mutant -- makes this red.
+    """
+    node, _params = METHODS[name]
+    assert _calls_the_gate(node, MUTATE_GATE), (
+        f"{name} is declared conditionally gated but never calls "
+        f"{MUTATE_GATE}. A decoder exported from a fine-tuned session hands "
+        "over what that session learned, so only the caller who holds the "
+        "session may ask for it."
+    )
+
+
+@pytest.mark.parametrize("name", sorted(GATED_ONLY_WHEN_RUN_KEYED))
+def test_a_CONDITIONALLY_gated_method_gates_ONLY_on_the_run_key(name):
+    """Leg two: every gate call is inside an `if` on the declared parameter.
+
+    Without this arm the category degenerates. An unconditional gate would
+    satisfy leg one and quietly close the open path -- here, fetching the
+    stock decoder for a model type, which is the published browser flow and
+    has no owner to check against.
+    """
+    param = CONDITIONAL_ON[name]
+    node, params = METHODS[name]
+    assert param in params, (
+        f"{name} is declared conditional on {param!r}, but its signature has "
+        f"no such parameter: {sorted(params)}. Fix CONDITIONAL_ON."
+    )
+    guarded, every = _gate_calls_guarded_by(node, param)
+    assert every, (
+        f"{name} calls no caller gate at all, so there is nothing conditional "
+        "about it. It belongs in OPEN_TO_ANY_HOLDER."
+    )
+    assert len(guarded) == len(every), (
+        f"{name} makes {len(every)} caller-gate call(s) but only "
+        f"{len(guarded)} of them are inside an `if` testing {param!r}. A gate "
+        "outside that branch refuses callers who passed no run identifier at "
+        "all, which is the open path this method is also required to serve."
+    )
+
+
+@pytest.mark.parametrize("name", sorted(GATED_ONLY_WHEN_RUN_KEYED))
+def test_a_CONDITIONALLY_gated_methods_run_key_is_OPTIONAL(name):
+    """Leg three: the run key defaults to absent.
+
+    The two paths have to be reachable from one signature. A required
+    parameter makes the open path unreachable without the caller inventing a
+    value, and a default that is anything other than None makes the gated path
+    the only one there is -- either way the conditional collapses into one of
+    the four fixed sets without a single assertion above noticing.
+    """
+    param = CONDITIONAL_ON[name]
+    node, _params = METHODS[name]
+    default = _declared_default(node, param)
+    assert default != "<none declared>", (
+        f"{name}'s {param!r} has no default, so every caller must supply a run "
+        "identifier and the ungated path is unreachable."
+    )
+    assert isinstance(default, ast.Constant) and default.value is None, (
+        f"{name}'s {param!r} defaults to {ast.unparse(default)!r}, not None. "
+        "Absent has to mean absent: a non-None default sends every caller down "
+        "the gated path."
+    )
+
+
+def _declares_context_true(node) -> bool:
+    """Is *node* decorated `@bioengine.method(context=True)`?"""
+    for dec in node.decorator_list:
+        if not isinstance(dec, ast.Call):
+            continue
+        for kw in dec.keywords:
+            if kw.arg == "context" and isinstance(kw.value, ast.Constant):
+                if kw.value.value is True:
+                    return True
+    return False
+
+
+@pytest.mark.parametrize("name", sorted(GATED_ONLY_WHEN_RUN_KEYED))
+def test_a_CONDITIONALLY_gated_method_is_HANDED_a_caller(name):
+    """Leg four: the gate has an identity to judge.
+
+    `@bioengine.method` without `context=True` both publishes `context` as a
+    caller-supplied parameter and never injects one, so the gate would see no
+    identity and refuse everybody who is not an administrator. That fails in
+    the safe direction, which is exactly why nothing else here would catch
+    it: no test of who is let IN goes red when the answer becomes nobody.
+    """
+    node, params = METHODS[name]
+    assert "context" in params, (
+        f"{name} gates on the caller but takes no `context` parameter, so "
+        "there is no identity for the gate to read."
+    )
+    assert _declares_context_true(node), (
+        f"{name} is not declared @bioengine.method(context=True). The proxy "
+        "would forward no caller, the gate would see none, and every "
+        "non-administrator asking for their own session's decoder would be "
+        "refused -- a silent outage rather than a loud one."
     )
 
 

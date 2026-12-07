@@ -1967,7 +1967,7 @@ class EntryApp:
                 payload["embedding_url"] = await self._put_temp_embedding(bundle)
         return payload
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def get_onnx_model(
         self,
         model_type: ModelType = Field("vit_l_lm", description="μSAM model."),
@@ -1977,6 +1977,7 @@ class EntryApp:
         session_id: Optional[str] = Field(
             None, description="Serve a fine-tuned session's prompt decoder."
         ),
+        context=None,
     ) -> bytes:
         """The interactive prompt decoder as ONNX bytes for onnxruntime-web.
 
@@ -1985,12 +1986,23 @@ class EntryApp:
         fine-tuned and the decoder is the base model's, and the browser builds every
         mask from two models at once with nothing reporting it. Omitted, the base
         decoder is returned exactly as before.
+
+        WHO MAY ASK IS A FUNCTION OF THE ARGUMENTS, which is why this method sits
+        in its own category in ``test_run_id_capability.py`` rather than in one of
+        the four fixed sets. With a ``session_id`` the answer is derived from that
+        run's fine-tuned weights, so only its owner or a workspace administrator
+        may have it. Without one the answer is the published base model, which is
+        what every caller could already fetch, and the classification is unchanged.
+
+        ``context=True`` is load-bearing: without it the proxy forwards no context,
+        the gate sees no identity, and it refuses everybody -- the safe direction,
+        but a silent outage. A test asserts the decorator.
         """
         # The trainer-interface feature gate REPLACES this method's own
-        # micro-sam-only check: it used to refuse `CELLPOSE_MODEL_TYPES` by
-        # name, which was the same statement narrowed to the trainers that
-        # existed when it was written. Asking the spec whether the trainer
-        # offers a decoder refuses a plugin trainer that does not, too.
+        # micro-sam-only check, which refused the Cellpose model types by name
+        # -- the same statement, narrowed to the trainers that existed when it
+        # was written. Asking the spec whether the trainer offers a decoder
+        # refuses a plugin trainer that does not, too.
         _require_feature(
             _spec_for(self, model_type),
             trainers.FEATURE_ONNX_DECODER,
@@ -1998,10 +2010,25 @@ class EntryApp:
             model_type,
         )
         await self._check_runtime_available(model_type)
-        # Raises if the session has no trained checkpoint, which is the same refusal
-        # compute_embedding gives — so a caller cannot be handed a base decoder while
-        # believing it asked for a fine-tuned one.
-        checkpoint = self._session_checkpoint(session_id) if session_id else None
+        checkpoint = None
+        if session_id:
+            import training
+
+            # BEFORE the checkpoint is looked up, deliberately. The gate's refusal
+            # says nothing about whether the run exists, and reaching the lookup
+            # first would leak exactly that: a caller who is not the owner would
+            # learn a session id is real from getting a different error for it.
+            #
+            # The predicate is named for its first use, not for its meaning: it
+            # answers "is this caller the run's owner or a workspace admin", which
+            # is the question here even though fetching a decoder changes nothing.
+            # Calling the owner gate rather than a new read-shaped one is also what
+            # keeps this method visible to the capability file's gate discovery.
+            training.require_caller_may_mutate(session_id, context)
+            # Raises if the session has no trained checkpoint, which is the same
+            # refusal compute_embedding gives — so a caller cannot be handed a base
+            # decoder while believing it asked for a fine-tuned one.
+            checkpoint = self._session_checkpoint(session_id)
         return await self._runtime_for(model_type).export_onnx(
             model_type=model_type, quantize=quantize, checkpoint=checkpoint
         )

@@ -37,7 +37,8 @@ import runtime
 
 def _runtime_class():
     """``runtime.RuntimeApp`` is a Ray Serve ``Deployment`` once ``@bioengine.app`` has run,
-    so its methods are not reachable through it; ``func_or_class`` is the wrapped class."""
+    so its methods are not reachable through it; ``func_or_class`` is the wrapped class.
+    """
     return runtime.RuntimeApp.func_or_class
 
 
@@ -55,8 +56,15 @@ def _export_stub(record):
     production code returns a cached value, the bytes come back equal and arm 2 reds."""
 
     def fake(model_type, quantize, checkpoint=None, *extra, **kw):
-        record.append({"model_type": model_type, "quantize": quantize,
-                       "checkpoint": checkpoint, "extra": extra, "kw": dict(kw)})
+        record.append(
+            {
+                "model_type": model_type,
+                "quantize": quantize,
+                "checkpoint": checkpoint,
+                "extra": extra,
+                "kw": dict(kw),
+            }
+        )
         tag = f"{model_type}|{checkpoint}|{quantize}".encode()
         return b"ONNX:" + tag
 
@@ -68,8 +76,9 @@ def _instance(monkeypatch, record):
     inst = object.__new__(cls)
     inst._onnx_cache = {}
     inst._gpu_lock = asyncio.Lock()
-    monkeypatch.setattr(cls, "_export_onnx", staticmethod(_export_stub(record)),
-                        raising=True)
+    monkeypatch.setattr(
+        cls, "_export_onnx", staticmethod(_export_stub(record)), raising=True
+    )
     return cls, inst
 
 
@@ -109,7 +118,9 @@ def test_the_export_loads_the_session_checkpoint_before_exporting() -> None:
     # after BOTH `_export_onnx` and `export_onnx`, so the slice swallowed the public
     # wrapper too and the control below fired instead of the assertion. Derive the end.
     rest = src[start + len("    def _export_onnx") :]
-    offsets = [o for o in (rest.find("\n    def "), rest.find("\n    async def ")) if o != -1]
+    offsets = [
+        o for o in (rest.find("\n    def "), rest.find("\n    async def ")) if o != -1
+    ]
     end = start + len("    def _export_onnx") + (min(offsets) if offsets else len(rest))
     body = src[start:end]
 
@@ -141,10 +152,16 @@ def test_two_checkpoints_for_one_model_type_export_different_bytes(monkeypatch) 
     call = cls.export_onnx.__get__(inst)
 
     try:
-        a = asyncio.run(call(model_type="vit_b_lm", quantize=True,
-                             checkpoint="/sessions/AAA/best.pt"))
-        b = asyncio.run(call(model_type="vit_b_lm", quantize=True,
-                             checkpoint="/sessions/BBB/best.pt"))
+        a = asyncio.run(
+            call(
+                model_type="vit_b_lm", quantize=True, checkpoint="/sessions/AAA/best.pt"
+            )
+        )
+        b = asyncio.run(
+            call(
+                model_type="vit_b_lm", quantize=True, checkpoint="/sessions/BBB/best.pt"
+            )
+        )
     except TypeError as e:
         raise AssertionError(
             "export_onnx does not accept a checkpoint, so a per-session decoder cannot "
@@ -168,9 +185,9 @@ def test_two_checkpoints_for_one_model_type_export_different_bytes(monkeypatch) 
 def test_a_request_with_no_session_still_gets_the_base_decoder_from_cache(
     monkeypatch,
 ) -> None:
-    """Clause 3, and it MUST SURVIVE the change.
+    """The property that MUST SURVIVE this change.
 
-    This is the arm that catches a clause-2 "fix" that widens nothing and just disables
+    This is the arm that catches a "fix" which widens nothing and just disables
     caching. Exporting a decoder is expensive and is cached deliberately, so the
     session-less path has to keep both properties: the BASE decoder, and one export for
     two identical calls.
@@ -184,8 +201,8 @@ def test_a_request_with_no_session_still_gets_the_base_decoder_from_cache(
 
     assert first == second, "two identical session-less calls returned different bytes"
     assert len(record) == 1, (
-        "the session-less path exported %d time(s) for two identical calls, so caching "
-        "was lost -- which is the cost this row's DO NOT list forbids paying" % len(record)
+        "the session-less path exported %d time(s) for two identical calls, so the "
+        "cache this change is required to leave alone has been lost" % len(record)
     )
     assert record[0]["checkpoint"] is None, (
         "a session-less request carried a checkpoint %r into the export, so the base "
