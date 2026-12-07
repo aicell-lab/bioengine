@@ -23,9 +23,23 @@ The arms that matter most are the ones where a plausible wrong
 implementation is still green on everything else: counting the role lists'
 lengths (an owner who is also a manager becomes two people), reporting
 ``False`` for a dataset whose flag has never been written (every dataset
-trained before this field existed reads as never trained), and refreshing the
+trained before this field existed reads as never trained), refreshing the
 flag from a SINGLE-label split listing (a label with no trained split then
-clears a flag another label's checkpoint earned).
+clears a flag another label's checkpoint earned), and -- the one review
+found -- answering ``False`` from a walk that COULD NOT LOOK, which the cache
+then makes permanent.
+
+``has_trained_model`` therefore has three states, not two. ``True`` and
+``False`` are findings; ``None`` means the walk could not see the whole
+dataset, and only a finding is ever stored. The arms at the end of this file
+hold both halves of that: a failed listing or an unreadable split document
+must not cache a negative, and an ABSENT splits directory must still count as
+a clean walk -- otherwise every untrained dataset answers "not known" for ever
+and the cost regression comes back through the correctness fix.
+
+The payload has two lists, ``owned`` and ``shared``, because the clause asks
+for both fields on a dataset the caller OWNS as well as on one shared with
+them, and the listing used to filter the owner out entirely.
 """
 
 from __future__ import annotations
@@ -125,13 +139,20 @@ def test_everything_else_is_not_trained(doc):
 # ── the listing's two fields ────────────────────────────────────────────────
 
 
-def _broker(monkeypatch, tmp_path, *, metas, splits=None):
+def _broker(monkeypatch, tmp_path, *, metas, splits=None, caller=None, fail=()):
     """A real broker whose artifact surface is counted, not faked away.
 
     `splits` maps a splits directory path to `{filename: document}`. Every
     read of it is recorded in `b._tcalls`, which is what lets an arm assert
     that a listing made NO artifact calls -- the cost claim this change rests
     on, and the one a stub that answered instantly would hide.
+
+    `fail` names directory paths whose LISTING fails, and file paths whose READ
+    fails, the way the real artifact surface fails: not by raising out of the
+    broker, but by the swallowing `except` inside `_list_files_safe` and
+    `_read_json_file`. `_list_files_or_none` is the variant that reports that
+    as `None` instead of as an empty directory, which is the distinction the
+    cached negative depends on, so both are faked here and an arm can choose.
     """
     b = bk.AnnotationBroker()
     monkeypatch.setattr(bk, "STATE_ROOT", tmp_path)
@@ -140,15 +161,27 @@ def _broker(monkeypatch, tmp_path, *, metas, splits=None):
 
     docs = dict(splits or {})
     calls = []
+    broken = set(fail)
 
-    async def _list_files_safe(_a, dir_path, *args, **kwargs):
-        calls.append(("list", dir_path))
+    def _entries(dir_path):
         return [
             {"name": name, "type": "file"} for name in sorted(docs.get(dir_path, {}))
         ]
 
+    async def _list_files_safe(_a, dir_path, *args, **kwargs):
+        calls.append(("list", dir_path))
+        # What the real one does on a failure it does not re-raise: an empty
+        # directory, indistinguishable from a directory that is empty.
+        return [] if dir_path in broken else _entries(dir_path)
+
+    async def _list_files_or_none(_a, dir_path, *args, **kwargs):
+        calls.append(("list", dir_path))
+        return None if dir_path in broken else _entries(dir_path)
+
     async def _read_json_file(_a, path, default=None):
         calls.append(("read", path))
+        if path in broken:
+            return default
         dir_path, _, name = path.rpartition("/")
         return docs.get(dir_path, {}).get(name, default)
 
@@ -164,8 +197,9 @@ def _broker(monkeypatch, tmp_path, *, metas, splits=None):
         return {"name": "a dataset", "description": "d"}
 
     monkeypatch.setattr(b, "_canonical_id", lambda a: a)
-    monkeypatch.setattr(b, "_ctx_user", lambda context: dict(MANAGER))
+    monkeypatch.setattr(b, "_ctx_user", lambda context: dict(caller or MANAGER))
     monkeypatch.setattr(b, "_list_files_safe", _list_files_safe)
+    monkeypatch.setattr(b, "_list_files_or_none", _list_files_or_none)
     monkeypatch.setattr(b, "_read_json_file", _read_json_file)
     monkeypatch.setattr(b, "_write_json_file", _write_json_file)
     monkeypatch.setattr(b, "_ensure_staged", _ensure_staged)
@@ -400,3 +434,252 @@ async def test_the_existing_keys_keep_their_names_and_their_order(
         "role",
         "labels",
     ], list(row)
+
+
+# ── the OWNER's own datasets carry the fields too ───────────────────────────
+#
+# Found in review: the listing filtered the owner out, so the two fields
+# reached shared datasets and not owned ones, and the page was back to one
+# call per owned row -- the exact cost this payload removes. The clause asks
+# for both fields "for a dataset the caller owns and for one shared with the
+# caller as manager", and every arm above used a manager.
+
+
+def _owned_meta(trained=None, **extra):
+    """A dataset the fixture's OWNER caller sees: `resolve_role` returns
+    "owner", which the listing used to skip entirely."""
+    meta = _meta(labels=[{"name": "cells"}], **extra)
+    if trained is not None:
+        meta[core.TRAINED_FLAG] = trained
+    return meta
+
+
+async def test_an_OWNED_dataset_carries_both_fields(monkeypatch, tmp_path):
+    b = _broker(monkeypatch, tmp_path, metas=[_owned_meta(trained=True)], caller=OWNER)
+
+    payload = await b.list_my_datasets(context=None)
+
+    assert payload["owned"], f"the caller's own dataset is missing: {payload}"
+    row = payload["owned"][0]
+    assert row["role"] == "owner", row
+    assert row["member_count"] == 1, row
+    assert row["has_trained_model"] is True, row
+
+
+async def test_an_owned_dataset_does_NOT_arrive_in_shared(monkeypatch, tmp_path):
+    """`shared` keeps its meaning.
+
+    Its role filter is read by existing callers, so an owner row appearing
+    there with `role: "owner"` would change what the list is -- which is why
+    the fix adds a key rather than widening the filter.
+    """
+    b = _broker(monkeypatch, tmp_path, metas=[_owned_meta(trained=False)], caller=OWNER)
+
+    payload = await b.list_my_datasets(context=None)
+
+    assert payload["shared"] == [], payload["shared"]
+    assert [r["artifact_id"] for r in payload["owned"]] == [ARTIFACT]
+
+
+async def test_a_stranger_sees_the_dataset_in_NEITHER_list(monkeypatch, tmp_path):
+    """The control for the two arms above.
+
+    Both assert a row is present; without this one, a listing that returned
+    every dataset to everybody would satisfy them, and `owned` would be a
+    privacy hole rather than a field.
+    """
+    b = _broker(
+        monkeypatch,
+        tmp_path,
+        metas=[_owned_meta(trained=True)],
+        caller={"id": "github|99", "email": "stranger@example.org"},
+    )
+
+    payload = await b.list_my_datasets(context=None)
+
+    assert payload == {"owned": [], "shared": []}, payload
+
+
+async def test_an_owned_dataset_with_no_flag_is_computed_and_cached(
+    monkeypatch, tmp_path
+):
+    """The backfill has to work on the owned path too, not just the shared
+    one, or owned rows walk their splits on every listing for ever."""
+    b = _broker(
+        monkeypatch,
+        tmp_path,
+        metas=[_owned_meta()],
+        splits={core.splits_dir_path("cells"): {"a.json": {"checkpoint": {"s": 1}}}},
+        caller=OWNER,
+    )
+
+    first = (await b.list_my_datasets(context=None))["owned"][0]
+    walked = len(b._tcalls)
+    second = (await b.list_my_datasets(context=None))["owned"][0]
+
+    assert first["has_trained_model"] is True
+    assert second["has_trained_model"] is True
+    assert walked > 0 and len(b._tcalls) == walked, b._tcalls[walked:]
+
+
+# ── a walk that could not see everything must NOT cache a negative ──────────
+#
+# Found in review: `_list_files_safe` reports a failed listing as an empty
+# directory and `_read_json_file` reports a failed read as its default, so the
+# walk counted "I could not look" as "there is no checkpoint" -- and then
+# cached it. The cache is what stops the walk happening again, so a one-off
+# error turned a trained dataset into an untrained one until somebody opened
+# its training view.
+
+
+async def test_a_FAILED_LISTING_leaves_the_answer_not_known(monkeypatch, tmp_path):
+    b = _broker(
+        monkeypatch,
+        tmp_path,
+        metas=[_shared_meta()],
+        splits={core.splits_dir_path("cells"): {"a.json": {"checkpoint": {"s": 1}}}},
+        fail=[core.splits_dir_path("cells")],
+    )
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is None, (
+        "a listing that failed was reported as a definite answer; the field "
+        "has three states and this is the third"
+    )
+    stored = core.read_metadata(ARTIFACT, root=tmp_path)
+    assert core.TRAINED_FLAG not in stored, (
+        f"a negative built on a failed listing was CACHED: {stored}. The cache "
+        "is what stops the walk, so this one would never be revisited."
+    )
+
+
+async def test_the_next_listing_RECOVERS_after_a_failed_listing(monkeypatch, tmp_path):
+    """Not knowing has to be temporary.
+
+    The arm above proves nothing was stored; this one proves the consequence
+    that matters -- the dataset is answered correctly once the artifact is
+    reachable again, with no human intervention.
+    """
+    dir_path = core.splits_dir_path("cells")
+    b = _broker(
+        monkeypatch,
+        tmp_path,
+        metas=[_shared_meta()],
+        splits={dir_path: {"a.json": {"checkpoint": {"s": 1}}}},
+        fail=[dir_path],
+    )
+
+    assert (await b.list_my_datasets(context=None))["shared"][0][
+        "has_trained_model"
+    ] is None
+
+    b = _broker(
+        monkeypatch,
+        tmp_path,
+        metas=[core.read_metadata(ARTIFACT, root=tmp_path)],
+        splits={dir_path: {"a.json": {"checkpoint": {"s": 1}}}},
+    )
+
+    assert (await b.list_my_datasets(context=None))["shared"][0][
+        "has_trained_model"
+    ] is True
+    assert core.read_metadata(ARTIFACT, root=tmp_path)[core.TRAINED_FLAG] is True
+
+
+async def test_an_UNREADABLE_split_document_leaves_the_answer_not_known(
+    monkeypatch, tmp_path
+):
+    """The read half, which fails differently from the listing half.
+
+    `_read_json_file` signals failure by returning the default it was given,
+    so a default of `None` makes a failed read look exactly like a document
+    that says nothing. The walk passes a sentinel instead; without it this arm
+    is red and the dataset is cached as untrained.
+    """
+    dir_path = core.splits_dir_path("cells")
+    b = _broker(
+        monkeypatch,
+        tmp_path,
+        metas=[_shared_meta()],
+        splits={dir_path: {"a.json": {"checkpoint": {"s": 1}}}},
+        fail=[f"{dir_path}/a.json"],
+    )
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is None, row
+    assert core.TRAINED_FLAG not in core.read_metadata(ARTIFACT, root=tmp_path)
+
+
+async def test_an_ABSENT_splits_directory_is_a_CLEAN_walk_and_caches_False(
+    monkeypatch, tmp_path
+):
+    """THE ARM THAT KEEPS THE FIX FROM EATING THE FEATURE.
+
+    An untrained dataset has no `splits/` directory at all, and that is the
+    common case. If absence were treated as a failed listing, every untrained
+    dataset would answer "not known" for ever, never cache, and walk on every
+    listing -- the cost regression this field exists to remove, reintroduced
+    by the correctness fix.
+
+    It is safe because absence does not raise. Measured read-only against the
+    live artifact manager: `list_files` on a directory that does not exist,
+    and on a nested path under it, returned an empty list both times, while
+    the same artifact's root listing returned 101 entries in that session.
+    """
+    b = _broker(monkeypatch, tmp_path, metas=[_shared_meta()], splits={})
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is False, row
+    assert core.read_metadata(ARTIFACT, root=tmp_path)[core.TRAINED_FLAG] is False
+
+
+async def test_a_TRAINED_split_found_before_a_failure_still_answers_True(
+    monkeypatch, tmp_path
+):
+    """A checkpoint that WAS seen is a finding, and no unreadable sibling
+    takes it away. The walk short-circuits on it, so the second label is never
+    reached and its failure never arises -- asserted, because a version that
+    gathered everything first and then checked completeness would downgrade a
+    true answer to "not known"."""
+    meta = _shared_meta()
+    meta["labels"] = [{"name": "cells"}, {"name": "nuclei"}]
+    b = _broker(
+        monkeypatch,
+        tmp_path,
+        metas=[meta],
+        splits={core.splits_dir_path("cells"): {"a.json": {"checkpoint": {"s": 1}}}},
+        fail=[core.splits_dir_path("nuclei")],
+    )
+
+    row = (await b.list_my_datasets(context=None))["shared"][0]
+
+    assert row["has_trained_model"] is True, row
+    assert core.read_metadata(ARTIFACT, root=tmp_path)[core.TRAINED_FLAG] is True
+
+
+async def test_a_SHORT_split_listing_must_not_refresh_the_flag(monkeypatch, tmp_path):
+    """`list_splits` over all labels refreshes the flag for free, and the same
+    conflation lives there: a failed listing leaves `summaries` short, and
+    `any(...)` over a short list is False. A cached True must survive it."""
+    meta = _shared_meta(trained=True)
+    meta["labels"] = [{"name": "cells"}, {"name": "nuclei"}]
+    b = _broker(
+        monkeypatch,
+        tmp_path,
+        metas=[meta],
+        splits={core.splits_dir_path("cells"): {"a.json": {"checkpoint": {"s": 1}}}},
+        fail=[core.splits_dir_path("cells")],
+    )
+    monkeypatch.setattr(
+        b, "_require_role", lambda *a, **k: (meta, dict(MANAGER), "annotator")
+    )
+
+    await b.list_splits(ARTIFACT, context=None)
+
+    stored = core.read_metadata(ARTIFACT, root=tmp_path)
+    assert (
+        stored[core.TRAINED_FLAG] is True
+    ), f"a failed split listing overwrote a known True with False: {stored}"
