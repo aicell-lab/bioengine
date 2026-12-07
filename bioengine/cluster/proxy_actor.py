@@ -34,24 +34,36 @@ logger = logging.getLogger("ray")
 #: is set well above the largest number actually seen.
 _DEAD_ACTOR_QUERY_LIMIT = 10_000
 
-#: How many bytes of ONE log stream a single actor-log read may return.
+#: How many bytes of ONE log stream a single actor-log read may RETURN.
 #:
-#: This is a safety bound, not a tuning knob, and it exists because the read it
-#: bounds is genuinely unbounded without it. Ray rotates each worker log at
-#: ``LOGGING_ROTATE_BYTES = 512 * 1024 * 1024`` with 5 backups
-#: (``ray/_common/ray_constants.py``, ray 2.55.1), so ONE replica's ``.out``
-#: file can be half a gigabyte, and ``get_app_status`` reads two streams for
-#: every replica of every deployment of every application. Reading all of that
-#: into this actor and then serialising it into one RPC reply is not a reply
-#: anyone receives.
+#: ⚠ IT BOUNDS WHAT IS RETAINED AND RETURNED, NOT WHAT IS TRANSFERRED. Review
+#: caught an earlier version of this comment claiming it bounded "the read",
+#: which is false and worth stating plainly because the distinction decides how
+#: expensive ``tail=-1`` is. Every chunk is still pulled over HTTP from the log
+#: agent; this constant only caps how much of it is kept. So ``-1`` on a replica
+#: with a 500 MiB ``.err`` transfers all 500 MiB -- twice per replica, once per
+#: stream -- and ``requests.get`` in Ray's ``get_log`` passes no client timeout.
+#: Before the whole-stream read, a single ``next()`` transferred 64 KiB. Bounding
+#: the transfer as well would mean abandoning the stream partway, which returns a
+#: silently partial log, so the trade-off is deliberate and the cost is
+#: documented wherever ``-1`` is: it reads the whole file and can be slow on a
+#: long-lived replica.
+#:
+#: What this constant is for is the reply and this actor's memory. Ray rotates
+#: each worker log at ``LOGGING_ROTATE_BYTES = 512 * 1024 * 1024`` with 5 backups
+#: (``ray/_common/ray_constants.py``, ray 2.55.1), so ONE replica's ``.out`` file
+#: can be half a gigabyte, and ``get_app_status`` reads two streams for every
+#: replica of every deployment of every application. Holding all of that and then
+#: serialising it into one RPC reply is not a reply anyone receives.
 #:
 #: 4 MiB is 64x the 64 KiB that a whole-file read in fact returned before this
 #: limit existed -- the first chunk and nothing more -- and 128x below Ray's own
 #: rotation ceiling. The largest real stream measured while this was written was
 #: a few hundred lines, so it is far above anything seen in practice.
 #:
-#: When it does bite, the OLDEST bytes are the ones dropped and the first line
-#: of the stream says how many were. It is a stated limit, not a silent one.
+#: When it does bite, the OLDEST bytes are the ones dropped, the stream resumes
+#: at a whole line, and the first line says how many bytes went. It is a stated
+#: limit, not a silent one.
 _MAX_LOG_BYTES_PER_STREAM = 4 * 1024 * 1024
 
 date_format = "%Y-%m-%d %H:%M:%S %Z"
@@ -1646,32 +1658,72 @@ class BioEngineProxyActor:
         # because a log file really can hold bytes that are not UTF-8 at all
         # (binary output, a half-written line at a crash) and one such byte must
         # not cost the reader the whole stream.
+        # ⚠ A STREAM THAT DIES PARTWAY THROUGH MUST STILL YIELD WHAT ARRIVED.
+        #
+        # This is an exposure the whole-stream read CREATES, and review caught it
+        # here rather than in production. The old `next(...)` read one 64 KiB
+        # chunk, so there was no "partway" to fail at. Reading the whole file
+        # over HTTP means a drop mid-transfer is possible, and it is MOST likely
+        # on exactly the long-lived, large logs this method exists to return. If
+        # the exception simply propagated, the per-stream handler above would
+        # replace the stream with one error line and discard every byte already
+        # in hand -- the same "we had it and threw it away" failure this change
+        # removes between streams, reintroduced inside one.
+        #
+        # So the iteration is guarded: anything raised after at least one chunk
+        # has arrived is reported as a line APPENDED to what did arrive, and the
+        # lines are returned. Appended rather than prepended because it happened
+        # after that output, and a log reader reads downwards.
+        #
+        # A failure BEFORE the first chunk is deliberately left to propagate.
+        # There is nothing partial to preserve, and the per-stream handler's
+        # single error line is the right answer -- it is also what keeps a whole
+        # stream failing behave exactly as the isolation cases pin it.
         kept: List[bytes] = []
         kept_bytes = 0
         dropped_bytes = 0
-        for chunk in get_log(
-            address=self.gcs_address,
-            actor_id=actor_id,
-            tail=tail,
-            timeout=DEFAULT_RPC_TIMEOUT,
-            suffix=suffix,
-            encoding=None,  # raw bytes; see above -- we decode once, below
-        ):
-            kept.append(chunk)
-            kept_bytes += len(chunk)
-            # Evict whole chunks from the front while the ones behind the oldest
-            # already cover the limit. Whole-chunk eviction is what keeps this
-            # cheap: the alternative, trimming a single buffer on every chunk,
-            # re-copies the retained bytes once per chunk read.
-            while kept and kept_bytes - len(kept[0]) >= _MAX_LOG_BYTES_PER_STREAM:
-                dropped_bytes += len(kept[0])
-                kept_bytes -= len(kept[0])
-                kept.pop(0)
+        truncated_by: Optional[str] = None
+        try:
+            for chunk in get_log(
+                address=self.gcs_address,
+                actor_id=actor_id,
+                tail=tail,
+                timeout=DEFAULT_RPC_TIMEOUT,
+                suffix=suffix,
+                encoding=None,  # raw bytes; see above -- we decode once, below
+            ):
+                kept.append(chunk)
+                kept_bytes += len(chunk)
+                # Evict whole chunks from the front while the ones behind the
+                # oldest already cover the limit. Whole-chunk eviction is what
+                # keeps this cheap: the alternative, trimming a single buffer on
+                # every chunk, re-copies the retained bytes once per chunk read.
+                while kept and kept_bytes - len(kept[0]) >= _MAX_LOG_BYTES_PER_STREAM:
+                    dropped_bytes += len(kept[0])
+                    kept_bytes -= len(kept[0])
+                    kept.pop(0)
+        except Exception as e:
+            if not kept:
+                raise
+            truncated_by = f"{type(e).__name__}: {e}"
+            logger.warning(
+                f"Reading {suffix} of actor {actor_id} stopped after "
+                f"{kept_bytes} bytes: {truncated_by}"
+            )
+
         raw = b"".join(kept)
         if len(raw) > _MAX_LOG_BYTES_PER_STREAM:
             overflow = len(raw) - _MAX_LOG_BYTES_PER_STREAM
             raw = raw[overflow:]
             dropped_bytes += overflow
+            # Start at a whole line. The cut lands wherever the byte count falls,
+            # so without this the first line is a fragment of one -- and, if the
+            # cut split a multi-byte character, a fragment opening with U+FFFD.
+            # A reader cannot tell that from a line the replica really wrote.
+            newline = raw.find(b"\n")
+            if newline != -1:
+                dropped_bytes += newline + 1
+                raw = raw[newline + 1 :]
         lines = raw.decode("utf-8", errors="replace").splitlines()
         if dropped_bytes:
             # Say what was dropped, in the data. A truncated log that does not
@@ -1682,6 +1734,12 @@ class BioEngineProxyActor:
                 f"[{dropped_bytes} earlier bytes of this stream were omitted: "
                 f"over the {_MAX_LOG_BYTES_PER_STREAM} byte per-stream limit. "
                 f"The newest output is below.]",
+            )
+        if truncated_by is not None:
+            lines.append(
+                f"[Reading this stream stopped early after {kept_bytes} bytes "
+                f"and the rest could not be read: {truncated_by}. "
+                f"The output above did arrive.]"
             )
         return lines
 

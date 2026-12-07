@@ -515,7 +515,8 @@ def list_apps(as_json, worker_service_id, token, server_url):
     metavar="N",
     help=(
         "Number of log lines to show per replica. Use -1 for the whole stream "
-        "(capped at 4 MiB per stream, and it says so when it trims), 0 for none."
+        "(reads the entire log file, so it can be slow; at most 4 MiB per stream "
+        "comes back and it says so when it trims), 0 for none."
     ),
 )
 @click.option("--json", "as_json", is_flag=True, help="Output full status as JSON.")
@@ -611,8 +612,9 @@ def _print_single_status(app_id: str, info: dict) -> None:
     show_default=True,
     metavar="N",
     help=(
-        "Number of log lines to retrieve. Use -1 for the whole stream (capped at "
-        "4 MiB per stream, and it says so when it trims), 0 for none."
+        "Number of log lines to retrieve. Use -1 for the whole stream (reads the "
+        "entire log file, so it can be slow; at most 4 MiB per stream comes back "
+        "and it says so when it trims), 0 for none."
     ),
 )
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")

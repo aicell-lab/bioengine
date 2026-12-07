@@ -110,11 +110,18 @@ class _ChunkedLog:
 
     It is a generator function, like the real one, so anything it raises is
     raised on the first ``next()`` rather than at call time.
+
+    ``fail`` raises before the first chunk. ``fail_after`` raises after that many
+    chunks have been yielded, which is a DIFFERENT failure and the one review
+    found this file could not see: every case using ``fail`` alone raises on the
+    first ``next()``, so none of them could tell whether bytes already received
+    were kept or thrown away.
     """
 
-    def __init__(self, stdout=b"", stderr=b"", fail=None):
+    def __init__(self, stdout=b"", stderr=b"", fail=None, fail_after=None):
         self.streams = {"out": stdout, "err": stderr}
         self.fail = fail or {}
+        self.fail_after = fail_after or {}
         self.calls = []
 
     def __call__(
@@ -143,15 +150,26 @@ class _ChunkedLog:
             # makes a finite-tail assertion a real slice rather than a constant.
             data = b"\n".join(data.split(b"\n")[-tail:]) if tail else data
         to_raise = self.fail.get(suffix)
+        after = self.fail_after.get(suffix)
 
         def _gen():
             if to_raise is not None:
                 raise to_raise
+            sent = 0
             for i in range(0, len(data), _CHUNK):
+                if after is not None and sent >= after[0]:
+                    raise after[1]
                 chunk = data[i : i + _CHUNK]
                 if encoding is not None:
                     chunk = chunk.decode(encoding=encoding, errors=errors)
                 yield chunk
+                sent += 1
+            if after is not None:
+                # The stream was shorter than the chunk count asked for, so the
+                # failure never happened and the case would be vacuous.
+                raise AssertionError(
+                    f"fail_after={after[0]} but the fixture only had {sent} chunks"
+                )
 
         return _gen()
 
@@ -289,6 +307,78 @@ def test_a_byte_that_is_never_valid_utf8_costs_only_itself(monkeypatch):
     assert len(logs["stdout"]) == 3
 
 
+def test_a_stream_that_dies_partway_keeps_what_arrived(monkeypatch):
+    """The exposure the whole-stream read CREATES, and review found it, not production.
+
+    The old single-``next()`` read 64 KiB, so there was no "partway" to fail at.
+    Reading the whole file over HTTP means a drop mid-transfer is possible, and
+    most likely on exactly the large logs this method exists to return. If the
+    error propagates, the per-stream handler replaces the stream with one line
+    and every byte already in hand is lost -- the row's own failure, moved from
+    between streams to inside one.
+
+    Both halves are asserted: the lines that arrived, AND that the reply says it
+    stopped early. Either alone is satisfiable by the wrong behaviour -- the
+    lines by a fix that swallows the error silently, the notice by one that keeps
+    discarding the data.
+    """
+    _install(
+        monkeypatch,
+        stdout=_CLEAN_STDOUT,
+        stderr=_CLEAN_STDERR,
+        fail_after={"err": (2, ConnectionError("Connection broken: IncompleteRead"))},
+    )
+    logs = _call(
+        _actor(),
+        actor_id="a1",
+        tail=-1,
+        timezone="Europe/Stockholm",
+        creation_timestamp=1764000000.5,
+    )
+    # stdout was never touched by the failure.
+    assert len(logs["stdout"]) == len(_CLEAN_LINES)
+    # The two chunks that did arrive are ~128 KiB, i.e. thousands of lines.
+    assert len(logs["stderr"]) > 1000, (
+        "the bytes that had already arrived were discarded; stderr came back as "
+        f"{logs['stderr'][:2]!r}"
+    )
+    assert logs["stderr"][0].startswith(
+        "clean stderr line 0000000"
+    ), "the retained lines do not start at the beginning of the stream"
+    assert "stopped early" in logs["stderr"][-1], (
+        "the reply is short and does not say so, which is the worse half of this "
+        f"defect. Last line was {logs['stderr'][-1]!r}"
+    )
+    assert (
+        "IncompleteRead" in logs["stderr"][-1]
+    ), "the notice does not say WHAT could not be read"
+    # ...and the metadata is untouched by any of it.
+    assert logs.get("creation_timestamp") == 1764000000.5
+    assert logs.get("timezone") == "Europe/Stockholm"
+
+
+def test_a_stream_that_dies_before_any_chunk_is_still_one_error_line(monkeypatch):
+    """The partial-read path must not change what a wholly failed stream looks like.
+
+    There is nothing partial to keep, so the per-stream handler's single error
+    line is right -- and the isolation cases above pin that shape. This is the
+    control that stops the partial-read fix from leaking into the total-failure
+    path.
+    """
+    _install(
+        monkeypatch,
+        stdout=_CLEAN_STDOUT,
+        stderr=b"",
+        fail={"err": ConnectionError("refused before the first byte")},
+    )
+    logs = _call(_actor(), actor_id="a1", tail=-1, timezone="UTC")
+    assert len(logs["stderr"]) == 1, f"expected one error line, got {logs['stderr']!r}"
+    assert logs["stderr"][0].startswith("Error retrieving stderr logs:")
+    assert "stopped early" not in logs["stderr"][0]
+    assert len(logs["stdout"]) == len(_CLEAN_LINES)
+    assert logs.get("timezone") == "UTC"
+
+
 def test_over_the_byte_limit_keeps_the_newest_and_says_what_it_dropped(monkeypatch):
     """The limit is stated, not silent, and it drops the OLDEST bytes.
 
@@ -312,6 +402,22 @@ def test_over_the_byte_limit_keeps_the_newest_and_says_what_it_dropped(monkeypat
     assert "omitted" in logs["stdout"][0], (
         "the stream was trimmed without saying so; a short log that does not admit "
         f"it is worse than none. First line was: {logs['stdout'][0]!r}"
+    )
+    # The cut lands wherever the byte count falls, so the stream has to resume at
+    # a whole line -- otherwise the first real line is a fragment of one, and a
+    # reader cannot tell that from a line the replica actually wrote. The fixture
+    # has fixed-width lines, so a fragment is detectable by length alone.
+    assert logs["stdout"][1].startswith("clean stdout line "), (
+        "the first retained line is a fragment, not a whole line: "
+        f"{logs['stdout'][1]!r}"
+    )
+    assert len(logs["stdout"][1]) == len(_CLEAN_LINES[0]), (
+        "the first retained line is the wrong length, i.e. it was cut mid-line: "
+        f"{logs['stdout'][1]!r}"
+    )
+    assert "�" not in logs["stdout"][1], (
+        "the cut split a character and left a replacement char at the start of a "
+        f"line the replica is supposed to have written: {logs['stdout'][1]!r}"
     )
 
 
