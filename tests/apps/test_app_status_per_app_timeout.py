@@ -51,15 +51,31 @@ from bioengine.apps.manager import AppsManager, public_app_status
 class _FakeLogger:
     def __init__(self) -> None:
         self.errors: List[str] = []
-        self.error_exc_info: List[Any] = []
+        #: ``(message, exc_info)`` per call. Recorded rather than discarded
+        #: because whether the traceback was logged is an assertion of its own:
+        #: the status entry tells the caller the worker log carries the cause, so
+        #: a branch that logs without ``exc_info`` makes that sentence false and
+        #: reduces a programming error to one line of ``type: str``.
+        self.error_calls: List[Any] = []
 
     def error(self, msg: str, *, exc_info: Any = None) -> None:
-        # `exc_info` is captured, not swallowed by a `**kwargs` sink: whether a
-        # traceback reaches the worker log is asserted on. A read that RAISED must
-        # carry one, and a read that merely timed out must NOT. A sink would have
-        # accepted both and made the distinction untestable.
+        # `exc_info` is a NAMED keyword-only parameter rather than a `**kwargs`
+        # sink. A sink accepts every spelling of every argument, so it would have
+        # accepted a branch that logged no traceback at all and made the
+        # distinction asserted on here untestable. A read that RAISED must carry
+        # one; a read that merely timed out must NOT.
         self.errors.append(str(msg))
-        self.error_exc_info.append(exc_info)
+        self.error_calls.append((str(msg), exc_info))
+
+    @property
+    def error_exc_info(self) -> List[Any]:
+        """The ``exc_info`` column of ``error_calls``, aligned with ``errors``.
+
+        One recorder, two views: arms that pair a message with its traceback read
+        `error_calls`, arms that zip against `errors` read this. Deriving it
+        rather than appending twice is what stops the two drifting apart.
+        """
+        return [exc for _, exc in self.error_calls]
 
     def warning(self, msg: str) -> None:  # pragma: no cover - not asserted on
         pass
@@ -292,6 +308,28 @@ async def test_a_raising_app_is_reported_without_losing_the_others(bound):
     assert "ray serve said no" in out["broken"]["message"]
     assert "exceeded" not in out["broken"]["message"]
 
+    # THE TRACEBACK MUST REACH THE WORKER LOG, which is the other half of the
+    # same finding. This branch catches programming errors too, and before the
+    # fix such an error propagated and was logged with its traceback by whoever
+    # caught it. Swallowing it into one line of `type: str` would be quieter
+    # than the behaviour being replaced -- and the status entry tells the caller
+    # the worker log holds the cause, so that sentence has to be true.
+    raising_logs = [
+        (msg, exc)
+        for msg, exc in m.logger.error_calls
+        if "broken" in msg and "failed" in msg
+    ]
+    assert (
+        raising_logs
+    ), f"nothing was logged for the raising app: {m.logger.error_calls!r}"
+    assert all(exc is True for _, exc in raising_logs), (
+        "the raising branch logged without exc_info=True, so the traceback is "
+        f"gone and the status message points at a log that lacks it: {raising_logs!r}"
+    )
+    # ...and the TIMEOUT branch must not claim a traceback it does not have:
+    # there is no exception there to render, only a deadline that passed.
+    assert not any("exceeded" in msg and exc for msg, exc in m.logger.error_calls)
+
 
 @pytest.mark.asyncio
 async def test_no_app_is_marked_unavailable_when_every_read_succeeds(bound):
@@ -520,3 +558,66 @@ def test_the_shipped_bound_is_the_measured_one():
     arm is an upper bound on how far anyone may tighten it without re-measuring.
     """
     assert manager_module._PER_APP_STATUS_TIMEOUT_SECONDS == 30.0
+
+
+@pytest.mark.asyncio
+async def test_a_stall_inside_the_shared_actor_is_not_fixed(bound):
+    """PINS THE LIMITATION, so the narrowing in the docstring is checkable.
+
+    Found in review, and the reviewer was right: every other arm in this file
+    makes the stuck application sleep in ITS OWN coroutine, which is the case
+    `asyncio.wait_for` can actually cancel. The realistic stall is the opposite
+    one. A per-application read reaches ``BioEngineProxyActor`` three times, that
+    actor is created with no ``max_concurrency`` and every one of its methods is
+    a plain ``def``, so Ray serialises it onto one worker thread. ``wait_for``
+    cancels the local await; it cannot cancel work already running in the actor.
+    So the stuck application keeps the single thread, every other application's
+    call queues behind it, and the survivors are lost too.
+
+    This arm reproduces that with a FIFO single-permit resource standing in for
+    the actor thread, and asserts the CURRENT, UNFIXED outcome: all three
+    applications come back unavailable.
+
+    ⚠ IT IS DELIBERATELY AN ASSERTION ABOUT A LIMITATION, NOT ABOUT A FIX. It
+    exists so that bounding the reads actor-side turns it RED and tells whoever
+    does that what changed, instead of letting a real improvement land silently
+    against a suite that never described the gap. When it goes red: the
+    limitation is gone, so delete this arm and narrow the ⚠ paragraphs in
+    `bounded_status` and in `get_app_status`'s docstring that cite it.
+
+    Without this arm the file would read as "one stuck app never costs the
+    others their status", which is the claim review refused -- and the arms would
+    all still pass, because none of them can see the shared thread.
+    """
+    limit = bound(0.3)
+
+    class _SharedThread(_Manager):
+        """One permit, FIFO, never released early -- the actor's worker thread."""
+
+        def __init__(self, app_ids, slow):
+            super().__init__(app_ids, slow)
+            self._permit = asyncio.Lock()
+
+        async def _get_app_status(self, application_id: str, **kwargs: Any):
+            # The queue wait is NOT inside the cancellable region in the real
+            # code either: it happens inside Ray, behind `.remote()`.
+            async with self._permit:
+                delay = self._slow.get(application_id, 0.0)
+                if delay:
+                    await asyncio.shield(asyncio.sleep(delay))
+                return _healthy(application_id)
+
+    m = _SharedThread(["stuck", "alpha", "omega"], slow={"stuck": 3.0})
+    out = await m.call()
+
+    assert sorted(out) == ["alpha", "omega", "stuck"]
+    unavailable = [a for a, v in out.items() if v["status"] == "STATUS_UNAVAILABLE"]
+    assert sorted(unavailable) == ["alpha", "omega", "stuck"], (
+        "the shared-thread stall no longer costs the survivors their status. "
+        "That is an IMPROVEMENT, not a regression: the reads are now bounded "
+        "where the stall actually happens. Delete this arm and narrow the two "
+        f"limitation paragraphs it is cited from. unavailable={unavailable!r}"
+    )
+    # And the bound still did its job -- the call RETURNED rather than hanging,
+    # which is the part that is fixed even in this case.
+    assert limit > 0
