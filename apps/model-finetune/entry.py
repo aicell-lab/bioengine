@@ -2616,6 +2616,31 @@ class EntryApp:
                 "min_gpu_memory_mb": required,
                 "family": training.model_family(m),
                 "size": training.model_size(m),
+                # Which OPTIONAL capabilities this model's trainer declares, so a
+                # page can ask instead of guessing. Honouring an ignore mask is
+                # per trainer -- the micro-SAM path masks its decoder loss and its
+                # validation metric, the Cellpose path reduces over every pixel and
+                # has nowhere to put a mask -- and a page that offers sparse
+                # annotation has to know which it is reaching BEFORE the user
+                # annotates, not at the Train button.
+                #
+                # READ FROM THE TRAINER TABLE, never written out here. A literal
+                # list in this dict would mean the next feature added to
+                # TRAINER_FEATURES works in training and stays invisible to the
+                # page until somebody remembers this line.
+                #
+                # Reported whether or not the backend is deployed on this worker: a
+                # feature is a property of the trainer, and `trainable` already
+                # carries the hardware answer. Dropping it when a backend is
+                # disabled would make the same question get different answers from
+                # different workers.
+                #
+                # A backend the table does not list reports [], never a missing
+                # key: absence and False are indistinguishable through `.get()`,
+                # which is how a consumer reads "cannot say" as "yes".
+                "features": sorted(
+                    training.TRAINER_FEATURES.get(backend, frozenset())
+                ),
                 "source": (
                     "disabled"
                     if not enabled
