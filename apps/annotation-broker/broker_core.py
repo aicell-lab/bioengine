@@ -2542,7 +2542,25 @@ def header_matches_ext(ext: str, header: bytes) -> bool:
 
 
 def embedding_path(stem: str, model_type: str) -> str:
-    return f"embeddings/{stem}_{model_type}.npz"
+    """``embeddings/{stem}_{model_type}.npz``, with BOTH halves checked.
+
+    THE CHECK IS HERE, at the one place the key is built, and not at each call
+    site. Both halves are caller-supplied and both become path components, and
+    the storage service resolves ``..`` inside a key before looking anything
+    up, so either one can aim this key at a file the caller was never
+    authorised for. Putting the check at the choke point is what stops a future
+    caller reopening that by forgetting to validate; see
+    :func:`validate_model_type` for the measured exploit.
+
+    Raising rather than sanitising, on this module's existing rule: quietly
+    turning ``../x`` into something harmless hides the bug that produced it.
+    """
+    if not is_valid_image_stem(stem):
+        raise ValueError(
+            f"{REFUSED_UNKNOWN_IMAGE_STEM}: {stem!r} is not a usable image "
+            "name. Use letters, digits, dot, dash or underscore only."
+        )
+    return f"embeddings/{stem}_{validate_model_type(model_type)}.npz"
 
 
 def embedding_removal_paths(stem: str, model_type: Optional[str] = None) -> List[str]:
@@ -2866,6 +2884,44 @@ KNOWN_MODEL_TYPES = (
 # pick the backward-compatible single ``model_type`` an index entry reports
 # when a stem has embeddings from more than one model.
 DEFAULT_MODEL_TYPE = "vit_l_lm"
+
+
+def validate_model_type(model_type: Any) -> str:
+    """*model_type* if this app stores embeddings under it, else raise.
+
+    AN ALLOW-LIST, NOT A CHARACTER FILTER, because the value becomes a path
+    component: ``embeddings/{stem}_{model_type}.npz``. A caller-chosen path
+    component is aimable. The storage service resolves ``..`` inside a key
+    before it looks anything up, so ``x/../img-003_vit_l_lm`` addresses a
+    DIFFERENT image's embedding while passing every check made on the stem
+    alone -- and a check on the stem alone is exactly what guarded this.
+
+    Measured on this app's own call path, not reasoned about: a screening link
+    scoped to two images read a third image's embedding that way, and the same
+    call answered "does that ungranted image have one" either way, which is an
+    existence oracle against a grant that promises no listing.
+
+    ``KNOWN_MODEL_TYPES`` is the allow-list rather than a second list to keep
+    true: :func:`parse_embedding_filename` already reads stored files with it,
+    so an embedding written under any other model type is one the dataset index
+    cannot see. The cost is that adding a model type means adding it there --
+    which was already true for the index.
+
+    This is :func:`is_valid_image_stem`'s rule applied to the other half of the
+    same filename, for the reason that one gives: a caller-supplied component
+    that could hold ``/`` or ``..`` is refused at the edge, rather than trusted
+    because today's lookup happens not to aim anything with it.
+
+    ``ValueError`` and not ``PermissionError`` on purpose -- see
+    ``REFUSED_UNKNOWN_MODEL_TYPE``.
+    """
+    if not isinstance(model_type, str) or model_type not in KNOWN_MODEL_TYPES:
+        raise ValueError(
+            f"{REFUSED_UNKNOWN_MODEL_TYPE}: {model_type!r} is not a model type "
+            "this app stores embeddings for. Pass one of: "
+            f"{', '.join(sorted(KNOWN_MODEL_TYPES))}."
+        )
+    return model_type
 
 
 def parse_embedding_filename(filename: str) -> Optional[Dict[str, str]]:
@@ -3594,6 +3650,19 @@ _SCREENING_REFUSAL_MESSAGES = {
 # annotator who hits it is usually holding a screening link -- so a page that
 # branches on the codes above was left matching one raw sentence.
 REFUSED_UNKNOWN_LABEL = "unknown_label"
+
+# Also not a screening code, and deliberately so: a value that is not a model
+# type is not a model type for ANY caller, so the refusal says nothing about who
+# is asking and cannot be used to probe what a grant covers. See
+# :func:`validate_model_type`, which is where the reason this exists is written
+# down.
+REFUSED_UNKNOWN_MODEL_TYPE = "unknown_model_type"
+
+# The stem half of the same filename. `is_valid_image_stem` has been this app's
+# rule for a stem since images were added, and the message at
+# `split_image_filename` has always said it -- what was missing is a code, so a
+# page could not tell this refusal from any other failed read.
+REFUSED_UNKNOWN_IMAGE_STEM = "unknown_image_stem"
 
 
 def new_screening_token() -> str:
