@@ -1421,6 +1421,22 @@ class EntryApp:
         if not isinstance(source, str):
             return np.asarray(source)
         ext = Path(source.split("?")[0]).suffix.lower()
+        if ext == training.STAGED_LABEL_SUFFIX:
+            # A label staged by `_save_label_to_temp` because it carries an ignore
+            # mask. This branch has to come BEFORE the image fallback below:
+            # `.npz` is in UPLOAD_FILE_TYPES but deliberately not in
+            # SUPPORTED_FILE_TYPES, so `_load_image_from_source` would refuse it.
+            # `decode_staged_label` refuses an .npz missing either array rather
+            # than reading the labels alone, which would train the ignored pixels
+            # as background -- the failure this whole path exists to avoid.
+            url = (
+                source
+                if source.startswith(("http://", "https://"))
+                else (await self._get_download_url(source))
+            )
+            resp = await self._http.get(url)
+            resp.raise_for_status()
+            return training.decode_staged_label(resp.content)
         if ext in (".geojson", ".json"):
             url = (
                 source
@@ -1467,6 +1483,32 @@ class EntryApp:
         buffer = BytesIO()
         np.save(buffer, array)
         await self._http.put(info["upload_url"], content=buffer.getvalue())
+        return await self._get_download_url(info["file_path"])
+
+    async def _save_label_to_temp(self, label: np.ndarray) -> str:
+        """Stage a prepared LABEL, keeping an ignore mask across the file boundary.
+
+        A label that carries an ignore mask must NOT go through
+        ``_save_npy_to_temp``: ``np.save`` writes a plain array, so the mask is
+        gone by the time the staged file is read back, every ignored pixel then
+        trains as BACKGROUND, and nothing refuses -- the exact silent failure the
+        ignore mask exists to prevent. ``training.encode_staged_label`` writes the
+        labels and the mask as separate arrays in one ``.npz``, keeping the mask
+        out of band on disk just as it is in memory.
+
+        A label with no mask keeps the plain ``.npy``, so the dense case stages
+        byte-for-byte what it staged before and ``SUPPORTED_FILE_TYPES`` does not
+        have to grow for it. Only the read side knows about the new suffix, in
+        ``_resolve_label_array``.
+        """
+        import training
+
+        if training.ignore_mask_of(label) is None:
+            return await self._save_npy_to_temp(label)
+        info = await self.get_upload_url(file_type=training.STAGED_LABEL_SUFFIX)
+        await self._http.put(
+            info["upload_url"], content=training.encode_staged_label(label)
+        )
         return await self._get_download_url(info["file_path"])
 
     @staticmethod
@@ -3162,7 +3204,10 @@ class EntryApp:
                         staged_imgs.append(
                             await self._save_npy_to_temp(np.asarray(img))
                         )
-                        staged_lbls.append(await self._save_npy_to_temp(lbl))
+                        # NOT `_save_npy_to_temp`: a label rasterised from a
+                        # GeoJSON with regions carries an ignore mask, and
+                        # `np.save` would drop it silently on the way out.
+                        staged_lbls.append(await self._save_label_to_temp(lbl))
                 except Exception as exc:
                     item.update(ok=False, error=str(exc))
                 report.append(item)

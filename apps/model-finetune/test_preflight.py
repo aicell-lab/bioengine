@@ -165,6 +165,20 @@ class _Replica:
         self.staged.append(np.asarray(arr))
         return f"https://temp.invalid/staged-{len(self.staged)}.npy"
 
+    async def _save_label_to_temp(self, label):
+        """Labels stage through their OWN method, because one may carry an ignore
+        mask that ``np.save`` would drop -- see ``_save_label_to_temp`` in the
+        entry. Recorded here like the image path; the suffix follows the real
+        rule so this stub cannot claim a masked label staged as a plain ``.npy``.
+        Whether the mask actually survives is pinned in
+        ``test_staged_label_keeps_its_mask.py``, which stubs only the store.
+        """
+        import training
+
+        self.staged.append(np.asarray(label))
+        suffix = ".npy" if training.ignore_mask_of(label) is None else ".npz"
+        return f"https://temp.invalid/staged-{len(self.staged)}{suffix}"
+
 
 def _pair(h=32, w=32, n_objects=3, seed=0):
     rng = np.random.default_rng(seed)
