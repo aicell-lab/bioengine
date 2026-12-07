@@ -1,0 +1,32 @@
+RemoteError:Traceback (most recent call last):
+             ^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.11/site-packages/hypha_rpc/utils/schema.py", line 480, in wrapper
+    ret = await original_func(*new_args, **new_kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hypha/artifact.py", line 6122, in read
+    raise e
+  File "/home/hypha/artifact.py", line 6029, in read
+    artifact, parent_artifact = await self._get_artifact_with_permission(
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hypha/artifact.py", line 2480, in _get_artifact_with_permission
+    artifact, parent_artifact = await self._get_artifact_with_parent(
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hypha/artifact.py", line 2129, in _get_artifact_with_parent
+    raise KeyError(
+KeyError: "Artifact with ID 'bioimage-io/this-model-does-not-exist-xyz' does not exist. Note: When working with artifacts from other workspaces, use the full ID (workspace/alias) returned by create(), not just the alias."
+Exception: Traceback (most recent call last):
+             ^^^^^^^^^^^^
+  File "/opt/venv/lib/python3.11/site-packages/hypha_rpc/utils/schema.py", line 480, in wrapper
+    ret = await original_func(*new_args, **new_kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hypha/artifact.py", line 6122, in read
+    raise e
+  File "/home/hypha/artifact.py", line 6029, in read
+    artifact, parent_artifact = await self._get_artifact_with_permission(
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hypha/artifact.py", line 2480, in _get_artifact_with_permission
+    artifact, parent_artifact = await self._get_artifact_with_parent(
+                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hypha/artifact.py", line 2129, in _get_artifact_with_parent
+    raise KeyError(
+KeyError: "Artifact with ID 'bioimage-io/this-model-does-not-exist-xyz' does not exist. Note: When working with artifacts from other workspaces, use the full ID (workspace/alias) returned by create(), not just the alias."
