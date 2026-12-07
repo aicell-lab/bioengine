@@ -2658,11 +2658,17 @@ def load_ignore_masks(
     Every refusal here is a mask that is PRESENT but unusable, and each one is
     a case where falling back to the labels alone would train ignored pixels as
     background. So none of them falls back."""
-    import tifffile
-
     man = read_ignore_manifest(session_id)
     if man is None:
         return None
+    # AFTER the early return, not before it. Every trainer calls this on every
+    # run, and a run that carried no mask has no reason to need an image
+    # reader: importing first made the no-mask path fail with
+    # ModuleNotFoundError wherever tifffile is absent, which is every
+    # environment but the micro-sam runtime's own replica -- the app's test
+    # environment included.
+    import tifffile
+
     out: Dict[str, List[np.ndarray]] = {}
     for split, labels in (("train", train_labels), ("val", val_labels)):
         paths = man[split]
