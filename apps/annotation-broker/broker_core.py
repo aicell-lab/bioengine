@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import secrets
 import time
 import uuid
 from collections.abc import Mapping
@@ -3452,3 +3453,344 @@ def caller_matches_artifact_owner(
     if created_by and user_id and str(created_by) == str(user_id):
         return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Screening grants: a capability that narrows a link to a few images
+# ---------------------------------------------------------------------------
+#
+# WHY THIS IS NOT A PLATFORM TOKEN. Hypha permissions come from workspace scope
+# and cannot be narrowed below it: `extra_scopes` is additive, grants nothing,
+# and leaves the token unusable for the RPC connection a page opens at startup.
+# So any platform token that can write this dataset's annotations also carries
+# the whole workspace's reach. A screening link needs the opposite, so the
+# capability is the broker's own and is checked here on every request. Its
+# holder may be anonymous as far as the platform is concerned.
+#
+# THE SHAPE IS THE UPLOAD MARKER'S, deliberately, including the absolute expiry
+# written from the minting clock -- see `upload_marker_document` for the
+# measurement that forbids deriving it at read time from a store timestamp.
+#
+# THREE THINGS DIFFER FROM THE MARKER, and each is a security property rather
+# than a preference:
+#
+#   * THE TOKEN IS A BEARER SECRET AND IS NEVER STORED. The grant document is
+#     keyed by sha256(token) and does not contain the token, so a store
+#     listing, an artifact dump or a stale cache cannot be replayed as a link.
+#     A mint id was never a credential; this is.
+#   * REVOCATION IS A TOMBSTONE. Deleting the document would make "revoked"
+#     indistinguishable from "never existed", and the caller is entitled to be
+#     told which. The document stays and records `revoked_at`.
+#   * REVOKED BEATS EXPIRED when a grant is both, because revocation is
+#     somebody's deliberate act and is the more useful thing to report.
+#
+# AND A GRANT NEVER AUTHORISES ENUMERATION. There is deliberately no predicate
+# that asks "may this grant list the dataset?", because the answer is always no
+# and a function that can be asked is a function that can be called by mistake.
+# `screening_grant_refusal` requires a specific `image_stem`, so the question
+# cannot be put in the permissive form.
+
+SCREENING_DIR = ".screening"
+ANNOTATION_STATE_DIR = ".annotation_state"
+SCREENING_GRANT_VERSION = 1
+SCREENING_GRANT_TTL_S = 24 * 3600.0
+SCREENING_GRANT_MAX_TTL_S = 7 * 24 * 3600.0
+SCREENING_ANNOTATOR_PREFIX = "screening-"
+
+# 32 bytes of entropy, urlsafe-base64 -> 43 characters from [A-Za-z0-9_-].
+SCREENING_TOKEN_BYTES = 32
+SCREENING_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{40,128}$")
+_SCREENING_ANNOTATOR_RE = re.compile(
+    r"^" + re.escape(SCREENING_ANNOTATOR_PREFIX) + r"[0-9a-f]{12}$"
+)
+
+# Stable codes, so a page can branch on WHY a link stopped working without
+# matching an error sentence. Clause 3 of the request turns on expired and
+# revoked being different answers.
+SCREENING_REFUSED_UNKNOWN = "screening_unknown"
+SCREENING_REFUSED_EXPIRED = "screening_expired"
+SCREENING_REFUSED_REVOKED = "screening_revoked"
+SCREENING_REFUSED_OUT_OF_SCOPE = "screening_out_of_scope"
+SCREENING_REFUSED_WRONG_DATASET = "screening_wrong_dataset"
+
+_SCREENING_REFUSAL_MESSAGES = {
+    SCREENING_REFUSED_UNKNOWN: (
+        "This screening link is not recognised. It may have been mistyped, or "
+        "it may never have existed."
+    ),
+    SCREENING_REFUSED_EXPIRED: (
+        "This screening link has EXPIRED. Ask whoever sent it for a new one."
+    ),
+    SCREENING_REFUSED_REVOKED: (
+        "This screening link was REVOKED by whoever issued it. It did not "
+        "expire; it was withdrawn."
+    ),
+    SCREENING_REFUSED_OUT_OF_SCOPE: (
+        "This screening link does not cover that image. It allows only the "
+        "images it was issued for."
+    ),
+    SCREENING_REFUSED_WRONG_DATASET: (
+        "This screening link was issued for a different dataset."
+    ),
+}
+
+
+def new_screening_token() -> str:
+    """A fresh screening token: the bearer secret that goes in the link.
+
+    `secrets`, not `uuid4`: a uuid is 122 bits from a generator that is not
+    documented as cryptographically secure and whose hex form is recognisable,
+    and this value is the only thing standing between a URL and write access to
+    somebody's dataset.
+    """
+    return secrets.token_urlsafe(SCREENING_TOKEN_BYTES)
+
+
+def screening_token_hash(token: Any) -> Optional[str]:
+    """sha256 of a well-formed token, or None. The hash is what gets stored."""
+    if not isinstance(token, str) or not SCREENING_TOKEN_RE.match(token):
+        return None
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def screening_grant_path(token: Any) -> Optional[str]:
+    """``.screening/<sha256(token)>.json``, or None if that is not a token.
+
+    Keyed by the HASH so the token never reaches the store. The filename
+    confers nothing: authorisation comes from the document, which must name
+    this dataset and this image and be neither expired nor revoked.
+    """
+    digest = screening_token_hash(token)
+    if digest is None:
+        return None
+    return f"{SCREENING_DIR}/{digest}.json"
+
+
+def screening_annotator_id(token_hash: str) -> str:
+    """The synthetic identity a screening annotator's work is attributed to.
+
+    DERIVED from the grant, never supplied by the caller, so whoever holds the
+    link cannot choose who the annotations appear to come from. Stable for one
+    grant, so "how far has this screening got" is answerable; distinct between
+    grants, so two screenings of the same image do not collide; and distinct
+    from any real platform id, so it can never be mistaken for a person or
+    satisfy a role lookup.
+    """
+    return f"{SCREENING_ANNOTATOR_PREFIX}{str(token_hash)[:12]}"
+
+
+def screening_grant_document(
+    *,
+    artifact_id: str,
+    image_stems: List[str],
+    issuer: Optional[str],
+    token_hash: str,
+    minted_at: float,
+    ttl_s: float = SCREENING_GRANT_TTL_S,
+) -> Dict[str, Any]:
+    """The document to store for one minted screening link.
+
+    The TTL is CAPPED rather than refused: a caller asking for a year has made
+    a judgement about convenience, not an attack, and refusing sends them back
+    to guessing what the cap is. A non-positive TTL is refused, because that is
+    a mistake with no safe reading -- it would mint a link that is already dead
+    and report success.
+    """
+    ttl = float(ttl_s)
+    if not ttl > 0:
+        raise ValueError(
+            f"A screening link's lifetime must be positive, not {ttl_s!r}."
+        )
+    ttl = min(ttl, SCREENING_GRANT_MAX_TTL_S)
+    stems = sorted({s for s in (image_stems or []) if isinstance(s, str) and s})
+    if not stems:
+        raise ValueError("A screening link must name at least one image.")
+    minted_at = float(minted_at)
+    return {
+        "grant_version": SCREENING_GRANT_VERSION,
+        "artifact_id": artifact_id,
+        "image_stems": stems,
+        "issuer": issuer,
+        "annotator_id": screening_annotator_id(token_hash),
+        "minted_at": minted_at,
+        "expires_at": minted_at + ttl,
+        "revoked_at": None,
+    }
+
+
+def parse_screening_grant(doc: Any) -> Optional[Dict[str, Any]]:
+    """A stored grant as a validated record, or None if it cannot be used.
+
+    Fail-closed on every doubt, for the same reason `parse_upload_marker` is: an
+    unusable grant must read as NO grant, so the request refuses rather than
+    authorising a write on the strength of a document it does not understand.
+    """
+    # Mapping, not dict: a document that came over hypha-rpc is a `dotdict`,
+    # which is not a dict subclass, so an isinstance(doc, dict) check would read
+    # every real grant as unusable.
+    if not isinstance(doc, Mapping):
+        return None
+    if doc.get("grant_version") != SCREENING_GRANT_VERSION:
+        return None
+    artifact_id = doc.get("artifact_id")
+    if not isinstance(artifact_id, str) or not artifact_id:
+        return None
+    stems = doc.get("image_stems")
+    # A bare string is iterable, so without this it would parse as a list of
+    # single characters and authorise images nobody granted.
+    if not isinstance(stems, (list, tuple)) or not stems:
+        return None
+    if not all(isinstance(s, str) and s for s in stems):
+        return None
+    expires_at = doc.get("expires_at")
+    # A bool is an int in Python, so True would pass a numeric check and then
+    # compare as an expiry in 1970 -- i.e. always stale, which is at least the
+    # safe direction, but it would report EXPIRED for a malformed document.
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return None
+    annotator_id = doc.get("annotator_id")
+    if not isinstance(annotator_id, str) or not _SCREENING_ANNOTATOR_RE.match(
+        annotator_id
+    ):
+        return None
+    revoked_at = doc.get("revoked_at")
+    if revoked_at is not None:
+        if isinstance(revoked_at, bool) or not isinstance(revoked_at, (int, float)):
+            return None
+        revoked_at = float(revoked_at)
+    return {
+        "grant_version": SCREENING_GRANT_VERSION,
+        "artifact_id": artifact_id,
+        "image_stems": sorted(set(stems)),
+        "issuer": doc.get("issuer"),
+        "annotator_id": annotator_id,
+        "expires_at": float(expires_at),
+        "revoked_at": revoked_at,
+    }
+
+
+def revoke_screening_grant(doc: Any, *, revoked_at: float) -> Dict[str, Any]:
+    """The same grant, marked revoked. A TOMBSTONE, not a deletion.
+
+    Idempotent, and it keeps the FIRST instant: a second revoke is almost always
+    a retry, and moving the timestamp forward would misreport when access
+    actually stopped.
+    """
+    out = dict(doc)
+    if out.get("revoked_at") is None:
+        out["revoked_at"] = float(revoked_at)
+    return out
+
+
+def screening_grant_refusal(
+    doc: Any, *, artifact_id: str, image_stem: str, now: float
+) -> Optional[str]:
+    """None if this grant permits this request, else a stable refusal code.
+
+    `image_stem` is REQUIRED and has no default on purpose. A grant is never a
+    licence to enumerate a dataset, and a signature that could be called without
+    naming an image would let the permissive question be asked by accident.
+
+    Order matters where a grant fails more than one way: revoked is reported
+    ahead of expired, because somebody withdrew it and that is what the holder
+    needs to know; scope is checked after both, so a holder of a dead link is
+    told it is dead rather than that they picked the wrong image.
+    """
+    parsed = parse_screening_grant(doc)
+    if parsed is None:
+        return SCREENING_REFUSED_UNKNOWN
+    if parsed["revoked_at"] is not None:
+        return SCREENING_REFUSED_REVOKED
+    if float(now) > parsed["expires_at"]:
+        return SCREENING_REFUSED_EXPIRED
+    if parsed["artifact_id"] != artifact_id:
+        return SCREENING_REFUSED_WRONG_DATASET
+    if image_stem not in parsed["image_stems"]:
+        return SCREENING_REFUSED_OUT_OF_SCOPE
+    return None
+
+
+def screening_refusal_message(code: Any) -> Optional[str]:
+    """A sentence for a refusal code, for a page that would rather not write
+    its own. The CODE is the contract; this is a convenience."""
+    return _SCREENING_REFUSAL_MESSAGES.get(code)
+
+
+def screening_progress(doc: Any, *, finished_stems: Mapping) -> Dict[str, Any]:
+    """How far one screening has got, counted over the GRANT's images only.
+
+    `finished_stems` maps an image stem to the instant it was finished. It may
+    legitimately contain images this grant does not cover -- the same dataset
+    can be screened twice, and the annotator may also be a logged-in colleague
+    -- so the count intersects with the grant rather than taking its length.
+    Doing it the other way round is how an unrelated image being finished makes
+    a screening look complete.
+    """
+    parsed = parse_screening_grant(doc)
+    stems = parsed["image_stems"] if parsed else []
+    done = [s for s in stems if parse_finished_state_value(finished_stems, s)]
+    pending = [s for s in stems if s not in set(done)]
+    return {
+        "total": len(stems),
+        "finished": len(done),
+        "finished_stems": done,
+        "pending": pending,
+        "complete": bool(stems) and not pending,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The per-image FINISHED state
+# ---------------------------------------------------------------------------
+#
+# WHY AN EXPLICIT STATE RATHER THAN "A FILE EXISTS". The correction-effort
+# metric diffs a model's proposal against the annotator's final mask, and in a
+# mask diff a proposal nobody ever reached is indistinguishable from one they
+# accepted: it is still sitting there, unchanged. Scoring an unfinished image
+# therefore biases the effort downwards and flatters the model. "An annotation
+# file exists" is a different statement from "somebody says this one is done",
+# and only the second one may be scored.
+
+
+def finished_state_path(user_folder: str, stem: str) -> str:
+    """``.annotation_state/<user-folder>/<stem>.json``.
+
+    Per (image, user), and dataset-level rather than under a label folder: the
+    state is "this annotator has finished this image", which is not a statement
+    about one label, and an image with two labels must not need two files that
+    can disagree.
+    """
+    return f"{ANNOTATION_STATE_DIR}/{user_folder}/{stem}.json"
+
+
+def finished_state_document(*, finished_at: float) -> Dict[str, Any]:
+    return {"state": "finished", "finished_at": float(finished_at)}
+
+
+def parse_finished_state(doc: Any) -> Optional[float]:
+    """The instant an image was finished, or None if it is not finished.
+
+    Anything unrecognised reads as NOT finished. That is the direction that
+    costs an unscored image rather than a wrongly-scored one.
+    """
+    if not isinstance(doc, Mapping):
+        return None
+    if doc.get("state") != "finished":
+        return None
+    at = doc.get("finished_at")
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        return None
+    return float(at)
+
+
+def parse_finished_state_value(finished: Mapping, stem: str) -> Optional[float]:
+    """`finished[stem]` read as an instant, whether it is stored as a bare
+    number or as a whole state document."""
+    if not isinstance(finished, Mapping):
+        return None
+    v = finished.get(stem)
+    if isinstance(v, Mapping):
+        return parse_finished_state(v)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
