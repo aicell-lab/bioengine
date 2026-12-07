@@ -520,10 +520,12 @@ for deployment_name, deployment_info in status["deployments"].items():
 **Log Parameters:**
 - **`logs_tail`**: Number of most recent log lines to retrieve per replica (default: 30)
   - Set to `-1` to retrieve all available logs
+  - Set to `0` to retrieve none at all — this is the value to use to shrink a reply. The replicas are still listed, with their timestamps and any death cause; only the log lines are left out. On workers older than this one `0` meant *one thousand* lines, so when talking to an older worker use `1` rather than `0`.
   - Higher values may slow down status requests
 - **`n_previous_replica`**: Number of previous (stopped) replicas to include logs from (default: 0)
   - Useful for debugging deployments that failed and restarted
   - Includes logs from replicas that are no longer running
+  - At the default `0` an abnormally-dead replica is still reported, with its death cause and `logs_omitted: true` — you learn that something died and why without paying for its logs
 
 ## Environment Variables and Built-in Classes
 
