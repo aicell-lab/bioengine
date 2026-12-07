@@ -303,6 +303,48 @@ def _expected_params(entry):
     return enabled, {_BACKEND_PARAM[b] for b in enabled if b in _BACKEND_PARAM}
 
 
+def test_the_NO_BUILTIN_value_composes_no_runtime_and_books_no_GPU():
+    """``MODEL_FINETUNE_BACKENDS=none`` costs ZERO GPUs, measured through the real counter.
+
+    This is the whole point of having the value: a worker that trains only with
+    external trainers should not reserve a whole GPU for a built-in runtime it
+    never calls. The parse itself is asserted in ``test_trainer_interface.py``;
+    what is asserted HERE is the consequence, through the code that actually
+    decides the reservation.
+
+    ``_gpu_placement_report`` is given the parsed set and asked what it would
+    book. It counts against the module's own ``GPU_BACKENDS``, so a change that
+    made ``"none"`` resolve to the built-ins — or that stopped ``GPU_BACKENDS``
+    agreeing with the composition map — moves ``gpus_required`` off 0 and this
+    fails. Reading ``_parse_backends`` alone could not see either.
+
+    The partner assertions are what make the 0 meaningful: the SAME counter
+    returns 2 for the default and 1 for a single named runtime. A counter stuck
+    at 0 would satisfy the first assertion and fail the other two.
+    """
+    entry = _entry_module()
+    none_set = entry._parse_backends("none")
+    assert none_set == set()
+    assert (
+        entry._gpu_placement_report(none_set)["gpus_required"] == 0
+    ), "the no-built-in value still books a GPU, which is the cost it exists to remove"
+    assert entry._gpu_placement_report(none_set)["backends_enabled"] == []
+    # Partners, on the same counter, so 0 is a measurement and not a constant.
+    assert entry._gpu_placement_report(entry._parse_backends(None))[
+        "gpus_required"
+    ] == len(entry.GPU_BACKENDS)
+    assert (
+        entry._gpu_placement_report(entry._parse_backends("cellpose"))["gpus_required"]
+        == 1
+    )
+    # And no backend of the composition map is selected, so no child deployment
+    # is built. `_BACKEND_PARAM` is asserted TOTAL over `GPU_BACKENDS` by
+    # test_every_backend_has_a_parameter in this file, so
+    # an empty selection here really is "no handles" and not "handles this map
+    # has not heard of".
+    assert {_BACKEND_PARAM[b] for b in none_set if b in _BACKEND_PARAM} == set()
+
+
 def test_the_deployment_graph_composes_exactly_the_enabled_backends():
     """DONE WHEN 1: the DEPLOYMENT GRAPH's handles == the backends the env enabled.
 
