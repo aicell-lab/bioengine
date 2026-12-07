@@ -258,10 +258,19 @@ def _graph_handles(entry) -> Dict[str, str]:
     kinds = {p.get("kind") for p in init_params}
     # Fail CLOSED on a renamed key. Without this, a changed `kind` string would make
     # every handle vanish and the arms below would compare two empty sets and pass.
-    assert "deployment_handle" in kinds, (
-        f"no init param has kind 'deployment_handle' (kinds seen: {sorted(k for k in kinds if k)}). "
-        "The key was renamed, so this arm is reading nothing rather than measuring an empty graph."
-    )
+    #
+    # EXCEPT when the graph is legitimately empty, which `MODEL_FINETUNE_BACKENDS=none`
+    # makes a SUPPORTED configuration rather than an impossible one. Before this
+    # exemption the whole file went red on that value -- three arms failing on this
+    # assert -- which is a suite refusing the one configuration the app documents.
+    # The exemption is conditioned on the app's own enabled set being empty, so a
+    # renamed key on a worker that DOES enable a backend still fails closed; it is not
+    # "tolerate an empty graph", it is "an empty graph is correct iff nothing is on".
+    if entry._ENABLED_BACKENDS:
+        assert "deployment_handle" in kinds, (
+            f"no init param has kind 'deployment_handle' (kinds seen: {sorted(k for k in kinds if k)}). "
+            "The key was renamed, so this arm is reading nothing rather than measuring an empty graph."
+        )
     handles = {
         p["name"]: p.get("target")
         for p in init_params
@@ -337,12 +346,104 @@ def test_the_NO_BUILTIN_value_composes_no_runtime_and_books_no_GPU():
         entry._gpu_placement_report(entry._parse_backends("cellpose"))["gpus_required"]
         == 1
     )
-    # And no backend of the composition map is selected, so no child deployment
-    # is built. `_BACKEND_PARAM` is asserted TOTAL over `GPU_BACKENDS` by
-    # test_every_backend_has_a_parameter in this file, so
-    # an empty selection here really is "no handles" and not "handles this map
-    # has not heard of".
-    assert {_BACKEND_PARAM[b] for b in none_set if b in _BACKEND_PARAM} == set()
+    # WHAT THIS CASE DELIBERATELY DOES NOT CLAIM, because a first version of it
+    # did and the claim was vacuous: it says nothing about the composition GRAPH.
+    # `{_BACKEND_PARAM[b] for b in none_set}` over an empty set is the empty set
+    # whatever the app does, so an assertion on it is true even if the runtime
+    # imports are made unconditional and both runtimes are composed. The graph
+    # under "none" is asserted by
+    # test_IMPORTING_the_app_with_NO_BUILTIN_composes_an_EMPTY_graph below,
+    # which has to re-import the module to see it.
+
+
+def test_IMPORTING_the_app_with_NO_BUILTIN_composes_an_EMPTY_graph():
+    """``MODEL_FINETUNE_BACKENDS=none`` really composes nothing — measured on a fresh import.
+
+    This needs a SUBPROCESS and there is no way around it. ``_ENABLED_BACKENDS``
+    is computed at import time and decides two conditional ``from runtime ...``
+    statements, so the graph a process sees is fixed by the environment that
+    process started with. Patching the set afterwards changes nothing: the
+    classes are already bound, and ``_describe_init`` reads the annotations.
+    ``importlib.reload`` is not a safe alternative either, since ray Serve's
+    decorator registers the deployment on first import.
+
+    So the arm the sibling case above could not make: run a child with the env
+    set, build the real graph there, and report the counts back.
+
+    What would make this RED, and did when checked: making the two runtime
+    imports unconditional. That composes both runtimes whatever the env says,
+    and this case then reports 2 handles instead of 0 — while every other new
+    case in this change stays green, which is exactly why this one has to exist.
+    """
+    # Routed through the existing helper so the ray gate and its skip reason are
+    # stated in ONE place; the module it returns is this process's, which is the
+    # one thing this case cannot use, so it is discarded.
+    _entry_module()
+    import json
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    probe = (
+        "import json,sys;"
+        "sys.path.insert(0,'.');"
+        "import entry;"
+        "from bioengine._app.bootstrap import _describe_init;"
+        "cls=getattr(entry.EntryApp,'func_or_class',entry.EntryApp);"
+        "ip,cr=_describe_init(cls);"
+        "print('RESULT='+json.dumps({"
+        "  'enabled': sorted(entry._ENABLED_BACKENDS),"
+        "  'handles': [p['name'] for p in ip if p.get('kind')=='deployment_handle'],"
+        "  'children': len(cr),"
+        "  'runtime_is_none': entry.RuntimeApp is None,"
+        "  'cellpose_is_none': entry.CellposeRuntime is None,"
+        "}))"
+    )
+    env = dict(os.environ, MODEL_FINETUNE_BACKENDS="none")
+    out = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(pathlib.Path(__file__).parent),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    line = [l for l in out.stdout.splitlines() if l.startswith("RESULT=")]
+    assert line, (
+        "the probe produced no RESULT line, so this case measured NOTHING rather "
+        f"than measuring an empty graph.\nrc={out.returncode}\n"
+        f"stdout tail:\n{out.stdout[-1500:]}\nstderr tail:\n{out.stderr[-2000:]}"
+    )
+    got = json.loads(line[-1][len("RESULT=") :])
+    assert got["enabled"] == [], f"the child did not get the env: {got}"
+    assert got["handles"] == [], f"'none' still composes {got['handles']}"
+    assert (
+        got["children"] == 0
+    ), f"'none' still builds {got['children']} child deployments"
+    assert got["runtime_is_none"] and got["cellpose_is_none"], (
+        "a runtime class was imported anyway, so its annotation can still resolve: "
+        f"{got}"
+    )
+    # PARTNER, same probe, one runtime on: the 0s above are a measurement and not
+    # a probe that always returns nothing.
+    env["MODEL_FINETUNE_BACKENDS"] = "cellpose"
+    out2 = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(pathlib.Path(__file__).parent),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    line2 = [l for l in out2.stdout.splitlines() if l.startswith("RESULT=")]
+    assert line2, (
+        "the PARTNER probe produced no RESULT line, so the 0s above are unattributed."
+        f"\nrc={out2.returncode}\nstderr tail:\n{out2.stderr[-2000:]}"
+    )
+    got2 = json.loads(line2[-1][len("RESULT=") :])
+    assert got2["handles"] == ["cellpose_runtime"], got2
+    assert got2["children"] == 1, got2
 
 
 def test_the_deployment_graph_composes_exactly_the_enabled_backends():
@@ -365,10 +466,18 @@ def test_the_deployment_graph_composes_exactly_the_enabled_backends():
         "A missing name means that backend is NOT in the deployment graph: the app will "
         "deploy, answer, and fail every call to it as 'backend not deployed'."
     )
-    assert handles, (
-        "the graph has no deployment handles at all — with any backend enabled that "
-        "means both GPU runtimes are detached"
-    )
+    # "with ANY backend enabled" is this guard's own premise, and
+    # `MODEL_FINETUNE_BACKENDS=none` makes it false: zero handles is then the
+    # CORRECT graph, asserted positively by
+    # test_IMPORTING_the_app_with_NO_BUILTIN_composes_an_EMPTY_graph. Guarding on
+    # `enabled` keeps the detached-runtime trap armed everywhere it can apply --
+    # on any worker with a backend on -- instead of turning the documented
+    # no-built-in configuration into a suite failure.
+    if enabled:
+        assert handles, (
+            "the graph has no deployment handles at all — with any backend enabled that "
+            "means both GPU runtimes are detached"
+        )
 
 
 def test_every_composed_backend_also_gets_a_wrapped_handle():
