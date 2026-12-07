@@ -370,9 +370,13 @@ class TrackingSession:
             cost = _sqdist(prev.yx[self._orphans], cur.yx[js])
             for a, b in solve_lap(cost, p.kalman_initial_search_radius ** 2):
                 si, j = self._orphans[a], int(js[b])
-                vel = cur.yx[j] - prev.yx[si]
+                # The seed velocity is per frame: a link across skipped frame
+                # numbers spans `steps` frames, so divide by it and predict
+                # that many steps.
+                vel = (cur.yx[j] - prev.yx[si]) / steps
                 kf = _Kalman(prev.yx[si], vel, process_std, measurement_std)
-                kf.predict()
+                for _ in range(steps):
+                    kf.predict()
                 kf.update(cur.yx[j])
                 tid = int(self.live_ids[fi - 1][si])
                 ids[j] = tid

@@ -135,6 +135,20 @@ def test_skipped_frame_numbers_count_as_gaps(tracker):
         assert len({s.label_to_track(i)[1] for i in range(4)}) == n_ids, (gap, tracker)
 
 
+def test_kalman_seed_velocity_is_per_frame_across_skipped_frame_numbers():
+    # A cell moving 8 px per frame, frame number 1 skipped. The track is
+    # seeded across the 2-frame jump 0 -> 2; a seed velocity that is not
+    # divided by the frame difference predicts 16 px per frame and misses
+    # the cell at frame 3 by 8 px, beyond max_link_distance.
+    shape = (40, 120)
+    nums = [0, 2, 3, 4, 5]
+    s = TrackingSession(TrackerParams(tracker="kalman", max_link_distance=5, max_frame_gap=2,
+                                      kalman_initial_search_radius=20))
+    for t in nums:
+        s.add_frame(disc_mask(shape, [(20, 10 + 8 * t)]), frame=t)
+    assert len({s.label_to_track(i)[1] for i in range(len(nums))}) == 1
+
+
 def test_gap_longer_than_max_frame_gap_is_not_closed():
     shape = (40, 120)
     masks = [disc_mask(shape, [(20, 10 + 5 * t)]) if t not in (3, 4, 5) else np.zeros(shape, np.int32)
