@@ -1221,6 +1221,54 @@ def test_NONE_mixed_with_a_runtime_is_REFUSED_rather_than_guessed():
         assert "none" in str(e), "the refusal does not mention the no-built-in value"
 
 
+def test_the_DISABLED_BACKEND_refusal_does_not_print_an_EMPTY_value():
+    """On a no-built-in worker the refusal must say `none`, not nothing.
+
+    The message echoes the operator's own configuration back at them, built by
+    joining the enabled set. On a `none` worker that set is empty and the join
+    produced `MODEL_FINETUNE_BACKENDS=`, which is the ONE spelling that means
+    the opposite of what is in force: an unset or empty value composes BOTH
+    built-ins. So the refusal handed the reader the exact misreading the new
+    README section exists to prevent, at the moment they are debugging.
+
+    Not a cosmetic string assertion: the failure mode is a true statement about
+    the worker rendered as a false statement about the configuration.
+    """
+    entry, cls = _entry()
+    inst = object.__new__(cls)
+    inst._enabled_backends = set()
+
+    class _Disabled:
+        name = "cellpose"
+        enabled = False
+
+    import types
+
+    monkey = types.SimpleNamespace(for_model_type=lambda mt: _Disabled())
+    original = entry._trainer_registry
+    entry._trainer_registry = lambda self: monkey
+    try:
+        with pytest.raises(trainers.TrainerNotDeployed) as exc:
+            cls._runtime_for(inst, "cpsam")
+    finally:
+        entry._trainer_registry = original
+    msg = str(exc.value)
+    assert "MODEL_FINETUNE_BACKENDS=none" in msg, msg
+    assert (
+        "MODEL_FINETUNE_BACKENDS=;" not in msg
+    ), "the refusal still renders the empty value, which reads as 'both built-ins'"
+    # PARTNER: with a backend actually on, the message still names it, so the
+    # fix is a substitution for the empty case and not a constant.
+    inst._enabled_backends = {"microsam"}
+    entry._trainer_registry = lambda self: monkey
+    try:
+        with pytest.raises(trainers.TrainerNotDeployed) as exc2:
+            cls._runtime_for(inst, "cpsam")
+    finally:
+        entry._trainer_registry = original
+    assert "MODEL_FINETUNE_BACKENDS=microsam" in str(exc2.value), str(exc2.value)
+
+
 def test_the_BACKENDS_variable_is_DOCUMENTED_over_runtimes_not_trainer_names():
     """The refusal above is correct and was described wrongly in two places.
 

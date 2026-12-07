@@ -1028,9 +1028,15 @@ class EntryApp:
         trainer = _trainer_registry(self).for_model_type(model_type)
         if not trainer.enabled:
             enabled = getattr(self, "_enabled_backends", None) or set()
+            # `or NO_BUILTIN_RUNTIME`: an empty set joins to the empty string, and
+            # `MODEL_FINETUNE_BACKENDS=` is the one spelling that means the
+            # OPPOSITE of what is in force here -- an unset or empty value
+            # composes BOTH built-ins. So the bare join showed the operator of a
+            # no-built-in worker exactly the misreading the README warns about.
+            shown = ",".join(sorted(enabled)) or NO_BUILTIN_RUNTIME
             raise trainers.TrainerNotDeployed(
                 f"The '{trainer.name}' backend is not deployed on this worker "
-                f"(MODEL_FINETUNE_BACKENDS={','.join(sorted(enabled))}); "
+                f"(MODEL_FINETUNE_BACKENDS={shown}); "
                 f"model_type '{model_type}' is unavailable here."
             )
         return trainer
