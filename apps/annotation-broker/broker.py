@@ -912,10 +912,96 @@ class AnnotationBroker:
         meta = core.new_metadata(artifact_id, owner=owner)
         return core.write_metadata(meta, root=STATE_ROOT)
 
+    async def _trained_flag(self, artifact_id: str, meta: Dict[str, Any]) -> bool:
+        """Whether this dataset has a trained model, from the cached flag.
+
+        MAINTAINED, not computed per call. The flag is written by
+        `set_split_checkpoint` (the only writer of a checkpoint), refreshed for
+        free by `list_splits` (which reads every split document anyway), and
+        dropped by `delete_label` (which deletes the label's `splits/` folder
+        and so can remove the last trained split). This method is the fallback
+        for the remaining case: a dataset whose flag has never been written,
+        either because it predates the field or because nothing has read its
+        splits since.
+
+        That fallback walks the artifact ONCE per dataset, ever, and caches
+        what it finds. The cost the listing clause rules out is a walk per LIST
+        CALL; this is a walk per dataset per lifetime, which is why it is here
+        and not inlined into the loop below as an unconditional computation.
+        Reporting `False` instead would be cheaper and wrong: the key's absence
+        means not known, and a dataset trained before this field existed would
+        be reported as never trained.
+        """
+        cached = meta.get(core.TRAINED_FLAG)
+        if isinstance(cached, bool):
+            return cached
+        trained = await self._compute_trained_flag(artifact_id, meta)
+        self._store_trained_flag(artifact_id, trained)
+        return trained
+
+    async def _compute_trained_flag(
+        self, artifact_id: str, meta: Dict[str, Any]
+    ) -> bool:
+        """Walk the dataset's splits and answer whether any is trained.
+
+        Short-circuits on the first trained split: the question is existential,
+        so a dataset with twenty labels and a checkpoint on the first one costs
+        one listing and one read.
+        """
+        for label in meta.get("labels", []) or []:
+            name = label.get("name") if isinstance(label, dict) else None
+            if not name:
+                continue
+            dir_path = core.splits_dir_path(name)
+            for entry in await self._list_files_safe(artifact_id, dir_path):
+                fname = entry.get("name", "") if isinstance(entry, dict) else str(entry)
+                if not fname.endswith(".json"):
+                    continue
+                doc = await self._read_json_file(
+                    artifact_id, f"{dir_path}/{fname}", default=None
+                )
+                if core.split_doc_is_trained(doc):
+                    return True
+        return False
+
+    def _store_trained_flag(self, artifact_id: str, trained: Optional[bool]) -> None:
+        """Write the cached flag, or drop it when *trained* is None.
+
+        Through `update_metadata` rather than `write_metadata` because every
+        caller here read its record before awaiting something, and this must
+        not discard whatever landed meanwhile. Setting a named key is
+        idempotent-safe to re-apply, which is what `update_metadata`'s retry
+        requires. Best-effort on purpose: this is a cache, and failing a
+        listing because a cache write lost a race would be a worse outcome than
+        recomputing the flag on the next call.
+        """
+
+        def _mutate(record: Dict[str, Any]) -> Dict[str, Any]:
+            if trained is None:
+                record.pop(core.TRAINED_FLAG, None)
+            else:
+                record[core.TRAINED_FLAG] = bool(trained)
+            return record
+
+        try:
+            core.update_metadata(artifact_id, _mutate, root=STATE_ROOT)
+        except Exception as exc:  # noqa: BLE001 - a cache write, never a gate
+            logger.warning(
+                f"annotation-broker: could not store '{core.TRAINED_FLAG}' for "
+                f"'{artifact_id}': {exc}"
+            )
+
     @bioengine.method(context=True)
     async def list_my_datasets(self, context=None) -> Dict[str, Any]:
         """Datasets where the caller is a manager or annotator (NOT owner —
-        the frontend gets the caller's own datasets from the collection)."""
+        the frontend gets the caller's own datasets from the collection).
+
+        Carries ``member_count`` and ``has_trained_model`` per row so
+        a list of N datasets costs the caller ONE call rather than N+1. Both
+        come from the broker metadata record this loop already reads: the count
+        is derived from it, and the trained flag is a maintained field on it.
+        Neither adds a per-dataset round trip to the steady-state call.
+        """
         caller = self._ctx_user(context)
         shared: List[Dict[str, Any]] = []
         for artifact_id in core.list_dataset_ids(root=STATE_ROOT):
@@ -933,6 +1019,11 @@ class AnnotationBroker:
                     "description": info["description"],
                     "role": role,
                     "labels": meta.get("labels", []),
+                    # APPENDED, never reordered: the frontend reads parts of
+                    # this payload positionally, so an added key is safe and a
+                    # moved one is not.
+                    "member_count": core.member_count(meta),
+                    "has_trained_model": await self._trained_flag(artifact_id, meta),
                 }
             )
         return {"shared": shared}
@@ -1204,6 +1295,12 @@ class AnnotationBroker:
             await self._write_json_file(artifact_id, core.split_path(label, name), doc)
 
         await self._ensure_staged(artifact_id, _write)
+        # The dataset now has a trained model, and this is the ONLY place a
+        # checkpoint is ever written — so maintaining the cached flag here is
+        # what lets `list_my_datasets` answer without walking the artifact.
+        # AFTER the write, never before: a flag set ahead of a write that then
+        # failed would claim a checkpoint nothing can find.
+        self._store_trained_flag(artifact_id, True)
         return doc
 
     @bioengine.method(context=True)
@@ -1253,6 +1350,16 @@ class AnnotationBroker:
                 )
                 if isinstance(doc, dict):
                     summaries.append(core.split_summary(doc))
+        # Refresh the cached trained flag for FREE: every split document of
+        # every label has just been read, so this knows the answer with no
+        # extra call. Only when `label` was omitted, because a single-label
+        # listing has not seen the other labels and "no trained split here"
+        # does not mean "none anywhere".
+        if label is None:
+            self._store_trained_flag(
+                artifact_id,
+                any(s.get("checkpoint") for s in summaries),
+            )
         return summaries
 
     @bioengine.method(context=True)
@@ -1549,6 +1656,13 @@ class AnnotationBroker:
             record["labels"] = [
                 l for l in record.get("labels", []) or [] if l.get("name") != name
             ]
+            # INVALIDATE, do not recompute: the folder just deleted contains
+            # this label's `splits/`, so the last trained split of the dataset
+            # may have gone with it and a cached `True` would outlive the
+            # checkpoint it describes. Dropping the key returns it to NOT
+            # KNOWN, which the reader recomputes once. Setting it False here
+            # would be the opposite error — another label may still be trained.
+            record.pop(core.TRAINED_FLAG, None)
 
         meta = core.update_metadata(artifact_id, _drop_the_label, root=STATE_ROOT)
         # Persist the deletion into the committed version as well: staged
