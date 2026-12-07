@@ -396,6 +396,34 @@ class CellposeRuntime:
             logger.info(f"✅ Cellpose model ({label}) loaded.")
         return self._model
 
+    def _base_state_dict(self, model_type: str = "cpsam") -> Dict[str, Any]:
+        """The stock base's state dict for ``model_type``, as CPU tensors.
+
+        Built from a CONSTRUCTED net and deliberately NOT from ``torch.load`` of the
+        stock checkpoint file: the file is a bare net state dict carrying no
+        ``diam_labels``/``diam_mean``, and those two are exactly what
+        ``pool.base_commitment`` records as a pool's non-learned values. Reading the
+        file instead would anchor every stock-based pool to a base whose
+        ``non_learned`` map is empty. ``prepare_contribution``'s stock branch states
+        the same reasoning at its call site, with the measurement behind it.
+
+        Routed through ``_ensure_model(None, model_type)`` rather than constructing a
+        second model here, so the stock base shares the one resident model the runtime
+        keeps and the one device choice it made. A deposit on a replica currently
+        holding a fine-tuned checkpoint therefore evicts it — that is the existing
+        single-resident-model policy, not something this helper introduces.
+
+        The tensors are moved to the CPU because both callers pair this dict with one
+        read from a checkpoint under ``map_location="cpu"``:
+        ``pool.state_dict_l2_from_base`` subtracts the two elementwise, which torch
+        refuses across devices, so on a GPU replica the un-moved dict would raise.
+        Blocking — call via ``asyncio.to_thread`` under ``_soup_sem``.
+        """
+        model = self._ensure_model(None, model_type)
+        return {
+            key: value.detach().cpu() for key, value in model.net.state_dict().items()
+        }
+
     def _release_model(self) -> None:
         self._model = None
         self._loaded_key = None
