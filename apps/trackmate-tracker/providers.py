@@ -61,6 +61,10 @@ def normalize_provider(spec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any
     # For a model whose output is a probability or binary map rather than
     # instance labels: threshold it and label connected components.
     spec.setdefault("threshold", None)
+    # Transport failures (a provider restart, a relay timeout) are retried this
+    # many times per frame. Segmentation is a pure function of the image, so a
+    # retry cannot change the result.
+    spec.setdefault("retries", 2)
     return spec
 
 
@@ -181,13 +185,21 @@ class SegmentationClient:
         return np.load(io.BytesIO(resp.content), allow_pickle=False)
 
     async def segment(self, spec: Dict[str, Any], image: np.ndarray) -> np.ndarray:
-        try:
-            return await asyncio.wait_for(self._segment(spec, image), timeout=float(spec["timeout_s"]))
-        except Exception:
-            # A cached handle can go stale when the provider restarts; drop it
-            # so the next frame resolves the service again.
-            self._services.pop(spec["service_id"], None)
-            raise
+        """Segment one frame. Transport failures are retried; bad output is not."""
+        attempts = int(spec.get("retries", 2)) + 1
+        for attempt in range(attempts):
+            try:
+                return await asyncio.wait_for(self._segment(spec, image), timeout=float(spec["timeout_s"]))
+            except (ValueError, KeyError, TypeError):
+                raise  # the provider answered, and the answer is unusable: retrying cannot help
+            except Exception:
+                # A cached handle can go stale when the provider restarts, and a
+                # large frame can time out in Hypha's message relay; drop the
+                # handle and try again.
+                self._services.pop(spec["service_id"], None)
+                if attempt == attempts - 1:
+                    raise
+                await asyncio.sleep(1.0 + attempt)
 
     async def _segment(self, spec: Dict[str, Any], image: np.ndarray) -> np.ndarray:
         svc = await self._service(spec["service_id"])

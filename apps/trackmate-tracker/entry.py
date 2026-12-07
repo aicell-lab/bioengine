@@ -296,10 +296,19 @@ class TrackmateTracker:
         reports the replacement in ``id_changes``. A label mask is returned
         in ``mask_labels`` only when the provider produced it, so the caller
         can map ids to pixels.
+
+        Safe to retry: calling again with the same explicit ``frame`` as the
+        last added frame returns that frame's answer again (``replayed:
+        true``) instead of adding it twice.
         """
         t0 = time.perf_counter()
         s = self._get_session(session_id)
         async with s["lock"]:
+            last = s.get("last_response")
+            if frame is not None and last is not None and last["frame"] == int(frame):
+                # A retry of the call that added this frame (its reply was lost
+                # on the way back): answer it again instead of refusing.
+                return {**last, "replayed": True}
             m, img, seg_ms = await self._frame_mask(s, image, mask)
             if s["shape"] is None:
                 s["shape"] = tuple(int(x) for x in m.shape)
@@ -312,6 +321,8 @@ class TrackmateTracker:
         if mask is None:
             m32 = m.astype(np.int32)
             out["mask_labels"] = m32 if m32.nbytes <= 200_000 else await self._store_npy(m32)
+        out["replayed"] = False
+        s["last_response"] = out
         return out
 
     async def _store_npy(self, arr: np.ndarray) -> Optional[str]:
@@ -339,9 +350,10 @@ class TrackmateTracker:
         """Solve the session so far and return TrackMate-style tables.
 
         For the LAP trackers this runs the global solve (gap closing,
-        splitting, merging) over every frame added so far. Each table is
-        capped at 5000 rows inline (``truncated`` says so); use ``export`` for
-        the full result. ``id_changes`` maps a live id returned by add_frame
+        splitting, merging) over every frame added so far. A table too large
+        for one RPC message comes back complete as ``{"url": ..., "format":
+        "json"}`` (valid 1 h). ``truncated`` is true only for a table that was
+        cut short, which happens only on a deployment without S3 access. ``id_changes`` maps a live id returned by add_frame
         to the final id that replaced it.
         """
         s = self._get_session(session_id)
@@ -368,43 +380,51 @@ class TrackmateTracker:
             "id_changes": {str(k): int(v) for k, v in fin["id_changes"].items()},
             "truncated": {},
         }
+        full: Dict[str, Any] = {}
         for name in include:
             if name == "label_to_track":
                 maps = {str(sess.frame_numbers[i]): {str(k): v for k, v in sess.label_to_track(i).items()}
                         for i in range(len(sess.frames))}
-                out["label_to_track"] = maps
+                out["label_to_track"] = full["label_to_track"] = maps
                 continue
             if name not in tabs:
                 raise ValueError(f"unknown table {name!r}; choose from {sorted(tabs) + ['label_to_track']}")
-            rows = tabs[name]
-            out[name] = rows[:MAX_INLINE_ROWS]
-            out["truncated"][name] = len(rows) > MAX_INLINE_ROWS
+            full[name] = tabs[name]
+            out[name] = tabs[name]
+            out["truncated"][name] = False
         if export:
             out["export"] = await self._export(s, tabs, export)
-        await self._fit(out, [n for n in include])
+        await self._fit(out, full)
         out["timing_ms"] = round((time.perf_counter() - t) * 1e3, 3)
         return out
 
-    async def _fit(self, out: Dict[str, Any], names: List[str]) -> None:
-        """Move the largest tables to download URLs until the result fits one RPC message."""
+    async def _fit(self, out: Dict[str, Any], full: Dict[str, Any]) -> None:
+        """Keep the result within one RPC message.
 
+        The largest tables move, complete, to download URLs (JSON) until the
+        result fits. Without S3 access a table is cut to its first
+        MAX_INLINE_ROWS rows instead, and ``truncated`` says so.
+        """
         import msgpack
 
         def size(o):
             return len(msgpack.packb(o, default=str))
 
-        names = sorted((n for n in names if n in out), key=lambda n: -size(out[n]))
-        for name in names:
+        for name in sorted(full, key=lambda n: -size(full[n])):
             if size(out) <= MAX_RESULT_BYTES:
                 return
-            text = json.dumps(out[name])
+            text = json.dumps(full[name])
             url = await self._store_text(text, ".json")
-            if url is None:
-                raise RuntimeError(
-                    f"the {name!r} table is too large to return inline and this deployment has no S3 "
-                    "access; request fewer tables or use export="
-                )
-            out[name] = {"url": url, "bytes": len(text), "format": "json"}
+            if url is not None:
+                out[name] = {"url": url, "bytes": len(text), "format": "json"}
+            elif isinstance(full[name], list):
+                out[name] = full[name][:MAX_INLINE_ROWS]
+                out["truncated"][name] = len(full[name]) > MAX_INLINE_ROWS
+        if size(out) > MAX_RESULT_BYTES:
+            raise RuntimeError(
+                "the result is too large to return inline and this deployment has no S3 access; "
+                "request fewer tables or use export="
+            )
 
     async def _export(self, s: dict, tabs: dict, fmt: str) -> Dict[str, Any]:
         import export as ex
