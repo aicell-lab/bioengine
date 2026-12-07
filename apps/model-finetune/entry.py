@@ -391,6 +391,9 @@ _FEATURE_NEEDS = {
     trainers.FEATURE_AUTOMATIC_SEGMENTATION: (
         "automatic segmentation (a segmentation decoder)"
     ),
+    trainers.FEATURE_POOL_CONTRIBUTION: (
+        "pool contribution (averageable weights a community soup can merge)"
+    ),
 }
 
 
@@ -5015,16 +5018,38 @@ class EntryApp:
                 f"session '{session_id}' is {st.get('status')}, not COMPLETED — only a "
                 f"finished fine-tune can be contributed."
             )
-        session_trainer = trainers.builtin_spec(training.session_backend(session_id))
-        if session_trainer is None or not session_trainer.has(
-            trainers.FEATURE_POOL_CONTRIBUTION
-        ):
-            raise ValueError(
-                "contribute currently accepts cpsam (cellpose) sessions only."
+        # WHOSE trainer, from the FULL registry rather than the built-ins: an
+        # external trainer that declares `pool_contribution` in
+        # MODEL_FINETUNE_TRAINERS is as entitled to deposit as cellpose is, and
+        # one that does not declare it is refused BY FEATURE NAME with a
+        # machine-readable code -- not with prose naming cellpose, which told a
+        # plugin's operator to go and change their model type.
+        backend = training.session_backend(session_id)
+        session_trainer = _trainer_registry(self).get(backend)
+        if session_trainer is None:
+            # Distinct from the feature refusal on purpose: nothing here says
+            # the trainer lacks the feature, only that this worker has no such
+            # trainer to ask. An operator who removed a trainer from
+            # MODEL_FINETUNE_TRAINERS reads a different sentence than one whose
+            # trainer never offered pooling.
+            raise trainers.TrainerNotDeployed(
+                f"session '{session_id}' was trained by '{backend}', which this "
+                "worker does not have registered, so whether its checkpoint may "
+                "be contributed cannot be established."
             )
+        _require_feature(
+            session_trainer.spec,
+            trainers.FEATURE_POOL_CONTRIBUTION,
+            f"contributing session {session_id} to a community pool",
+            st.get("model_type"),
+        )
         params = training.read_training_params(session_id)
         model_type = params.get("model_type") or st.get("model_type")
         if model_type != "cpsam":
+            # The TRAINER may contribute (checked above) but the POOL side is
+            # still cpsam-only: `aggregate`'s merge and scoring are cellpose's.
+            # Lifting this is a separate change, and until then the six live
+            # cpsam pools must behave exactly as they do today.
             raise ValueError(f"contribute is cpsam-only for now, not '{model_type}'.")
 
         provenance = params.get("pool_provenance")

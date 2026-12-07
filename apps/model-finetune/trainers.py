@@ -99,6 +99,17 @@ FEATURES: Tuple[str, ...] = (
     FEATURE_AUTOMATIC_SEGMENTATION,
 )
 
+#: Features every external trainer has whether it says so or not. ``evaluate``
+#: is a required stage, so an external trainer segments without a prompt.
+EXTERNAL_ALWAYS: FrozenSet[str] = frozenset({FEATURE_AUTOMATIC_SEGMENTATION})
+#: Features an external trainer may DECLARE in ``MODEL_FINETUNE_TRAINERS``.
+#: Deliberately narrower than ``FEATURES``: each of the others names an app-side
+#: path that calls a trainer method an external service has no way to serve yet
+#: (``compute_embedding``, ``get_onnx_model``, the base-checkpoint preflight), so
+#: letting one be declared would turn a clear refusal at the door into a call
+#: that fails further in, where the error no longer says what is missing.
+EXTERNAL_DECLARABLE: FrozenSet[str] = frozenset({FEATURE_POOL_CONTRIBUTION})
+
 
 class RefusalCode:
     """Machine-readable reasons a trainer, or a training request, is refused.
@@ -475,6 +486,31 @@ def parse_external(raw: Optional[str]) -> Tuple[TrainerSpec, ...]:
         vram = item.get("min_gpu_memory_mb", 0)
         if not isinstance(vram, int) or isinstance(vram, bool) or vram < 0:
             raise TrainerConfigError(f"{where}.min_gpu_memory_mb must be an int >= 0")
+        declared = item.get("features", [])
+        if not isinstance(declared, list) or not all(
+            isinstance(f, str) for f in declared
+        ):
+            raise TrainerConfigError(f"{where}.features must be a list of strings")
+        for f in declared:
+            if f not in FEATURES:
+                raise TrainerConfigError(
+                    f"{where}.features names an unknown feature {f!r}; the "
+                    f"features are {', '.join(sorted(FEATURES))}"
+                )
+            if f not in EXTERNAL_DECLARABLE | EXTERNAL_ALWAYS:
+                # Refused rather than ignored. A declaration the app silently
+                # drops reads, from the deployment's side, exactly like one it
+                # honoured: `get_training_capabilities` would answer without the
+                # feature and the operator would have no way to tell a typo from
+                # a feature that is not offered.
+                raise TrainerConfigError(
+                    f"{where}.features cannot declare {f!r}: an external trainer "
+                    f"may declare {', '.join(sorted(EXTERNAL_DECLARABLE))} "
+                    f"({', '.join(sorted(EXTERNAL_ALWAYS))} is always on). "
+                    f"{f!r} is served through a trainer method an external "
+                    "trainer does not implement, so declaring it would move the "
+                    "failure from here to a call that cannot say what is missing."
+                )
         seen_names.add(name)
         seen_types.update(types)
         specs.append(
@@ -484,9 +520,11 @@ def parse_external(raw: Optional[str]) -> Tuple[TrainerSpec, ...]:
                 builtin=False,
                 training_params=tuple(params),
                 serve_session_model_type=True,
-                # `evaluate` is a required stage, so every external trainer
-                # segments without a prompt.
-                features=frozenset({FEATURE_AUTOMATIC_SEGMENTATION}),
+                # The always-on set UNIONED with what this item declared, not
+                # replaced by it: a config that names `pool_contribution` is
+                # adding to what every external trainer can do, not listing the
+                # whole of it, so declaring one feature cannot take another away.
+                features=EXTERNAL_ALWAYS | frozenset(declared),
                 service=service,
                 min_gpu_memory_mb=vram,
                 family=str(item.get("family", "unknown")),
