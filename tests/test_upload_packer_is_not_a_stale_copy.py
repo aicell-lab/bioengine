@@ -195,3 +195,211 @@ def test_the_packer_is_named_on_every_run():
     assert (
         str(REPO_ROOT) in line
     ), f"the packer line does not name the copy that was imported: {line!r}"
+
+
+# --------------------------------------------------------------------------
+# Hole B, continued: the two ways the first version of this guard failed open.
+# Both were found in review, and both are measured defects rather than
+# hypotheticals -- see the arms' own docstrings for what was observed.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "inside_the_checkout",
+    [
+        ".venv/lib/python3.11/site-packages/bioengine/__init__.py",
+        ".dev/worktree/another-checkout/bioengine/__init__.py",
+        "build/lib/bioengine/__init__.py",
+    ],
+)
+def test_the_guard_refuses_a_stale_copy_installed_INSIDE_the_checkout(
+    monkeypatch, inside_the_checkout
+):
+    """A copy under the repository root is still a FOREIGN copy.
+
+    The first version of this guard asked `packer.relative_to(_REPO_ROOT)` --
+    "is this file anywhere under the checkout" -- and a stale `bioengine`
+    installed into `.venv/` is. MEASURED in review: 0.16.1 unpacked into
+    `<checkout>/.venv/lib/.../site-packages/bioengine/` passed that guard and
+    the script went on to connect. `.venv` in the project root is uv's default
+    and is git-ignored here, so this is the ordinary layout, not a contrived
+    one; a second checkout nested under `.dev/worktree/` and a `build/lib`
+    staging copy are accepted for exactly the same reason.
+
+    The guard now compares the resolved file against ONE expected path, so
+    "under the root" is no longer enough.
+    """
+    mod = _load_upload_script()
+    monkeypatch.setattr(
+        mod.bioengine,
+        "__file__",
+        str(REPO_ROOT / inside_the_checkout),
+        raising=False,
+    )
+    with pytest.raises(SystemExit) as exc:
+        mod.assert_packer_is_this_checkout()
+    msg = str(exc.value)
+    assert "NOT this checkout's" in msg, msg
+    # The message has to say where it DID expect the packer, or the reader of a
+    # refusal naming two paths under the same root cannot tell them apart.
+    assert "expected the packer at" in msg, msg
+
+
+def test_the_guard_refuses_a_module_with_no_file_at_all(monkeypatch):
+    """The fail-OPEN branch, which could not fire.
+
+    `Path("") .resolve()` is the current directory and every `Path` is truthy,
+    so a check spelled `if not Path(getattr(bioengine, "__file__", "") or "")`
+    never fires. With no `__file__` the guard then compared the CWD against the
+    checkout -- which, run from inside the checkout, PASSES. So the one branch
+    whose whole job is to refuse when the packer cannot be identified was
+    unreachable, and silently approved instead.
+
+    The raw string is now tested before `Path` is constructed.
+    """
+    mod = _load_upload_script()
+    monkeypatch.setattr(mod.bioengine, "__file__", None, raising=False)
+    with pytest.raises(SystemExit) as exc:
+        mod.assert_packer_is_this_checkout()
+    assert "cannot tell which" in str(exc.value), str(exc.value)
+
+
+def test_the_falsy_path_check_that_used_to_be_dead_is_really_dead(tmp_path):
+    """Pins the PLATFORM FACT the arm above depends on, so it cannot rot.
+
+    If `Path("")` were ever falsy, or `Path("").resolve()` stopped being the
+    working directory, the previous arm would still pass while no longer
+    describing a real hazard. Asserting the fact keeps the reason legible.
+    """
+    assert bool(Path("")) is True
+    import os
+
+    cwd = os.getcwd()
+    try:
+        os.chdir(tmp_path)
+        assert Path("").resolve() == Path(tmp_path).resolve()
+    finally:
+        os.chdir(cwd)
+
+
+def _stub_bioengine(root: Path, version: str = "0.0.1-stale") -> Path:
+    """A package that satisfies the script's imports and excludes nothing.
+
+    It must provide every name `scripts/upload_app.py` imports at module level,
+    or the subprocess would die on ImportError and the arm would pass for a
+    reason that has nothing to do with the guard.
+    """
+    pkg = root / "bioengine"
+    (pkg / "utils").mkdir(parents=True)
+    (pkg / "__init__.py").write_text(f'__version__ = "{version}"\n')
+    (pkg / "utils" / "__init__.py").write_text(
+        "def create_file_list_from_directory(*a, **k):\n"
+        "    raise AssertionError('the stale packer must never be reached')\n"
+        "async def create_application_from_files(*a, **k):\n"
+        "    raise AssertionError('the stale packer must never be reached')\n"
+        "def create_logger(*a, **k):\n"
+        "    import logging\n"
+        "    return logging.getLogger('stub')\n"
+    )
+    return pkg
+
+
+def _run_script_as_main(env_extra, directory):
+    """Run `scripts/upload_app.py` as `__main__`, the way a user runs it."""
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env.update(env_extra)
+    # An unroutable server, so that if the guard did NOT stop the run, the
+    # failure is a connection attempt rather than a real upload.
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "upload_app.py"),
+            "-d",
+            str(directory),
+            "--server-url",
+            "http://127.0.0.1:1",
+            "--token",
+            "not-a-real-token",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        env=env,
+        cwd=str(REPO_ROOT),
+    )
+
+
+REFUSAL = "Refusing to upload"
+
+
+def test_the_main_block_actually_calls_the_guard(tmp_path):
+    """THE PATH USERS RUN, which no other arm in this file exercises.
+
+    Every other guard arm calls `assert_packer_is_this_checkout()` itself. That
+    tests the function and says nothing about whether the code that runs ever
+    calls it. MEASURED in review: deleting the single `assert_packer_is_this_checkout()`
+    line from the `__main__` block left ALL arms in this file green -- the exact
+    shape the issue's clause 3 forbids, a test of a guard the shipped path does
+    not invoke.
+
+    So this runs the script as a subprocess with a stale stub first on
+    `PYTHONPATH` and requires the REFUSAL TEXT. Exit status alone would not do:
+    with the call deleted the script also exits non-zero, just later and from a
+    connection failure instead.
+    """
+    stub_root = tmp_path / "sp"
+    _stub_bioengine(stub_root)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "manifest.yaml").write_text("id: x\n")
+
+    r = _run_script_as_main({"PYTHONPATH": str(stub_root)}, app)
+    out = r.stdout + r.stderr
+    assert r.returncode != 0, out
+    assert REFUSAL in out, f"the __main__ block did not refuse:\n{out}"
+    assert "NOT this checkout's" in out, out
+    # ...and it refused BEFORE doing any work: the stub's packer raises if it is
+    # ever called, and the connection was never attempted.
+    assert "the stale packer must never be reached" not in out, out
+    assert "ConnectionError" not in out and "Connect call failed" not in out, out
+
+
+def test_the_main_block_does_NOT_refuse_the_documented_invocation(tmp_path):
+    """THE NEGATIVE CONTROL for the arm above, and it is what makes it mean something.
+
+    Without this, the previous arm would pass for a script that refused every
+    single run -- including the legitimate one -- which is a different defect
+    with the same green.
+
+    ⚠ IT PASSES `PYTHONPATH=<checkout>`, DELIBERATELY, and the first draft of
+    this arm passed nothing and FAILED. The reason is worth keeping, because it
+    is this issue's own defect showing up in the test environment: the image
+    these tests run in has `bioengine` installed in `site-packages`, and
+    `scripts/upload_app.py` APPENDS the checkout to `sys.path`, so the installed
+    copy wins and the guard correctly refuses. Measured here: `packer: bioengine
+    0.16.159 from /usr/.../site-packages/bioengine/__init__.py`, then the
+    refusal.
+
+    So "run it with no environment set up" is NOT the legitimate invocation
+    wherever a `bioengine` is installed -- which is every worker image and most
+    developer machines. The legitimate invocation is the one the refusal itself
+    prints, and that is what this control asserts is accepted. Asserting the
+    bare run were accepted would have required weakening the guard to let a
+    stale installed copy through, i.e. deleting the fix.
+    """
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "manifest.yaml").write_text("id: x\n")
+
+    r = _run_script_as_main({"PYTHONPATH": str(REPO_ROOT)}, app)
+    out = r.stdout + r.stderr
+    assert REFUSAL not in out, (
+        "the guard refused the invocation its own refusal message recommends, "
+        f"so following the instructions gets you nowhere:\n{out}"
+    )
+    # It did get as far as naming the packer, which is the proof the script ran
+    # rather than dying earlier for an unrelated reason...
+    assert "packer: bioengine" in out, out
+    # ...and the packer it named is THIS checkout's, not merely some bioengine.
+    assert str(REPO_ROOT) in out, out

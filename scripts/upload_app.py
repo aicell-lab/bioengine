@@ -56,16 +56,28 @@ def assert_packer_is_this_checkout() -> None:
     edited or removed — so the cost of wrongly refusing is a re-run, and the cost
     of wrongly proceeding is permanent.
     """
-    packer = Path(getattr(bioengine, "__file__", "") or "").resolve()
-    if not packer:
+    # The RAW STRING is tested before `Path` touches it. `Path("").resolve()`
+    # is the current directory and a `Path` is always truthy, so a check written
+    # as `if not Path(...)` can never fire -- and with no `__file__` the guard
+    # would then compare the CWD, which from inside the checkout PASSES. That
+    # is a fail-OPEN branch in the one place that must fail closed.
+    module_file = getattr(bioengine, "__file__", None)
+    if not module_file:
         raise SystemExit(
             "Refusing to upload: cannot tell which `bioengine` was imported "
             "(no __file__), so cannot confirm the packer excludes .git/.env.\n"
             f"  {describe_packer()}"
         )
-    try:
-        packer.relative_to(_REPO_ROOT)
-    except ValueError:
+    # EXACT FILE IDENTITY, not "somewhere under the repository root". Asking
+    # whether the module is under `_REPO_ROOT` accepts a stale copy installed
+    # INSIDE the checkout -- and `.venv/lib/python3.*/site-packages/bioengine/`
+    # is exactly that: uv's default layout, git-ignored here, so the normal case
+    # rather than a contrived one. Measured: 0.16.1 unpacked there passed the
+    # `relative_to` form of this guard and went on to connect. A nested
+    # worktree's `bioengine/` would have been accepted for the same reason.
+    packer = Path(module_file).resolve()
+    expected = (_REPO_ROOT / "bioengine" / "__init__.py").resolve()
+    if packer != expected:
         raise SystemExit(
             "Refusing to upload: the imported `bioengine` is NOT this checkout's, "
             "so the file-exclusion rules in this repository are not the ones that "
@@ -74,6 +86,7 @@ def assert_packer_is_this_checkout() -> None:
             "removed.\n"
             f"  {describe_packer()}\n"
             f"  this checkout: {_REPO_ROOT}\n"
+            f"  expected the packer at: {expected}\n"
             "Re-run with this checkout first on the import path:\n"
             f"  PYTHONPATH={_REPO_ROOT} python scripts/upload_app.py ...\n"
             "or upgrade/remove the older `bioengine` installed in the environment "
