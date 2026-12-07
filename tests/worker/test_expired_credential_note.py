@@ -213,11 +213,47 @@ def test_a_minted_replacement_is_not_blamed_on_the_environment(monkeypatch):
     started_with = _jwt({"exp": time.time() + 86400, "sub": "startup"})
     monkeypatch.setenv("HYPHA_TOKEN", started_with)
     worker = _worker(_jwt({"exp": time.time() - 600, "sub": "minted"}))
+    # The startup credential has to be KNOWN for the minted branch to be
+    # reachable: without it the code cannot prove the value in use is minted,
+    # and says the weaker true thing instead (next case).
+    worker._bootstrap_token = started_with
     note = worker._expired_credential_note()
     assert note is not None, "the expired minted credential produced no note"
     assert (
+        "minted for itself" in note
+    ), f"an expired minted credential was not identified as minted: {note!r}"
+    assert (
+        "HYPHA_TOKEN" not in note
+    ), f"a minted credential blamed the environment: {note!r}"
+    # And the ADVICE has to change with it: telling someone to look at a token
+    # they did not supply sends them to edit something that is already correct.
+    assert (
+        "credential you configured is probably fine" in note
+    ), f"the note still points the reader at their own credential: {note!r}"
+    assert (
+        "--token-file" not in note
+    ), f"a minted credential points at --token-file: {note!r}"
+
+
+def test_an_unknown_startup_credential_is_not_guessed_to_be_minted(monkeypatch):
+    """The conservative branch, and the reason the minted claim is guarded.
+
+    "The worker minted this one" tells a reader to stop checking their own
+    credential, so it must never be guessed. When the startup credential is not
+    known, the code cannot prove the value in use is minted and says only what
+    it can: this did not come from HYPHA_TOKEN. Dropping the ``is not None``
+    guard makes this case claim "minted" and fails only here.
+    """
+    monkeypatch.delenv("HYPHA_TOKEN", raising=False)
+    worker = _worker(_jwt({"exp": time.time() - 600}))
+    worker._bootstrap_token = None
+    note = worker._expired_credential_note()
+    assert (
         "did not come from HYPHA_TOKEN" in note
-    ), f"an expired minted credential was blamed on the environment: {note!r}"
+    ), f"an unknown source was guessed rather than stated: {note!r}"
+    assert (
+        "minted for itself" not in note
+    ), f"the note claimed the worker minted a credential it cannot know about: {note!r}"
 
 
 @pytest.mark.parametrize(
@@ -241,3 +277,132 @@ def test_a_credential_expiring_in_a_second_is_not_yet_expired():
     """
     worker = _worker(_jwt({"exp": time.time() + 5}))
     assert worker._expired_credential_note() is None
+
+
+# ---------------------------------------------------------------------------
+# The integration point: _connect_to_server must actually SAY it.
+#
+# Everything above tests the sentence the worker can build. None of it tests
+# that the connect path emits it, and that is the behaviour the issue asks for.
+# MEASURED: replacing both log calls in _connect_to_server with ``pass`` left
+# tests/worker/ at 305 passed, 0 failed -- the reporting was pinned by nothing,
+# and only a live worker start would have caught a refactor dropping it.
+#
+# These two cases kill that mutation. They drive _connect_to_server itself with
+# a connect that raises the real refusal text, and assert the warning before the
+# attempt and the error after it.
+# ---------------------------------------------------------------------------
+
+#: What Hypha actually answers an expired credential. Hard-coded rather than
+#: generated, because the whole point is that this text names a signature fault
+#: and never mentions expiry.
+_REAL_REFUSAL = "Authentication error: Signature verification failed."
+
+
+class _Recorder:
+    """A logger stand-in that keeps each level's messages separately.
+
+    The levels are separate on purpose: "it was logged somewhere" would pass
+    even if the warning and the error swapped places, and which level carries
+    the note is the thing being asserted.
+    """
+
+    def __init__(self):
+        self.lines = {"info": [], "warning": [], "error": [], "debug": []}
+
+    def info(self, message):
+        self.lines["info"].append(str(message))
+
+    def warning(self, message):
+        self.lines["warning"].append(str(message))
+
+    def error(self, message):
+        self.lines["error"].append(str(message))
+
+    def debug(self, message):
+        self.lines["debug"].append(str(message))
+
+
+def _connect_worker(token, *, bootstrap=None):
+    worker = object.__new__(BioEngineWorker)
+    worker._token = token
+    worker._bootstrap_token = bootstrap
+    worker.server = None
+    worker.server_url = "http://hypha.invalid:9520"
+    worker.workspace = "ws"
+    worker.client_id = "worker"
+    worker.logger = _Recorder()
+    return worker
+
+
+async def _run_connect(monkeypatch, worker, *, raises):
+    """Drive the real ``_connect_to_server`` with a connect that fails."""
+
+    async def fake_connect(_config):
+        raise raises
+
+    monkeypatch.setattr(
+        "bioengine.worker.worker.connect_to_server",
+        lambda config: fake_connect(config),
+    )
+    # The retry sleeps between attempts; a real sleep would make this slow.
+    monkeypatch.setattr(
+        "bioengine.utils.network.asyncio",
+        type("_", (), {"sleep": staticmethod(lambda _s: _noop())})(),
+        raising=False,
+    )
+    with pytest.raises(Exception):
+        await BioEngineWorker._connect_to_server(worker, retry_budget_seconds=0.01)
+
+
+async def _noop():
+    return None
+
+
+async def test_the_connect_path_warns_before_it_even_tries(monkeypatch):
+    """Said BEFORE the attempt, so a hung connect does not sit on it.
+
+    Kills the mutation that deletes ``self.logger.warning(expired_note)``.
+    """
+    worker = _connect_worker(_jwt({"exp": time.time() - 5 * 86400}))
+    await _run_connect(monkeypatch, worker, raises=Exception(_REAL_REFUSAL))
+    assert any(
+        "EXPIRED" in m for m in worker.logger.lines["warning"]
+    ), f"the connect path never warned that the credential expired: {worker.logger.lines['warning']!r}"
+    assert any(
+        "5 day(s) ago" in m for m in worker.logger.lines["warning"]
+    ), f"the warning does not carry the age: {worker.logger.lines['warning']!r}"
+
+
+async def test_the_refusal_is_reported_with_the_expiry_next_to_it(monkeypatch):
+    """The failure line is the one a reader copies to someone else.
+
+    Kills the mutation that deletes the ``self.logger.error(...)`` in the
+    ``except``. Asserting only the warning would leave that half unpinned,
+    because the warning fires whether or not the connect then fails.
+    """
+    worker = _connect_worker(_jwt({"exp": time.time() - 2 * 3600}))
+    await _run_connect(monkeypatch, worker, raises=Exception(_REAL_REFUSAL))
+    failures = [m for m in worker.logger.lines["error"] if "EXPIRED" in m]
+    assert failures, (
+        "the connection failed and nothing reported the expiry alongside it; "
+        f"errors were: {worker.logger.lines['error']!r}"
+    )
+    assert "2 hour(s) ago" in failures[0], failures[0]
+    # Not "refused": this branch also catches a network fault.
+    assert "The connection failed." in failures[0], failures[0]
+
+
+async def test_a_valid_credential_adds_nothing_to_either_level(monkeypatch):
+    """The control. Without it, a note emitted unconditionally would pass both
+    cases above while shouting "EXPIRED" at every healthy worker that happens
+    to fail to connect.
+    """
+    worker = _connect_worker(_jwt({"exp": time.time() + 30 * 86400}))
+    await _run_connect(monkeypatch, worker, raises=Exception("server unreachable"))
+    assert not [
+        m for m in worker.logger.lines["warning"] if "EXPIRED" in m
+    ], f"a valid credential was warned about: {worker.logger.lines['warning']!r}"
+    assert not [
+        m for m in worker.logger.lines["error"] if "EXPIRED" in m
+    ], f"a valid credential was blamed for the failure: {worker.logger.lines['error']!r}"

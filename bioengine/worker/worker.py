@@ -1334,8 +1334,27 @@ class BioEngineWorker:
             how_long = f"{int(age_s // 3600)} hour(s) ago"
         else:
             how_long = f"{int(age_s // 60)} minute(s) ago"
+        # Each branch is taken only when its claim is PROVABLE from what this
+        # object holds. "The worker minted this one" is the branch that must not
+        # be guessed: told that, a reader stops checking their own credential,
+        # so it is claimed only when the startup credential is known AND differs.
+        bootstrap = getattr(self, "_bootstrap_token", None)
+        advice = (
+            "A server refusing it is behaving correctly, so look at the "
+            "credential rather than at the server or the network."
+        )
         if self._token and self._token == os.environ.get("HYPHA_TOKEN"):
             source = "it is the value in the HYPHA_TOKEN environment variable"
+        elif self._token and bootstrap is not None and self._token != bootstrap:
+            source = (
+                "it is a short-lived credential this worker minted for itself, "
+                "not one you supplied"
+            )
+            advice = (
+                "The credential you configured is probably fine: this is the "
+                "worker failing to renew its own, so look at the worker log "
+                "rather than at your token."
+            )
         else:
             source = (
                 "it did not come from HYPHA_TOKEN, so look at --token-file, "
@@ -1343,9 +1362,7 @@ class BioEngineWorker:
             )
         return (
             f"The credential in use EXPIRED {how_long}, at {expired_on} "
-            f"(read from its own unverified exp claim; {source}). "
-            "A server refusing it is behaving correctly, so look at the "
-            "credential rather than at the server or the network."
+            f"(read from its own unverified exp claim; {source}). {advice}"
         )
 
     async def _connect_to_server(
@@ -1414,8 +1431,11 @@ class BioEngineWorker:
             # Repeated next to the failure. The warning above can be thousands
             # of lines back in a worker that has been reconnecting, and the
             # refusal is the line a reader actually brings to someone else.
+            # "failed", not "refused": this catches every exception out of the
+            # retry, including a network fault on a host that merely also has an
+            # expired credential, and naming a refusal there would be wrong.
             if expired_note:
-                self.logger.error(f"The connection was refused. {expired_note}")
+                self.logger.error(f"The connection failed. {expired_note}")
             raise
 
         # Check if provided token has admin permission level to generate new tokens
