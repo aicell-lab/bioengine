@@ -1291,6 +1291,41 @@ class RayCluster:
             self.logger.error(f"Failed to connect to existing Ray cluster: {e}")
             raise e
 
+    def _own_ray_session_dirs(self) -> List[str]:
+        """Names of the Ray session directories that exist under THIS worker's temp dir.
+
+        This is the discriminator the process attribution actually needs, and
+        the reason it is read off the filesystem instead of built from the
+        configured path. The container launcher binds each worker's own host
+        workspace directory to the *same* in-container path and rewrites
+        ``--workspace-dir`` to match, so two workers on one node present an
+        identical temp dir *string* while pointing at different directories.
+        Listing the directory therefore sees this worker's sessions and not a
+        co-tenant's, because the bind mount is what makes them different.
+
+        ``bioengine.lock`` already relies on exactly this: it is keyed on the
+        directory rather than on the path string, which is why two workers
+        whose temp dir strings collide both acquire their lock and start
+        instead of one refusing. Attribution now uses the same notion of
+        identity the lock does.
+
+        Returns an empty list when the directory cannot be read, which makes
+        the caller claim nothing. That is deliberate: a worker that cannot
+        read its own temp dir does not know what it owns, and the failure this
+        guards against is terminating a process that belongs to someone else.
+        """
+        try:
+            entries = os.listdir(str(self.ray_cluster_config["ray_temp_dir"]))
+        except OSError:
+            return []
+        # 'session_latest' is Ray's symlink to the newest session, not a
+        # session of its own; no Ray process names it on its command line.
+        return [
+            entry
+            for entry in entries
+            if entry.startswith("session_") and entry != "session_latest"
+        ]
+
     def _find_cluster_processes(self) -> List[List["psutil.Process"]]:
         """Ray processes belonging to THIS cluster, in Ray's own kill order.
 
@@ -1300,9 +1335,12 @@ class RayCluster:
 
         A process is claimed only if it both matches one of Ray's own
         ``RAY_PROCESSES`` keywords and is attributable to this cluster. Ray's
-        processes name this cluster's temp dir on their command line; the
-        Ray client server names the GCS address instead; task and actor
-        workers are renamed ``ray::...`` and name neither, so they are claimed
+        processes name this cluster's temp dir on their command line *and* the
+        session directory under it, and both are required — see
+        ``_own_ray_session_dirs`` for why the temp dir alone is not a cluster
+        identity under the shipped container launcher. The Ray client server
+        names the GCS address instead of either; task and actor workers are
+        renamed ``ray::...`` and name none of them, so they are claimed
         through their parent raylet.
         """
         # Trailing separator on purpose: a bare prefix match would claim a
@@ -1313,6 +1351,7 @@ class RayCluster:
             f"--address={self.ray_cluster_config['head_node_address']}:"
             f"{self.ray_cluster_config['ports']['head_node']}"
         )
+        own_sessions = self._own_ray_session_dirs()
 
         candidates = []
         for process in psutil.process_iter(["name", "cmdline", "ppid"]):
@@ -1327,14 +1366,37 @@ class RayCluster:
                     candidates.append((process, index, cmdline, argv))
                     break
 
-        claimed = {
-            process.pid
-            for process, _, cmdline, argv in candidates
+        claimed = set()
+        disowned = []
+        for process, _, cmdline, argv in candidates:
             # Compared whole, not as a substring: ':6379' is a prefix of
             # ':63790', and the Ray client server is the only process that
             # identifies its cluster by address rather than by temp dir.
-            if temp_dir in cmdline or gcs_argument in argv
-        }
+            if gcs_argument in argv:
+                claimed.add(process.pid)
+                continue
+            if temp_dir not in cmdline:
+                continue
+            if any(session in cmdline for session in own_sessions):
+                claimed.add(process.pid)
+            else:
+                disowned.append(process.pid)
+
+        if disowned:
+            # Not an error. On a node where another worker's container binds a
+            # different host directory to the same in-container path, these
+            # are that worker's processes and leaving them alone is the whole
+            # point. It is logged because it is also what a worker would
+            # report if its own session directory had been removed from under
+            # a running cluster, and the two are worth telling apart by hand.
+            self.logger.info(
+                f"Left {len(disowned)} Ray process(es) alone: pids "
+                f"{sorted(disowned)} name this worker's Ray temp dir "
+                f"'{temp_dir}' but none of its own Ray sessions "
+                f"{sorted(own_sessions)}. They belong to another worker that "
+                "binds a different host directory to the same in-container path."
+            )
+
         # Workers are renamed, so they identify no cluster themselves; the
         # raylet that owns them does. Repeat until nothing new is claimed, so
         # a worker that respawned a child is not left behind.
@@ -1364,6 +1426,15 @@ class RayCluster:
         not used: it takes no cluster selector and kills every Ray process the
         user owns on the node, which on a shared login node means stopping one
         worker silently kills every other worker of the same account.
+
+        What makes that true is ``_find_cluster_processes`` attributing by the
+        Ray session directories that exist under this worker's own temp dir,
+        not by the temp dir path alone. Read that docstring before weakening
+        the selector: under the shipped container launcher every worker on a
+        node presents the identical temp dir string, so a selector that
+        trusted the string claimed a co-tenant's processes and this function
+        terminated them — the precise failure the paragraph above promises is
+        designed out.
 
         Args:
             grace_period: Grace period in seconds for graceful shutdown.
