@@ -17,8 +17,8 @@
 # exit 1  an arm survived a real mutation, or the no-op control reddened one
 # exit 2  the harness could not run (nothing was checked)
 #
-# ── Three ways an earlier version of this harness passed while checking
-# ── nothing. All three are now asserted against; do not remove them.
+# ── Four ways an earlier version of this harness passed while checking
+# ── nothing. All four are now asserted against; do not remove them.
 #
 # 1. IT COPIED TOO LITTLE. It copied bioengine/, tests/, pytest.ini and
 #    pyproject.toml. tests/conftest.py reads requirements-worker.txt, so every
@@ -30,6 +30,14 @@
 # 3. IT NEVER CHECKED THE BASELINE. An `assert False` added to an arm, with no
 #    mutation at all, still produced exit 0 — a test broken from the start
 #    passed. The baseline now runs first and every paired arm must be GREEN.
+# 4. ONE ASSERTION COVERED FOR ANOTHER. The log mutations reworded a line away
+#    entirely, so the arm reddened at "is not reported at all" and the id
+#    assertion on that line was never exercised — and the id assertion was
+#    being satisfied by the test double's error text rather than by the
+#    worker's own log format, so the line could have stopped naming the
+#    service with every control still green. Each log line is now mutated
+#    twice (removed, then kept-but-unnamed) and every RED must NAME the
+#    assertion it was aimed at, via `wanted` below.
 #
 # And the harness now tests itself: a mutation that changes nothing must leave
 # its arm GREEN. If that reports red, the reddening is coming from the
@@ -121,10 +129,17 @@ new = """        try:
 p.write_text(s.replace(old, new, 1))
 PY
 
-# The LOSS line stops naming the service. Separate from the recovery line on
-# purpose: asserting the id over the joined log lets either line cover for the
-# other, so each has to be mutated alone.
-read -r -d '' MUT_LOG_LOSS <<'PY' || true
+# The log arm carries FOUR assertions -- each line must be present, and each
+# line must name the service -- so it takes FOUR mutations. Mutating a line in
+# one stroke (rewording it away entirely) reddens only the PRESENCE assertion
+# and leaves the id assertion unproven: one assertion covers for the other and
+# the arm looks controlled when half of it is not. So each line is mutated
+# twice: once to remove the line, once to keep the line and remove only the id.
+# Every RED below is additionally required to name the assertion it was aimed
+# at, which is what stops these two pairs collapsing into each other again.
+
+# 1a. The LOSS line disappears -> the presence assertion must fire.
+read -r -d '' MUT_LOG_LOSS_GONE <<'PY' || true
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
@@ -134,14 +149,44 @@ new = """            f"The Hypha connection is unhealthy ({probe_error}). \""""
 p.write_text(s.replace(old, new, 1))
 PY
 
-# ...and the RECOVERY line alone.
-read -r -d '' MUT_LOG_RECOVERY <<'PY' || true
+# 1b. The LOSS line STAYS and loses only the id -> the id assertion must fire.
+# This is the mutation the previous round had no equivalent of, and the one
+# that catches the test double naming the id on the worker's behalf: if
+# _Workspace's "Service not found" text ever carries the service id again, the
+# worker's line can stop naming it and this mutation SURVIVES.
+read -r -d '' MUT_LOG_LOSS_ID <<'PY' || true
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """            f"Hypha no longer serves '{self.full_service_id}' ({probe_error}). \""""
+assert s.count(old) == 1, f"anchor matched {s.count(old)} times"
+new = """            f"Hypha no longer serves the worker ({probe_error}). \""""
+p.write_text(s.replace(old, new, 1))
+PY
+
+# 2a. The RECOVERY line disappears -> its presence assertion must fire.
+read -r -d '' MUT_LOG_RECOVERY_GONE <<'PY' || true
 import sys, pathlib
 p = pathlib.Path(sys.argv[1])
 s = p.read_text()
 old = """            f"Re-registered BioEngine worker service '{self.full_service_id}'.\""""
 assert s.count(old) == 1, f"anchor matched {s.count(old)} times"
 new = """            f"The Hypha connection was rebuilt.\""""
+p.write_text(s.replace(old, new, 1))
+PY
+
+# 2b. The RECOVERY line STAYS and loses only the id -> its id assertion must
+# fire. This line interpolates no error text, so nothing can leak the id into
+# it -- but it is mutated in the same pair anyway, because "this one cannot
+# leak" is an argument that stops being true the moment someone adds a detail
+# to the line.
+read -r -d '' MUT_LOG_RECOVERY_ID <<'PY' || true
+import sys, pathlib
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+old = """            f"Re-registered BioEngine worker service '{self.full_service_id}'.\""""
+assert s.count(old) == 1, f"anchor matched {s.count(old)} times"
+new = """            f"Re-registered the worker over a new connection.\""""
 p.write_text(s.replace(old, new, 1))
 PY
 
@@ -165,6 +210,28 @@ elif any(x.tag == "failure" for x in case):
     print("FAILURE")
 else:
     print("GREEN")
+PY
+}
+
+# The assertion text pytest recorded for a failing arm. A mutation that reddens
+# the WRONG assertion is not a control for the one it was aimed at, and the
+# only way to tell them apart is to read what actually fired.
+failure_text_for() {  # $1 junit path · $2 arm name -> the failure message, one line
+  python3 - "$1" "$2" <<'PY'
+import sys, xml.etree.ElementTree as ET
+try:
+    cases = {c.get("name"): c for c in ET.parse(sys.argv[1]).getroot().iter("testcase")}
+except Exception:
+    print(""); raise SystemExit
+case = cases.get(sys.argv[2])
+if case is None:
+    print(""); raise SystemExit
+parts = []
+for x in case:
+    if x.tag == "failure":
+        parts.append(x.get("message") or "")
+        parts.append(x.text or "")
+print(" ".join(" ".join(parts).split()))
 PY
 }
 
@@ -207,8 +274,8 @@ done
 [ "$fail" -eq 0 ] || { echo; echo "registration-asymmetry-arms FAIL (baseline)"; exit 1; }
 
 # ── 1. mutations.
-run_mutation() {  # $1 label · $2 mutation · $3 arm · $4 EXPECT RED|SURVIVE
-  local label=$1 mutation=$2 arm=$3 expect=$4
+run_mutation() {  # $1 label · $2 mutation · $3 arm · $4 EXPECT RED|SURVIVE · $5 assertion the RED must name
+  local label=$1 mutation=$2 arm=$3 expect=$4 wanted=${5:-}
   local tree="$WORK/$label"
   build_tree "$tree" || { echo "CANTRUN: could not build a tree for $label"; exit 2; }
 
@@ -233,7 +300,20 @@ run_mutation() {  # $1 label · $2 mutation · $3 arm · $4 EXPECT RED|SURVIVE
   checks=$((checks + 1))
   if [ "$expect" = "RED" ]; then
     case "$v" in
-      FAILURE) echo "  ok   [$label] reddens $arm" ;;
+      FAILURE)
+        if [ -n "$wanted" ]; then
+          local msg; msg=$(failure_text_for "$tree/junit.xml" "$arm")
+          case "$msg" in
+            *"$wanted"*) echo "  ok   [$label] reddens $arm at: $wanted" ;;
+            *) echo "  FAIL [$label] reddened $arm at the WRONG assertion — another assertion is covering for the one this mutation targets"
+               echo "        wanted: $wanted"
+               echo "        got   : ${msg:0:300}"
+               fail=1 ;;
+          esac
+        else
+          echo "  ok   [$label] reddens $arm"
+        fi
+        ;;
       ERROR)   echo "  CANTRUN [$label] $arm ERRORED rather than failed — the tree broke, so this is not a check"
                sed -n '1,25p' "$tree/pytest.out" | sed 's/^/        /'; exit 2 ;;
       GREEN)   echo "  FAIL [$label] $arm SURVIVED — that arm cannot regress"; fail=1 ;;
@@ -254,13 +334,25 @@ echo "  -- the harness's own self-test"
 run_mutation identity "$MUT_IDENTITY" "$ARM_CUT" SURVIVE
 
 echo "  -- product mutations"
-run_mutation no-check         "$MUT_NO_CHECK"         "$ARM_CUT"     RED
-run_mutation probe-connection "$MUT_PROBE_CONNECTION" "$ARM_SIBLING" RED
-run_mutation probe-suffix     "$MUT_PROBE_SUFFIX"     "$ARM_SIBLING" RED
-run_mutation log-loss         "$MUT_LOG_LOSS"         "$ARM_LOG"     RED
-run_mutation log-recovery     "$MUT_LOG_RECOVERY"     "$ARM_LOG"     RED
+run_mutation no-check         "$MUT_NO_CHECK"         "$ARM_CUT"     RED \
+  "the control-plane service is still gone"
+run_mutation probe-connection "$MUT_PROBE_CONNECTION" "$ARM_SIBLING" RED \
+  "it is reading the connection or a sibling's registration"
+run_mutation probe-suffix     "$MUT_PROBE_SUFFIX"     "$ARM_SIBLING" RED \
+  "it is reading the connection or a sibling's registration"
 
-EXPECT=6
+# Each log line twice: once removed, once kept-but-unnamed. The paired
+# `wanted` strings are what prove the two mutations hit DIFFERENT assertions.
+run_mutation log-loss-gone      "$MUT_LOG_LOSS_GONE"      "$ARM_LOG" RED \
+  "the loss of the registration is not reported at all"
+run_mutation log-loss-id        "$MUT_LOG_LOSS_ID"        "$ARM_LOG" RED \
+  "the loss line does not name the service"
+run_mutation log-recovery-gone  "$MUT_LOG_RECOVERY_GONE"  "$ARM_LOG" RED \
+  "the recovery is not reported at all"
+run_mutation log-recovery-id    "$MUT_LOG_RECOVERY_ID"    "$ARM_LOG" RED \
+  "the recovery line does not name the service"
+
+EXPECT=8
 echo
 if [ "$checks" -lt "$EXPECT" ]; then
   echo "FAIL only $checks of $EXPECT mutations reached a verdict, so the arms are not proven"

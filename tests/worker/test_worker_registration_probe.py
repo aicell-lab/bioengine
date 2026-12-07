@@ -813,7 +813,16 @@ class _Workspace:
         if not self._socket_alive:
             raise RuntimeError("connection closed")
         if service_id not in self.served:
-            raise RuntimeError(f"Service not found: {service_id}")
+            # The id is deliberately NOT in this text. The worker interpolates
+            # the probe's error into its own "no longer serves" line, so a
+            # double that named the id here would satisfy that line's id
+            # assertion on the double's behalf -- the line could stop naming
+            # the service and the arm would stay green. Keeping the id out is
+            # what makes that assertion a statement about the worker's log
+            # format. The harness's log-loss-id mutation is the standing proof:
+            # it drops only the id from the worker's line, and SURVIVES if this
+            # text ever leaks the id again.
+            raise RuntimeError("Service not found")
         return {"id": service_id}
 
     async def disconnect(self):
@@ -886,7 +895,12 @@ async def test_the_worker_probe_is_not_fooled_by_a_connection_or_a_sibling():
         "the probe answered OK while our own id was absent — it is reading the "
         "connection or a sibling's registration, not our registration"
     )
-    assert SERVICE_ID in str(error)
+    # Deliberately NOT asserting the id in str(error): the probe returns the
+    # server's own exception unchanged, so that text is the server's and not
+    # the worker's. Asserting it here would only restate what this file's
+    # double raises. Whether the WORKER names the service is the log arm's
+    # question, and it is asked there.
+    assert workspace.probe_calls, "the probe did not ask the server anything"
 
 
 @pytest.mark.asyncio
