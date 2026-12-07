@@ -48,6 +48,17 @@ break. Writing ``wsA/pool-a=github|1`` instead costs one token and removes it.
 A cross-pool call is refused as ``pool_not_a_coordinator``: being a coordinator
 somewhere is not being a coordinator here.
 
+**AND A SCOPED ENTRY MUST NAME THE WORKSPACE.** ``wsA/pool-a=github|1``, never
+``pool-a=github|1``. Hypha resolves an artifact id with no ``/`` against the
+workspace of the token making the CALL, so an unqualified id is a different
+artifact for each caller -- and a scope written that way scopes nothing: it
+admits that coordinator to a same-named pool in every workspace they can write,
+which is the hole the previous paragraph is about, reached through a value that
+looks configured. So an unqualified pool id fails the deployment, and an
+unqualified pool id arriving in a CALL is refused as
+``pool_artifact_id_not_qualified`` rather than compared. Both sides of the
+comparison have to name one artifact each, or the comparison is not one.
+
 **UNSET MEANS NOBODY, NOT EVERYBODY.** This is the one decision in here that
 changes behaviour for a deployment that is working today: an operator who has
 not configured a coordinator will find the merge refused where it previously
@@ -93,6 +104,11 @@ ENV_VAR = "MODEL_FINETUNE_POOL_COORDINATORS"
 REFUSED_NOT_A_COORDINATOR = "pool_not_a_coordinator"
 REFUSED_NO_COORDINATORS_CONFIGURED = "pool_no_coordinators_configured"
 REFUSED_CALLER_NOT_IDENTIFIED = "pool_caller_not_identified"
+# A pool named without its workspace cannot be compared, because Hypha resolves
+# a bare id against the WORKSPACE OF THE TOKEN MAKING THE CALL -- so the same
+# string names a different artifact for a different caller. See
+# `_refuse_unqualified_pool`.
+REFUSED_POOL_NOT_QUALIFIED = "pool_artifact_id_not_qualified"
 
 
 class NotAPoolCoordinator(PermissionError):
@@ -129,10 +145,20 @@ class CoordinatorRules(NamedTuple):
         return bool(self.anywhere) or any(self.by_pool.values())
 
     def may_merge(self, caller_id: str, pool_artifact_id: Any) -> bool:
+        """Whether *caller_id* coordinates *pool_artifact_id*.
+
+        The pool must arrive WORKSPACE-QUALIFIED, and an unqualified one is
+        refused rather than compared -- see ``_refuse_unqualified_pool`` for why
+        comparing it is not a safe operation. ``parse_env`` enforces the same
+        rule on the configured side, so both sides of the comparison name one
+        artifact each.
+        """
+        if not isinstance(pool_artifact_id, str) or not is_qualified_pool(
+            pool_artifact_id
+        ):
+            return False
         if caller_id in self.anywhere:
             return True
-        if not isinstance(pool_artifact_id, str):
-            return False
         return caller_id in self.by_pool.get(pool_artifact_id, frozenset())
 
 
@@ -179,6 +205,7 @@ def parse_env(raw: Optional[str]) -> CoordinatorRules:
                 )
             _refuse_wildcard(pool)
             _refuse_wildcard(user)
+            _refuse_unqualified_pool(pool)
             by_pool.setdefault(pool, set()).add(user)
         else:
             _refuse_wildcard(entry)
@@ -187,6 +214,47 @@ def parse_env(raw: Optional[str]) -> CoordinatorRules:
     return CoordinatorRules(
         anywhere=frozenset(anywhere),
         by_pool={pool: frozenset(users) for pool, users in by_pool.items()},
+    )
+
+
+def is_qualified_pool(pool_artifact_id: Any) -> bool:
+    """True if *pool_artifact_id* names ONE artifact: ``<workspace>/<alias>``.
+
+    Exactly one ``/``, both halves non-empty. A bare alias is not qualified.
+    """
+    if not isinstance(pool_artifact_id, str):
+        return False
+    parts = pool_artifact_id.strip().split("/")
+    return len(parts) == 2 and all(part.strip() for part in parts)
+
+
+def _refuse_unqualified_pool(pool: str) -> None:
+    """Refuse a configured pool id that does not name its workspace.
+
+    WHY AN UNQUALIFIED POOL ID IS NOT A POOL. Hypha resolves an artifact id with
+    no ``/`` against the workspace of the token making the call, so ``cell-pool``
+    is a DIFFERENT artifact depending on who asks. A scoped entry written that
+    way therefore does not scope anything: a coordinator configured for one
+    campaign's ``cell-pool`` would coordinate the ``cell-pool`` of every
+    workspace they hold a write token for -- including another campaign they
+    merely deposit into, which is precisely the cross-pool hole this scoping was
+    added to close.
+
+    So it is refused at parse time, failing the deployment, on the same rule as
+    the half-written entry above: a value that would be silently mis-read is far
+    more likely a mistake than an intention, and an operator who wrote
+    ``cell-pool=`` meaning one campaign would otherwise get a worker that looks
+    configured and admits across workspaces. The caller-supplied side is refused
+    too, by ``may_merge``, so neither side of the comparison can be ambiguous.
+    """
+    if is_qualified_pool(pool):
+        return
+    raise ValueError(
+        f"{ENV_VAR} entry names the pool {pool!r}, which has no workspace. An "
+        "artifact id without a workspace is resolved against whichever "
+        "workspace the CALLER's token belongs to, so this would admit that "
+        "coordinator to a same-named pool in any workspace they can write. "
+        "Write it as '<workspace>/<alias>'."
     )
 
 
@@ -233,6 +301,12 @@ def refusal_code(
         return REFUSED_NO_COORDINATORS_CONFIGURED
     if not isinstance(caller_id, str) or not caller_id:
         return REFUSED_CALLER_NOT_IDENTIFIED
+    # Reported ahead of "not a coordinator" because it is not a statement about
+    # the caller at all: the request did not name one pool, so there is nothing
+    # to be a coordinator OF. Collapsing it into `pool_not_a_coordinator` would
+    # send a rightful coordinator to ask for a permission they already have.
+    if not is_qualified_pool(pool_artifact_id):
+        return REFUSED_POOL_NOT_QUALIFIED
     if not coordinators.may_merge(caller_id, pool_artifact_id):
         return REFUSED_NOT_A_COORDINATOR
     return None
@@ -253,6 +327,14 @@ def refusal_message(code: str) -> str:
             "Publishing a community checkpoint requires an identified caller, "
             "and this call arrived without one. Anonymous callers may not merge "
             "a pool; depositing into one is unaffected."
+        )
+    if code == REFUSED_POOL_NOT_QUALIFIED:
+        return (
+            "Name the pool as '<workspace>/<alias>'. An artifact id without a "
+            "workspace is resolved against whichever workspace the caller's own "
+            "token belongs to, so it does not identify one pool and cannot be "
+            "checked against who coordinates it. This is not a statement about "
+            "your permissions."
         )
     return (
         "Publishing a community checkpoint is a coordinator's act, and this "

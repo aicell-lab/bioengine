@@ -171,11 +171,23 @@ def test_a_bare_id_coordinates_every_pool_and_a_scoped_one_does_not():
     assert (
         pool_authority.refusal_code(COORDINATOR, scoped, pool_artifact_id=POOL) is None
     )
-    for pool in (OTHER_POOL, "ws/never-heard-of-it", None, 7):
+    # A pool that is NAMED PROPERLY but is not theirs: an authorisation answer.
+    for pool in (OTHER_POOL, "ws/never-heard-of-it"):
         assert (
             pool_authority.refusal_code(COORDINATOR, scoped, pool_artifact_id=pool)
             == pool_authority.REFUSED_NOT_A_COORDINATOR
         ), f"a pool-scoped entry admitted {pool!r}"
+
+    # A pool that is not NAMED at all: refused under its own code, which is not
+    # an answer about this caller. This arm previously expected
+    # `pool_not_a_coordinator` for these, which was the behaviour before the
+    # qualification rule and would now send a rightful coordinator who wrote a
+    # bare alias to ask for a permission they already hold.
+    for pool in (None, 7, "bare-alias"):
+        assert (
+            pool_authority.refusal_code(COORDINATOR, scoped, pool_artifact_id=pool)
+            == pool_authority.REFUSED_POOL_NOT_QUALIFIED
+        ), f"an unqualified pool {pool!r} was not refused as unqualified"
 
 
 def test_a_half_written_scoped_entry_fails_the_deployment():
@@ -195,6 +207,81 @@ def test_a_half_written_scoped_entry_fails_the_deployment():
     # than the parser quietly keeping the good half.
     with pytest.raises(ValueError):
         pool_authority.parse_env(f"{POOL}={COORDINATOR},{OTHER_POOL}=")
+
+
+def test_a_scoped_entry_without_a_workspace_fails_the_deployment():
+    """`pool-a=github|1` scopes NOTHING, so it is refused rather than accepted.
+
+    Hypha resolves an artifact id with no `/` against the workspace of the token
+    making the call. So an entry written that way does not name one pool: it
+    admits that coordinator to a same-named pool in EVERY workspace they hold a
+    write token for — including another campaign they only deposit into, which
+    is the cross-pool relationship this module exists to break. It is the same
+    hole a bare worker-wide entry has, reached through a value that looks
+    scoped, which is why it fails the deployment instead of being tidied up.
+    """
+    for pool in ("community-pool-a", "pool-a ", " pool-a", "ws/pool/extra"):
+        with pytest.raises(ValueError) as e:
+            pool_authority.parse_env(f"{pool}={COORDINATOR}")
+        assert pool_authority.ENV_VAR in str(e.value), str(e.value)
+        assert "workspace" in str(e.value), (
+            f"the refusal does not say what is missing, so an operator cannot "
+            f"act on it: {e.value}"
+        )
+
+    # CONTROL, and it is the one that matters: the QUALIFIED form must still
+    # parse. Without it this arm is satisfied by a parser that rejects every
+    # scoped entry, which would refuse every coordinator on every deployment.
+    rules = pool_authority.parse_env(f"{POOL}={COORDINATOR}")
+    assert rules.may_merge(COORDINATOR, POOL) is True, rules
+
+    # CONTROL: a BARE id is still allowed. It is the deliberate worker-wide
+    # form, and "needs a workspace" applies to the pool half of a scoped entry,
+    # not to a user id — which contains no `/` and is not an artifact.
+    assert pool_authority.parse_env(COORDINATOR).may_merge(COORDINATOR, POOL) is True
+
+
+def test_a_call_naming_an_unqualified_pool_is_refused_not_compared():
+    """The caller-supplied side of the same ambiguity, with its own code.
+
+    A configured side that must be qualified is only half the fix: the pool the
+    CALL names is also a string, and comparing a qualified configuration against
+    an unqualified request is not a comparison of artifacts. It is refused under
+    `pool_artifact_id_not_qualified` rather than folded into
+    `pool_not_a_coordinator`, because it says nothing about the caller's
+    permissions — a rightful coordinator who wrote the short form would
+    otherwise be sent to ask for access they already have.
+
+    Fail closed rather than normalise: the obvious alternative is to expand a
+    bare id against the caller's own workspace the way Hypha does, but the
+    artifact manager here is opened with the caller's POOL TOKEN, and whether
+    that token's workspace is the same as the identity's is not established.
+    Refusing needs no answer to that question.
+    """
+    rules = pool_authority.parse_env(f"{POOL}={COORDINATOR}")
+
+    for pool in ("community-pool-a", "", None, 7, "ws/pool/extra"):
+        assert (
+            pool_authority.refusal_code(COORDINATOR, rules, pool_artifact_id=pool)
+            == pool_authority.REFUSED_POOL_NOT_QUALIFIED
+        ), f"pool={pool!r} was not refused as unqualified"
+
+    # CONTROL: the qualified pool this caller coordinates is still admitted, so
+    # the arm is not satisfied by refusing everything.
+    assert (
+        pool_authority.refusal_code(COORDINATOR, rules, pool_artifact_id=POOL) is None
+    )
+
+    # CONTROL: a worker-wide coordinator does NOT bypass it. The bare form means
+    # "every pool on this worker", not "any string in that argument".
+    wide = pool_authority.parse_env(COORDINATOR)
+    assert (
+        pool_authority.refusal_code(
+            COORDINATOR, wide, pool_artifact_id="community-pool-a"
+        )
+        == pool_authority.REFUSED_POOL_NOT_QUALIFIED
+    )
+    assert pool_authority.refusal_code(COORDINATOR, wide, pool_artifact_id=POOL) is None
 
 
 def test_an_unidentified_caller_is_refused_under_its_own_code():

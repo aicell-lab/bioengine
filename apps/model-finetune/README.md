@@ -486,8 +486,10 @@ The value is a comma-separated list of entries:
 
 | entry | meaning |
 |---|---|
-| `<pool_artifact_id>=<hypha_user_id>` | that user may merge **that pool only**. Repeat the pool to add a second coordinator. |
+| `<workspace>/<alias>=<hypha_user_id>` | that user may merge **that pool only**. Repeat the pool to add a second coordinator. |
 | `<hypha_user_id>` (no `=`) | that user may merge **every pool this worker serves**. |
+
+> ⚠ **The pool must be written `<workspace>/<alias>`, never a bare alias.** Hypha resolves an artifact id with no `/` against the workspace of the token making the call, so `cell-pool=github|…` names a *different artifact for every caller*: it would admit that coordinator to a same-named pool in every workspace they hold a write token for, which is exactly the cross-pool hole this setting exists to close. An unqualified pool id fails the deployment, and a *call* that names a pool without its workspace is refused as `pool_artifact_id_not_qualified` — which is not a statement about the caller's permissions, so a coordinator who sees it should add the workspace rather than ask for access.
 
 ```python
 await worker.deploy_app(
@@ -509,7 +511,7 @@ await worker.deploy_app(
 
 **Scope entries per pool unless you mean otherwise.** A bare id is a real configuration for a single-tenant worker whose operator runs every campaign on it. But on a worker serving two campaigns it lets the person trusted to publish campaign A publish campaign B as well — and that person is very likely a *contributor* to B, which is the relationship this setting exists to break. A cross-pool call is refused exactly like any other non-coordinator; the refusal does not say that the caller coordinates something else.
 
-The value is parsed when the replica imports the app, so a malformed entry (a `*` wildcard in either position, or a half-written `pool=` / `=user`) fails the deployment rather than surfacing at the first merge, hours later.
+The value is parsed when the replica imports the app, so a malformed entry — a `*` wildcard in either position, a half-written `pool=` / `=user`, or a pool id with no workspace — fails the deployment rather than surfacing at the first merge, hours later.
 
 **Why unset means nobody.** The permissive reading — "unconfigured means unrestricted" — leaves precisely the hole above on every deployment that has not yet been told about the setting, and leaves it silently. A refusal is visible, names the variable, and is undone by one environment variable. A workspace administrator is *not* implicitly a coordinator either: a minted workspace token carries the whole workspace's reach, and the contributors this excludes may well be inside it. An administrator who should merge is listed like anyone else.
 
