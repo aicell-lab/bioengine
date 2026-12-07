@@ -40,6 +40,62 @@ def _make_manager() -> AppsManager:
     return manager
 
 
+class ReachedRayWithoutRefusing(Exception):
+    """Raised by the stubbed proxy handle when ``get_app_status`` gets that far.
+
+    Only reachable on ``_make_manager_with_an_application``, and only when the
+    validator did not refuse. Without it the run dies on ``TypeError: object
+    MagicMock can't be used in 'await' expression`` raised from inside
+    ``manager.py`` -- measured, with the map gate deleted -- which is red for
+    the right underlying reason but reads as a product crash and sends the
+    reader to debug the fixture. This names the product fact instead.
+    """
+
+
+def _make_manager_with_an_application() -> AppsManager:
+    """Like ``_make_manager``, but the early return is NOT reachable.
+
+    WHY A SECOND FIXTURE EXISTS. ``_make_manager`` leaves
+    ``_deployed_applications`` empty, which is deliberate for the refusal cases:
+    a call that gets past the validator returns ``{}`` and never needs a Ray
+    cluster. But it makes a PLACEMENT assertion unfalsifiable. With no
+    applications, ``get_app_status`` returns before ``check_connection`` no
+    matter where the validator sits, so ``check_connection.assert_not_called()``
+    can never be the assertion that fails: either the validator raises and the
+    line is unreachable, or it does not and ``pytest.raises`` has already
+    failed.
+
+    MEASURED, which is why this is here rather than argued: running the whole
+    mutation matrix with that assertion deleted gave verdicts identical to
+    running it with the assertion present -- for an absent validator, for one
+    moved below the early return, and for one moved after ``check_connection``.
+    A positive control (retargeting ``pytest.raises`` to ``KeyError``) did move,
+    so the comparison can detect a load-bearing line; this one simply is not.
+
+    With one application registered the early return is gone, so a validator
+    sitting after ``check_connection`` really does reach the cluster and the
+    assertion fails. ``check_connection`` is an ``AsyncMock`` so that such a
+    move fails on the assertion rather than erroring on a non-awaitable, which
+    keeps the failure attributable.
+    """
+    manager = object.__new__(AppsManager)
+    manager.logger = logging.getLogger("test.get_app_status_deployment_logs")
+    manager._deployed_applications = {"an-app": {}}
+    manager.ray_cluster = MagicMock()
+    manager.ray_cluster.check_connection = AsyncMock()
+    manager.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote = (
+        AsyncMock(
+            side_effect=ReachedRayWithoutRefusing(
+                "get_app_status queried Ray for the serve instance details, so "
+                "the deployment_logs validator did not refuse first. Either the "
+                "validator call is gone from get_app_status, or it sits below "
+                "this query."
+            )
+        )
+    )
+    return manager
+
+
 async def _status(manager, deployment_logs):
     return await manager.get_app_status(
         application_ids=None,
@@ -95,18 +151,36 @@ async def test_a_valid_map_gets_past_the_validator(good):
 
 
 @pytest.mark.asyncio
-async def test_the_validator_runs_before_the_ray_connection():
-    """Where the guard sits is part of the fix. The original crash happened
-    after ``check_connection`` and after a ``get_serve_instance_details`` round
-    trip, so a bad argument cost a cluster call before failing. Pins that a
-    refusal is now free."""
-    manager = _make_manager()
-    manager.ray_cluster = MagicMock()
+async def test_the_map_validator_refuses_without_a_cluster_call():
+    """THE PLACEMENT PIN for the map, on a manager that HAS an application.
+
+    Renamed from ``test_the_validator_runs_before_the_ray_connection``, which
+    ran on the empty-application fixture and so could not observe placement at
+    all -- see ``_make_manager_with_an_application``. The refusal half of that
+    test is not lost: the cases above already fail when the validator is
+    deleted, and this arm still requires the raise as well.
+
+    What is NEW here is that ``check_connection.assert_not_called()`` can now be
+    the assertion that fails. Measured: moving the validator to after
+    ``check_connection`` leaves every arm on the empty fixture green, and fails
+    THIS one on that assertion.
+    """
+    manager = _make_manager_with_an_application()
 
     with pytest.raises(ValueError):
         await _status(manager, True)
 
     manager.ray_cluster.check_connection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_map_validator_still_refuses_with_no_applications():
+    """The refusal itself, kept on the original fixture and named for what it
+    checks. This is the half the old placement test actually provided."""
+    manager = _make_manager()
+
+    with pytest.raises(ValueError):
+        await _status(manager, True)
 
 
 def test_module_imports_without_asyncio_warnings():
@@ -236,14 +310,28 @@ async def test_every_honoured_count_gets_past_get_app_status(counts):
 
 
 @pytest.mark.asyncio
-async def test_a_bad_count_is_refused_before_the_ray_connection():
-    """Same placement argument as for the map: a refusal must be free. The
-    value used to reach Ray and come back as an HTTP 500 per stream, which cost
-    a cluster round trip to learn nothing."""
-    manager = _make_manager()
-    manager.ray_cluster = MagicMock()
+async def test_a_bad_count_refuses_without_a_cluster_call():
+    """THE PLACEMENT PIN for the counts, on a manager that HAS an application.
+
+    Same correction as the map arm above, and for the same measured reason: on
+    the empty-application fixture this assertion could not fail, because the
+    early return made ``check_connection`` unreachable whatever the validator
+    did. The value used to reach Ray and come back as an HTTP 500 per stream,
+    which cost a cluster round trip to learn nothing -- and that is the cost
+    this arm now actually observes.
+    """
+    manager = _make_manager_with_an_application()
 
     with pytest.raises(ValueError):
         await _status_counts(manager, logs_tail=-2)
 
     manager.ray_cluster.check_connection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_bad_count_still_refuses_with_no_applications():
+    """The refusal itself, on the original fixture."""
+    manager = _make_manager()
+
+    with pytest.raises(ValueError):
+        await _status_counts(manager, logs_tail=-2)
