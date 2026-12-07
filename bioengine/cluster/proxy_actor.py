@@ -1475,7 +1475,9 @@ class BioEngineProxyActor:
         Args:
             actor_id: Ray actor ID to retrieve logs from.
             tail: Number of lines to retrieve from the end of each log.
-                  Use -1 to get the entire log. Default is 100.
+                  Use 0 for no log lines at all: the returned dict still carries
+                  the metadata below and empty ``stdout``/``stderr``, and no log
+                  query is issued. Use -1 to get the entire log. Default is 100.
             timezone: Optional timezone string for the replica.
             creation_timestamp: Optional Unix timestamp when the replica was created.
 
@@ -1498,6 +1500,32 @@ class BioEngineProxyActor:
             logs["creation_timestamp"] = creation_timestamp
         if timezone is not None:
             logs["timezone"] = timezone
+
+        # ⚠ ZERO LINES MEANS ASK FOR NOTHING, NOT ASK RAY FOR ZERO.
+        #
+        # `tail` is forwarded to Ray's state API as `lines`, and Ray's log agent
+        # (ray/dashboard/modules/log/log_agent.py, ray 2.55.1) opens with
+        #
+        #     lines = request.lines if request.lines else 1000
+        #
+        # so 0 is FALSY there and becomes a THOUSAND lines -- while the
+        # `if lines != -1` below it is what gives -1 its "whole file" meaning.
+        # Our own parameter documents -1 and says nothing about 0, so a caller
+        # reaching for 0 to shrink a reply got the largest reply of any value.
+        # Measured on a live external-cluster worker, one app, log LINES in the
+        # reply: tail=0 -> 1052, tail=1 -> 6, tail=30 -> 96, tail=-1 -> 622.
+        # It was the single worst value available, and the API offered it as a
+        # worked example of a per-deployment override.
+        #
+        # Returning here rather than translating 0 into some other number is
+        # deliberate: a translation re-inherits whatever Ray decides falsy
+        # `lines` means next release, and there is no number to send anyway --
+        # zero lines needs no query. The metadata above is still returned,
+        # because suppressing a replica's logs is not suppressing the replica.
+        if tail == 0:
+            logs["stdout"] = []
+            logs["stderr"] = []
+            return logs
 
         try:
             stdout = next(
@@ -1557,6 +1585,8 @@ class BioEngineProxyActor:
                                Set to -1 to get logs from all dead replicas.
                                Default is 0.
             tail: Number of lines to retrieve from the end of each log.
+                  Use 0 for no log lines from any replica, active or dead, while
+                  still listing which replicas exist and why any of them died.
                   Use -1 to get the entire log. Default is 30.
             death_causes: A pre-fetched actor-id -> cause map, or None to fetch one.
                   The underlying query is CLUSTER-WIDE -- it lists every dead actor

@@ -5257,7 +5257,7 @@ class AppsManager:
         ),
         logs_tail: int = Field(
             30,
-            description="Default number of log lines to retrieve for each deployment replica. Applied to every deployment unless overridden via deployment_logs. If set to -1, retrieves all available logs.",
+            description="Default number of log lines to retrieve for each deployment replica. Applied to every deployment unless overridden via deployment_logs. Set to 0 to retrieve no log lines at all — the replicas are still listed, with their timestamps and any death cause, so 0 is the value to use to shrink a reply. Set to -1 to retrieve all available logs.",
         ),
         n_previous_replica: int = Field(
             0,
