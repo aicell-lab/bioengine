@@ -2352,7 +2352,9 @@ def polygon_coordinate_bounds(payload: Any) -> Optional[Dict[str, float]]:
 
     for feat in feats:
         geom = feat.get("geometry") if isinstance(feat, dict) else None
-        if not isinstance(geom, dict):
+        if not isinstance(geom, dict) or is_region_feature(feat):
+            # A region is an annotated AREA, not an object, so its coordinates
+            # do not explain why no object was drawn.
             continue
         if str(geom.get("type") or "") not in ("Polygon", "MultiPolygon"):
             continue
@@ -2399,6 +2401,18 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
     is no runtime signal to notice, which is why the convention is written here,
     in both RPC schemas and in the README rather than only in this file.
 
+    A REGION FEATURE (``properties.kind == "region"``) IS NOT AN OBJECT. It
+    marks an area the annotator looked at, so it is neither drawn nor given an
+    id. When the payload has at least one region, everything outside every
+    region and every object is unannotated, and the result is a
+    :class:`LabelImage` carrying that as its ``ignore_mask`` (read it with
+    :func:`ignore_mask_of`). The labels are 0 there, which is indistinguishable
+    from background in the labels alone, so a consumer that trains on the
+    labels without reading the mask teaches unannotated cells as background,
+    silently. An object drawn outside every region still counts as annotated:
+    someone drew it. With no region the whole image is annotated and the return
+    value is a plain array, exactly as before regions existed.
+
     Ported from cellpose-finetuning's ``_rasterize_geojson_to_tiff`` (the
     bioimage.io colab polygon convention).
     """
@@ -2409,9 +2423,17 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
         features = []
     label_img = PILImage.new("I;16", (width, height), 0)
     draw = ImageDraw.Draw(label_img)
+    region_img = PILImage.new("L", (width, height), 0)
+    region_draw = ImageDraw.Draw(region_img)
+    n_regions = 0
     instance_id = 0
     for feature in features:
         if not isinstance(feature, dict):
+            continue
+        if is_region_feature(feature):
+            for outer in _outer_rings(feature.get("geometry") or {}):
+                region_draw.polygon(outer, fill=1)
+            n_regions += 1
             continue
         geom = feature.get("geometry") or {}
         gtype = geom.get("type")
@@ -2429,7 +2451,315 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
                 continue
             instance_id += 1
             draw.polygon(outer, fill=instance_id)
-    return np.array(label_img, dtype=np.uint16)
+    labels = np.array(label_img, dtype=np.uint16)
+    if not n_regions:
+        return labels
+    annotated = (np.array(region_img, dtype=np.uint8) > 0) | (labels > 0)
+    return LabelImage(labels, ~annotated)
+
+
+def _outer_rings(geom: Dict[str, Any]) -> List[List[Tuple[float, float]]]:
+    """Ring 0 of each part of a Polygon / MultiPolygon, as drawable points.
+    Same reading of the geometry as the object loop in `rasterize_geojson`."""
+    gtype = geom.get("type")
+    coords = geom.get("coordinates") or []
+    parts = (
+        [coords]
+        if gtype == "Polygon"
+        else (list(coords) if gtype == "MultiPolygon" else [])
+    )
+    rings = []
+    for poly in parts:
+        if not poly:
+            continue
+        outer = [(float(p[0]), float(p[1])) for p in poly[0] if len(p) >= 2]
+        if len(outer) >= 3:
+            rings.append(outer)
+    return rings
+
+
+# === ignore mask: pixels nobody annotated ===
+#
+# Sparse annotation labels a few objects inside an area somebody looked at. The
+# pixels outside every such area were never looked at, and must reach a trainer
+# as IGNORED -- neither object nor background. The agreed shape carries the
+# ignore mask OUT OF BAND: the labels are 0 where a pixel is ignored, and a
+# separate binary mask says which pixels those are. That keeps the ignore value
+# out of every array that is counted (a crop sampler counting distinct label
+# values cannot mistake it for an object), and it makes reading the mask
+# LOAD-BEARING: a trainer that reads only the labels trains every ignored pixel
+# as background, and nothing about the run looks wrong. So every path that
+# could drop the mask refuses instead, with a stable code.
+
+#: ``properties.kind`` of a GeoJSON feature that marks an annotated AREA.
+REGION_KIND = "region"
+
+
+def is_region_feature(feature: Any) -> bool:
+    """Whether a GeoJSON feature is a region (an annotated area), not an object."""
+    props = feature.get("properties") if isinstance(feature, dict) else None
+    return isinstance(props, dict) and props.get("kind") == REGION_KIND
+
+
+#: The optional capability "this trainer excludes ignored pixels from its loss
+#: and its validation metric".
+FEATURE_IGNORE_MASK = "ignore_mask"
+
+#: Optional capabilities per training backend. Positively declared: a backend
+#: that is not listed, or a feature that is not in its set, is "cannot say",
+#: never "supported".
+#:
+#: micro-sam: its decoder loss is replaced by a masked one (see
+#: ``train_worker.py``); its prompt loss scores sampled OBJECTS only, so it
+#: never pushes an unannotated pixel toward background.
+#: cellpose 4.2.1.1: ``train_seg`` reduces its flow and cell-probability losses
+#: over every pixel, takes labels as file paths, and exposes no loss or
+#: per-pixel weight hook (``class_weights`` is per CLASS), so there is nowhere
+#: for a mask to go without forking the training loop.
+TRAINER_FEATURES: Dict[str, frozenset] = {
+    "microsam": frozenset({FEATURE_IGNORE_MASK}),
+    "cellpose": frozenset(),
+}
+
+
+def backend_supports(backend: str, feature: str) -> bool:
+    return feature in TRAINER_FEATURES.get(backend, frozenset())
+
+
+# Stable, machine-readable refusal codes. Callers branch on these, so they are
+# a contract: add codes, never rename or reuse one. They travel in the message
+# as ``[refusal:<code>]`` (an exception crossing RPC arrives as a string) and,
+# for a missing capability, ``[feature:<name>]`` beside it.
+REFUSAL_FEATURE_UNSUPPORTED = "feature_unsupported"
+REFUSAL_IGNORE_MASK_MISSING = "ignore_mask_missing"
+REFUSAL_IGNORE_MASK_SHAPE = "ignore_mask_shape_mismatch"
+REFUSAL_IGNORE_MASK_DTYPE = "ignore_mask_dtype_invalid"
+# The trainer was asked to honour a mask and could not confirm it did (its
+# loss hook is gone, or a target reached the loss without the mask).
+REFUSAL_IGNORE_MASK_NOT_APPLIED = "ignore_mask_not_applied"
+IGNORE_MASK_REFUSAL_CODES = frozenset(
+    {
+        REFUSAL_FEATURE_UNSUPPORTED,
+        REFUSAL_IGNORE_MASK_MISSING,
+        REFUSAL_IGNORE_MASK_SHAPE,
+        REFUSAL_IGNORE_MASK_DTYPE,
+        REFUSAL_IGNORE_MASK_NOT_APPLIED,
+    }
+)
+
+
+class IgnoreMaskRefused(ValueError):
+    """A training request carrying an ignore mask that cannot be honoured.
+
+    ``code`` is one of :data:`IGNORE_MASK_REFUSAL_CODES` and is also the first
+    thing in the message, so it survives a hop that keeps only the string."""
+
+    def __init__(self, code: str, message: str) -> None:
+        if code not in IGNORE_MASK_REFUSAL_CODES:
+            raise ValueError(f"{code!r} is not an ignore-mask refusal code")
+        self.code = code
+        self.feature = FEATURE_IGNORE_MASK
+        self.detail = message
+        super().__init__(f"[refusal:{code}] [feature:{FEATURE_IGNORE_MASK}] {message}")
+
+
+class LabelImage(np.ndarray):
+    """An instance mask that carries its ignore mask beside it.
+
+    Behaves as the plain label array everywhere; ``ignore_mask`` is a boolean
+    array of the same shape, True where a pixel was never annotated, or None.
+    Anything that builds a NEW array from it (``np.asarray``, ``astype``) drops
+    the mask, so read it with :func:`ignore_mask_of` before converting."""
+
+    def __new__(cls, labels: Any, ignore_mask: Optional[np.ndarray]) -> "LabelImage":
+        obj = np.asarray(labels).view(cls)
+        obj.ignore_mask = ignore_mask
+        return obj
+
+    def __array_finalize__(self, obj: Any) -> None:
+        self.ignore_mask = getattr(obj, "ignore_mask", None)
+
+
+def ignore_mask_of(label: Any) -> Optional[np.ndarray]:
+    """The ignore mask a label array carries, or None when it has none."""
+    return getattr(label, "ignore_mask", None)
+
+
+def validated_ignore_mask(mask: Any, shape: Tuple[int, ...], where: str) -> np.ndarray:
+    """*mask* as a boolean array of *shape*, or :class:`IgnoreMaskRefused`.
+
+    Accepts bool, or an integer array holding only 0 and 1. Anything else --
+    a float, a 255-valued PNG, a label image passed by mistake -- is refused
+    rather than thresholded, because a guess about what it meant decides which
+    pixels are trained."""
+    arr = np.squeeze(np.asarray(mask))
+    want = tuple(int(x) for x in shape[:2])
+    if arr.shape != want:
+        raise IgnoreMaskRefused(
+            REFUSAL_IGNORE_MASK_SHAPE,
+            f"{where}: ignore mask has shape {tuple(arr.shape)}, its labels "
+            f"have {want}.",
+        )
+    if arr.dtype == np.bool_:
+        return arr
+    if np.issubdtype(arr.dtype, np.integer) and not np.any((arr != 0) & (arr != 1)):
+        return arr.astype(bool)
+    raise IgnoreMaskRefused(
+        REFUSAL_IGNORE_MASK_DTYPE,
+        f"{where}: ignore mask must be boolean or integer 0/1, got dtype "
+        f"{arr.dtype} with values {np.unique(arr)[:5].tolist()}.",
+    )
+
+
+def ignore_manifest_path(session_id: str) -> Path:
+    return session_dir(session_id) / "data" / "ignore_mask.json"
+
+
+def read_ignore_manifest(session_id: str) -> Optional[Dict[str, Any]]:
+    """The materialised ignore-mask paths per split, or None for a run whose
+    data carried no mask. A manifest that exists but cannot be read is NOT
+    "no mask": it is refused, since treating it as absent trains the defect."""
+    p = ignore_manifest_path(session_id)
+    if not p.exists():
+        return None
+    try:
+        man = json.loads(p.read_text())
+        if not isinstance(man.get("train"), list) or not isinstance(
+            man.get("val"), list
+        ):
+            raise ValueError("train/val are not lists")
+        return man
+    except Exception as exc:
+        raise IgnoreMaskRefused(
+            REFUSAL_IGNORE_MASK_MISSING,
+            f"the run's ignore-mask manifest {p.name} is unreadable: {exc}",
+        ) from exc
+
+
+def load_ignore_masks(
+    session_id: str, train_labels: List[str], val_labels: List[str]
+) -> Optional[Dict[str, List[np.ndarray]]]:
+    """Read back every split's ignore masks for a trainer, validated against
+    the label files they belong to. None when the run carried no mask.
+
+    Every refusal here is a mask that is PRESENT but unusable, and each one is
+    a case where falling back to the labels alone would train ignored pixels as
+    background. So none of them falls back."""
+    import tifffile
+
+    man = read_ignore_manifest(session_id)
+    if man is None:
+        return None
+    out: Dict[str, List[np.ndarray]] = {}
+    for split, labels in (("train", train_labels), ("val", val_labels)):
+        paths = man[split]
+        if len(paths) != len(labels):
+            raise IgnoreMaskRefused(
+                REFUSAL_IGNORE_MASK_MISSING,
+                f"{split}: {len(labels)} label image(s) but {len(paths)} ignore "
+                f"mask(s) in the manifest.",
+            )
+        masks = []
+        for i, (mp, lp) in enumerate(zip(paths, labels)):
+            if not Path(mp).is_file():
+                raise IgnoreMaskRefused(
+                    REFUSAL_IGNORE_MASK_MISSING,
+                    f"{split}[{i}]: ignore mask file {Path(mp).name} is missing.",
+                )
+            shape = np.shape(np.squeeze(tifffile.imread(lp)))
+            masks.append(
+                validated_ignore_mask(tifffile.imread(mp), shape, f"{split}[{i}]")
+            )
+        out[split] = masks
+    return out
+
+
+#: The value an ignored pixel takes in the combined label array the micro-SAM
+#: worker builds for its dataset. Negative, so it can never be an object id,
+#: and it never reaches a sampler or a loss: the wrappers below strip it first.
+IGNORE_SENTINEL = -1
+
+
+def combine_labels_and_ignore(labels: Any, ignore: np.ndarray) -> np.ndarray:
+    """One int32 array: the labels, with :data:`IGNORE_SENTINEL` where ignored.
+
+    Exists so the mask goes through the dataset's random crop and augmentation
+    as part of the labels, i.e. through exactly the same geometry."""
+    out = np.asarray(labels).astype(np.int32, copy=True)
+    out[np.asarray(ignore, dtype=bool)] = IGNORE_SENTINEL
+    return out
+
+
+def _split_sentinel(labels: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    labels = np.asarray(labels)
+    ignore = labels == IGNORE_SENTINEL
+    return np.where(ignore, 0, labels), ignore
+
+
+class IgnoreAwareSampler:
+    """A crop sampler that sees ignored pixels as 0, never as an object.
+
+    Counted as a label value, the sentinel is one distinct non-zero id, so a
+    crop holding nothing but ignored pixels would pass a one-object sampler and
+    reach the trainer with no object in it."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    def __call__(self, raw: Any, labels: Any) -> bool:
+        return bool(self.inner(raw, _split_sentinel(labels)[0]))
+
+
+class IgnoreChannelLabelTransform:
+    """Run the trainer's own label transform on the labels with ignored pixels
+    as 0, then append the ignore mask as one more channel (1 = ignored).
+
+    The appended channel is what :func:`apply_ignore_channel` takes back off
+    the target inside the loss."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    def __call__(self, labels: Any) -> np.ndarray:
+        clean, ignore = _split_sentinel(labels)
+        target = np.asarray(self.inner(clean))
+        if target.ndim == clean.ndim:
+            target = target[None]
+        return np.concatenate(
+            [target.astype(np.float32), ignore[None].astype(np.float32)], axis=0
+        )
+
+
+def apply_ignore_channel(prediction: Any, target: Any) -> Tuple[Any, Any]:
+    """Split the ignore channel off *target* and zero ignored pixels in both.
+
+    A zeroed pixel contributes to neither the numerator nor the denominator of
+    a Dice score, so it drops out of a Dice-based loss entirely -- which is the
+    loss micro-sam trains its decoder with. Works on numpy arrays and torch
+    tensors alike (indexing and multiplication only).
+
+    A target WITHOUT the extra channel means the label transform that adds it
+    did not run. Training on would compare the prediction with labels in which
+    every ignored pixel is background, so it raises instead."""
+    if target.shape[1] != prediction.shape[1] + 1:
+        raise IgnoreMaskRefused(
+            REFUSAL_IGNORE_MASK_NOT_APPLIED,
+            f"the training target has {target.shape[1]} channel(s) for a "
+            f"{prediction.shape[1]}-channel prediction; the ignore channel is "
+            f"missing, so the mask was not applied.",
+        )
+    keep = 1 - target[:, -1:]
+    # In the PREDICTION's dtype. The mask is 0/1, exact in any float type, but
+    # a float32 mask would promote a half-precision prediction (the trainer
+    # runs under mixed precision) and compute the loss at a different
+    # precision from a run without a mask -- measurably different numbers
+    # with nothing ignored at all.
+    keep = (
+        keep.astype(prediction.dtype)
+        if isinstance(keep, np.ndarray)
+        else keep.to(prediction.dtype)
+    )
+    return prediction * keep, target[:, :-1] * keep
 
 
 def _to_hwc_or_hw(image: np.ndarray) -> np.ndarray:
@@ -2499,10 +2829,35 @@ def materialize_pairs(
     """Write (image, instance-label) arrays to per-split TIFFs, drop empty-label
     pairs, split train/val when val is not supplied, and clamp the patch shape to
     the smallest image so training never requests a crop larger than an image.
+
+    IGNORE MASKS. A label that carries one (:func:`ignore_mask_of`, set by
+    `rasterize_geojson` for a payload with regions) puts the whole run in ignore
+    mode: every image gets a mask file under ``data/<split>/ignore/`` (all zeros
+    for an image with none, i.e. fully annotated) holding 1 WHERE A PIXEL IS
+    IGNORED and 0 where it was annotated, and ``data/ignore_mask.json`` lists
+    the files per split. The labels are written as given: they already carry 0
+    where ignored, and nothing here infers ignore from a label value. The
+    trainers find the masks through that manifest. A backend that cannot honour
+    a mask refuses here, before any GPU is claimed, rather than training the
+    ignored pixels as background.
     """
     import tifffile
 
     sdir = session_dir(session_id)
+    with_ignore = any(
+        ignore_mask_of(lb) is not None for _, lb in list(train) + list(val or [])
+    )
+    if with_ignore:
+        backend = session_backend(session_id)
+        if not backend_supports(backend, FEATURE_IGNORE_MASK):
+            raise IgnoreMaskRefused(
+                REFUSAL_FEATURE_UNSUPPORTED,
+                f"the annotations mark unannotated areas (region features), and "
+                f"the {backend} trainer cannot exclude unannotated pixels from "
+                f"its loss -- it would train them as background. Train this "
+                f"dataset with a micro-sam model, or annotate every object in "
+                f"the image and drop the regions.",
+            )
 
     def keep(pairs):
         return [
@@ -2530,20 +2885,38 @@ def materialize_pairs(
         lbl_dir = sdir / "data" / split / "labels"
         img_dir.mkdir(parents=True, exist_ok=True)
         lbl_dir.mkdir(parents=True, exist_ok=True)
-        imgs, lbls = [], []
+        ign_dir = sdir / "data" / split / "ignore"
+        if with_ignore:
+            ign_dir.mkdir(parents=True, exist_ok=True)
+        imgs, lbls, igns = [], [], []
         for i, (im, lb) in enumerate(pairs):
+            ign = ignore_mask_of(lb)
             im = _to_hwc_or_hw(np.asarray(im))
             lb = coerce_label_array(np.asarray(lb)).astype(np.uint16)
             ip = img_dir / f"{i:04d}.tif"
             lp = lbl_dir / f"{i:04d}.tif"
+            if with_ignore:
+                ign = (
+                    np.zeros(lb.shape, dtype=bool)
+                    if ign is None
+                    else validated_ignore_mask(ign, lb.shape, f"{split}[{i}]")
+                )
+                gp = ign_dir / f"{i:04d}.tif"
+                tifffile.imwrite(str(gp), ign.astype(np.uint8))
+                igns.append(str(gp))
             tifffile.imwrite(str(ip), im)
             tifffile.imwrite(str(lp), lb)
             imgs.append(str(ip))
             lbls.append(str(lp))
-        return imgs, lbls
+        return imgs, lbls, igns
 
-    train_imgs, train_lbls = dump("train", train)
-    val_imgs, val_lbls = dump("val", val)
+    train_imgs, train_lbls, train_igns = dump("train", train)
+    val_imgs, val_lbls, val_igns = dump("val", val)
+    manifest = ignore_manifest_path(session_id)
+    if with_ignore:
+        manifest.write_text(json.dumps({"train": train_igns, "val": val_igns}))
+    elif manifest.exists():
+        manifest.unlink()
 
     min_h = min(np.asarray(im).shape[0] for im, _ in train + val)
     min_w = min(np.asarray(im).shape[1] for im, _ in train + val)
@@ -2558,6 +2931,7 @@ def materialize_pairs(
         "n_train": len(train_imgs),
         "n_val": len(val_imgs),
         "val_reused_train": val_reused_train,
+        "ignore_mask": with_ignore,
     }
 
 
