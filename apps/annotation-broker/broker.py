@@ -1187,6 +1187,20 @@ class AnnotationBroker:
             {s for s, src in region_sources.items() if src is None}
             | {s for s in stems if s not in manifest}
         )
+        files_stems = sorted(
+            s
+            for s in unreadable
+            if core.training_unsupported_reason(manifest.get(s))
+            == core.TRAINING_UNSUPPORTED_FILES
+        )
+        if files_stems:
+            # Checked first: the advice below (materialise it) is impossible for
+            # these, since a files image is never copied into the dataset.
+            raise ValueError(
+                f"Split '{split_name}' contains {len(files_stems)} image(s) read "
+                f"from separate image files, which training cannot use yet: "
+                f"{', '.join(files_stems)}. Leave them out of the split."
+            )
         if unreadable:
             raise ValueError(
                 f"Split '{split_name}' contains {len(unreadable)} image(s) that can "
@@ -2343,25 +2357,25 @@ class AnnotationBroker:
             )
         # A 200 means the server ignored Range and sent the whole file, which
         # still starts at byte 0, so it parses the same way.
-        buf = bytes(resp.content or b"")
-        try:
-            info = core.parse_image_header(buf)
-        except core.FileHeaderNeedsMore as more:
-            if resp.status_code == 200:
-                raise core.NgffSourceError(
-                    f"{url}: the TIFF directory lies outside the file."
-                )
-            extra = await _get(more.offset, more.length)
-            tail = bytes(extra.content or b"")
-            if more.offset > len(buf):
-                buf = buf + b"\x00" * (more.offset - len(buf))
-            buf = buf[: more.offset] + tail
+        buf = core.SparseBytes(resp.content or b"")
+        # A TIFF may need more than one further read: its directory can sit at
+        # the end of the file and an RGB file's per-sample values elsewhere
+        # again. Each read is kept at its own offset, and a range not fetched
+        # asks for itself instead of reading as zeros. Bounded, so a malformed
+        # file cannot loop.
+        for _ in range(4):
             try:
                 info = core.parse_image_header(buf)
-            except core.FileHeaderNeedsMore:
-                raise core.NgffSourceError(
-                    f"{url}: could not read the TIFF directory."
-                ) from None
+                break
+            except core.FileHeaderNeedsMore as more:
+                if resp.status_code == 200:
+                    raise core.NgffSourceError(
+                        f"{url}: the TIFF directory points outside the file."
+                    ) from None
+                extra = await _get(more.offset, more.length)
+                buf.add(more.offset, extra.content or b"")
+        else:
+            raise core.NgffSourceError(f"{url}: could not read the TIFF directory.")
         validator = resp.headers.get("etag") or resp.headers.get("last-modified") or ""
         return {"info": info, "validator": validator}
 

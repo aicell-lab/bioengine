@@ -28,30 +28,44 @@ CORS_OK = {"Access-Control-Allow-Origin": "*"}
 
 
 def tiff_bytes(width=1080, height=1080, bits=16, compression=5, samples=1,
-               tiled=False, ifd_at=8, sample_format=1, big_endian=False):
-    """A minimal TIFF with its first IFD at *ifd_at*. Only the header is real;
-    the bytes between the header and the IFD are zeros."""
+               tiled=False, ifd_at=8, sample_format=1, big_endian=False,
+               bits_per_sample=None, values_at=None):
+    """A minimal classic TIFF with its first IFD at *ifd_at*, laid out the way
+    real encoders do it: BitsPerSample and SampleFormat carry ONE value per
+    sample, so for three samples (six bytes) they do not fit the entry and are
+    stored at an offset (*values_at*, default just after the IFD). Only the
+    header is real; every other byte is zero."""
     bo = ">" if big_endian else "<"
+    per_bits = list(bits_per_sample or [bits] * samples)
     tags = [
-        (256, 3, 1, width),
-        (257, 3, 1, height),
-        (258, 3, 1, bits),
-        (259, 3, 1, compression),
-        (277, 3, 1, samples),
-        (339, 3, 1, sample_format),
+        (256, [width]),
+        (257, [height]),
+        (258, per_bits),
+        (259, [compression]),
+        (277, [samples]),
+        (339, [sample_format] * samples),
     ]
     if tiled:
-        tags.append((322, 3, 1, 256))
-        tags.append((323, 3, 1, 256))
+        tags += [(322, [256]), (323, [256])]
     tags.sort()
+    n = len(tags)
+    ifd_len = 2 + 12 * n + 4
+    out_at = values_at if values_at is not None else ifd_at + ifd_len
+    entries, blob = b"", b""
+    for tag, values in tags:
+        packed = struct.pack(bo + "H" * len(values), *values)
+        if len(packed) <= 4:
+            field = packed + b"\x00" * (4 - len(packed))
+        else:
+            field = struct.pack(bo + "I", out_at + len(blob))
+            blob += packed
+        entries += struct.pack(bo + "HHI", tag, 3, len(values)) + field
     head = (b"MM" if big_endian else b"II") + struct.pack(bo + "HI", 42, ifd_at)
-    body = bytearray(head + b"\x00" * (ifd_at - len(head)))
-    body += struct.pack(bo + "H", len(tags))
-    for tag, typ, count, value in tags:
-        body += struct.pack(bo + "HHI", tag, typ, count)
-        body += struct.pack(bo + "H", value) + b"\x00\x00"
-    body += struct.pack(bo + "I", 0)
-    return bytes(body)
+    data = bytearray(max(ifd_at + ifd_len, out_at + len(blob)))
+    data[: len(head)] = head
+    data[ifd_at : ifd_at + ifd_len] = struct.pack(bo + "H", n) + entries + struct.pack(bo + "I", 0)
+    data[out_at : out_at + len(blob)] = blob
+    return bytes(data)
 
 
 def png_bytes(width=512, height=256, depth=8, colour=0):
@@ -375,3 +389,47 @@ class TestServingAFilesImage:
         entry = self._entry()
         assert bc.ngff_region_source(entry) is None
         assert bc.training_unsupported_reason(entry) is not None
+
+
+# ---------------------------------------------------------------------------
+# Multi-sample TIFFs, whose per-sample tags are stored out of line
+# ---------------------------------------------------------------------------
+
+
+class TestRgbTiff:
+    def test_rgb_values_stored_at_an_offset_are_read_there(self):
+        info = bc.parse_image_header(tiff_bytes(bits=8, samples=3, compression=1))
+        assert (info["dtype"], info["samples"]) == ("uint8", 3)
+
+    def test_rgb_values_beyond_the_buffer_ask_for_their_bytes(self):
+        data = tiff_bytes(bits=8, samples=3, values_at=200000)
+        with pytest.raises(bc.FileHeaderNeedsMore) as more:
+            bc.parse_image_header(data[:65536])
+        assert more.value.offset == 200000 and more.value.length >= 6
+
+    def test_float_rgb_keeps_its_sample_format(self):
+        info = bc.parse_image_header(tiff_bytes(bits=32, samples=3, sample_format=3))
+        assert info["dtype"] == "float32"
+
+    def test_samples_of_different_depths_are_refused(self):
+        with pytest.raises(bc.NgffSourceError, match="different bit depths"):
+            bc.parse_image_header(tiff_bytes(samples=3, bits_per_sample=[8, 8, 16]))
+
+    @pytest.mark.parametrize("mode", ["RGB", "L", "I;16"])
+    def test_real_pil_output(self, mode, tmp_path):
+        Image = pytest.importorskip("PIL.Image")
+        path = tmp_path / "x.tif"
+        Image.new(mode, (80, 64)).save(path)
+        info = bc.parse_image_header(path.read_bytes())
+        expected = {"RGB": ("uint8", 3), "L": ("uint8", 1), "I;16": ("uint16", 1)}[mode]
+        assert (info["width"], info["height"]) == (80, 64)
+        assert (info["dtype"], info["samples"]) == expected
+
+    async def test_one_rgb_tiff_imports_with_its_samples_as_channels(self, files_importer):
+        # Directory at the end AND the per-sample values elsewhere: three reads.
+        url = BASE + "rgb.tif"
+        data = tiff_bytes(bits=8, samples=3, compression=1, ifd_at=300000, values_at=150000)
+        broker = files_importer({url: data})
+        out = await broker.import_files_image("ws/ds", [{"url": url}], "rgb", context=None)
+        assert (out["dtype"], out["source"]["samples_per_file"]) == ("uint8", 3)
+        assert len(broker._http.requests) == 3

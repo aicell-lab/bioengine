@@ -1466,10 +1466,25 @@ def normalise_file_list(files: Any) -> List[Dict[str, Any]]:
     return out
 
 
+# Tags whose every value matters: one entry per sample, so for an RGB file the
+# three values do not fit the entry and sit elsewhere in the file.
+_TIFF_PER_SAMPLE_TAGS = (258, 339)
+
+
 def _tiff_first_ifd(buf: bytes) -> Dict[int, Any]:
     """Tags of a TIFF or BigTIFF's first IFD out of *buf*, which starts at byte
-    0 of the file. Raises :class:`FileHeaderNeedsMore` when the IFD lies past
-    the end of *buf*."""
+    0 of the file, each as a LIST of its values.
+
+    A value too long for the entry's own field (BitsPerSample of an RGB file is
+    three SHORTs, six bytes, against a classic TIFF's four) is stored at an
+    offset, and the field holds that offset. Reading the field as the value is
+    how an RGB TIFF came out as "uint134". So for the per-sample tags the values
+    are read at the offset, and :class:`FileHeaderNeedsMore` names that range
+    when it is not in *buf*. Other out-of-line tags are recorded as None: this
+    reader needs only their presence.
+
+    Raises :class:`FileHeaderNeedsMore` when the IFD itself lies past *buf*.
+    """
     import struct
 
     bo = "<" if buf[:2] == b"II" else ">"
@@ -1483,11 +1498,12 @@ def _tiff_first_ifd(buf: bytes) -> Dict[int, Any]:
     else:
         raise NgffSourceError(f"Not a TIFF file (magic {magic}).")
     cnt_size, ent_size = (8, 20) if big else (2, 12)
-    if off + cnt_size > len(buf):
+    head = buf[off : off + cnt_size]
+    if len(head) < cnt_size:
         raise FileHeaderNeedsMore(off, 64 * 1024)
-    n = struct.unpack(bo + ("Q" if big else "H"), buf[off : off + cnt_size])[0]
+    n = struct.unpack(bo + ("Q" if big else "H"), head)[0]
     end = off + cnt_size + n * ent_size
-    if end > len(buf):
+    if len(buf[off:end]) < end - off:
         raise FileHeaderNeedsMore(off, end - off)
     sizes = {1: 1, 3: 2, 4: 4, 16: 8}
     fmt = {1: "B", 3: "H", 4: "I", 16: "Q"}
@@ -1497,11 +1513,74 @@ def _tiff_first_ifd(buf: bytes) -> Dict[int, Any]:
         tag, typ = struct.unpack(bo + "HH", e[:4])
         count = struct.unpack(bo + ("Q" if big else "I"), e[4:12] if big else e[4:8])[0]
         val = e[12:20] if big else e[8:12]
-        if typ in fmt and count >= 1 and sizes[typ] <= len(val):
-            tags[tag] = struct.unpack(bo + fmt[typ], val[: sizes[typ]])[0]
+        if typ not in fmt or count < 1:
+            tags[tag] = None
+            continue
+        nbytes = sizes[typ] * count
+        if nbytes <= len(val):
+            raw = val[:nbytes]
+        elif tag in _TIFF_PER_SAMPLE_TAGS:
+            at = struct.unpack(bo + ("Q" if big else "I"), val[: 8 if big else 4])[0]
+            try:
+                raw = buf[at : at + nbytes]
+            except FileHeaderNeedsMore:
+                raw = b""
+            if len(raw) < nbytes:
+                # Ask for a few KiB, not just these bytes: the other
+                # per-sample tag's values are usually stored right after.
+                raise FileHeaderNeedsMore(at, max(nbytes, 4096))
         else:
             tags[tag] = None
+            continue
+        tags[tag] = list(struct.unpack(bo + fmt[typ] * count, raw))
     return tags
+
+
+def _one_per_file(tags: Dict[int, Any], tag: int, default: int, what: str) -> int:
+    """The single value of a per-sample tag, refusing samples that differ."""
+    values = tags.get(tag)
+    if not values:
+        return default
+    if len(set(values)) != 1:
+        raise NgffSourceError(
+            f"This TIFF's samples have different {what} ({values}); a browser "
+            "image needs one data type for every channel."
+        )
+    return int(values[0])
+
+
+class SparseBytes:
+    """The parts of a file fetched so far, addressed by file offset.
+
+    Slicing a range that was not fetched raises :class:`FileHeaderNeedsMore`
+    for it, so a parser never mistakes an unfetched gap for zeros. That
+    mistake is easy with a zero-filled buffer: once a later read lands past
+    the gap, the gap looks like data, and an RGB TIFF's per-sample values
+    read there as a bit depth of 0.
+    """
+
+    def __init__(self, data: bytes = b""):
+        self._parts: List[Tuple[int, bytes]] = [(0, bytes(data))] if data else []
+
+    def add(self, offset: int, data: bytes) -> None:
+        if data:
+            self._parts.append((int(offset), bytes(data)))
+
+    def __len__(self) -> int:
+        return max((o + len(d) for o, d in self._parts), default=0)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self[key : key + 1][0]
+        start = key.start or 0
+        stop = len(self) if key.stop is None else key.stop
+        stop = min(stop, len(self))
+        if stop <= start:
+            return b""
+        for o, d in self._parts:
+            if o <= start and stop <= o + len(d):
+                return d[start - o : stop - o]
+        raise FileHeaderNeedsMore(start, stop - start)
 
 
 def parse_image_header(buf: bytes) -> Dict[str, Any]:
@@ -1549,17 +1628,24 @@ def parse_image_header(buf: bytes) -> Dict[str, Any]:
         )
     if buf[:2] in (b"II", b"MM") and len(buf) >= 16:
         tags = _tiff_first_ifd(buf)
-        if not tags.get(256) or not tags.get(257):
+
+        def first(tag, default=None):
+            values = tags.get(tag)
+            return values[0] if values else default
+
+        if not first(256) or not first(257):
             raise NgffSourceError("This TIFF does not state its width and height.")
-        bits = tags.get(258) or 1
-        kind = {1: "uint", 2: "int", 3: "float"}.get(tags.get(339) or 1, "uint")
-        code = tags.get(259) or 1
+        bits = _one_per_file(tags, 258, 1, "bit depths")
+        kind = {1: "uint", 2: "int", 3: "float"}.get(
+            _one_per_file(tags, 339, 1, "sample formats"), "uint"
+        )
+        code = first(259, 1) or 1
         info = {
             "format": "tiff",
-            "width": int(tags[256]),
-            "height": int(tags[257]),
+            "width": int(first(256)),
+            "height": int(first(257)),
             "dtype": f"{kind}{bits}",
-            "samples": int(tags.get(277) or 1),
+            "samples": int(first(277, 1) or 1),
             "compression": TIFF_COMPRESSION.get(code, f"code-{code}"),
         }
         if 322 in tags:
