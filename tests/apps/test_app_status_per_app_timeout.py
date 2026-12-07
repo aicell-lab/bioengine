@@ -601,55 +601,108 @@ def test_the_shipped_bound_is_the_measured_one():
     assert manager_module._PER_APP_STATUS_TIMEOUT_SECONDS == 30.0
 
 
+class _SharedActorStandIn(_Manager):
+    """The proxy actor's worker thread, as a resource with a declared width.
+
+    ``concurrency`` is the ONLY difference between the two arms below, which is
+    what makes them a pair rather than two unrelated tests: 1 is the actor as it
+    ships (created with no ``max_concurrency``, every method a plain ``def``, so
+    Ray serialises it onto one thread), and a value >= the number of
+    applications is the actor as bounding the reads actor-side would leave it.
+
+    WHY THE STALL IS AN EVENT THAT IS NEVER SET, and not a sleep.
+    The arm this replaces made the stuck application sleep 3.0 s while the bound
+    was lowered to 0.3 s, and then raced every application's coroutine to the
+    permit. ``asyncio.Lock`` is FIFO among WAITERS, so a survivor whose task
+    happened to reach the lock before the stuck one took it uncontended, found
+    no delay, and returned healthy -- and the arm read that scheduling accident
+    as the product having improved. Measured on CI: ``['alpha', 'stuck']``, i.e.
+    ``omega`` won the lock. Lengthening the sleep does not help, because the
+    winner returns in zero time however long the loser would have held it.
+
+    Here the permit is taken and NEVER returned for the duration of the call, so
+    there is no duration to race and no fast machine that can get in first.
+
+    WHY SURVIVORS WAIT ON ``_stall_established``.
+    So that "the stall exists before anyone else asks" is established rather
+    than hoped for. That await is inside the region the shipped
+    ``asyncio.wait_for`` can cancel, so with ``concurrency == 1`` the survivors
+    are cancelled at the bound deterministically.
+
+    WHY ``shield``.
+    In the real code the queue wait and the work both happen inside Ray, behind
+    ``.remote()``, where the caller's ``wait_for`` cannot reach them. Shielding
+    reproduces that: cancelling the local await does not release the thread.
+    """
+
+    #: Reads the stand-in actor will run at once. Overridden per arm.
+    concurrency = 1
+
+    def __init__(self, app_ids: List[str], stuck_id: str = "stuck") -> None:
+        super().__init__(app_ids, slow={})
+        self._stuck_id = stuck_id
+        self._permit = asyncio.Semaphore(self.concurrency)
+        #: Set by the stuck read once it OWNS a permit.
+        self._stall_established = asyncio.Event()
+        #: Never set during the call under test; set by `release()` afterwards.
+        self._release = asyncio.Event()
+
+    async def _get_app_status(
+        self, application_id: str, **_kwargs: Any
+    ) -> Dict[str, Any]:
+        self.reads_started.append(application_id)
+        if application_id == self._stuck_id:
+            async with self._permit:
+                self._stall_established.set()
+                await asyncio.shield(self._release.wait())
+                return _healthy(application_id)
+        await self._stall_established.wait()
+        async with self._permit:
+            return _healthy(application_id)
+
+    async def release(self) -> None:
+        """Let the shielded read finish, so no task outlives the arm.
+
+        The shielded wait survives the cancellation on purpose -- that is the
+        point of the arm -- so without this it would still be pending when the
+        loop closes, and a leaked task is noise that makes a real failure in
+        this file harder to read.
+        """
+        self._release.set()
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+
 @pytest.mark.asyncio
-async def test_a_stall_inside_the_shared_actor_is_not_fixed(bound):
+async def test_a_stall_in_a_single_threaded_actor_costs_the_survivors_too(bound):
     """PINS THE LIMITATION, so the narrowing in the docstring is checkable.
 
-    Found in review, and the reviewer was right: every other arm in this file
-    makes the stuck application sleep in ITS OWN coroutine, which is the case
-    `asyncio.wait_for` can actually cancel. The realistic stall is the opposite
-    one. A per-application read reaches ``BioEngineProxyActor`` three times, that
-    actor is created with no ``max_concurrency`` and every one of its methods is
-    a plain ``def``, so Ray serialises it onto one worker thread. ``wait_for``
-    cancels the local await; it cannot cancel work already running in the actor.
-    So the stuck application keeps the single thread, every other application's
-    call queues behind it, and the survivors are lost too.
+    A per-application read reaches ``BioEngineProxyActor`` three times and that
+    actor is single-threaded, so the stuck application keeps the one thread and
+    every other application's call queues behind it. ``wait_for`` cancels the
+    local await; it cannot cancel work already running in the actor. So the
+    survivors are lost too, and this arm asserts that CURRENT, UNFIXED outcome.
 
-    This arm reproduces that with a FIFO single-permit resource standing in for
-    the actor thread, and asserts the CURRENT, UNFIXED outcome: all three
-    applications come back unavailable.
+    IT IS AN ASSERTION ABOUT A LIMITATION, NOT ABOUT A FIX. It exists so that
+    bounding the reads actor-side turns it RED and tells whoever does that what
+    changed, instead of letting a real improvement land silently against a suite
+    that never described the gap.
 
-    ⚠ IT IS DELIBERATELY AN ASSERTION ABOUT A LIMITATION, NOT ABOUT A FIX. It
-    exists so that bounding the reads actor-side turns it RED and tells whoever
-    does that what changed, instead of letting a real improvement land silently
-    against a suite that never described the gap. When it goes red: the
-    limitation is gone, so delete this arm and narrow the ⚠ paragraphs in
-    `bounded_status` and in `get_app_status`'s docstring that cite it.
-
-    Without this arm the file would read as "one stuck app never costs the
-    others their status", which is the claim review refused -- and the arms would
-    all still pass, because none of them can see the shared thread.
+    When it does go red, the companion arm below is how you tell an improvement
+    from a flake: a real fix reddens THIS arm and leaves that one green, because
+    that one asserts the opposite outcome from the same scenario. Before, this
+    arm stood alone and a scheduling accident was indistinguishable from the
+    limitation being gone.
     """
     limit = bound(0.3)
-
-    class _SharedThread(_Manager):
-        """One permit, FIFO, never released early -- the actor's worker thread."""
-
-        def __init__(self, app_ids, slow):
-            super().__init__(app_ids, slow)
-            self._permit = asyncio.Lock()
-
-        async def _get_app_status(self, application_id: str, **kwargs: Any):
-            # The queue wait is NOT inside the cancellable region in the real
-            # code either: it happens inside Ray, behind `.remote()`.
-            async with self._permit:
-                delay = self._slow.get(application_id, 0.0)
-                if delay:
-                    await asyncio.shield(asyncio.sleep(delay))
-                return _healthy(application_id)
-
-    m = _SharedThread(["stuck", "alpha", "omega"], slow={"stuck": 3.0})
-    out = await m.call()
+    m = _SharedActorStandIn(["stuck", "alpha", "omega"])
+    assert m.concurrency == 1, "this arm is about the SERIALISED actor"
+    started = time.monotonic()
+    try:
+        out = await m.call()
+    finally:
+        await m.release()
+    elapsed = time.monotonic() - started
 
     assert sorted(out) == ["alpha", "omega", "stuck"]
     unavailable = [a for a, v in out.items() if v["status"] == "STATUS_UNAVAILABLE"]
@@ -657,8 +710,57 @@ async def test_a_stall_inside_the_shared_actor_is_not_fixed(bound):
         "the shared-thread stall no longer costs the survivors their status. "
         "That is an IMPROVEMENT, not a regression: the reads are now bounded "
         "where the stall actually happens. Delete this arm and narrow the two "
-        f"limitation paragraphs it is cited from. unavailable={unavailable!r}"
+        "limitation paragraphs it is cited from -- but FIRST check that "
+        "test_a_bounded_actor_lets_the_survivors_through is still green, "
+        "because if both arms moved together the stand-in changed, not the "
+        f"product. unavailable={unavailable!r}"
     )
-    # And the bound still did its job -- the call RETURNED rather than hanging,
-    # which is the part that is fixed even in this case.
-    assert limit > 0
+    # The call RETURNED rather than hanging, which is the part that IS fixed even
+    # in this case. A lower bound only: every survivor must sit out the whole
+    # timeout, so a slower machine can only make this larger. No upper bound is
+    # asserted, because that is the kind of assertion that made this arm flaky.
+    assert elapsed >= limit, f"the call returned before the bound: {elapsed:.3f}s"
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_actor_lets_the_survivors_through(bound):
+    """THE OTHER DIRECTION, and the half the arm above never had.
+
+    Same scenario, same stand-in class, same never-released permit for the stuck
+    application -- only the actor's width differs. With room for the other
+    reads, the survivors must come back with their real status while the stuck
+    one is reported unavailable.
+
+    This is what makes the pair an oracle. An arm that can only be read one way
+    is what let a lock race be reported as the limitation disappearing: whatever
+    outcome appeared, there was no second arm whose disagreement would have said
+    "the stand-in moved, not the product".
+    """
+    limit = bound(0.3)
+
+    class _Bounded(_SharedActorStandIn):
+        concurrency = 3  # >= len(app_ids): the stall no longer blocks the rest
+
+    m = _Bounded(["stuck", "alpha", "omega"])
+    assert m.concurrency >= 3, "this arm is about the BOUNDED actor"
+    started = time.monotonic()
+    try:
+        out = await m.call()
+    finally:
+        await m.release()
+    elapsed = time.monotonic() - started
+
+    assert sorted(out) == ["alpha", "omega", "stuck"]
+    unavailable = [a for a, v in out.items() if v["status"] == "STATUS_UNAVAILABLE"]
+    assert unavailable == ["stuck"], (
+        "with a bounded actor only the stuck application should be lost. If the "
+        "survivors are unavailable here, the stand-in is serialising when it was "
+        "asked not to -- so a red arm above would mean nothing. "
+        f"unavailable={unavailable!r}"
+    )
+    # The survivors kept their REAL entry, not merely a non-unavailable one: the
+    # whole point of the bound is that the rest of the reply is still usable.
+    assert out["alpha"]["status"] == "RUNNING"
+    assert out["alpha"]["running_version"] == "1.2.3"
+    assert out["omega"]["available_methods"] == ["ping"]
+    assert elapsed >= limit, f"the call returned before the bound: {elapsed:.3f}s"
