@@ -116,11 +116,23 @@ For the per-caller run listing, and what an id does and does not grant, see `lis
   (feed straight to `infer(embeddings=[…])`). With `embedding_upload_url` (a
   presigned PUT URL from `get_upload_url('.npz')`) the `.npz` is stored at your
   own URL instead — you keep the matching download URL for `infer`.
-- **`get_onnx_model(model_type="vit_l_lm", quantize=True)`**
-  The interactive prompt decoder as ONNX bytes (cached per model). Fetch once
-  per session, run with `onnxruntime-web`, decode each box locally using the
-  `compute_embedding` features. `compute_embedding` and `get_onnx_model` are
-  **micro-sam only** — cpsam has no encoder embedding or ONNX prompt decoder.
+- **`get_onnx_model(model_type="vit_l_lm", quantize=True, session_id=None)`**
+  The interactive prompt decoder as ONNX bytes. Fetch once per annotation
+  session, run with `onnxruntime-web`, decode each box locally using the
+  `compute_embedding` features. **Pass the same `session_id` you passed to
+  `compute_embedding`**, so both halves of the decode come from one model;
+  omit it and you get the published base model's decoder, which is what
+  every caller could already fetch. With a `session_id` only that run's
+  owner or a workspace administrator may have the decoder, because it is
+  derived from the run's fine-tuned weights — a caller who is neither is
+  refused whether or not the run exists. Cached per model type, per
+  quantization and, with a `session_id`, per state of the run's checkpoint
+  file — the same identity the resident model is keyed on, so a decoder
+  fetched while a run is still training is re-exported from reloaded weights
+  on the first request after the run writes better ones, rather than served
+  from either cache. `compute_embedding` and `get_onnx_model`
+  are **micro-sam only** — cpsam has no encoder embedding or ONNX prompt
+  decoder.
 - **`get_upload_url(file_type)`** Presigned S3 PUT URL for staging an input image
   (`.npy`/`.png`/`.tif`/`.jpg`) or an embedding bundle (`.npz`). **The one-hour
   figure covers BOTH the staged file and the URL** — the file is deleted about an
@@ -318,8 +330,8 @@ fine-tuned model (draft-only — see the method note above).
 ## Interactive annotation loop (Option A — in-browser decode)
 
 ```
-once per session:  onnx = get_onnx_model("vit_l_lm", quantize=True)
-once per image:    emb  = compute_embedding(img)
+once per session:  onnx = get_onnx_model("vit_l_lm", quantize=True, session_id=S)
+once per image:    emb  = compute_embedding(img, session_id=S)
 per user box:      decode locally via onnxruntime-web using onnx + emb.features   # no GPU
 auto pre-seg:      infer([img], "vit_l_lm") -> [{"output": int32 [H,W]}]          # propose-and-prune
 ```
@@ -516,17 +528,24 @@ enables both). Its sessions refuse `infer` with
 model type the call names, and its export is micro-SAM's SAM-only package
 (prompt inputs, no decoder).
 
-⚠ **The fine-tuned prompt head is not yet served to the browser.**
-`get_onnx_model` takes no session: it always exports the BASE model's prompt
-decoder for the model type. Meanwhile `compute_embedding(session_id=...)`
-returns embeddings from the session's FINE-TUNED encoder. A page that pairs the
-two decodes fine-tuned embeddings with the base decoder, a mixed-weights
-pairing. This applies to `microsam` sessions too. Until the decoder is served
-per session, an interactive session's improvement is intended to reach users
-through its exported package, but exporting a fine-tuned micro-SAM model
-currently fails inside micro-SAM's own packaging step (`export_sam_model`), for
-the automatic and interactive variants alike, so at present it does not reach
-them at all. Also: `infer(model_id=...)` on an exported interactive
+⚠ **The fine-tuned prompt head reaches the browser only if you ASK for it.**
+`get_onnx_model(session_id=...)` exports that run's fine-tuned prompt decoder;
+omitting `session_id` exports the BASE model's, as it always did. So a page that
+passes a `session_id` to `compute_embedding` and not to `get_onnx_model` still
+decodes fine-tuned embeddings with the base decoder — a mixed-weights pairing,
+and the one the two calls' defaults produce, because both default to the base
+model and only the embedding half is usually remembered. **Pass the same
+`session_id` to both.** Nothing reports the mismatch: there is no signature in
+the embedding that the decoder could check, and both halves are valid for the
+model type, so the page gets slightly worse masks rather than an error. This
+applies to `microsam` sessions too. An interactive session's improvement also
+reaches users through its exported package, independently of the browser path —
+though at the time of writing, building that package fails inside micro-SAM's
+own packaging step (`export_sam_model`) for the automatic and interactive
+variants alike, so the browser path is in practice the only one that works. That
+failure is separate from this one and is being fixed separately; it is recorded
+here because it is the reason passing a `session_id` to both calls matters now
+rather than later. Also: `infer(model_id=...)` on an exported interactive
 package is NOT refused by the feature check, because the package reports
 micro-SAM's own model type (`vit_b_lm`, not `vit_b_lm-interactive`). The
 call reaches the runtime, where there is no decoder for it to run.
