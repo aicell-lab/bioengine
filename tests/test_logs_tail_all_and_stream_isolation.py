@@ -205,6 +205,55 @@ assert (
     len(_OVERFLOW_STDOUT) > 3 * _CHUNK
 ), "fewer than 4 chunks, so stopping after 3 would never happen and the case is vacuous"
 
+#: The overflow cut lands EXACTLY ON a newline, so the retained region already
+#: begins at a whole line and no trim is owed -- the mirror image of
+#: ``_OVERFLOW_STDOUT``, where the same cut slices through a line.
+#:
+#: Both fixtures exercise the same source line. That line decides the flag from
+#: the byte before the overflow cut, and a wrong answer is a different kind of
+#: damage in each direction: read as mid-line when it is not, an intact line is
+#: thrown away; read as whole-line when it is not, the stream opens on a
+#: fragment. One fixture cannot show both, so there are two.
+#:
+#: Chunk 0 ends on a newline here ON PURPOSE. It makes the eviction's flag agree
+#: with the truth, so this case is red ONLY when the overflow line actively
+#: computes the wrong answer -- not when it is missing. Deleting the line leaves
+#: the eviction's correct ``True`` standing, which is what the mid-line fixture
+#: above is for.
+_AFTER_NL_FIRST = b"p" * (_CHUNK - 1) + b"\n"
+#: Sized so the overflow cut falls on this line's trailing newline, exactly.
+_AFTER_NL_SECOND = b"q" * (_OVERFLOW_CAP - _CHUNK - 1) + b"\n"
+_AFTER_NL_WHOLE = b"C" * 20_000
+_AFTER_NL_STDOUT = (
+    _AFTER_NL_FIRST + _AFTER_NL_SECOND + _AFTER_NL_WHOLE + b"\n" + b"z" * 100_000
+)
+#: 3 chunks arrive, chunk 0 is evicted, the remaining 2 are cut back to the cap.
+_AFTER_NL_DROPPED = _CHUNK + (2 * _CHUNK - _OVERFLOW_CAP)
+assert len(_AFTER_NL_FIRST) == _CHUNK and _AFTER_NL_FIRST.endswith(b"\n"), (
+    "chunk 0 is not exactly one chunk ending on a newline, so the eviction's "
+    "flag is not the correct True this case needs it to be"
+)
+assert _AFTER_NL_STDOUT[_AFTER_NL_DROPPED - 1 : _AFTER_NL_DROPPED] == b"\n", (
+    "the last byte the overflow cut drops is not a newline, so the retained "
+    "region does NOT already start at a whole line and this case is testing "
+    "the opposite of what it claims"
+)
+assert (
+    _AFTER_NL_STDOUT[_AFTER_NL_DROPPED : _AFTER_NL_DROPPED + len(_AFTER_NL_WHOLE)]
+    == _AFTER_NL_WHOLE
+), "the line that must survive is not the one the cut leaves at the front"
+assert _AFTER_NL_DROPPED > _CHUNK, (
+    "the overflow cut drops nothing beyond the evicted chunk, so the line this "
+    "case is about never runs"
+)
+assert (
+    len(_AFTER_NL_WHOLE) < _CHUNK
+), "the surviving line spans chunks, so it is not one retained line"
+assert len(_AFTER_NL_STDOUT) > 3 * _CHUNK, (
+    "fewer than 4 chunks, so stopping after 3 would never happen and the case "
+    "is vacuous"
+)
+
 #: ONE line longer than the retained window, with no newline anywhere in it.
 #:
 #: This is the case the whole-line promise cannot cover: there is no line break
@@ -731,6 +780,51 @@ def test_the_later_cut_decides_whether_the_front_is_mid_line(monkeypatch):
         "the overflow cut landed mid-line and the stream was not trimmed to a "
         f"line boundary, so it opens on a fragment: {out[1][:40]!r}... "
         f"({len(out[1])} chars, expected {len(_OVERFLOW_WHOLE)})"
+    )
+
+
+def test_an_overflow_cut_that_lands_on_a_newline_keeps_the_whole_next_line(
+    monkeypatch,
+):
+    """The other direction of the same decision, which was unpinned.
+
+    ``test_the_later_cut_decides_whether_the_front_is_mid_line`` above fails when
+    that line is DELETED. It does not fail when the line is replaced by a
+    constant ``False``, because forcing "always mid-line" only ever trims more,
+    and every other case in the file either expects a trim or never reaches the
+    overflow cut at all. So the whole-line regression this file exists to pin can
+    be reintroduced on the overflow path with the suite still green.
+
+    Here the cut lands precisely on a newline, so the retained bytes already open
+    on a whole line and trimming would eat it. Two independent signals say so:
+    the first retained line is the intact one, and the omitted-bytes count is the
+    two cuts alone, with nothing added for a line that was trimmed and then
+    counted as dropped.
+    """
+    monkeypatch.setattr(
+        "bioengine.cluster.proxy_actor._MAX_LOG_BYTES_PER_STREAM",
+        _OVERFLOW_CAP,
+        raising=False,
+    )
+    _install(
+        monkeypatch,
+        stdout=_AFTER_NL_STDOUT,
+        stderr=b"",
+        fail_after={"out": (3, ConnectionError("Connection broken: IncompleteRead"))},
+    )
+    out = _call(_actor(), actor_id="a1", tail=-1)["stdout"]
+    assert "omitted" in out[0], (
+        "the front was cut without the stream saying so; first line was: " f"{out[0]!r}"
+    )
+    assert out[1] == _AFTER_NL_WHOLE.decode(), (
+        "the overflow cut landed on a newline, so the first retained line was "
+        "already whole -- and it was trimmed away anyway: "
+        f"{out[1][:40]!r}... ({len(out[1])} chars, expected "
+        f"{len(_AFTER_NL_WHOLE)})"
+    )
+    assert f"{_AFTER_NL_DROPPED} earlier bytes" in out[0], (
+        "the omitted-bytes count is more than the two cuts dropped, so an "
+        f"intact line was trimmed and counted as dropped: {out[0]!r}"
     )
 
 
