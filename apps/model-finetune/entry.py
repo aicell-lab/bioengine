@@ -18,6 +18,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
@@ -1409,6 +1410,19 @@ class EntryApp:
             return await self._load_image_from_source(source)
         if isinstance(source, np.ndarray):
             return source
+        # A MAPPING THAT REACHED HERE IS NOT AN IMAGE, and `np.asarray` does not
+        # say so: handed a dict it returns a 0-d object array, which then
+        # travelled the whole training path as if it were pixels. So a dataset
+        # imported from remote image files trained to completion and reported
+        # success, having learnt from one opaque object per image. The readable
+        # mapping is the OME-Zarr region handled above; everything else is
+        # refused by name. See `UnreadableTrainingSource` for which three shapes
+        # land here and why this is not the remote-source fix.
+        #
+        # Narrowed to Mapping on purpose: a list or tuple of numbers IS a
+        # legitimate array-like and must keep working, so the fallback stays.
+        if isinstance(source, Mapping):
+            raise ngff_region.UnreadableTrainingSource(source)
         return np.asarray(source)
 
     async def _resolve_label_array(

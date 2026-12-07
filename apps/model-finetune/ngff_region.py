@@ -56,6 +56,62 @@ class RegionSourceError(ValueError):
     """A region reference that cannot be read as written."""
 
 
+# A stable code, so a caller or a page can tell "this dataset cannot be trained
+# on yet" from any other training failure without matching an English sentence.
+REFUSED_SOURCE_NOT_READABLE = "training_source_not_readable"
+
+
+class UnreadableTrainingSource(ValueError):
+    """A structured image source the trainer cannot read, refused BY NAME.
+
+    WHY THIS EXISTS RATHER THAN A FALLBACK. An image source arrives as an array,
+    a string, or a mapping describing where the pixels live. The readable
+    mapping is an OME-Zarr region, which ``is_region_source`` recognises by
+    shape. Any OTHER mapping used to reach ``np.asarray``, which does not fail
+    on a dict: it returns a **0-d object array** wrapping it. That array then
+    travelled the whole training path as if it were an image, so a dataset
+    imported from remote image files trained to completion and reported success,
+    having learnt from one opaque Python object per image.
+
+    The three mappings that land here, all of which this refuses:
+
+    * a kind this trainer cannot read yet -- the ``files`` kind, one URL per
+      channel, which needs a multi-channel assembly that does not exist here;
+    * an ``ngff`` record with no usable ``store_root``, which cannot be opened
+      and whose own reason ``parse_region_source`` already states;
+    * anything unrecognised, which is the case a fallback is least entitled to
+      guess at.
+
+    This is NOT the fix for reading remote sources, and it does not choose
+    between refusing them and reading them -- it removes a THIRD behaviour that
+    neither of those wants, because a loud refusal is better than a trained
+    model nobody can tell is worthless.
+    """
+
+    def __init__(self, source: Any) -> None:
+        self.code = REFUSED_SOURCE_NOT_READABLE
+        kind = ""
+        if isinstance(source, dict):
+            kind = str(source.get("kind") or "").strip()
+        self.kind = kind
+        named = f"kind={kind!r}" if kind else "no 'kind' field"
+        detail = ""
+        if kind == NGFF_SOURCE_KIND:
+            detail = (
+                " An OME-Zarr source IS readable here, but this one carries no "
+                "usable 'store_root', so there is nothing to open."
+            )
+        super().__init__(
+            redact_store_credential(
+                f"{REFUSED_SOURCE_NOT_READABLE}: this image is described by a "
+                f"structured source ({named}) that training cannot read, so it "
+                "is refused rather than guessed at." + detail + " Nothing was "
+                "trained. Use a dataset whose images training can read, or wait "
+                "for support for this source kind."
+            )
+        )
+
+
 def is_region_source(source: Any) -> bool:
     """True for a reference this module can read.
 
