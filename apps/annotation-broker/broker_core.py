@@ -2966,6 +2966,28 @@ PUBLIC_DATASET_FIELDS = (
     "image_count",
 )
 
+# What a SCREENING LINK HOLDER is served from `get_dataset`, for the same
+# reason `PUBLIC_DATASET_FIELDS` exists one comment above: an allow-list is only
+# ever wrong by serving too little, and a redaction has to be right about every
+# field the record gains later, chosen by somebody who was not thinking about
+# screening.
+#
+# `labels` is what the request is for -- the annotate page cannot save into a
+# label it does not know the name of. `role` lets the page branch without
+# guessing from what is missing. `public` is already world-readable by
+# definition. `owner` is NOT here: it is a stable account identifier for a named
+# individual, and a link holder was sent one URL and never joined anything.
+#
+# Nothing per-image is here, and nothing per-image may be added. The dataset's
+# image list is what a screening link is scoped AGAINST, so serving it here
+# would undo the scope while every per-image check still passed.
+SCREENING_DATASET_FIELDS = (
+    "artifact_id",
+    "labels",
+    "public",
+    "role",
+)
+
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 
 
@@ -3724,6 +3746,43 @@ def revoke_screening_grant(doc: Any, *, revoked_at: float) -> Dict[str, Any]:
     return out
 
 
+def screening_grant_dataset_refusal(
+    doc: Any, *, artifact_id: str, now: float
+) -> Optional[str]:
+    """None if this grant is usable on this dataset AT ALL, else a stable code.
+
+    THE SCOPE IS NOT CHECKED HERE. That is stated in the name rather than left
+    for a reader to notice, because this is the permissive half of the question
+    `screening_grant_refusal` asks: is the link live, and was it issued for this
+    dataset. It answers nothing about any particular image.
+
+    It exists because one request a screening caller has to make names no image.
+    The annotate page reads the dataset to learn which labels it may annotate
+    into before it can annotate into one, and there is no stem to check a scope
+    against at that moment.
+
+    A SEPARATE FUNCTION rather than an `image_stem=None` default on
+    `screening_grant_refusal`, and the difference is not stylistic. A default
+    would make the permissive question askable by accident on every per-image
+    path: a caller who simply forgot the stem would get a pass where they should
+    get a `TypeError`. Here the permissive answer has to be asked for by name,
+    and a method that reaches for it is visible in review.
+
+    A caller using this must return nothing that is per-image, since nothing
+    here establishes that the holder may see any given image.
+    """
+    parsed = parse_screening_grant(doc)
+    if parsed is None:
+        return SCREENING_REFUSED_UNKNOWN
+    if parsed["revoked_at"] is not None:
+        return SCREENING_REFUSED_REVOKED
+    if float(now) > parsed["expires_at"]:
+        return SCREENING_REFUSED_EXPIRED
+    if parsed["artifact_id"] != artifact_id:
+        return SCREENING_REFUSED_WRONG_DATASET
+    return None
+
+
 def screening_grant_refusal(
     doc: Any, *, artifact_id: str, image_stem: str, now: float
 ) -> Optional[str]:
@@ -3737,16 +3796,17 @@ def screening_grant_refusal(
     ahead of expired, because somebody withdrew it and that is what the holder
     needs to know; scope is checked after both, so a holder of a dead link is
     told it is dead rather than that they picked the wrong image.
+
+    The checks before the scope one are DELEGATED to
+    `screening_grant_dataset_refusal` rather than repeated, so the two cannot
+    come to disagree about whether a revoked link is revoked. The scope check is
+    the only thing this adds.
     """
+    code = screening_grant_dataset_refusal(doc, artifact_id=artifact_id, now=now)
+    if code is not None:
+        return code
+    # Non-None: the delegate returns `unknown` for anything it cannot parse.
     parsed = parse_screening_grant(doc)
-    if parsed is None:
-        return SCREENING_REFUSED_UNKNOWN
-    if parsed["revoked_at"] is not None:
-        return SCREENING_REFUSED_REVOKED
-    if float(now) > parsed["expires_at"]:
-        return SCREENING_REFUSED_EXPIRED
-    if parsed["artifact_id"] != artifact_id:
-        return SCREENING_REFUSED_WRONG_DATASET
     if image_stem not in parsed["image_stems"]:
         return SCREENING_REFUSED_OUT_OF_SCOPE
     return None

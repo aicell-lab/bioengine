@@ -58,7 +58,7 @@ class Am:
         return f"https://signed.invalid/read/{file_path}"
 
 
-def _broker(monkeypatch, *, role="manager", user="u1", labels=None):
+def _broker(monkeypatch, *, role="manager", user="u1", labels=None, metadata=None):
     """A broker whose only fakes are the store and the role lookup.
 
     `_authorise_image` -- the thing under test -- is NOT patched, and neither is
@@ -71,6 +71,11 @@ def _broker(monkeypatch, *, role="manager", user="u1", labels=None):
     other arm uses, and is overridable so a dataset with NO label can be built:
     that is a dataset an annotator cannot save into, and minting a link for one
     hands somebody a URL that fails at the end.
+
+    `metadata` is the rest of the stored record, for the arms that care what a
+    read of it hands back rather than only what it permits. It defaults to
+    nothing, because every arm in this file is about permission and a record
+    with an owner in it would only be scenery here.
     """
     b = bk.AnnotationBroker()
     am = Am()
@@ -78,7 +83,8 @@ def _broker(monkeypatch, *, role="manager", user="u1", labels=None):
 
     monkeypatch.setattr(b, "_canonical_id", lambda a: a)
 
-    meta = {"labels": [{"name": LABEL}] if labels is None else list(labels)}
+    meta = dict(metadata) if metadata else {}
+    meta["labels"] = [{"name": LABEL}] if labels is None else list(labels)
 
     def _metadata_or_raise(artifact_id):
         if artifact_id not in (ARTIFACT, OTHER_ARTIFACT):
