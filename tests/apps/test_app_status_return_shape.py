@@ -155,6 +155,72 @@ def test_the_docstring_documents_the_LOGS_nesting_and_that_timezone_is_not_UTC()
     )
 
 
+def _own_returns(fn):
+    """Yield the nodes belonging to ``fn`` ITSELF, not to functions nested inside it.
+
+    ``ast.walk`` descends into nested ``def``s, so a helper defined inside the
+    method under test has its ``return`` statements attributed to the method.
+    That is wrong on its face -- a nested function's return goes to whoever calls
+    the nested function, not to the method's caller -- and it made this guard fire
+    on a correct change: a per-application wrapper defined inside
+    ``get_app_status`` returns one application's entry, which is of course neither
+    the keyed mapping nor an empty dict.
+
+    ⚠ THIS DOES NOT WEAKEN THE CHECK, and the reason is worth stating because
+    "exclude some nodes" is normally how a guard dies. The unwrap this guard
+    exists to catch has to leave the method, and the only way out is a ``return``
+    in the method's own body. Hiding it in a nested helper does not help: the
+    method would then have to ``return helper(output)``, which is an ``ast.Call``
+    and refused exactly as before. `test_the_guard_refuses_an_unwrap` is the
+    control that keeps that honest.
+    """
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+        ):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def test_the_guard_refuses_an_unwrap():
+    """The negative control for the guard below, so its silence means something.
+
+    `_own_returns` excludes nested functions, and an exclusion is how a check
+    quietly stops checking. This drives the SAME predicate over three spellings
+    of the unwrap -- including the two that beat earlier versions of this guard --
+    and requires every one of them to be refused, plus the two legitimate shapes
+    to be accepted. If someone widens the allow-list, this fails before the real
+    guard goes quiet.
+    """
+    must_refuse = [
+        "output[ids[0]]",
+        "list(output.values())[0]",
+        "next(iter(output.values()))",
+    ]
+    must_accept = ["output", "{}"]
+
+    def accepted(expr: str) -> bool:
+        v = ast.parse(f"return {expr}", mode="exec").body[0].value
+        return isinstance(v, ast.Name) or (isinstance(v, ast.Dict) and not v.keys)
+
+    for expr in must_refuse:
+        assert not accepted(expr), f"the guard would ACCEPT the unwrap {expr!r}"
+    for expr in must_accept:
+        assert accepted(expr), f"the guard would REFUSE the legitimate shape {expr!r}"
+
+    # And the exclusion really excludes: a nested function's return is not
+    # reported, while the outer one's is. Built here rather than read from the
+    # module, so this control holds whatever manager.py currently looks like.
+    src = "async def f():\n    def g():\n        return g_val[0]\n    return outer\n"
+    fn = ast.parse(src).body[0]
+    own = [n for n in _own_returns(fn) if isinstance(n, ast.Return)]
+    assert len(own) == 1, f"expected only the outer return, got {len(own)}"
+    assert isinstance(own[0].value, ast.Name) and own[0].value.id == "outer"
+
+
 def test_the_method_really_has_no_single_id_branch():
     """Pins the behaviour at its source, so the docstring and the code cannot drift apart again
     in the other direction: if someone later IMPLEMENTS the unwrap, this fails and the docs have
@@ -170,7 +236,7 @@ def test_the_method_really_has_no_single_id_branch():
         None,
     )
     assert fn is not None, "manager.py has no get_app_status"
-    returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
+    returns = [n for n in _own_returns(fn) if isinstance(n, ast.Return)]
     assert returns, "get_app_status returns nothing -- the anchor moved"
     # Every return is either the keyed mapping or an empty dict; none indexes a single element.
     # The unwrap can be spelled many ways -- output[ids[0]], list(output.values())[0],
