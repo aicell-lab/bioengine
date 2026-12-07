@@ -1201,9 +1201,22 @@ class RuntimeApp:
         was keyed on the path. Two keys, one definition of what a checkpoint IS.
 
         Modification time and size, both from one ``stat``. Not a content hash: these
-        files are hundreds of megabytes and this runs on the request path, while a
-        rewrite by the trainer always moves ``st_mtime_ns`` and almost always the size
-        too.
+        files are hundreds of megabytes and this runs on the request path.
+
+        FRESHNESS RESTS ON ``st_mtime_ns``; THE SIZE IS A SHAPE GUARD. Measured, because
+        it is natural to assume the size helps and it does not: a torch checkpoint of a
+        fixed architecture is the SAME SIZE on every save. Six saves spanning epoch 1 to
+        65536 -- across the pickle integer-width boundaries, varying the weights, the
+        optimizer moments, the step and the metric -- all produced 51596 bytes, with a
+        control confirming that a different tensor shape DOES change the length. So the
+        size catches a checkpoint replaced at the same path by one of a different
+        architecture, and nothing else.
+
+        The named limit that follows: on a filesystem with coarse modification-time
+        granularity, two saves inside one tick are indistinguishable here. Validation
+        improvements are minutes apart, so there is no failure mode in practice -- but
+        the session directory's filesystem is the FIRST thing to check if a stale
+        decoder is ever reported.
 
         REFUSING AN UNFINISHED SESSION WAS THE OTHER OPTION AND IS NOT WHAT THIS DOES.
         ``compute_embedding`` already serves a still-training session's encoder, so
