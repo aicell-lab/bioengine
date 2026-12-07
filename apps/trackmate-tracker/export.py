@@ -340,13 +340,21 @@ def to_ctc(session: TrackingSession, masks: Optional[List[np.ndarray]] = None):
     """Cell Tracking Challenge result: ``res_track.txt`` text and relabelled masks.
 
     If ``masks`` are given (one per frame, in order), they are relabelled so
-    that each pixel carries its CTC label.
+    that each pixel carries its CTC label. ``masks="maps"`` returns, instead,
+    ``{frame: {mask label: CTC label}}`` for relabelling on the caller's side.
     """
     fin = session.finalize()
     offs = np.cumsum([0] + [len(f) for f in session.frames])
     frame_of = np.asarray(session.frame_numbers)[fin["spot_frame_index"]] if offs[-1] else np.zeros(0, int)
     lab, rows = ctc_segments(frame_of, fin["edges"])
     text = "".join(f"{l} {b} {e} {p}\n" for l, b, e, p in rows)
+    if masks == "maps":
+        maps = {}
+        for fi, f in enumerate(session.frames):
+            maps[int(session.frame_numbers[fi])] = {
+                int(l): int(c) for l, c in zip(f.labels, lab[offs[fi]: offs[fi + 1]])
+            }
+        return text, maps
     out_masks = None
     if masks is not None:
         out_masks = []

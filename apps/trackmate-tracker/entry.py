@@ -26,6 +26,7 @@ are imported inside the modules this one imports lazily.
 
 import asyncio
 import io
+import json
 import os
 import time
 import uuid
@@ -386,7 +387,6 @@ class TrackmateTracker:
 
     async def _fit(self, out: Dict[str, Any], names: List[str]) -> None:
         """Move the largest tables to download URLs until the result fits one RPC message."""
-        import json
 
         import msgpack
 
@@ -419,8 +419,13 @@ class TrackmateTracker:
         elif fmt == "csv":
             files = {f"{k}.csv": v for k, v in ex.to_csv(tabs).items()}
         else:
-            text, _ = ex.to_ctc(sess)
-            files = {"res_track.txt": text}
+            text, maps = ex.to_ctc(sess, "maps")
+            files = {
+                "res_track.txt": text,
+                # {frame: {mask label: CTC label}}, to relabel the masks the
+                # caller holds into CTC result masks (maskTTT.tif).
+                "label_maps.json": json.dumps({str(k): {str(a): b for a, b in v.items()} for k, v in maps.items()}),
+            }
         out = {}
         for name, text in files.items():
             if len(text) <= MAX_INLINE_EXPORT_BYTES:
