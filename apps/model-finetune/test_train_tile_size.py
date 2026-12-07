@@ -181,7 +181,13 @@ async def test_the_guard_does_not_fire_for_a_microsam_model() -> None:
 def test_only_cpsam_has_a_fixed_tile() -> None:
     """The table the guard reads. If a future model type is added here, the refusal
     above extends to it automatically, so the table is worth pinning."""
-    assert entry.CELLPOSE_FIXED_TILE_SIZE == {"cpsam": 256}
+    # The table moved onto the trainer spec with the trainer interface.
+    import trainers
+
+    assert dict(trainers.CELLPOSE.fixed_tile_size) == {"cpsam": 256}
+    assert not any(
+        s.fixed_tile_size for s in trainers.BUILTINS if s is not trainers.CELLPOSE
+    )
 
 
 def test_the_parameter_is_advertised_as_cellpose_only() -> None:
