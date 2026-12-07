@@ -812,6 +812,7 @@ GATED_BY_RUN_ID = {
     "export_model",  # builds a publishable package from its checkpoint
     "contribute",  # publishes its checkpoint into the shared pool
     "start_training",  # only when resume_session_id is supplied; see the tests above
+    "get_onnx_model",  # only when session_id is supplied; see below
 }
 # WHICH RULE APPLIES IS DECIDED BY WHETHER THE CALL HANDS OUT OR CREATES
 # WEIGHTS -- not by whether it touches them.
@@ -899,6 +900,14 @@ def test_each_set_is_exactly_what_the_ruling_says():
         "export_model",
         "contribute",
         "start_training",
+        # Added by ruling, not by refactor: a prompt decoder exported from a
+        # named session IS that session's weights, in the form a browser can
+        # run. Asked without a session the same method hands back the published
+        # base model and is open, which is why the entry here is conditional in
+        # exactly the way `start_training`'s is. The conditionality itself is
+        # asserted in `test_run_id_capability.py`, which checks that every
+        # caller gate in the method sits inside the branch on that parameter.
+        "get_onnx_model",
     }, "the owner-or-admin set changed; that needs a ruling, not an edit here"
     assert READ_ONLY_BY_RUN_ID == {
         "get_training_status",

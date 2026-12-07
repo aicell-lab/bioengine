@@ -760,15 +760,36 @@ class RuntimeApp:
 
     def _ensure_model(self, model_type: str, checkpoint: Optional[str] = None):
         """Load (predictor, AIS segmenter), reusing the resident pair when the
-        (model_type, checkpoint) is unchanged. A generalist (no checkpoint) loads
-        its pinned encoder + AIS decoder from the zoo cache; ``checkpoint`` serves a
-        fine-tuned ``best.pt``. Blocking — call via ``asyncio.to_thread`` under the
-        GPU lock.
+        (model_type, checkpoint, checkpoint file identity) is unchanged. A
+        generalist (no checkpoint) loads its pinned encoder + AIS decoder from
+        the zoo cache; ``checkpoint`` serves a fine-tuned ``best.pt``. Blocking
+        — call via ``asyncio.to_thread`` under the GPU lock.
+
+        THE PATH IS PART OF THE KEY BUT IT IS NOT A VERSION, which is the whole
+        reason ``_checkpoint_stamp`` is in here as well. ``best.pt`` is rewritten
+        in place whenever validation improves, so one path names different
+        weights at different moments and a path-only key makes every later load
+        a hit on the weights that happened to be there first.
+
+        Found in review, and it is the half that matters: widening only the ONNX
+        BYTES cache was not enough. The re-export that the new bytes key
+        correctly asked for came straight back through here as a residency hit,
+        re-exported the OLD resident weights, and stored them under the NEW
+        stamp — a stale decoder behind a key that looks fresh. ``_encode`` reads
+        the same residency, so the claim that the embedding side "goes on
+        reloading the newest best.pt" was false for the same reason. One stamp
+        in both keys is what makes the two halves agree.
+
+        On a single replica this was mostly unreachable, because
+        ``start_training`` holds the GPU lock for a whole run and releases the
+        model first. ``RuntimeApp`` autoscales, though, and a queue of waiting
+        requests is exactly what triggers an upscale — so a second replica can
+        hold a session resident while the first trains it.
         """
         from micro_sam.automatic_segmentation import get_predictor_and_segmenter
 
         device = self._device()
-        key = (model_type, checkpoint)
+        key = (model_type, checkpoint, self._checkpoint_stamp(checkpoint))
         if key != self._loaded_key:
             self._release_model()
             label = f"{model_type}" + (
@@ -908,8 +929,16 @@ class RuntimeApp:
         instances = segmenter.generate(**generate_kwargs)
         return np.asarray(instances).astype(np.int32)
 
-    def _export_onnx(self, model_type: str, quantize: bool) -> bytes:
-        """Export the lightweight SAM prompt decoder to ONNX bytes. Blocking."""
+    def _export_onnx(
+        self, model_type: str, quantize: bool, checkpoint: Optional[str] = None
+    ) -> bytes:
+        """Export the lightweight SAM prompt decoder to ONNX bytes. Blocking.
+
+        With ``checkpoint`` the decoder comes from that fine-tuned session, so the
+        browser decodes embeddings with the same weights that produced them. This was
+        the only one of ``_ensure_model``'s call sites in this file that passed no
+        checkpoint, which is what made interactive annotation mix two models.
+        """
         import tempfile
         import warnings
 
@@ -920,7 +949,7 @@ class RuntimeApp:
         from segment_anything.utils.onnx import SamOnnxModel
 
         device = self._device()
-        predictor, _ = self._ensure_model(model_type)
+        predictor, _ = self._ensure_model(model_type, checkpoint)
         sam = predictor.model
         with tempfile.TemporaryDirectory() as tmp:
             onnx_path = Path(tmp) / f"{model_type}.onnx"
@@ -1117,18 +1146,100 @@ class RuntimeApp:
         self,
         model_type: str = "vit_l_lm",
         quantize: bool = True,
+        checkpoint: Optional[str] = None,
     ) -> bytes:
-        cache_key = f"{model_type}:{quantize}"
+        """The prompt decoder as ONNX bytes, from ``checkpoint`` when one is given.
+
+        ``checkpoint`` is PART OF THE CACHE KEY, not just an argument. The encoder side
+        (``compute_embedding``) already serves a fine-tuned session, so without the
+        checkpoint in the key a second session asking for its own decoder would be handed
+        the first session's bytes — the wrong weights, cached, for every later caller, and
+        with nothing raising. Widening the key is therefore the correctness change and
+        threading the argument is only the plumbing.
+
+        THE PATH IS NOT A VERSION, which is why the key carries the file's identity as
+        well. ``best.pt`` is rewritten in place every time validation improves, so one
+        path names a different set of weights at different moments. Asked for a session's
+        decoder while that session is still training, a path-only key would cache one
+        intermediate decoder for the life of the replica, and the mixed-weights pairing
+        this whole change removes would quietly come back, now between two fine-tuned
+        states instead of between fine-tuned and base.
+
+        Widening THIS key is not sufficient on its own, which is the correction a review
+        round earned: ``_ensure_model``'s resident-model key was keyed on the path too,
+        so the re-export this key correctly asked for came back as a residency hit and
+        re-exported the stale weights under the new stamp. Both keys carry the stamp now.
+        Do not narrow one without the other — a stale answer behind a fresh-looking key
+        is harder to see than no key at all.
+        """
+        cache_key = (
+            f"{model_type}:{quantize}:{checkpoint or ''}:"
+            f"{self._checkpoint_stamp(checkpoint)}"
+        )
         if cache_key in self._onnx_cache:
             return self._onnx_cache[cache_key]
-        logger.info(f"📦 Exporting ONNX prompt decoder for '{model_type}'...")
+        label = f"{model_type}" + (f" (finetuned: {checkpoint})" if checkpoint else "")
+        logger.info(f"📦 Exporting ONNX prompt decoder for '{label}'...")
+        # Unconditional, as before: a generalist export needs the pinned zoo files, and
+        # seeding is idempotent, so a session export paying for it is a cost rather than
+        # a behaviour change. Narrowing it is a separate question from this one.
         await self._seed_generalist_base(model_type)
         async with self._gpu_lock:
             onnx_bytes = await asyncio.to_thread(
-                self._export_onnx, model_type, quantize
+                self._export_onnx, model_type, quantize, checkpoint
             )
         self._onnx_cache[cache_key] = onnx_bytes
         return onnx_bytes
+
+    @staticmethod
+    def _checkpoint_stamp(checkpoint: Optional[str]) -> str:
+        """What identifies a checkpoint FILE, for BOTH caches keyed on one.
+
+        Used by ``export_onnx``'s bytes cache and by ``_ensure_model``'s resident-model
+        key. It has to be both: the bytes cache alone asks for a re-export and then gets
+        the OLD weights back, because the re-export loads through the residency and that
+        was keyed on the path. Two keys, one definition of what a checkpoint IS.
+
+        Modification time and size, both from one ``stat``. Not a content hash: these
+        files are hundreds of megabytes and this runs on the request path.
+
+        FRESHNESS RESTS ON ``st_mtime_ns``; THE SIZE IS A SHAPE GUARD. Measured, because
+        it is natural to assume the size helps and it does not: a torch checkpoint of a
+        fixed architecture is the SAME SIZE on every save. Six saves spanning epoch 1 to
+        65536 -- across the pickle integer-width boundaries, varying the weights, the
+        optimizer moments, the step and the metric -- all produced 51596 bytes, with a
+        control confirming that a different tensor shape DOES change the length. So the
+        size catches a checkpoint replaced at the same path by one of a different
+        architecture, and nothing else.
+
+        The named limit that follows: on a filesystem with coarse modification-time
+        granularity, two saves inside one tick are indistinguishable here. Validation
+        improvements are minutes apart, so there is no failure mode in practice -- but
+        the session directory's filesystem is the FIRST thing to check if a stale
+        decoder is ever reported.
+
+        REFUSING AN UNFINISHED SESSION WAS THE OTHER OPTION AND IS NOT WHAT THIS DOES.
+        ``compute_embedding`` already serves a still-training session's encoder, so
+        refusing the decoder for the same session would put the two halves back out of
+        step — in the opposite direction, and without telling the caller anything they
+        could act on. Keying on the file's identity keeps them in step instead: each
+        state of the checkpoint gets its own entry on both sides, and a session that has
+        stopped training has a stable one.
+
+        A rewrite landing between this ``stat`` and the export leaves an entry keyed to
+        the state the file was in when the export started, which is the same one-request
+        window every reader of a file being rewritten has. The next request stats the
+        new file, misses, and exports again.
+        """
+        if not checkpoint:
+            return ""
+        try:
+            stat = os.stat(checkpoint)
+        except OSError:
+            # The export below will raise on the same missing file, and the cache is
+            # only written after it returns, so nothing is stored under this.
+            return "unstattable"
+        return f"{stat.st_mtime_ns}:{stat.st_size}"
 
     def _subprocess_env(self) -> Dict[str, str]:
         """Inherit the replica env (incl. Ray's CUDA_VISIBLE_DEVICES) minus secrets."""
