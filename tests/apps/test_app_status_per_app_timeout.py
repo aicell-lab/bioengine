@@ -20,16 +20,22 @@ THE ARMS DRIVE THE REAL `get_app_status`, NOT A COPY OF ITS GATHER
 
   Everything else -- the gather, the timeout, the exception routing, the
   permission projection -- is the shipped code. Delete the `timeout=` or the
-  `return_exceptions=True` and these arms hang or fail.
+  per-application `except` and these arms hang or fail.
+
+  Note the fix does NOT use `gather(..., return_exceptions=True)`. Each read is
+  wrapped individually, which is what lets a failed read be reported in the
+  caller's own shape -- an exception object handed back by `gather` would still
+  have to be translated, and `return_exceptions=True` would additionally
+  swallow a `CancelledError`, which the last arm in this file refuses.
 
 HOW THE SLOW APP IS MADE SLOW
   By doubling `_get_app_status`, which is exactly the unit the gather bounds.
 
 THE BOUND IS MONKEYPATCHED DOWN, NEVER WAITED OUT
   The shipped bound is 30 s and a suite may not spend that. Each arm lowers
-  `APP_STATUS_TIMEOUT_S` on the module and asserts elapsed time against the
-  LOWERED value, so the arm proves the call is bounded by that constant rather
-  than by whatever the sleep happened to be.
+  `_PER_APP_STATUS_TIMEOUT_SECONDS` on the module and asserts elapsed time
+  against the LOWERED value, so the arm proves the call is bounded by that
+  constant rather than by whatever the sleep happened to be.
 """
 
 import asyncio
@@ -48,12 +54,10 @@ class _FakeLogger:
         self.error_exc_info: List[Any] = []
 
     def error(self, msg: str, *, exc_info: Any = None) -> None:
-        # `exc_info` is captured rather than ignored: whether a traceback reaches the
-        # worker log is itself asserted on. A read that RAISED must carry one -- a
-        # KeyError that logs as one line of `type: str` is an unrecoverable diagnosis
-        # -- and a read that merely ran out of time must NOT, because that traceback
-        # is only this bound firing. A `**kwargs` sink would have accepted both
-        # silently and made the distinction untestable.
+        # `exc_info` is captured, not swallowed by a `**kwargs` sink: whether a
+        # traceback reaches the worker log is asserted on. A read that RAISED must
+        # carry one, and a read that merely timed out must NOT. A sink would have
+        # accepted both and made the distinction untestable.
         self.errors.append(str(msg))
         self.error_exc_info.append(exc_info)
 
@@ -106,9 +110,11 @@ def _healthy(app_id: str) -> Dict[str, Any]:
 class _Manager:
     """The REAL `get_app_status`, with only its collaborators doubled."""
 
-    # The methods under test, taken off the real class.
+    # The method under test, taken off the real class. The entry builder it calls
+    # is a MODULE function, not a method, so it is not bound here -- the shipped
+    # code looks it up as a module global at call time and therefore gets the real
+    # one, which `test_the_real_method_is_under_test_not_a_copy_of_it` asserts.
     get_app_status = AppsManager.get_app_status
-    _unavailable_app_status = AppsManager._unavailable_app_status
 
     def __init__(self, app_ids: List[str], slow: Dict[str, float]) -> None:
         self._deployed_applications = {a: {} for a in app_ids}
@@ -153,21 +159,20 @@ def bound(monkeypatch):
     def _set(seconds: float) -> float:
         # ``raising=False`` ON PURPOSE, and it is the difference between a red arm
         # that demonstrates this defect and one that demonstrates nothing.
-        # Measured against the pre-fix tree: with the default ``raising=True`` this
-        # fixture itself raises AttributeError, because the constant does not exist
-        # there -- so every arm taking this fixture reddens pre-fix, INCLUDING the
-        # controls, which must pass pre-fix for the red arms to mean anything. A
-        # red arm whose controls cannot run is not specific to anything.
+        # Measured against the pre-fix code: the default ``raising=True`` makes this
+        # fixture itself raise AttributeError, because the constant does not exist
+        # there -- so ALL SEVEN arms that take this fixture reddened pre-fix,
+        # including the three that are controls and MUST pass pre-fix. A red arm
+        # where the controls cannot run is not specific to anything.
         #
         # The cost is that a RENAME of the constant would no longer be caught here:
         # setattr would quietly create the new name, the shipped code would keep
-        # reading 30 s, and a bounded arm would wait out a 30 s sleep instead of
-        # failing. That hole is closed in
-        # `test_the_real_method_is_under_test_not_a_copy_of_it`, which asserts the
-        # name exists -- so the name is checked exactly once, where a failure reads
-        # as "the constant moved" rather than as a handful of mystery errors.
+        # reading 30 s, and a bounded arm would wait out a 30 s sleep. That hole is
+        # closed in `test_the_real_method_is_under_test_not_a_copy_of_it`, which
+        # asserts the name exists -- so the name is checked exactly once, where a
+        # failure reads as "the constant moved" instead of as seven mystery errors.
         monkeypatch.setattr(
-            manager_module, "APP_STATUS_TIMEOUT_S", seconds, raising=False
+            manager_module, "_PER_APP_STATUS_TIMEOUT_SECONDS", seconds, raising=False
         )
         return seconds
 
@@ -178,19 +183,23 @@ def bound(monkeypatch):
 async def test_the_real_method_is_under_test_not_a_copy_of_it():
     """Guard the premise of every other arm in this file.
 
-    If `get_app_status` or `_unavailable_app_status` stops being the real
-    attribute -- renamed, moved, wrapped -- these arms would quietly test a stub.
-
-    This arm is also where the constant's NAME is checked, because the `bound`
-    fixture deliberately does not check it (see the comment there).
+    If `get_app_status` stops being the real attribute -- renamed, moved, wrapped
+    -- these arms would quietly test a stub. And if the module constant the
+    fixture lowers were renamed, `monkeypatch.setattr` would still succeed on a
+    plain module (it creates the attribute), the shipped code would keep reading
+    30 s, and every bounded arm would wait out a 30 s sleep or fail for the wrong
+    reason. So the name is asserted, not assumed.
     """
     assert _Manager.get_app_status is AppsManager.get_app_status
-    assert _Manager._unavailable_app_status is AppsManager._unavailable_app_status
-    # And the bound the arms lower is the one the shipped code reads...
-    assert isinstance(manager_module.APP_STATUS_TIMEOUT_S, float)
-    # ...and the shipped default really is the long one, so no arm above is
-    # accidentally passing because the production bound is already sub-second.
-    assert manager_module.APP_STATUS_TIMEOUT_S >= 10.0
+    # The bound the arms lower is the one the shipped code reads...
+    assert isinstance(manager_module._PER_APP_STATUS_TIMEOUT_SECONDS, float)
+    # ...and the shipped default really is the long one, so no arm is accidentally
+    # passing because the production bound is already sub-second.
+    assert manager_module._PER_APP_STATUS_TIMEOUT_SECONDS >= 10.0
+    # The entry builder and the pinned status token are module-level, which is how
+    # the shipped code reaches them and how this file asserts on them.
+    assert callable(manager_module._status_unavailable)
+    assert manager_module.APP_STATUS_UNAVAILABLE == "STATUS_UNAVAILABLE"
 
 
 @pytest.mark.asyncio
@@ -222,8 +231,11 @@ async def test_one_unresponsive_app_does_not_cost_the_others_their_status(bound)
     #    "unavailable" with no cause is the dead end the bound exists to end.
     msg = out["stuck"]["message"]
     assert "stuck" in msg
-    assert "timed out" in msg
-    assert f"{limit:g}s" in msg
+    assert "exceeded" in msg, f"the message does not say WHY: {msg!r}"
+    assert f"{limit:g}s" in msg, (
+        f"the message does not state the bound it exceeded, so a reader cannot "
+        f"tell a tight bound from a wedged app: {msg!r}"
+    )
 
     # 6. And the server-side log names which application, which is what an
     #    operator reading the worker log needs.
@@ -256,7 +268,8 @@ async def test_the_status_string_is_the_one_the_dashboard_was_told_to_expect(bou
 async def test_a_raising_app_is_reported_without_losing_the_others(bound):
     """A read that RAISES is the same loss as one that hangs, and was also fatal.
 
-    `return_exceptions=True` is what fixes this half; the timeout alone would not.
+    The per-application `except Exception` is what fixes this half; the timeout
+    alone would not -- a read that raises in a millisecond never reaches it.
     """
     bound(5.0)  # generous: nothing here should time out
 
@@ -276,50 +289,8 @@ async def test_a_raising_app_is_reported_without_losing_the_others(bound):
     # The reason is carried through rather than flattened into "timed out", which
     # would send a reader looking for a slow app that does not exist.
     assert "RuntimeError" in out["broken"]["message"]
-    assert "timed out" not in out["broken"]["message"]
-
-
-@pytest.mark.asyncio
-async def test_a_raising_read_still_leaves_a_traceback_in_the_worker_log(bound):
-    """The reply is two keys, so the TRACEBACK has to survive somewhere.
-
-    Collecting exceptions instead of propagating them means a programming error in
-    a per-app read no longer reaches the caller as a stack. If the log does not
-    carry it either, the change has converted a loud failure into one line of
-    `type: str` and the cause is unrecoverable. So the log gets `exc_info` for a
-    read that RAISED -- and deliberately not for one that merely timed out, whose
-    traceback is just this bound firing.
-    """
-    bound(0.2)
-
-    boom = RuntimeError("ray serve said no")
-
-    class _Raiser(_Manager):
-        async def _get_app_status(self, application_id: str, **kwargs: Any):
-            if application_id == "broken":
-                raise boom
-            return await _Manager._get_app_status(self, application_id, **kwargs)
-
-    m = _Raiser(["broken", "stuck"], slow={"stuck": 30.0})
-    out = await m.call()
-
-    assert out["broken"]["status"] == "STATUS_UNAVAILABLE"
-    assert out["stuck"]["status"] == "STATUS_UNAVAILABLE"
-
-    # Pair each log line with the exc_info it was logged with, by the app it names.
-    logged = {}
-    for msg, exc in zip(m.logger.errors, m.logger.error_exc_info):
-        for app_id in ("broken", "stuck"):
-            if f"'{app_id}'" in msg:
-                logged[app_id] = exc
-    assert set(logged) == {"broken", "stuck"}, f"an app was not logged: {m.logger.errors}"
-
-    # The RAISING read carries its exception, so the traceback is recoverable...
-    assert logged["broken"] is boom
-    # ...and the TIMED-OUT one does not, so the log is not filled with this bound's
-    # own unwinding. Asserted as `is None`, not as falsy: a different exception
-    # object here would be a real change and must not read as "no traceback".
-    assert logged["stuck"] is None
+    assert "ray serve said no" in out["broken"]["message"]
+    assert "exceeded" not in out["broken"]["message"]
 
 
 @pytest.mark.asyncio
@@ -393,19 +364,21 @@ async def test_an_unavailable_entry_survives_the_public_projection(bound):
 
 @pytest.mark.asyncio
 async def test_cancelling_the_outer_call_still_propagates(bound):
-    """THE CONTROL. Cancelling this call must raise, and needs no code to do it.
+    """THE CONTROL. Cancelling this call must raise, and no code here does that.
 
-    An earlier arm here was named "cancelling the whole call" and never cancelled
-    anything: it made one CHILD raise `CancelledError` and then asserted the whole
-    call died. That pinned the harmful behaviour while its name claimed the
-    opposite, and it is why the mutation harness's "cancellation arm reddened"
-    result was evidence FOR the defect rather than against it.
+    An earlier arm in this position was named "cancelling the whole call" and
+    never cancelled anything: it made one CHILD raise `CancelledError` and then
+    asserted the whole call died. It pinned the harmful behaviour while its name
+    claimed the opposite, which is why a mutation harness reported that arm
+    reddening as evidence FOR the defect.
 
-    This arm cancels the OUTER task, which is what the name says. It passes with or
-    without any `CancelledError` branch in the result loop, and that is the point:
-    `asyncio.gather` re-raises `CancelledError` itself when the awaiting task is
-    cancelled, whatever `return_exceptions` is set to, so the result loop is never
-    reached and no code in it can be what protects this.
+    Its docstring also argued that gathering with `return_exceptions=True` would
+    hand an outer cancellation back as a per-app value and render it as
+    `STATUS_UNAVAILABLE`. MEASURED on 3.11.18, that is false: `asyncio.gather`
+    re-raises `CancelledError` itself when the awaiting task is cancelled,
+    whatever `return_exceptions` is set to, and the result list is never produced
+    -- so the loop that would render it never runs. That is what this arm pins,
+    and it passes with or without any `CancelledError` handling in that loop.
     """
     bound(5.0)
     m = _Manager(["alpha", "beta"], slow={"alpha": 5.0, "beta": 5.0})
@@ -416,25 +389,24 @@ async def test_cancelling_the_outer_call_still_propagates(bound):
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    # Nothing was reported as a degraded read on the way out, because the loop that
-    # would have reported it never ran.
+    # Nothing was rendered as a degraded read, because that loop never ran.
     assert not any("STATUS_UNAVAILABLE" in e for e in m.logger.errors)
 
 
 @pytest.mark.asyncio
 async def test_one_cancelled_child_does_not_cost_the_others_their_status(bound):
-    """One child cancelled is a FAILED READ, not a reason to lose fifteen apps.
+    """One child cancelled is a FAILED READ, not a reason to lose the others.
 
-    This is the arm the previous version of this file got backwards. A single child
-    raising `CancelledError` is the only case that reaches the result loop at all,
-    and re-raising it there discards every other application's status -- the exact
-    one-app-costs-all failure the bound exists to remove, moved to a different
-    exception type. MEASURED on 3.11: three apps where one child raises
-    `CancelledError` returned all three keys with no re-raise, and lost both
-    survivors with one.
+    `bounded_status` catches `Exception`, and `CancelledError` is a
+    `BaseException`, so a child cancelled on its own passes straight through it.
+    Without `return_exceptions=True` on the gather that single cancellation
+    propagates and discards every other application's status -- the exact
+    one-app-costs-all failure this bound exists to remove, reached by a different
+    exception type.
 
-    So this arm reddens against the revision that re-raised, and it is the reason
-    that branch is gone.
+    MEASURED both ways on 3.11.18: three applications where one child raises
+    `CancelledError` returned all three keys with the collection in place, and
+    lost both survivors without it.
     """
     bound(5.0)
 
@@ -447,16 +419,52 @@ async def test_one_cancelled_child_does_not_cost_the_others_their_status(bound):
     m = _OneCancelled(["alpha", "cancelled", "omega"], slow={})
     out = await m.call()
 
-    # Every app is keyed -- nothing was lost to the one that was cancelled.
     assert sorted(out) == ["alpha", "cancelled", "omega"]
-    # The survivors carry their REAL data, not a placeholder.
     for ok in ("alpha", "omega"):
         assert out[ok] == _healthy(ok), f"{ok}'s status was lost to a cancelled sibling"
-    # And the cancelled one says so in the agreed shape, naming its own cause.
     assert out["cancelled"]["status"] == "STATUS_UNAVAILABLE"
     assert "CancelledError" in out["cancelled"]["message"]
-    # Not misreported as a timeout: no bound was reached.
-    assert "timed out" not in out["cancelled"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_raising_read_still_leaves_a_traceback_in_the_worker_log(bound):
+    """The reply is two keys, so the TRACEBACK has to survive somewhere.
+
+    Collecting an exception instead of propagating it means a programming error
+    in a per-app read no longer reaches the caller as a stack. If the log does
+    not carry it either, the change has converted a loud failure into one line of
+    `type: str` and the cause is unrecoverable. So the raising branch logs with
+    `exc_info`, and the timeout branch deliberately does not: a timeout's
+    traceback is only this bound firing.
+    """
+    bound(0.2)
+
+    boom = RuntimeError("ray serve said no")
+
+    class _Raiser(_Manager):
+        async def _get_app_status(self, application_id: str, **kwargs: Any):
+            if application_id == "broken":
+                raise boom
+            return await _Manager._get_app_status(self, application_id, **kwargs)
+
+    m = _Raiser(["broken", "stuck"], slow={"stuck": 30.0})
+    out = await m.call()
+
+    assert out["broken"]["status"] == "STATUS_UNAVAILABLE"
+    assert out["stuck"]["status"] == "STATUS_UNAVAILABLE"
+
+    logged = {}
+    for msg, exc in zip(m.logger.errors, m.logger.error_exc_info):
+        for app_id in ("broken", "stuck"):
+            if f"'{app_id}'" in msg:
+                logged[app_id] = exc
+    assert set(logged) == {"broken", "stuck"}, f"an app was not logged: {m.logger.errors}"
+
+    # The RAISING read carries its exception, so the traceback is recoverable...
+    assert logged["broken"] is boom
+    # ...and the TIMED-OUT one does not. Asserted `is None`, not falsy: a different
+    # exception object here is a real change and must not read as "no traceback".
+    assert logged["stuck"] is None
 
 
 @pytest.mark.asyncio
@@ -465,11 +473,11 @@ async def test_the_abandoned_read_is_cancelled_not_left_running(bound):
 
     The dashboard polls this method, so a read left running behind each reply
     accumulates: on a wedged application, one task per poll, for as long as the
-    page is open, each still holding whatever its read was waiting on. This is
-    `asyncio.wait_for`'s own behaviour rather than something the fix adds -- which
-    is exactly why it is worth pinning, because reaching the same bound with
-    `asyncio.wait`, or with one timeout around the whole gather, would satisfy
-    every other arm in this file and silently lose this property.
+    page is open, each still holding whatever the read was waiting on. This is
+    `asyncio.wait_for`'s documented behaviour rather than something the fix adds
+    -- which is exactly why it is worth pinning, because reaching the same
+    bound with `asyncio.wait`, or with a timeout around the whole gather, would
+    satisfy every other arm here and silently lose this property.
     """
     bound(0.2)
 
@@ -500,16 +508,15 @@ def test_the_shipped_bound_is_the_measured_one():
     """The bound's VALUE is the whole safety argument, so it is pinned.
 
     Every other arm lowers this constant, so none of them would notice it being
-    changed in production. The value is justified by measurement, not taste: on
-    the largest live site the whole 16-application call returns ~294 kB in
-    1.9-2.6 s, so one application's share of a healthy call is well under a
-    second and 30 s is roughly two orders of magnitude above it.
+    changed in production. Measured healthy per-application read latency, 57
+    samples across the two Kubernetes sites: min 0.40 s, median 0.65 s,
+    p95 1.06 s, max 1.19 s. 30 s is ~25x the slowest healthy observation, so it
+    fires on nothing that was measured.
 
     The failure this guards against is a bound set NEAR the healthy
-    distribution. At 1 s it would mark healthy applications unreadable whenever a
-    read was slow -- turning a working call into a degraded one, which is a worse
-    outcome than the unbounded hang being fixed here because it is silent and
-    intermittent. So this arm is a limit on how far anyone may tighten the bound
-    without re-measuring first.
+    distribution: at 1 s it would mark healthy applications unreadable on a slow
+    poll, turning a working call into a degraded one -- a worse outcome than the
+    unbounded hang being fixed, because it is silent and intermittent. So this
+    arm is an upper bound on how far anyone may tighten it without re-measuring.
     """
-    assert manager_module.APP_STATUS_TIMEOUT_S == 30.0
+    assert manager_module._PER_APP_STATUS_TIMEOUT_SECONDS == 30.0

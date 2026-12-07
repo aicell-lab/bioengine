@@ -404,12 +404,33 @@ _ORPHAN_REPORT_COOLDOWN_SECONDS = 300.0
 _POST_DELETE_CONFIRM_POLLS = 5
 _POST_DELETE_CONFIRM_INTERVAL_SECONDS = 3.0
 
-# How long ONE application's status read may take before `get_app_status` gives up on
-# that application and keeps the rest.
+# How long one monitor tick waits for the controller actor lookup. Measured
+# 0.10-0.12 s against a live head and 27.4 s against an unreachable one, so
+# this is ~100x the healthy case and still far inside the worker's 120 s
+# heartbeat budget.
+_CONTROLLER_LOOKUP_TIMEOUT_SECONDS = 10.0
+
+# How long ONE application's status gather may take before ``get_app_status``
+# gives up on it and reports the other applications anyway.
 #
-# Chosen to be far too long to fire on a healthy app and still short enough that a
-# wedged one cannot hold the call open indefinitely.
+# WHY 30 AND NOT A TIGHTER NUMBER. Measured over 57 samples across 19
+# applications on two live sites, every application timed individually three
+# times: min 0.40 s, median 0.65 s, p95 1.06 s, max 1.19 s. So 30 s is about
+# twenty-five times the slowest healthy observation, fires on nothing that was
+# measured, and leaves a 16-application call answering in the ~2 s it already
+# does.
 #
+# That measurement is a FLOOR on healthy latency, not a ceiling on legitimate
+# latency: every application sampled was warm and both sites were quiet, so it
+# says nothing about a cold application, one whose replicas are being created,
+# or a site under load. A bound chosen near the p95 would fire on healthy
+# applications and turn a working call into a degraded one -- a worse failure
+# than the one this fixes, because it would look as though the applications
+# were broken.
+#
+# The cost is that one wedged application delays the reply by up to this long.
+# That is the right way round: without it, that application hangs the call for
+# ever AND takes every other application's status with it.
 # MEASURED, per application rather than per call, because the reads run concurrently
 # and a whole-call figure divided by the app count is not a per-app latency: 57 samples
 # across two live sites gave min 0.40 s, median 0.65 s, p95 1.06 s, max 1.19 s. So 30 s
@@ -422,17 +443,22 @@ _POST_DELETE_CONFIRM_INTERVAL_SECONDS = 3.0
 # therefore a FLOOR on healthy latency and not a ceiling on legitimate latency, so the
 # bound is set from what has not been measured as much as from what has.
 #
-# Deliberately NOT a caller-settable parameter. The complaint this fixes is "the call
-# never returns", not "the call is slower than I would like", and a per-call bound
-# would add a service-API parameter that no caller has asked to vary while giving a
-# caller the power to mark healthy apps unavailable by passing something tight.
-APP_STATUS_TIMEOUT_S = 30.0
+_PER_APP_STATUS_TIMEOUT_SECONDS = 30.0
 
-# How long one monitor tick waits for the controller actor lookup. Measured
-# 0.10-0.12 s against a live head and 27.4 s against an unreachable one, so
-# this is ~100x the healthy case and still far inside the worker's 120 s
-# heartbeat budget.
-_CONTROLLER_LOOKUP_TIMEOUT_SECONDS = 10.0
+# The status value a per-application read reports when it could not be read.
+#
+# ⚠ THIS STRING IS PART OF AN AGREED CONTRACT WITH THE WEB DASHBOARD AND MUST
+# NOT BE RENAMED. The dashboard renders an unrecognised status verbatim in the
+# deployment chip, so until it ships a label for this value a reader sees this
+# token on screen. It was chosen over reusing ``NOT_RUNNING`` plus a flag
+# because every dashboard consumer reads the status and not the flag, so the
+# flag variant would render a healthy application as stopped.
+#
+# It is safe to add because nothing validates the value against a known set and
+# every switch on it has a neutral default arm; and because everything that
+# gates on health gates on the POSITIVE value (``status == "RUNNING"``), an
+# unreadable status closes doors rather than opening them.
+APP_STATUS_UNAVAILABLE = "STATUS_UNAVAILABLE"
 
 # Mint a proxy's replacement Hypha token once this much of its life has passed.
 # It is a deploy-time credential with a 30-day TTL and a deploy is the only
@@ -512,6 +538,43 @@ PUBLIC_DEPLOYMENT_FIELDS = (
     # ``max_ongoing_requests`` it is so easily confused with is already public.
     "max_ongoing_requests",
 )
+
+
+def _status_unavailable(application_id: str, reason: str) -> Dict[str, Any]:
+    """The entry ``get_app_status`` returns for an application it could not read.
+
+    Deliberately the SAME two-key shape two existing paths already return --
+    ``{"status": ..., "message": ...}`` for DEPLOYING and NOT_RUNNING -- rather
+    than a new structure, so every consumer already copes with an entry that
+    carries no ``deployments`` key. Both keys are in
+    ``PUBLIC_APP_STATUS_FIELDS``, so the entry survives ``public_app_status``
+    intact for a caller outside the application's roster; an entry whose fields
+    were filtered away would be worse than useless.
+
+    The three alternatives, and why not:
+
+    * a PARTIAL ``deployments`` map with some entries missing -- a consumer
+      iterating it cannot tell "this deployment has no replicas" from "we never
+      found out", which is the same ambiguity one level down;
+    * OMITTING the application -- indistinguishable from it not being tracked,
+      so a caller concludes it was stopped;
+    * RAISING -- that is today's behaviour and the defect: one unresponsive
+      application loses every other application's status too.
+
+    ``message`` carries the reason AND the bound because the two-key shape has
+    nowhere else to say why, and a card that can only say "unavailable" is the
+    same dead end the bound was meant to fix.
+    """
+    return {
+        "status": APP_STATUS_UNAVAILABLE,
+        "message": (
+            f"Status for '{application_id}' could not be read: {reason}. The "
+            f"other applications in this reply are unaffected. Re-read this "
+            f"application on its own with "
+            f"get_app_status(application_ids=['{application_id}']) to see the "
+            f"error directly."
+        ),
+    }
 
 
 def public_app_status(status: Dict[str, Any]) -> Dict[str, Any]:
@@ -2350,64 +2413,6 @@ class AppsManager:
         if not checked:
             return running_version, None, None
         return running_version, verified, code_verified
-
-    def _unavailable_app_status(
-        self, application_id: str, error: BaseException
-    ) -> Dict[str, Any]:
-        """One application's status entry when its own status read did not finish.
-
-        Deliberately the SAME two-key shape as the ``NOT_RUNNING`` entry -- a
-        ``status`` string plus a human-readable ``message`` -- and not a new key
-        beside an existing status. The dashboard renders the raw status string and
-        every switch over it has a neutral default arm, so an unrecognised value
-        degrades to a neutral tint rather than to green or to a blank panel; and
-        everything that unlocks a control gates on the POSITIVE value
-        (``status == "RUNNING"``), so an unreadable status closes doors rather than
-        opening them. Reusing ``NOT_RUNNING`` plus a flag was the alternative and is
-        worse: a healthy app whose status merely could not be read would render as
-        stopped in every consumer that reads the status and not the flag.
-
-        ``STATUS_UNAVAILABLE`` is a pinned string, agreed with the owner of the
-        worker dashboard and the configuration wizard. Do not re-spell it: until a
-        label ships for it, a reader sees this token verbatim on screen.
-
-        The message carries the REASON and the BOUND, because the two-key shape has
-        nowhere else to say why, and "unavailable" with no cause is the same dead end
-        the bound exists to end. ``application_id`` is in it so a caller reading one
-        entry out of sixteen can tell which app it belongs to.
-        """
-        timed_out = isinstance(error, asyncio.TimeoutError)
-        if timed_out:
-            reason = f"status read timed out after {APP_STATUS_TIMEOUT_S:g}s"
-        else:
-            reason = f"status read failed: {type(error).__name__}: {error}"
-        # A read that RAISED is a different event from one that ran out of time, and
-        # the log has to keep the difference. `exc_info` only on the non-timeout branch:
-        # a timeout's traceback is this bound firing and says nothing a reader wants,
-        # while a raising read is usually a programming error whose traceback is the
-        # whole diagnosis. Without it, a `KeyError` that used to surface with a stack
-        # became one line of `type: str` and the cause was unrecoverable.
-        self.logger.error(
-            f"Could not read status for application '{application_id}': {reason}. "
-            f"Returning STATUS_UNAVAILABLE for it; every other application's status "
-            f"in the same reply is returned as normal.",
-            exc_info=None if timed_out else error,
-        )
-        # The message says only what is true of THIS entry. It used to end "Every
-        # other application's status in this reply is unaffected", which describes
-        # nothing in a single-application reply, and it used to say the status could
-        # not be determined "within the bound" even for a read that raised at once and
-        # never approached the bound.
-        return {
-            "status": "STATUS_UNAVAILABLE",
-            "message": (
-                f"The status of application '{application_id}' could not be read "
-                f"({reason}). This says nothing about whether the application is "
-                f"healthy -- only that this worker could not determine it. The reason "
-                f"above is the whole of what is known here; the worker log carries the "
-                f"traceback when the read raised."
-            ),
-        }
 
     async def _get_app_status(
         self,
@@ -5410,10 +5415,11 @@ class AppsManager:
         So the honest claim is that one slow application no longer costs the others
         their status, NOT that this call always returns.
 
-        ``STATUS_UNAVAILABLE`` therefore means "this worker could not determine the
-        status", NOT "the application is unhealthy" — do not treat it as a fault of
-        the application. It is the only status value that says nothing about the
-        application itself.
+        ``STATUS_UNAVAILABLE`` means "this worker could not determine the status",
+        NOT "the application is unhealthy" — it is the one status value that says
+        nothing about the application itself, and an entry carrying it has no
+        ``deployments`` key. Re-read that application on its own
+        (``application_ids=[...]``) to see the underlying error.
 
         Consistency Validation:
         The method validates deployment state by comparing internal tracking with
@@ -5665,30 +5671,81 @@ class AppsManager:
 
         # Iterate over applications to check.
         #
-        # Each app's status is BOUNDED and gathered with return_exceptions, so one
-        # app cannot cost the caller every other app's status. Without the bound this
-        # call is only as fast as the slowest tracked application, and an app that
-        # never returns hangs the whole call: the caller then gets nothing at all --
-        # no partial result and no indication of which app is stuck -- and so cannot
-        # tell a wedged application from a wedged worker. That ambiguity is not
-        # hypothetical; it is the inference drawn, and later withdrawn, during a live
-        # status incident on a site tracking sixteen applications.
-        status_tasks = [
-            asyncio.wait_for(
-                self._get_app_status(
-                    application_id=application_id,
-                    instance_details=instance_details,
-                    n_previous_replica=n_previous_replica,
-                    logs_tail=logs_tail,
-                    deployment_logs_overrides=deployment_logs,
-                    death_causes=death_causes,
-                    death_cause_query_failed=death_cause_query_failed,
-                ),
-                timeout=APP_STATUS_TIMEOUT_S,
-            )
-            for application_id in apps_to_check
-        ]
-        status_results = await asyncio.gather(*status_tasks, return_exceptions=True)
+        # ⚠ EACH APPLICATION IS BOUNDED SEPARATELY, AND ITS FAILURE IS ITS OWN.
+        # This gather used to be `asyncio.gather(*tasks)` over the bare
+        # coroutines, with no per-application timeout and no `return_exceptions`.
+        # Three consequences, all of which this wrapper removes:
+        #
+        #   * the unfiltered call was only as fast as the SLOWEST application;
+        #   * one application that never returned hung the ENTIRE call, so the
+        #     caller lost every other application's status as well;
+        #   * and it failed silently -- no partial result, and nothing saying
+        #     WHICH application was stuck.
+        #
+        # On a live site that call covers sixteen applications, so a caller who
+        # could read none of them also could not tell whether the worker itself
+        # was wedged. Two lanes drew exactly that inference during an incident
+        # and had to withdraw it.
+        #
+        # `asyncio.wait_for` CANCELS the inner coroutine on expiry, so a wedged
+        # application does not keep running behind the reply.
+        async def bounded_status(application_id: str) -> Dict[str, Any]:
+            try:
+                return await asyncio.wait_for(
+                    self._get_app_status(
+                        application_id=application_id,
+                        instance_details=instance_details,
+                        n_previous_replica=n_previous_replica,
+                        logs_tail=logs_tail,
+                        deployment_logs_overrides=deployment_logs,
+                        death_causes=death_causes,
+                        death_cause_query_failed=death_cause_query_failed,
+                    ),
+                    timeout=_PER_APP_STATUS_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                # No `exc_info` here on purpose: a timeout's traceback is only
+                # this bound firing and tells a reader nothing. Contrast the
+                # raising branch below.
+                self.logger.error(
+                    f"Status read for application '{application_id}' exceeded "
+                    f"{_PER_APP_STATUS_TIMEOUT_SECONDS:g}s and was abandoned; "
+                    "every other application's status in the same reply is "
+                    "returned as normal"
+                )
+                return _status_unavailable(
+                    application_id,
+                    f"the read exceeded the "
+                    f"{_PER_APP_STATUS_TIMEOUT_SECONDS:g}s per-application bound",
+                )
+            except Exception as e:
+                # Without `return_exceptions`, a single raising application also
+                # discarded every other application's status. Reported in the
+                # same shape as a timeout: the caller cannot act differently on
+                # the distinction, and the message carries which it was.
+                # `exc_info` HERE, unlike the timeout branch. A raising read is
+                # usually a programming error and its traceback is the whole
+                # diagnosis; collecting the exception instead of propagating it
+                # otherwise turns a `KeyError` into one line of `type: str` with
+                # the cause unrecoverable.
+                self.logger.error(
+                    f"Status read for application '{application_id}' failed: "
+                    f"{type(e).__name__}: {e}",
+                    exc_info=e,
+                )
+                return _status_unavailable(application_id, f"{type(e).__name__}: {e}")
+
+        # `return_exceptions=True` is what lets the loop below see a CANCELLED
+        # child. `bounded_status` catches TimeoutError and Exception, but
+        # CancelledError is a BaseException and passes straight through it, so
+        # without this a single cancelled child propagates and discards every
+        # other application's status -- the defect this bound exists to remove.
+        # An outer cancellation still propagates: gather re-raises that itself,
+        # before the loop runs.
+        status_results = await asyncio.gather(
+            *(bounded_status(application_id) for application_id in apps_to_check),
+            return_exceptions=True,
+        )
 
         output = {}
         for application_id, status in zip(apps_to_check, status_results):
@@ -5700,7 +5757,7 @@ class AppsManager:
                 # It did not do what it claimed. A cancellation of THIS call never
                 # reaches this loop: `asyncio.gather` re-raises CancelledError itself
                 # when the awaiting task is cancelled, whatever `return_exceptions` is
-                # set to, so the loop below never runs. Measured on 3.11: cancelling
+                # set to, so THIS loop never runs at all. Measured on 3.11: cancelling
                 # the outer task 50 ms in raises CancelledError and the result list is
                 # never produced.
                 #
@@ -5710,7 +5767,9 @@ class AppsManager:
                 # to a different exception. Measured: three apps where one child
                 # raises CancelledError returned all three keys without the re-raise,
                 # and lost the two survivors with it.
-                status = self._unavailable_app_status(application_id, status)
+                status = _status_unavailable(
+                    application_id, f"{type(status).__name__}: {status}"
+                )
             if self._may_read_app_identity(context, application_id):
                 output[application_id] = status
             else:
