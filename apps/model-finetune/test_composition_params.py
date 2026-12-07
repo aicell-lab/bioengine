@@ -447,7 +447,7 @@ def test_IMPORTING_the_app_with_NO_BUILTIN_composes_an_EMPTY_graph():
 
 
 def test_the_deployment_graph_composes_exactly_the_enabled_backends():
-    """DONE WHEN 1: the DEPLOYMENT GRAPH's handles == the backends the env enabled.
+    """The DEPLOYMENT GRAPH's handles == the backends the env enabled.
 
     Read through ``bootstrap._describe_init``, which is what actually builds the child
     deployments — not through the wrapping map, which skips string annotations and would
