@@ -18,7 +18,9 @@ A BioEngine deployment unit: a long-running orchestrator process plus the Ray cl
 
 The compute backend inside a worker. A Ray cluster consists of a **head node** (which runs Ray's scheduling layer and BioEngine's `BioEngineProxyActor`) and zero or more **compute nodes** (the CPU/GPU machines on which applications run their Ray Serve replicas). The relationship between a BioEngine worker and its Ray cluster depends on the **deployment mode**: in `single-machine` and `slurm` modes the worker process creates and owns the Ray cluster; in `external-cluster` mode the worker process connects to a pre-existing Ray cluster (typically KubeRay-managed) and is independent of its lifecycle. Cluster-level status is reported under `ray_cluster.*` in `worker.get_status()`.
 
-**Naming note.** Upstream Ray and BioEngine's SLURM scripts call compute nodes "worker nodes" (e.g. SLURM job name `ray_worker`). To avoid collision with the BioEngine **Worker** glossary term, this codebase's user-facing docs say **compute node** instead. The operational names (`ray_worker` job, KubeRay `workerGroupSpecs`) keep the upstream wording.
+**Naming note.** Upstream Ray and BioEngine's SLURM scripts call compute nodes "worker nodes" (e.g. SLURM job names beginning `ray_worker-`). To avoid collision with the BioEngine **Worker** glossary term, this codebase's user-facing docs say **compute node** instead. The operational names (`ray_worker-*` jobs, KubeRay `workerGroupSpecs`) keep the upstream wording.
+
+Each SLURM-mode worker names its jobs `ray_worker-<digest>`, where the digest is derived from that worker's own `--worker-workspace-dir`, so that two workers under one unix account do not share a job set. Match the `ray_worker` **prefix** when looking for them; `squeue -n` matches the whole name, which a worker records in `<worker-workspace-dir>/.bioengine_slurm_job_name`.
 
 ## Workspace
 

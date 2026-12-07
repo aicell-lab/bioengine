@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import importlib.metadata
 import json
 import logging
@@ -65,6 +66,162 @@ _REGISTRATION_FLAP_THRESHOLD = 5
 # rebuild.
 _DISCONNECT_TIMEOUT_S = 5.0
 
+# What a failed registration probe is allowed to claim about WHY it failed.
+# Three states and no plausible default: the first line an operator reads after
+# a worker goes quiet names a system to go and look at, so "the server told us
+# the service is gone" and "we never reached the server" must not share a
+# sentence. They have opposite remedies, and a probe that times out has measured
+# nothing about the server at all.
+_PROBE_NOT_SERVED = "not_served"
+_PROBE_UNREACHABLE = "unreachable"
+# A FOURTH STATE, because the other three all misdescribe it. Hypha can answer,
+# over a socket that is still open, that this worker's own SESSION has been
+# closed -- and a closed session takes its registrations with it, which is a
+# fact about the service and not only about the connection. Calling it
+# unreachable tells the operator to look at a network that is working and that
+# the service is probably fine; calling it undetermined claims nothing was
+# learned when the server said precisely what happened.
+_PROBE_SESSION_CLOSED = "session_closed"
+_PROBE_UNDETERMINED = "undetermined"
+
+# Cap on how much of an exception's own text a log line carries. Hypha returns a
+# server-side failure as a RemoteException whose str() is the remote traceback,
+# so without a bound one log line becomes a screen of it.
+_EXCEPTION_DETAIL_MAX_CHARS = 300
+
+
+def _token_expiry(token: Optional[str]) -> Optional[float]:
+    """The ``exp`` claim of a JWT as a Unix timestamp, or ``None``.
+
+    ⚠ THIS DOES NOT VERIFY THE SIGNATURE, and nothing may treat its answer as
+    proof a credential is good. The claim is whatever the bearer of the token
+    put there; only the server decides. It is read for one purpose: to explain
+    a refusal in words that name the actual cause. "Authentication error:
+    Signature verification failed" is what the server says for a token that
+    expired days ago, and it sends a reader looking at the server or the
+    network rather than at their own environment.
+
+    Returns ``None`` for anything this cannot read with certainty -- a token
+    that is not three dot-separated segments, a payload that is not base64url
+    JSON, an object without a numeric ``exp``. A credential it cannot read is
+    one it says nothing about, because a wrong claim of expiry would send the
+    reader somewhere else wrong.
+
+    ``bool`` is excluded deliberately: it is a subclass of ``int``, so a
+    payload carrying ``"exp": true`` would otherwise be read as the epoch.
+    """
+    if not token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1]
+    # JWT base64url strips the padding; b64decode wants it back.
+    payload += "=" * (-len(payload) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except Exception:
+        return None
+    if not isinstance(claims, dict):
+        return None
+    exp = claims.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None
+    return float(exp)
+
+
+# How each cause reads in a sentence meant for a person. The identifiers above
+# are for code to branch on; printing one into operator text ("(not_served)")
+# leaks an enum into the line this change exists to make readable.
+_PROBE_CAUSE_PHRASES = {
+    _PROBE_NOT_SERVED: "the server answered and does not serve it",
+    _PROBE_UNREACHABLE: "the server could not be reached",
+    _PROBE_SESSION_CLOSED: "the server answered that this worker's session was closed",
+    _PROBE_UNDETERMINED: "the cause could not be determined",
+}
+
+# The phrase Hypha itself uses when it ANSWERED and this service is not
+# registered. Deliberately a positive marker rather than a fallback: matched,
+# the server spoke, which is the only thing that licenses reporting its verdict.
+# Unmatched means undetermined, never "not served" -- defaulting the other way is
+# the defect this replaces.
+#
+# ⚠ ONE PHRASE, AND NOT A BARE "not found". An earlier version of this tuple also
+# carried "not found" and "does not exist", which reintroduced the defect in a
+# narrower form: hypha-rpc's own STALE-REFERENCE errors use that wording for
+# things that are not this service and are retryable after a reconnect --
+# "Method expired or not found: <ws>/<client>:<id>", "Session not found: <id>",
+# "session does not exist anymore: <key>" (hypha-rpc 0.21.40 lists them in
+# _STALE_SERVICE_ERROR_PATTERNS, rpc.py:372). Each of those matched, so after an
+# ordinary reconnect blip first detection would have announced that Hypha no
+# longer serves the registration while talking about an RPC session or method.
+# Measured live against hypha.aicell.io: a probe for an unregistered id raises a
+# RemoteException wrapping KeyError("Service not found: ..."), so the full phrase
+# is what the server actually says and the short ones were never needed.
+_PROBE_SERVER_SAID_ABSENT = ("service not found",)
+
+# Hypha's answer when it has closed this worker's OWN session, delivered over a
+# socket that is still open:
+#
+#     RemoteError:Connection has already been closed (client: <ws>/<client-id>)
+#
+# MEASURED on hypha.aicell.io, 2026-12-07, with a third client as a CONTROL --
+# which is the measurement that decides how this is classified, and the reason
+# it is not in the transport list. A second client attempts to connect with a
+# client_id that is already in use; the newcomer is refused
+# ("Client already exists and is active") and the INCUMBENT's session is closed
+# server-side. At that same moment:
+#
+#     the incumbent's own probe -> RemoteError:Connection has already been closed
+#     an independent observer   -> KeyError: 'Service not found: <id>@*'
+#
+# So the registration is gone as well, and both "could not reach Hypha" and
+# "the cause could not be determined" are false statements about it. The first
+# is worse than the second: it sends the operator to inspect a network that is
+# working and tells them the service is probably still being served.
+#
+# The words between "connection" and "closed" are why this needs its own
+# phrase: it is invisible to a substring test for "connection closed" or
+# "connection is closed".
+_PROBE_SERVER_SAID_SESSION_CLOSED = ("has already been closed",)
+
+# ⚠ AND THE PHRASE ALONE IS NOT ENOUGH TO SAY "HYPHA ANSWERED". The sentence
+# this cause produces opens by asserting the server spoke, so something has to
+# attest that it did -- otherwise a local error whose text happens to contain
+# the phrase above would be reported as the server's answer, which is this
+# change's own defect aimed at a third system.
+#
+# hypha-rpc supplies exactly that attestation, structurally rather than by
+# wording: it prepends this marker ONLY when decoding an `_rtype == "error"`
+# object off the wire (hypha_rpc 0.21.40, rpc.py:3762-3768), so its presence
+# means the payload was produced remotely and handed to us. Measured in the
+# 0.16.159 worker image: no module under site-packages raises the phrase above
+# at all, so today nothing local reaches this branch -- but that is a fact
+# about one dependency set, not an invariant, and the requirement below is what
+# keeps the claim true when it changes.
+_PROBE_SERVER_ANSWER_MARKERS = ("remoteerror:",)
+
+# Transport failures that arrive as a plain exception type rather than an
+# OSError, so the type test alone cannot see them. hypha-rpc surfaces a dead or
+# closed connection this way, which is the single most likely real cause of a
+# failed probe -- classifying it as undetermined would be honest but useless.
+# Still a POSITIVE marker, and still never the default.
+_PROBE_TRANSPORT_WORDS = (
+    "connection closed",
+    "connection is closed",
+    "connection refused",
+    "connect call failed",
+    "connection reset",
+    "connection aborted",
+    "not connected",
+    "disconnected",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "unreachable",
+    "cannot connect",
+)
+
 # Emails that stand for "nobody in particular", so a request keyed on one could
 # never be granted to a person. Hypha itself reports email=None for every
 # anonymous caller and flags them with is_anonymous, which is the signal to
@@ -79,6 +236,180 @@ _UNAUTHENTICATED_EMAILS = frozenset(
 # re-file would make the public request method a spam vector, so lifting one is
 # 'clear', an admin action.
 _ACCESS_REQUEST_DECISIONS = ("grant", "deny", "clear")
+
+
+def describe_exception(error: BaseException) -> str:
+    """An exception rendered so the reader always learns something.
+
+    ``f"{exc}"`` is empty for a whole family of exceptions, and a log line that
+    interpolates one reads as a confident answer with no reason attached rather
+    than as a question that failed. The measured case is the registration probe:
+    ``asyncio.wait_for`` raises ``TimeoutError``, whose ``str()`` is ``""``, so
+    the message rendered as ``... serves '<id>' ().`` -- the one slot that could
+    have named the cause, blank, in the line an operator reads first.
+
+    So the class name is always present and the message only when it says
+    something.
+
+    It is also kept to ONE LINE and bounded. Hypha surfaces a server-side error
+    as a ``RemoteException`` whose ``str()`` is the remote traceback, several
+    lines of it, and embedding that in a log line defeats the point of making
+    the line readable. Newlines are folded to ' | ' and the result is capped.
+    The full exception is still available to anything that catches it -- this
+    function only decides how it READS.
+
+    ⚠ THE CAP KEEPS THE END, NOT JUST THE BEGINNING, AND THAT IS THE WHOLE
+    POINT. A Python traceback puts the frames first and **the exception last**,
+    so a head-only cap is guaranteed to keep the least informative part. An
+    earlier version of this function did exactly that: against a real Hypha
+    failure it printed ``RemoteError:Traceback ... | File
+    "/home/hypha/core/workspace.py", line 12, in wrapper | ...`` and dropped
+    the closing ``KeyError: 'Service not found: <id>'`` — so the line named a
+    service, offered a reason, and the reason was forty frames of file path.
+    That is this change's own defect in another shape: a slot that looks filled
+    and says nothing. The elision is marked in the middle, so a reader can see
+    that something was removed and from where.
+    """
+    lines = [part.strip() for part in str(error).splitlines() if part.strip()]
+    name = type(error).__name__
+    if not lines:
+        return name
+    text = " | ".join(lines)
+    if len(text) <= _EXCEPTION_DETAIL_MAX_CHARS:
+        return f"{name}: {text}"
+
+    # The last line is the exception itself, so it is the part that must
+    # survive; the head is kept only with whatever budget is left over. A tail
+    # that leaves no room for a head is itself cut from the FRONT, for the same
+    # reason: its own end is where the message is.
+    #
+    # ⚠ BRANCH ON THE BUDGET, NEVER ON len(tail) ALONE. The budget can be <= 0
+    # while the tail is still shorter than the cap, and `text[:negative]`
+    # slices from the END of the string instead of refusing -- so the guard
+    # `len(tail) >= MAX` left a window, 295 < len(tail) < 300, in which one log
+    # line became the whole folded traceback. Measured against the 40-frame
+    # traceback this module's tests use: a 297-character last line rendered
+    # 3038 characters, where 295 and 300 both rendered 312. That is this
+    # change's own defect a third time over -- a cap that reports success and
+    # does not cap -- and it is invisible to any arm whose fixture happens to
+    # sit outside four particular lengths, which is why the bound below is
+    # swept across the window rather than sampled.
+    tail = lines[-1]
+    head_budget = _EXCEPTION_DETAIL_MAX_CHARS - len(tail) - len(" ... ")
+    if head_budget <= 0:
+        return f"{name}: ...{tail[-(_EXCEPTION_DETAIL_MAX_CHARS - 3):]}"
+    # `head` cannot be empty here: `text` begins with a stripped, non-empty
+    # line, so a budget of at least one character keeps at least one of it.
+    head = text[:head_budget].rstrip()
+    return f"{name}: {head} ... {tail}"
+
+
+def classify_probe_failure(error: BaseException) -> str:
+    """Why a registration probe failed: did the server answer, or did we not reach it?
+
+    Returns one of ``_PROBE_NOT_SERVED``, ``_PROBE_UNREACHABLE`` or
+    ``_PROBE_UNDETERMINED``. Pure, so both branches are reachable from a test
+    without a Hypha server.
+
+    The two causes have opposite remedies -- one points at Hypha, the other at
+    this host's network -- and the previous single message asserted the first
+    for both. Measured: an unreachable probe reported that Hypha no longer
+    served the service while an independent observer watched Hypha serve it for
+    another ~290s.
+
+    ⚠ UNREACHABILITY IS DECIDED BY EXCEPTION TYPE, NOT BY MESSAGE TEXT.
+    ``TimeoutError`` and ``OSError`` (which covers ``ConnectionRefusedError``,
+    ``ConnectionResetError`` and the rest of the socket family) mean the round
+    trip did not complete, so nothing was learned about the server. That is a
+    structural fact about the call, and it is checked FIRST -- a connection
+    error whose text happens to contain "not found" must not be read as the
+    server's verdict.
+
+    ⚠ AND "NOT SERVED" NEEDS THE SERVER'S OWN WORDS. It is matched positively
+    against the phrases Hypha uses, never inferred from "no transport error".
+    Anything else is ``_PROBE_UNDETERMINED`` and says so out loud, because a new
+    transport failure mode defaulting to "the server says it is gone" is exactly
+    the misreport being fixed.
+
+    The server's words are checked BEFORE the transport phrase list, since a
+    reply is a stronger signal than a word in a message; and both are checked
+    after the type test, which is the only structural one of the three.
+    """
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError, OSError)):
+        return _PROBE_UNREACHABLE
+    text = str(error).lower()
+    if any(phrase in text for phrase in _PROBE_SERVER_SAID_ABSENT):
+        return _PROBE_NOT_SERVED
+    # BEFORE the transport list, because this one IS an answer: the server is
+    # telling us about our session, not failing to be reached.
+    #
+    # BOTH halves are required. The phrase says WHAT happened; the marker is
+    # what attests that the server is who said it, and the sentence this cause
+    # produces claims exactly that. A phrase-only match would let a local error
+    # borrowing the same words be reported as Hypha's answer.
+    #
+    # If the marker ever stops appearing, this falls through to
+    # `_PROBE_UNDETERMINED` -- which says the cause was not established, rather
+    # than naming the wrong one. That is the direction it has to fail in.
+    if any(phrase in text for phrase in _PROBE_SERVER_SAID_SESSION_CLOSED) and any(
+        marker in text for marker in _PROBE_SERVER_ANSWER_MARKERS
+    ):
+        return _PROBE_SESSION_CLOSED
+    if any(phrase in text for phrase in _PROBE_TRANSPORT_WORDS):
+        return _PROBE_UNREACHABLE
+    return _PROBE_UNDETERMINED
+
+
+def probe_failure_message(service_id: str, error: BaseException) -> str:
+    """The first-detection line, naming the cause it actually established.
+
+    One function so the three wordings cannot drift apart, and so a test can
+    assert that they differ without starting a worker.
+    """
+    cause = classify_probe_failure(error)
+    detail = describe_exception(error)
+    if cause == _PROBE_NOT_SERVED:
+        return (
+            f"Hypha answered and no longer serves '{service_id}' ({detail}). "
+            "Rebuilding the connection and re-registering..."
+        )
+    if cause == _PROBE_SESSION_CLOSED:
+        # Says what the server said, and then the consequence it implies for
+        # the registration -- which an independent observer confirmed is gone
+        # at that moment (see _PROBE_SERVER_SAID_SESSION_CLOSED). It must NOT
+        # borrow the unreachable wording: "could not reach Hypha" and "may
+        # well still be serving it" are both false here, and pointing an
+        # operator at a working network is the defect this change exists to
+        # remove, merely aimed at a different system.
+        return (
+            f"Hypha answered that this worker's session has been closed "
+            f"({detail}). A closed session takes its registrations with it, so "
+            f"'{service_id}' is no longer served. Rebuilding the connection and "
+            "re-registering..."
+        )
+    if cause == _PROBE_UNREACHABLE:
+        # A TIMEOUT GETS THE BOUND, NOT A BARE CLASS NAME. The measured incident
+        # failed first detection on exactly this path, and `TimeoutError` alone
+        # tells an operator nothing they can act on -- there IS no errno, because
+        # no reply arrived to carry one. The bound is the fact that was actually
+        # established, so it is what the line reports.
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+            detail = (
+                f"no reply within {_REGISTRATION_PROBE_TIMEOUT_S}s "
+                f"({describe_exception(error)})"
+            )
+        return (
+            f"Could not reach Hypha to check whether it still serves "
+            f"'{service_id}' ({detail}). Hypha may well still be serving it; "
+            "this says only that the check did not complete. Rebuilding the "
+            "connection and re-registering..."
+        )
+    return (
+        f"Could not determine whether Hypha still serves '{service_id}': the "
+        f"check failed with {detail}, which is neither a transport failure nor "
+        "a reply from the server. Rebuilding the connection and "
+        "re-registering..."
+    )
 
 
 # What ``get_status`` tells a caller who is not a worker admin.
@@ -968,6 +1299,72 @@ class BioEngineWorker:
             # Ping the data server to check connectivity; clear if unreachable
             await self._ping_data_server()
 
+    def _expired_credential_note(self) -> Optional[str]:
+        """A sentence naming an already-expired credential, or ``None``.
+
+        ``None`` means "nothing to say", which covers both a credential that is
+        fine and one whose expiry could not be read. It never means "the
+        credential is good" -- see ``_token_expiry``.
+
+        The sentence names the expiry time and where the credential came from,
+        because the two failures this is for look identical from the error
+        alone: a credential given explicitly and a stale one inherited from the
+        environment. Only the second is fixed by looking at the environment,
+        and that is the one a reader does not think to check.
+
+        ⚠ The source is decided by COMPARING THE VALUE IN USE against
+        ``HYPHA_TOKEN``, not by remembering which argument carried it. The
+        command-line entry point resolves ``--token-file``, ``--token`` and
+        ``HYPHA_TOKEN`` into one ``token`` argument before constructing the
+        worker, so by the time this object exists there is nothing left to
+        remember: a flag set from "was the constructor's token argument empty"
+        reads False on every CLI start and names the wrong source in exactly
+        the case this note exists for. Measured against a real worker start.
+        """
+        expires_at = _token_expiry(self._token)
+        if expires_at is None or expires_at > time.time():
+            return None
+        age_s = time.time() - expires_at
+        expired_on = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at))
+        # Whole days where there are any, because "604800 seconds ago" does not
+        # read as "this has been broken for a week".
+        if age_s >= 86400:
+            how_long = f"{int(age_s // 86400)} day(s) ago"
+        elif age_s >= 3600:
+            how_long = f"{int(age_s // 3600)} hour(s) ago"
+        else:
+            how_long = f"{int(age_s // 60)} minute(s) ago"
+        # Each branch is taken only when its claim is PROVABLE from what this
+        # object holds. "The worker minted this one" is the branch that must not
+        # be guessed: told that, a reader stops checking their own credential,
+        # so it is claimed only when the startup credential is known AND differs.
+        bootstrap = getattr(self, "_bootstrap_token", None)
+        advice = (
+            "A server refusing it is behaving correctly, so look at the "
+            "credential rather than at the server or the network."
+        )
+        if self._token and self._token == os.environ.get("HYPHA_TOKEN"):
+            source = "it is the value in the HYPHA_TOKEN environment variable"
+        elif self._token and bootstrap is not None and self._token != bootstrap:
+            source = (
+                "it is a short-lived credential this worker minted for itself, "
+                "not one you supplied"
+            )
+            advice = (
+                "The credential you configured is probably fine: this is the "
+                "worker failing to renew its own, so look at the worker log "
+                "rather than at your token."
+            )
+        else:
+            source = (
+                "it did not come from HYPHA_TOKEN, so look at --token-file, "
+                "--token, or whatever started this worker"
+            )
+        return (
+            f"The credential in use EXPIRED {how_long}, at {expired_on} "
+            f"(read from its own unverified exp claim; {source}). {advice}"
+        )
+
     async def _connect_to_server(
         self,
         retry_budget_seconds: float = RECONNECT_BUDGET_S,
@@ -1008,19 +1405,38 @@ class BioEngineWorker:
                 self.logger.error(f"Error closing Hypha server connection: {e}")
 
         self.logger.info(f"Connecting to Hypha server at '{self.server_url}'...")
-        self.server = await connect_with_retry(
-            lambda: connect_to_server(
-                {
-                    "server_url": self.server_url,
-                    "token": self._token,
-                    "workspace": self.workspace,
-                    "client_id": self.client_id,
-                }
-            ),
-            description=f"Connection to Hypha server at '{self.server_url}'",
-            logger=self.logger,
-            total_seconds=retry_budget_seconds,
-        )
+        expired_note = self._expired_credential_note()
+        if expired_note:
+            # Said BEFORE the attempt, because the server's own refusal does not
+            # name expiry and the reader otherwise has nothing to go on. A
+            # warning rather than a refusal: the claim is unverified and the
+            # comparison is against THIS host's clock, so a skewed clock would
+            # otherwise block a credential the server is perfectly happy with.
+            self.logger.warning(expired_note)
+        try:
+            self.server = await connect_with_retry(
+                lambda: connect_to_server(
+                    {
+                        "server_url": self.server_url,
+                        "token": self._token,
+                        "workspace": self.workspace,
+                        "client_id": self.client_id,
+                    }
+                ),
+                description=f"Connection to Hypha server at '{self.server_url}'",
+                logger=self.logger,
+                total_seconds=retry_budget_seconds,
+            )
+        except Exception:
+            # Repeated next to the failure. The warning above can be thousands
+            # of lines back in a worker that has been reconnecting, and the
+            # refusal is the line a reader actually brings to someone else.
+            # "failed", not "refused": this catches every exception out of the
+            # retry, including a network fault on a host that merely also has an
+            # expired credential, and naming a refusal there would be wrong.
+            if expired_note:
+                self.logger.error(f"The connection failed. {expired_note}")
+            raise
 
         # Check if provided token has admin permission level to generate new tokens
         try:
@@ -1162,15 +1578,31 @@ class BioEngineWorker:
             return exc
 
     def _absorb_or_condemn_registration(self, error: Exception, log) -> None:
+        # Both messages describe the error through describe_exception for the
+        # reason given there: a bare interpolation of TimeoutError renders as
+        # nothing at all, which reads as a reason that was withheld.
         unreachable_for = time.time() - self._registration_ok_at
         if unreachable_for >= _REGISTRATION_GRACE_S:
+            # ⚠ "has been unreachable" IS A KNOWN OVERSTATEMENT, LEFT ALONE
+            # DELIBERATELY. What the grace clock measures is how long no probe
+            # has SUCCEEDED, which a dead network and a server that keeps
+            # answering "not registered" both produce — so this sentence names a
+            # cause it has not established, the same way first detection used
+            # to. It is NOT reworded here: it is a different line from the one
+            # this change is about, two tests pin the word as their proxy for
+            # "it escalated", and rewording it would widen the change into a
+            # test file another branch is already editing. The established cause
+            # is appended instead, which adds the missing fact without
+            # contradicting the pin.
+            cause = _PROBE_CAUSE_PHRASES[classify_probe_failure(error)]
             raise RuntimeError(
                 f"Hypha service '{self.full_service_id}' has been unreachable "
-                f"for {unreachable_for:.0f}s and cannot be restored: {error}"
+                f"for {unreachable_for:.0f}s and cannot be restored — on the "
+                f"last attempt, {cause}: {describe_exception(error)}"
             ) from error
         log(
             f"Failed to restore the Hypha service registration, retrying next "
-            f"tick: {error}"
+            f"tick: {describe_exception(error)}"
         )
 
     async def _check_service_registration(self) -> None:
@@ -1276,10 +1708,9 @@ class BioEngineWorker:
         # Only the first failure of a streak is a warning. A Hypha outage is
         # retried every tick, and logging each attempt would bury the recovery.
         log = self.logger.warning if first_failure else self.logger.debug
-        log(
-            f"Hypha no longer serves '{self.full_service_id}' ({probe_error}). "
-            "Rebuilding the connection and re-registering..."
-        )
+        # The wording is chosen by what the probe actually established, not by
+        # what failing a probe usually means -- see classify_probe_failure.
+        log(probe_failure_message(self.full_service_id, probe_error))
         try:
             await self._connect_to_server()
             await self._register_bioengine_worker_service()

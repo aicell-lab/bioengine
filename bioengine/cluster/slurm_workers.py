@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -18,6 +19,11 @@ from bioengine.utils import create_logger
 # power stays below 90 W (their measured idle level is ~52 W). Above that floor
 # the node is not at risk, so there is no reason to take it away.
 GPU_BUSY_POWER_WATTS = 90.0
+
+# Where a worker records the SLURM job name it submits under, inside its own
+# ``--worker-workspace-dir``. The launcher's exit-time cleanup reads it so that
+# the name is computed in exactly one place; see ``_publish_job_name``.
+SLURM_JOB_NAME_FILE = ".bioengine_slurm_job_name"
 
 # Upper bound for a single nvidia-smi probe on a worker node. Generous because
 # the task has to be scheduled through the raylet first; a node too wedged to
@@ -86,7 +92,11 @@ class SlurmWorkers:
             default_mem_in_gb_per_cpu: Default memory (GB) to allocate per CPU
             default_time_limit: Default SLURM job time limit (HH:MM:SS format)
             further_slurm_args: Additional SLURM arguments to include in job submissions
-                (e.g. ["--account=my-acct", "--partition=gpu", "-C", "thin"]).
+                (e.g. ["--account=<project>", "--partition=<partition>", "-C",
+                "<constraint>"]). Every token is a placeholder on purpose: partition
+                and constraint names are site-specific, so a concrete one reads as a
+                value that works everywhere and fails on any cluster that does not
+                happen to define it.
             gpu_slurm_flag: Template for the SLURM GPU directive. The literal token
                 "{n}" is replaced with the requested GPU count. Common values:
                 "--gpus={n}" (default; Berzelius, generic clusters) or
@@ -138,8 +148,23 @@ class SlurmWorkers:
             self.image = image
         else:
             self.image = f"docker://{image}"
-        self.job_name = "ray_worker"
         self.worker_workspace_dir = str(worker_workspace_dir)
+        # The job name is this worker's IDENTITY, not a label. Every job this
+        # worker submits carries it, and every job it claims as its own is
+        # matched by it -- `_get_jobs` and the per-job `squeue -n` below both
+        # filter on this one string, and the launcher's cleanup reads it back
+        # from the file written here.
+        #
+        # It used to be the constant "ray_worker", shared by every worker on
+        # the cluster. Two workers under one unix account were then
+        # indistinguishable: each counted the other's jobs toward its own
+        # max_workers, each could cancel the other's on an ordinary scale-down,
+        # and the launcher's exit cancelled every job of that name regardless
+        # of who submitted it. Deriving it per worker and matching on the SAME
+        # derived value is what separates them -- making the names unique while
+        # still matching the old constant would find none of our own jobs.
+        self.job_name = self._derive_job_name(self.worker_workspace_dir)
+        self._publish_job_name()
         self.default_num_gpus = default_num_gpus
         self.default_num_cpus = default_num_cpus
         self.default_mem_in_gb_per_cpu = default_mem_in_gb_per_cpu
@@ -170,6 +195,85 @@ class SlurmWorkers:
         self.gpu_idle_since = {}
         self.worker_creation_task = None
         self.worker_deletion_tasks = {}
+
+    @staticmethod
+    def _derive_job_name(worker_workspace_dir: Union[str, Path]) -> str:
+        """This worker's SLURM job name, derived from its workspace directory.
+
+        Two properties are load-bearing, and they pull in opposite directions:
+
+        * **Distinct** between workers, or the attribution this name drives is
+          wrong across workers. ``--worker-workspace-dir`` is the host path the
+          launcher resolves with ``realpath`` and passes through unchanged (it
+          is deliberately NOT the fixed in-container mount that
+          ``--workspace-dir`` is rewritten to).
+
+          **This is an assumption about how workers are started, not an
+          invariant this class enforces**, and it is worth knowing where it
+          stops holding. What does push back on a shared directory is
+          ``<workspace_dir>/ray/bioengine.lock``: a second worker on the same
+          host with the same ``--workspace-dir`` is refused with "Ray session
+          is already active". That is a weaker guarantee than it looks, in two
+          ways. The lock is keyed on ``--workspace-dir`` while this name is
+          keyed on ``--worker-workspace-dir``, so two workers given different
+          ``--workspace-dir`` and an explicitly shared
+          ``--worker-workspace-dir`` both start and share a name. And the
+          lock's staleness test is ``os.kill(pid, 0)``, which is host-local, so
+          a worker on a second login node sharing ``$HOME`` reads the first
+          worker's pid as dead, removes the lock and starts.
+
+          Both are operator-reachable configurations rather than defaults.
+          Two workers that do share the directory share a job set exactly as
+          the old constant made every worker do, and the test suite pins that
+          rather than leaving it as prose.
+        * **Stable** across restarts of the SAME worker, or the fix would trade
+          a cross-worker collision for orphaned jobs: a restarted worker with a
+          fresh random name would no longer recognise the jobs its predecessor
+          left behind, and nothing would ever reap them. A pure function of the
+          directory restarts to the same name and re-adopts them.
+
+        The digest is truncated only to keep ``--job-name`` and the ``%x``-based
+        log filenames readable; it is an identifier, not a security boundary.
+        """
+        resolved = os.path.realpath(str(worker_workspace_dir))
+        digest = hashlib.sha256(resolved.encode()).hexdigest()[:12]
+        return f"ray_worker-{digest}"
+
+    def _publish_job_name(self) -> None:
+        """Write the job name where the launcher's cleanup can read it.
+
+        ``scripts/start_hpc_worker.sh`` cannot evaluate the expression above --
+        it is a shell script on a login node, and reimplementing the derivation
+        there would make the name and the attribution two separate facts that
+        can drift apart. So it is computed here only, and the launcher reads
+        this file.
+
+        Non-fatal, but logged as an ERROR rather than a warning, because the
+        consequence is not cosmetic: if the launcher cannot read this name it
+        cancels nothing, and GPU jobs this worker really did submit run on to
+        their time limit and bill for it.
+
+        It is not fatal because the head worker is otherwise perfectly
+        functional without it -- refusing to start would turn a degraded
+        cleanup path into an outage. The launcher now binds this directory
+        explicitly (``add_bind $WORKER_WORKSPACE_DIR``), which is what makes the
+        write work on a site that binds neither ``$HOME`` nor the workspace
+        path; before that, this failed silently on such a site.
+        """
+        path = Path(self.worker_workspace_dir) / SLURM_JOB_NAME_FILE
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{self.job_name}\n")
+        except OSError as e:
+            self.logger.error(
+                f"Could not record the SLURM job name at '{path}': {e}. "
+                f"This worker submits its jobs as '{self.job_name}', and the "
+                "launcher reads that name from this file to cancel them when it "
+                "exits. Without it NOTHING will be cancelled on exit and any "
+                "GPU jobs will run to their time limit. Make sure the worker "
+                "workspace directory is writable and bound into the container, "
+                f"then cancel leftovers by hand: scancel -n {self.job_name}"
+            )
 
     def _create_sbatch_script(
         self,
@@ -994,8 +1098,10 @@ class SlurmWorkers:
         """
         current_time = time.time()
 
-        # Scale-down checks are skipped entirely while work is pending, and a gap
-        # in sampling says nothing about what the GPUs did meanwhile.
+        # This probe is skipped while work is pending (see `check_scaling`), so a
+        # gap in sampling is expected rather than exceptional -- and a gap says
+        # nothing about what the GPUs did meanwhile. Clearing restarts the idle
+        # count from now instead of crediting the unobserved interval as idle.
         sampling_gap = current_time - self.last_gpu_sample_time
         if sampling_gap > 2 * self.scale_down_check_interval:
             self.gpu_idle_since.clear()
@@ -1027,12 +1133,18 @@ class SlurmWorkers:
 
         return gpu_idle_nodes
 
-    async def _check_scale_down(self) -> None:
+    async def _check_scale_down(self, probe_gpus: bool = True) -> None:
         """
         Attempt to scale down the cluster by removing idle workers.
 
         Checks if scaling down is allowed based on cooldown periods and worker limits.
         If conditions are met, identifies the longest idle node and removes it.
+
+        Args:
+            probe_gpus: Also release nodes whose GPUs are physically idle. Off while
+                the cluster has pending demand: a replica still building its runtime
+                environment holds a reservation but draws no power, so the hardware
+                probe cannot tell it from a parked one and would tear it down mid-build.
 
         Raises:
             Exception: If worker removal fails
@@ -1114,7 +1226,8 @@ class SlurmWorkers:
 
         # Reservations alone keep a node with a parked replica out of the set
         # above forever, so ask the hardware as well.
-        nodes_to_close |= await self._find_gpu_idle_nodes(worker_nodes)
+        if probe_gpus:
+            nodes_to_close |= await self._find_gpu_idle_nodes(worker_nodes)
 
         for node_id in nodes_to_close:
             if node_id in self.worker_deletion_tasks:
@@ -1283,17 +1396,23 @@ class SlurmWorkers:
         Make scaling decisions based on resource utilization and pending tasks.
 
         Evaluates the current cluster state including pending tasks and worker jobs,
-        then decides whether to scale up (if there are pending tasks) or scale down
-        (if workers are idle). Updates the last scaling decision timestamp.
+        then decides whether to scale up (if there are pending tasks) and whether to
+        scale down (if workers are idle). Updates the last scaling decision timestamp.
 
         Raises:
             Exception: If Ray is not initialized or scaling decision fails
         """
-        # Logic: If at least one task needs resources, check scale up, otherwise check scale down
-        if self.ray_cluster.status["cluster"]["pending_resources"]["total"] > 0:
+        pending = self.ray_cluster.status["cluster"]["pending_resources"]["total"] > 0
+        if pending:
             await self._check_scale_up()
-        else:
-            await self._check_scale_down()
+        # Scale-down is checked either way. Pending demand that no permitted worker
+        # can satisfy — a request above `max_workers`, or above what one node holds —
+        # never clears, and while it stood this check was skipped, so an idle worker
+        # was held until the site reaped it. Measured on Berzelius: job 18634431 sat
+        # idle for 733s with one unsatisfiable pending actor and was not released,
+        # then went 2s after that actor was killed, reporting 302.3s of accumulated
+        # idleness it had already had all along.
+        await self._check_scale_down(probe_gpus=not pending)
 
     async def close_all(self):
         """
