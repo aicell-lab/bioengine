@@ -34,6 +34,7 @@ import time
 
 import pytest
 
+from bioengine.worker import worker as worker_module
 from bioengine.worker.worker import (
     BioEngineWorker,
     _PROBE_NOT_SERVED,
@@ -153,6 +154,115 @@ def test_a_transport_error_is_not_read_as_the_servers_verdict():
     "not found" is still a connection error, because no reply arrived."""
     confusing = ConnectionResetError(104, "Service not found, connection reset")
     assert classify_probe_failure(confusing) == _PROBE_UNREACHABLE
+
+
+# hypha-rpc's own STALE-REFERENCE errors. It lists these as retryable after a
+# reconnect (``_STALE_SERVICE_ERROR_PATTERNS``), and none of them is a statement
+# about this worker's registration. An earlier version of the phrase tuple
+# carried a bare "not found" and "does not exist", so every one of these
+# classified as the server's verdict — the defect being fixed, in a narrower
+# form. Hypha's real wording for an absent service is the full "Service not
+# found", measured live.
+STALE_RPC_REFERENCES = [
+    Exception("Method expired or not found: my-ws/pod-1:abc"),
+    Exception("Session not found: abc"),
+    Exception("session does not exist anymore: k"),
+]
+
+
+@pytest.mark.parametrize(
+    "error",
+    STALE_RPC_REFERENCES,
+    ids=["method-expired", "session-not-found", "session-gone"],
+)
+def test_a_stale_rpc_reference_is_not_the_servers_verdict_about_the_service(error):
+    """The arm that was missing, and that fails against the first draft.
+
+    These must NOT read as "Hypha answered and no longer serves <id>": they are
+    about an RPC method or session, they follow an ordinary reconnect, and
+    announcing them as a lost registration points the operator at the wrong
+    thing all over again.
+    """
+    assert classify_probe_failure(error) != _PROBE_NOT_SERVED
+    message = probe_failure_message(SERVICE_ID, error)
+    assert "answered and no longer serves" not in message
+
+
+def test_the_servers_real_wording_is_still_recognised():
+    """The narrowing must not cost the case it exists for.
+
+    Measured live against a real Hypha server: a probe for an unregistered id
+    raises a RemoteException wrapping ``KeyError("Service not found: ...")``.
+    """
+    assert (
+        classify_probe_failure(Exception(f"Service not found: {SERVICE_ID}"))
+        == _PROBE_NOT_SERVED
+    )
+    # The remote form, which is how it actually arrives.
+    remote = Exception(f"RemoteException: KeyError: 'Service not found: {SERVICE_ID}'")
+    assert classify_probe_failure(remote) == _PROBE_NOT_SERVED
+
+
+# ===== a timeout says what it measured, since there is no errno to carry =====
+
+
+def test_a_timeout_reports_the_bound_it_actually_waited():
+    """`TimeoutError` alone is not actionable, and no errno exists for it.
+
+    The criterion asks the unreachable line to carry the underlying error. On
+    the measured incident's own path there is none — nothing replied, so there
+    is no errno to report. The bound IS what was established, so the line
+    carries it.
+    """
+    message = probe_failure_message(SERVICE_ID, PROBE_TIMED_OUT)
+    assert f"no reply within {worker_module._REGISTRATION_PROBE_TIMEOUT_S}s" in message
+    assert "TimeoutError" in message
+    assert "()" not in message
+
+
+def test_a_transport_error_that_does_have_an_errno_still_carries_it():
+    """NO-OP ARM for the change above: the errno path must be untouched."""
+    message = probe_failure_message(SERVICE_ID, CONNECT_REFUSED)
+    assert "Errno 111" in message
+    assert "no reply within" not in message, "that wording belongs to timeouts only"
+
+
+# ===== the line stays readable: one line, bounded =====
+
+
+def test_a_remote_traceback_is_folded_onto_one_line_and_capped():
+    """Hypha returns a server-side failure as a multi-line remote traceback."""
+    remote = Exception(
+        "RemoteException: Traceback (most recent call last):\n"
+        + "\n".join(
+            f'  File "/home/hypha/core/x.py", line {i}, in f' for i in range(40)
+        )
+        + "\nKeyError: 'Service not found: x'"
+    )
+    detail = describe_exception(remote)
+
+    assert "\n" not in detail, "a log line must not span lines"
+    assert len(detail) <= 300 + len("Exception: ") + 3
+    assert detail.endswith("..."), "a truncated reason must be marked as truncated"
+
+
+def test_a_short_reason_is_not_marked_as_truncated():
+    """NO-OP ARM: the cap must not touch an ordinary message."""
+    detail = describe_exception(CONNECT_REFUSED)
+    assert not detail.endswith("...")
+    assert detail == "ConnectionRefusedError: [Errno 111] Connect call failed"
+
+
+def test_operator_text_carries_no_raw_enum_tokens():
+    """The identifiers are for branching, not for reading.
+
+    `(not_served)` in a sentence is an enum leaking into the line this change
+    exists to make readable.
+    """
+    for error in (SERVER_SAID_ABSENT, PROBE_TIMED_OUT, SOMETHING_ELSE):
+        message = probe_failure_message(SERVICE_ID, error)
+        for token in (_PROBE_NOT_SERVED, _PROBE_UNREACHABLE, _PROBE_UNDETERMINED):
+            assert token not in message, f"{token!r} leaked into: {message}"
 
 
 # ===== the reason is always present =====

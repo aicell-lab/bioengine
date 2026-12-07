@@ -75,12 +75,39 @@ _PROBE_NOT_SERVED = "not_served"
 _PROBE_UNREACHABLE = "unreachable"
 _PROBE_UNDETERMINED = "undetermined"
 
-# Phrases Hypha itself uses when it ANSWERED and the service is not registered.
-# Deliberately a positive marker rather than a fallback: matched, the server
-# spoke, which is the only thing that licenses reporting its verdict. Unmatched
-# means undetermined, never "not served" -- defaulting the other way is the
-# defect this replaces.
-_PROBE_SERVER_SAID_ABSENT = ("service not found", "not found", "does not exist")
+# Cap on how much of an exception's own text a log line carries. Hypha returns a
+# server-side failure as a RemoteException whose str() is the remote traceback,
+# so without a bound one log line becomes a screen of it.
+_EXCEPTION_DETAIL_MAX_CHARS = 300
+
+# How each cause reads in a sentence meant for a person. The identifiers above
+# are for code to branch on; printing one into operator text ("(not_served)")
+# leaks an enum into the line this change exists to make readable.
+_PROBE_CAUSE_PHRASES = {
+    _PROBE_NOT_SERVED: "the server answered and does not serve it",
+    _PROBE_UNREACHABLE: "the server could not be reached",
+    _PROBE_UNDETERMINED: "the cause could not be determined",
+}
+
+# The phrase Hypha itself uses when it ANSWERED and this service is not
+# registered. Deliberately a positive marker rather than a fallback: matched,
+# the server spoke, which is the only thing that licenses reporting its verdict.
+# Unmatched means undetermined, never "not served" -- defaulting the other way is
+# the defect this replaces.
+#
+# ⚠ ONE PHRASE, AND NOT A BARE "not found". An earlier version of this tuple also
+# carried "not found" and "does not exist", which reintroduced the defect in a
+# narrower form: hypha-rpc's own STALE-REFERENCE errors use that wording for
+# things that are not this service and are retryable after a reconnect --
+# "Method expired or not found: <ws>/<client>:<id>", "Session not found: <id>",
+# "session does not exist anymore: <key>" (hypha-rpc 0.21.40 lists them in
+# _STALE_SERVICE_ERROR_PATTERNS, rpc.py:372). Each of those matched, so after an
+# ordinary reconnect blip first detection would have announced that Hypha no
+# longer serves the registration while talking about an RPC session or method.
+# Measured live against hypha.aicell.io: a probe for an unregistered id raises a
+# RemoteException wrapping KeyError("Service not found: ..."), so the full phrase
+# is what the server actually says and the short ones were never needed.
+_PROBE_SERVER_SAID_ABSENT = ("service not found",)
 
 # Transport failures that arrive as a plain exception type rather than an
 # OSError, so the type test alone cannot see them. hypha-rpc surfaces a dead or
@@ -131,10 +158,22 @@ def describe_exception(error: BaseException) -> str:
 
     So the class name is always present and the message only when it says
     something.
+
+    It is also kept to ONE LINE and bounded. Hypha surfaces a server-side error
+    as a ``RemoteException`` whose ``str()`` is the remote traceback, several
+    lines of it, and embedding that in a log line defeats the point of making
+    the line readable. Newlines are folded to ' | ' and the result is capped,
+    with the cap marked so a truncated reason cannot be mistaken for a short
+    one. The full exception is still available to anything that catches it --
+    this function only decides how it READS.
     """
-    text = str(error).strip()
+    text = " | ".join(part.strip() for part in str(error).splitlines() if part.strip())
     name = type(error).__name__
-    return f"{name}: {text}" if text else name
+    if not text:
+        return name
+    if len(text) > _EXCEPTION_DETAIL_MAX_CHARS:
+        text = text[: _EXCEPTION_DETAIL_MAX_CHARS - 3].rstrip() + "..."
+    return f"{name}: {text}"
 
 
 def classify_probe_failure(error: BaseException) -> str:
@@ -192,6 +231,16 @@ def probe_failure_message(service_id: str, error: BaseException) -> str:
             "Rebuilding the connection and re-registering..."
         )
     if cause == _PROBE_UNREACHABLE:
+        # A TIMEOUT GETS THE BOUND, NOT A BARE CLASS NAME. The measured incident
+        # failed first detection on exactly this path, and `TimeoutError` alone
+        # tells an operator nothing they can act on -- there IS no errno, because
+        # no reply arrived to carry one. The bound is the fact that was actually
+        # established, so it is what the line reports.
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+            detail = (
+                f"no reply within {_REGISTRATION_PROBE_TIMEOUT_S}s "
+                f"({describe_exception(error)})"
+            )
         return (
             f"Could not reach Hypha to check whether it still serves "
             f"'{service_id}' ({detail}). Hypha may well still be serving it; "
@@ -1303,10 +1352,11 @@ class BioEngineWorker:
             # test file another branch is already editing. The established cause
             # is appended instead, which adds the missing fact without
             # contradicting the pin.
+            cause = _PROBE_CAUSE_PHRASES[classify_probe_failure(error)]
             raise RuntimeError(
                 f"Hypha service '{self.full_service_id}' has been unreachable "
-                f"for {unreachable_for:.0f}s and cannot be restored "
-                f"({classify_probe_failure(error)}): {describe_exception(error)}"
+                f"for {unreachable_for:.0f}s and cannot be restored — on the "
+                f"last attempt, {cause}: {describe_exception(error)}"
             ) from error
         log(
             f"Failed to restore the Hypha service registration, retrying next "
