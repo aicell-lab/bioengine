@@ -242,6 +242,29 @@ def _index(contributions: List[Dict[str, Any]], **extra) -> Dict[str, Any]:
     return idx
 
 
+COORDINATOR = "github|merge-coordinator"
+
+
+@pytest.fixture(autouse=True)
+def _a_coordinator_is_configured(monkeypatch):
+    """Publishing a community checkpoint is a coordinator's act, and every merge
+    in this file is driven as one.
+
+    NOT a convenience. With no coordinator configured, ``aggregate`` refuses
+    before it does anything at all -- which is the whole point of that check,
+    and would make every arm here fail on authorisation rather than on the
+    quarantine behaviour it is about. Who may merge is covered in
+    ``test_pool_coordinator_authority.py``; this file takes it as given and says
+    so, rather than leaving a later reader to wonder why these merges work.
+    """
+    import entry
+    import pool_authority
+
+    monkeypatch.setattr(
+        entry, "_POOL_COORDINATORS", pool_authority.parse_env(COORDINATOR)
+    )
+
+
 async def _merge(stub, **kw):
     return await _aggregate_of(stub)(
         pool_artifact_id=POOL_ID,
@@ -252,6 +275,7 @@ async def _merge(stub, **kw):
         witness_val_labels=[],
         gate_split=dict(GATE_SPLIT),
         witness_split=dict(WITNESS_SPLIT),
+        context={"user": {"id": COORDINATOR, "is_anonymous": False}},
         **kw,
     )
 
