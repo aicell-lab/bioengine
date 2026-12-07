@@ -474,6 +474,33 @@ async def test_one_cancelled_child_does_not_cost_the_others_their_status(bound):
     assert out["cancelled"]["status"] == "STATUS_UNAVAILABLE"
     assert "CancelledError" in out["cancelled"]["message"]
 
+    # AND IT IS LOGGED. This was the one failure path that logged nothing while
+    # the entry it returns tells the operator the worker log carries the cause,
+    # so the reply pointed at an empty log and no line named the application.
+    # Asserted on the message naming BOTH the application and the cancellation:
+    # a line that says only "cancelled" does not tell an operator which app, and
+    # this arm existing without that pairing is what let the gap through before.
+    cancelled_lines = [
+        msg for msg in m.logger.errors if "'cancelled'" in msg and "cancelled:" in msg
+    ]
+    assert cancelled_lines, (
+        "a cancelled child logged nothing, so the message's "
+        f"'see the worker log' promise is false: {m.logger.errors}"
+    )
+
+    # NO `exc_info` on this path: a cancellation has no traceback worth the noise,
+    # and `bounded_status` has already logged every `Exception` with one. Asserted
+    # `is None` rather than falsy so that a different object here reads as a
+    # change rather than as "no traceback".
+    assert [exc for msg, exc in m.logger.error_calls if "'cancelled'" in msg] == [None]
+
+    # The empty `str(CancelledError())` must NOT leave a dangling separator. The
+    # pre-fix message was "CancelledError: ." once the sentence was appended.
+    assert "CancelledError: ." not in out["cancelled"]["message"]
+    assert not out["cancelled"]["message"].startswith(
+        "Status for 'cancelled' could not be read: CancelledError: ."
+    )
+
 
 @pytest.mark.asyncio
 async def test_a_raising_read_still_leaves_a_traceback_in_the_worker_log(bound):

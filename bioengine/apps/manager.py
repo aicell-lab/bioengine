@@ -413,35 +413,29 @@ _CONTROLLER_LOOKUP_TIMEOUT_SECONDS = 10.0
 # How long ONE application's status gather may take before ``get_app_status``
 # gives up on it and reports the other applications anyway.
 #
-# WHY 30 AND NOT A TIGHTER NUMBER. Measured over 57 samples across 19
-# applications on two live sites, every application timed individually three
+# WHY 30 AND NOT A TIGHTER NUMBER. Measured PER APPLICATION rather than per
+# call -- the reads run concurrently, so a whole-call figure divided by the
+# application count is not a per-application latency. 57 samples across 19
+# applications on two live sites, each application timed individually three
 # times: min 0.40 s, median 0.65 s, p95 1.06 s, max 1.19 s. So 30 s is about
 # twenty-five times the slowest healthy observation, fires on nothing that was
 # measured, and leaves a 16-application call answering in the ~2 s it already
 # does.
 #
-# That measurement is a FLOOR on healthy latency, not a ceiling on legitimate
-# latency: every application sampled was warm and both sites were quiet, so it
-# says nothing about a cold application, one whose replicas are being created,
-# or a site under load. A bound chosen near the p95 would fire on healthy
-# applications and turn a working call into a degraded one -- a worse failure
-# than the one this fixes, because it would look as though the applications
-# were broken.
+# NOT MEASURED, and the reason the margin is this wide rather than the ~12 s
+# that 10x would give: every one of those 57 applications was already warm, at
+# the default log tail, and both sites were quiet. A cold application, one whose
+# replicas are still being created, a site under load, and a large
+# `logs_tail=-1` read are all absent from the sample. The figures above are
+# therefore a FLOOR on healthy latency and not a ceiling on legitimate latency,
+# so this bound is set from what has NOT been measured as much as from what has.
+# A bound chosen near the p95 would fire on healthy applications and turn a
+# working call into a degraded one -- a worse failure than the one this fixes,
+# because it would look as though the applications were broken.
 #
 # The cost is that one wedged application delays the reply by up to this long.
 # That is the right way round: without it, that application hangs the call for
 # ever AND takes every other application's status with it.
-# MEASURED, per application rather than per call, because the reads run concurrently
-# and a whole-call figure divided by the app count is not a per-app latency: 57 samples
-# across two live sites gave min 0.40 s, median 0.65 s, p95 1.06 s, max 1.19 s. So 30 s
-# is about 25x the slowest healthy read observed.
-#
-# NOT MEASURED, and the reason the margin is this wide rather than the ~12 s that 10x
-# would give: every one of those 57 apps was already warm, at the default log tail. A
-# cold app, an app whose replicas are still being created, a site under load, and a
-# large `logs_tail=-1` read are all absent from the sample. The figures above are
-# therefore a FLOOR on healthy latency and not a ceiling on legitimate latency, so the
-# bound is set from what has not been measured as much as from what has.
 #
 _PER_APP_STATUS_TIMEOUT_SECONDS = 30.0
 
@@ -561,9 +555,14 @@ def _status_unavailable(application_id: str, reason: str) -> Dict[str, Any]:
     * RAISING -- that is today's behaviour and the defect: one unresponsive
       application loses every other application's status too.
 
-    ``message`` carries the reason AND the bound because the two-key shape has
-    nowhere else to say why, and a card that can only say "unavailable" is the
-    same dead end the bound was meant to fix.
+    ``message`` carries the reason because the two-key shape has nowhere else to
+    say why, and a card that can only say "unavailable" is the same dead end the
+    bound was meant to fix. It carries the BOUND only when the bound is what
+    fired: a read that timed out names the per-application limit, while a read
+    that raised names the exception type and its message and no limit at all,
+    because no limit was reached. Do not promise callers a bound in every
+    message -- an earlier revision of this docstring and of
+    ``get_app_status``'s own did, and it was wrong for the raising path.
 
     ⚠ TWO SENTENCES THIS MESSAGE USED TO CARRY WERE REMOVED BECAUSE THEY WERE
     NOT TRUE, both found in review.
@@ -5405,9 +5404,13 @@ class AppsManager:
 
         Each application's status is read under its own time bound. If one
         application's read does not finish, or raises, that application's entry
-        becomes ``{"status": "STATUS_UNAVAILABLE", "message": <the reason and the
-        bound>}`` rather than failing the call, so a caller learns which
-        application could not be read instead of losing the whole reply.
+        becomes ``{"status": "STATUS_UNAVAILABLE", "message": <the reason>}``
+        rather than failing the call, so a caller learns which application could
+        not be read instead of losing the whole reply. The reason names the
+        per-application bound only when the bound is what fired; a read that
+        raised names the exception type and its message, and a cancelled one
+        names the cancellation, neither of which carries a limit. Do not pattern
+        match on a bound being present.
 
         ``STATUS_UNAVAILABLE`` means "this worker could not determine the status",
         NOT "the application is unhealthy" — it is the one status value that says
@@ -5820,9 +5823,33 @@ class AppsManager:
                 # to a different exception. Measured: three apps where one child
                 # raises CancelledError returned all three keys without the re-raise,
                 # and lost the two survivors with it.
-                status = _status_unavailable(
-                    application_id, f"{type(status).__name__}: {status}"
+                #
+                # LOG IT HERE. This was the one failure path that logged nothing,
+                # while the entry it builds tells the operator the worker log
+                # carries the cause -- so the reply pointed at an empty log and
+                # no line named the application. Found in review, measured:
+                # `logger.errors == []` for a cancelled child.
+                #
+                # `str(CancelledError())` is EMPTY, so the reason is built from
+                # the type alone when there is no message. Interpolating it
+                # unconditionally produced a dangling "CancelledError: " and then
+                # a stray "CancelledError: ." once the sentence was appended.
+                detail = str(status)
+                reason = (
+                    f"{type(status).__name__}: {detail}"
+                    if detail
+                    else type(status).__name__
                 )
+                # No `exc_info`: a cancellation carries no traceback worth the
+                # noise, and unlike the branch above this one is not catching
+                # programming errors -- `bounded_status` has already handled and
+                # logged every `Exception`. What was missing was a line naming
+                # the application at all, not a traceback.
+                self.logger.error(
+                    f"Status read for application '{application_id}' was "
+                    f"cancelled: {reason}"
+                )
+                status = _status_unavailable(application_id, reason)
             if self._may_read_app_identity(context, application_id):
                 output[application_id] = status
             else:
