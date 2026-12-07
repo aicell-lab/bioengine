@@ -765,3 +765,167 @@ def test_the_grace_cannot_be_passed_POSITIONALLY_at_all():
             f"passed positionally and a source-level guard will not see it"
         )
         assert param.default == 0, f"{fn.__qualname__} defaults {name} to a wait"
+
+
+# ===== the asymmetry: replicas come back, the control plane does not =====
+#
+# Observed in production on a worker that had held its websocket for weeks: the
+# client reconnected, every Serve replica's service was re-registered, and the
+# worker's OWN control-plane service stayed absent for 75 minutes. It cleared
+# only on a container restart, after which the exact id returned in ~15s.
+#
+# The reason the replicas recover and the worker does not is that they are
+# different Hypha clients. A replica's client sees the drop, reconnects, and
+# re-registers from scratch; the worker's client does not see it, so without the
+# probe above nothing ever re-registers the one service the worker is managed
+# through. The arms below pin the shape of that outage, the two reads that made
+# it invisible, and that the probe closes it while leaving the replicas alone.
+
+REPLICA_IDS = (
+    f"{WORKSPACE}/{CLIENT_ID}-4dcbe5dc:model-runner",
+    f"{WORKSPACE}/{CLIENT_ID}-4dcbe5dc:model-runner-rtc",
+)
+BUILT_IN_ID = f"{WORKSPACE}/{CLIENT_ID}:built-in"
+# A second worker in the SAME workspace. Workspaces really do host more than
+# one, which is what makes the suffix read below wrong rather than merely loose.
+OTHER_WORKER_ID = f"{WORKSPACE}/another-worker:bioengine-worker"
+
+
+class _Workspace:
+    """A Hypha client whose answers are backed by an explicit served set.
+
+    ``_Server`` above models *whether* our own id resolves, which is all the
+    repair arms need. These arms are about which ids resolve while others do
+    not, so the set has to be addressable.
+    """
+
+    def __init__(self, served):
+        self.served = set(served)
+        self.probe_calls = 0
+        self.disconnected = False
+        self._socket_alive = True
+
+    async def get_service_info(self, service_id):
+        self.probe_calls += 1
+        if not self._socket_alive:
+            raise RuntimeError("connection closed")
+        if service_id not in self.served:
+            raise RuntimeError(f"Service not found: {service_id}")
+        return {"id": service_id}
+
+    async def disconnect(self):
+        self.disconnected = True
+
+    def list_services(self):
+        """What a workspace listing would show."""
+        return sorted(self.served)
+
+
+def _worker_on(workspace, *, registration_restores=True):
+    """A worker whose repair writes through to ``workspace.served``.
+
+    ``_bare_worker``'s stubs flip ``_serves`` on ``_Server``; these arms need
+    the repair to add the real id to the served set instead.
+    """
+    worker = _bare_worker(workspace)
+
+    async def _connect():
+        worker.reconnects += 1
+        worker.repair_steps.append("connect")
+        workspace._socket_alive = True
+
+    async def _register():
+        worker.registrations += 1
+        worker.repair_steps.append("register")
+        if registration_restores:
+            workspace.served.add(SERVICE_ID)
+
+    worker._connect_to_server = _connect
+    worker._register_bioengine_worker_service = _register
+    return worker
+
+
+def _evicted_control_plane(*extra):
+    """The outage's exact shape: everything served EXCEPT our own service."""
+    return _Workspace({BUILT_IN_ID, *REPLICA_IDS, *extra})
+
+
+@pytest.mark.asyncio
+async def test_a_connected_client_is_not_a_registered_service():
+    """The first read that made the outage invisible.
+
+    ``built-in`` is registered by the connection itself, so it resolves for as
+    long as the socket is up — it resolved for the entire 75 minutes. Anything
+    that infers the control plane from the connection, the process, the
+    container or the app answering reads healthy straight through this.
+    """
+    workspace = _evicted_control_plane()
+
+    # The connection is demonstrably fine...
+    assert await workspace.get_service_info(BUILT_IN_ID) == {"id": BUILT_IN_ID}
+    # ...and every replica service is serving...
+    for replica_id in REPLICA_IDS:
+        assert await workspace.get_service_info(replica_id) == {"id": replica_id}
+    # ...while the one service the worker is managed through does not resolve.
+    with pytest.raises(RuntimeError, match="Service not found"):
+        await workspace.get_service_info(SERVICE_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_suffix_match_finds_a_different_workers_control_plane():
+    """The second read, and the one that actively reported the wrong answer.
+
+    ``any(id.endswith(":bioengine-worker"))`` was used to decide whether the
+    control plane was present. It said PRESENT throughout the outage, because a
+    second worker in the same workspace ends with the same suffix. The exact id
+    is the only thing that answers the question that was being asked.
+    """
+    listing = _evicted_control_plane(OTHER_WORKER_ID).list_services()
+
+    assert any(service_id.endswith(":bioengine-worker") for service_id in listing), (
+        "the suffix read must still match here — this arm is worthless if the "
+        "fixture no longer reproduces the condition that fooled it"
+    )
+    assert OTHER_WORKER_ID in listing, "the match comes from the OTHER worker"
+    assert SERVICE_ID not in listing, "...and ours is genuinely absent"
+
+
+@pytest.mark.asyncio
+async def test_the_probe_closes_the_asymmetry_and_leaves_the_replicas_serving():
+    """The fix, stated as the clause asks: the exact id is back, and the replica
+    ids are shown alongside it so the asymmetry is visibly gone rather than
+    inferred from our own id alone."""
+    workspace = _evicted_control_plane()
+    worker = _worker_on(workspace)
+
+    await worker._check_service_registration()
+
+    listing = workspace.list_services()
+    assert SERVICE_ID in listing, "the control-plane service must be back"
+    for replica_id in REPLICA_IDS:
+        assert replica_id in listing, "the repair must not disturb the replicas"
+    assert BUILT_IN_ID in listing
+    assert worker.repair_steps == ["connect", "register"]
+    assert worker._registration_failing is False
+
+
+@pytest.mark.asyncio
+async def test_replicas_serving_do_not_make_an_unrestorable_registration_look_well():
+    """The control, and the direction that matters.
+
+    Every replica serving is exactly the state the outage presented. If that
+    were enough to read as healthy, the fix would have replaced one silent
+    failure with another — so when registration genuinely cannot restore the
+    service, this must still condemn.
+    """
+    workspace = _evicted_control_plane()
+    worker = _worker_on(workspace, registration_restores=False)
+    worker._registration_ok_at = time.time() - worker_module._REGISTRATION_GRACE_S - 1
+
+    with pytest.raises(RuntimeError, match="unreachable"):
+        await worker._check_service_registration()
+
+    # The replicas were never the question, and are untouched either way.
+    for replica_id in REPLICA_IDS:
+        assert replica_id in workspace.served
+    assert SERVICE_ID not in workspace.served
