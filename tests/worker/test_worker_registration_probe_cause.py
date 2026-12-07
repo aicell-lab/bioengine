@@ -285,6 +285,66 @@ def test_the_cause_on_the_last_line_survives_the_cap():
     assert len(detail) <= _EXCEPTION_DETAIL_MAX_CHARS + len("Exception: ") + 8
 
 
+def _traceback_with_tail_of_length(length: int) -> Exception:
+    """A 40-frame remote traceback whose LAST line is exactly `length` long.
+
+    The last line is shaped like the realistic way to land on a long one: a
+    ``KeyError`` naming a fully qualified ``<workspace>/<client>:<service>@<app>``
+    id, which is how Hypha reports an absent service.
+    """
+    prefix = "KeyError: 'Service not found: "
+    suffix = "@*'"
+    pad = length - len(prefix) - len(suffix)
+    assert pad > 0, f"fixture cannot build a tail of only {length} characters"
+    tail = prefix + "w" * pad + suffix
+    assert len(tail) == length, "fixture did not build the length it was asked for"
+    return Exception(
+        "RemoteError:Traceback (most recent call last):\n"
+        + "\n".join(
+            f'  File "/home/hypha/core/workspace.py", line {i}, in wrapper'
+            for i in range(40)
+        )
+        + "\n"
+        + tail
+    )
+
+
+#: Last-line lengths swept ACROSS the boundary where the budget for a head runs
+#: out, not sampled either side of it. The arms above happened to use tails
+#: well under the cap and at or above it; every one of them passed while the
+#: four lengths in between rendered the entire folded traceback. A cap is a
+#: claim about all inputs, so the fixture has to walk the edge.
+@pytest.mark.parametrize(
+    "tail_length",
+    [120, 280, 293, 294, 295, 296, 297, 298, 299, 300, 301, 310, 420],
+)
+def test_the_cap_holds_at_every_length_around_the_budget_boundary(tail_length):
+    """A reason is BOUNDED, for every shape of reason, or it is not capped.
+
+    The budget left for the head is ``MAX - len(tail) - len(" ... ")``, which
+    goes NEGATIVE while the tail is still shorter than ``MAX``. Python does not
+    refuse a negative slice bound -- ``text[:-2]`` quietly means "all but the
+    last two characters" -- so in that window the head became the whole
+    traceback and the line it produced was an order of magnitude over the cap.
+    """
+    error = _traceback_with_tail_of_length(tail_length)
+    detail = describe_exception(error)
+    bound = _EXCEPTION_DETAIL_MAX_CHARS + len("Exception") + len(": ")
+
+    assert len(detail) <= bound, (
+        f"a {tail_length}-character last line rendered {len(detail)} characters, "
+        f"over the {bound} the cap promises"
+    )
+    assert "\n" not in detail, "a log line must not span lines"
+    assert "..." in detail, "a shortened reason must say it was shortened"
+    # Whatever else is dropped, the END of the last line is the message itself.
+    assert detail.endswith(str(error).splitlines()[-1][-40:]), detail
+    if tail_length <= _EXCEPTION_DETAIL_MAX_CHARS:
+        assert "Service not found" in detail, (
+            "a last line that fits within the cap must keep its cause: " + detail
+        )
+
+
 def test_the_full_probe_line_still_carries_the_reason_at_the_call_site():
     """And it has to survive all the way into the line an operator reads, not
     only out of the helper."""

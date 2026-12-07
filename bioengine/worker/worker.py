@@ -188,14 +188,28 @@ def describe_exception(error: BaseException) -> str:
 
     # The last line is the exception itself, so it is the part that must
     # survive; the head is kept only with whatever budget is left over. A tail
-    # longer than the whole budget is itself cut from the FRONT, for the same
+    # that leaves no room for a head is itself cut from the FRONT, for the same
     # reason: its own end is where the message is.
+    #
+    # ⚠ BRANCH ON THE BUDGET, NEVER ON len(tail) ALONE. The budget can be <= 0
+    # while the tail is still shorter than the cap, and `text[:negative]`
+    # slices from the END of the string instead of refusing -- so the guard
+    # `len(tail) >= MAX` left a window, 295 < len(tail) < 300, in which one log
+    # line became the whole folded traceback. Measured against the 40-frame
+    # traceback this module's tests use: a 297-character last line rendered
+    # 3038 characters, where 295 and 300 both rendered 312. That is this
+    # change's own defect a third time over -- a cap that reports success and
+    # does not cap -- and it is invisible to any arm whose fixture happens to
+    # sit outside four particular lengths, which is why the bound below is
+    # swept across the window rather than sampled.
     tail = lines[-1]
-    if len(tail) >= _EXCEPTION_DETAIL_MAX_CHARS:
-        return f"{name}: ...{tail[-(_EXCEPTION_DETAIL_MAX_CHARS - 3):]}"
     head_budget = _EXCEPTION_DETAIL_MAX_CHARS - len(tail) - len(" ... ")
+    if head_budget <= 0:
+        return f"{name}: ...{tail[-(_EXCEPTION_DETAIL_MAX_CHARS - 3):]}"
+    # `head` cannot be empty here: `text` begins with a stripped, non-empty
+    # line, so a budget of at least one character keeps at least one of it.
     head = text[:head_budget].rstrip()
-    return f"{name}: {head} ... {tail}" if head else f"{name}: ... {tail}"
+    return f"{name}: {head} ... {tail}"
 
 
 def classify_probe_failure(error: BaseException) -> str:
