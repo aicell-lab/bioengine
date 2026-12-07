@@ -375,16 +375,38 @@ cleanup() {
     $CONTAINER_CMD exec "$IMAGE" ray stop --force
 
     # If running in SLURM mode, cancel any remaining SLURM jobs
+    #
+    # Cancel only THIS worker's jobs. The name is derived per worker and
+    # recorded by the worker itself (see SLURM_JOB_NAME_FILE in
+    # bioengine/cluster/slurm_workers.py); it is read back here rather than
+    # recomputed, so the name a worker submits under and the name this cancels
+    # by cannot drift apart.
+    #
+    # This used to cancel every job this unix account had named "ray_worker",
+    # computed at exit time -- which on an account running two workers meant
+    # taking down the other one's jobs too.
     if [[ "$MODE" == "slurm" ]]; then
         echo "Cleaning up any remaining Ray worker jobs..."
-        WORKER_JOB_IDS=$(squeue -u $USER -n "ray_worker" -h -o "%i")
-        if [[ -n "$WORKER_JOB_IDS" ]]; then
-            while read -r jobid; do
-                scancel $jobid
-            done <<< "$WORKER_JOB_IDS"
-            echo "All Ray worker jobs have been successfully canceled."
+        JOB_NAME_FILE="$WORKER_WORKSPACE_DIR/.bioengine_slurm_job_name"
+        WORKER_JOB_NAME=""
+        if [[ -r "$JOB_NAME_FILE" ]]; then
+            read -r WORKER_JOB_NAME < "$JOB_NAME_FILE"
+        fi
+        if [[ -z "$WORKER_JOB_NAME" ]]; then
+            # No recorded name means this worker never got far enough to submit
+            # anything under one. Cancelling by a guessed name here is how a
+            # foreign worker's jobs used to die, so cancel nothing.
+            echo "No recorded SLURM job name at $JOB_NAME_FILE - this worker submitted no jobs, so none were cancelled."
         else
-            echo "No Ray worker jobs found to cancel."
+            WORKER_JOB_IDS=$(squeue -u $USER -n "$WORKER_JOB_NAME" -h -o "%i")
+            if [[ -n "$WORKER_JOB_IDS" ]]; then
+                while read -r jobid; do
+                    scancel $jobid
+                done <<< "$WORKER_JOB_IDS"
+                echo "All Ray worker jobs named $WORKER_JOB_NAME have been successfully canceled."
+            else
+                echo "No Ray worker jobs named $WORKER_JOB_NAME found to cancel."
+            fi
         fi
     fi
 }

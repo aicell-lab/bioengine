@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -18,6 +19,11 @@ from bioengine.utils import create_logger
 # power stays below 90 W (their measured idle level is ~52 W). Above that floor
 # the node is not at risk, so there is no reason to take it away.
 GPU_BUSY_POWER_WATTS = 90.0
+
+# Where a worker records the SLURM job name it submits under, inside its own
+# ``--worker-workspace-dir``. The launcher's exit-time cleanup reads it so that
+# the name is computed in exactly one place; see ``_publish_job_name``.
+SLURM_JOB_NAME_FILE = ".bioengine_slurm_job_name"
 
 # Upper bound for a single nvidia-smi probe on a worker node. Generous because
 # the task has to be scheduled through the raylet first; a node too wedged to
@@ -138,8 +144,23 @@ class SlurmWorkers:
             self.image = image
         else:
             self.image = f"docker://{image}"
-        self.job_name = "ray_worker"
         self.worker_workspace_dir = str(worker_workspace_dir)
+        # The job name is this worker's IDENTITY, not a label. Every job this
+        # worker submits carries it, and every job it claims as its own is
+        # matched by it -- `_get_jobs` and the per-job `squeue -n` below both
+        # filter on this one string, and the launcher's cleanup reads it back
+        # from the file written here.
+        #
+        # It used to be the constant "ray_worker", shared by every worker on
+        # the cluster. Two workers under one unix account were then
+        # indistinguishable: each counted the other's jobs toward its own
+        # max_workers, each could cancel the other's on an ordinary scale-down,
+        # and the launcher's exit cancelled every job of that name regardless
+        # of who submitted it. Deriving it per worker and matching on the SAME
+        # derived value is what separates them -- making the names unique while
+        # still matching the old constant would find none of our own jobs.
+        self.job_name = self._derive_job_name(self.worker_workspace_dir)
+        self._publish_job_name()
         self.default_num_gpus = default_num_gpus
         self.default_num_cpus = default_num_cpus
         self.default_mem_in_gb_per_cpu = default_mem_in_gb_per_cpu
@@ -170,6 +191,58 @@ class SlurmWorkers:
         self.gpu_idle_since = {}
         self.worker_creation_task = None
         self.worker_deletion_tasks = {}
+
+    @staticmethod
+    def _derive_job_name(worker_workspace_dir: Union[str, Path]) -> str:
+        """This worker's SLURM job name, derived from its workspace directory.
+
+        Two properties are load-bearing, and they pull in opposite directions:
+
+        * **Distinct** between workers, or the attribution this name drives is
+          wrong across workers. ``--worker-workspace-dir`` is the host path the
+          launcher resolves with ``realpath`` and passes through unchanged (it
+          is deliberately NOT the fixed in-container mount that
+          ``--workspace-dir`` is rewritten to), and two concurrent workers must
+          already not share it -- they each write Ray session state, SLURM logs
+          and an image cache there. So distinct workers have distinct paths.
+        * **Stable** across restarts of the SAME worker, or the fix would trade
+          a cross-worker collision for orphaned jobs: a restarted worker with a
+          fresh random name would no longer recognise the jobs its predecessor
+          left behind, and nothing would ever reap them. A pure function of the
+          directory restarts to the same name and re-adopts them.
+
+        The digest is truncated only to keep ``--job-name`` and the ``%x``-based
+        log filenames readable; it is an identifier, not a security boundary.
+        """
+        resolved = os.path.realpath(str(worker_workspace_dir))
+        digest = hashlib.sha256(resolved.encode()).hexdigest()[:12]
+        return f"ray_worker-{digest}"
+
+    def _publish_job_name(self) -> None:
+        """Write the job name where the launcher's cleanup can read it.
+
+        ``scripts/start_hpc_worker.sh`` cannot evaluate the expression above --
+        it is a shell script on a login node, and reimplementing the derivation
+        there would make the name and the attribution two separate facts that
+        can drift apart. So it is computed here only, and the launcher reads
+        this file.
+
+        Best effort on purpose: a worker that cannot write its workspace
+        directory has worse problems than cleanup, and failing to start over it
+        would be a regression. If the file is missing the launcher cancels
+        nothing, which is the safe direction -- the old behaviour was to cancel
+        every ``ray_worker`` on the account.
+        """
+        path = Path(self.worker_workspace_dir) / SLURM_JOB_NAME_FILE
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{self.job_name}\n")
+        except OSError as e:
+            self.logger.warning(
+                f"Could not record the SLURM job name at '{path}': {e}. The "
+                "launcher will not be able to clean up this worker's jobs on "
+                "exit; cancel them by name if it exits uncleanly."
+            )
 
     def _create_sbatch_script(
         self,
