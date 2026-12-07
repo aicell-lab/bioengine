@@ -535,3 +535,13 @@ def test_a_staged_npz_without_its_mask_is_refused():
     with pytest.raises(training.IgnoreMaskRefused) as exc:
         training.decode_staged_label(buf.getvalue())
     assert exc.value.code == "ignore_mask_missing"
+
+
+def test_which_conversions_keep_the_mask():
+    """Pinned because callers rely on it: methods keep the mask, conversion to
+    a base ndarray drops it."""
+    lbl = training.LabelImage(np.ones((3, 3), np.uint16), np.zeros((3, 3), bool))
+    for keeps in (lbl.astype(np.int64), lbl.copy(), np.squeeze(lbl)):
+        assert training.ignore_mask_of(keeps) is not None
+    for drops in (np.asarray(lbl), np.array(lbl)):
+        assert training.ignore_mask_of(drops) is None

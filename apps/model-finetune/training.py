@@ -2568,8 +2568,9 @@ class LabelImage(np.ndarray):
 
     Behaves as the plain label array everywhere; ``ignore_mask`` is a boolean
     array of the same shape, True where a pixel was never annotated, or None.
-    Anything that builds a NEW array from it (``np.asarray``, ``astype``) drops
-    the mask, so read it with :func:`ignore_mask_of` before converting."""
+    Methods keep the mask (``astype``, ``copy``, ``np.squeeze``); converting to
+    a base ndarray drops it (``np.asarray``, ``np.array``, and anything written
+    with ``np.save``), so read it with :func:`ignore_mask_of` before converting."""
 
     def __new__(cls, labels: Any, ignore_mask: Optional[np.ndarray]) -> "LabelImage":
         obj = np.asarray(labels).view(cls)
