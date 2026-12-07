@@ -133,6 +133,44 @@ assert (_CHUNK - _THIRD_RECORD_AT) % 3 != 0, (
     "U+FFFD and the case would only be half visible"
 )
 
+#: A stream whose evicted chunk ends EXACTLY on a newline, so the bytes that
+#: survive already begin on a whole line and are owed no trim.
+#:
+#: "Some bytes were dropped" does not imply "the front is now mid-line". Trimming
+#: on the weaker condition costs the whole first retained line -- intact, and
+#: counted into the omitted-bytes total, so nothing in the output admits it went.
+_NEWLINE_CUT_FIRST = b"x" * (_CHUNK - 1) + b"\n"
+_WHOLE_LINE_B = b"B" * 20_000
+_NEWLINE_CUT_STDOUT = _NEWLINE_CUT_FIRST + _WHOLE_LINE_B + b"\n" + b"z" * (3 * _CHUNK)
+assert len(_NEWLINE_CUT_FIRST) == _CHUNK, (
+    "the first record is not exactly one chunk, so the chunk boundary does not "
+    "land on its newline and the case is not the one being pinned"
+)
+assert (
+    _NEWLINE_CUT_STDOUT[_CHUNK - 1 : _CHUNK] == b"\n"
+), "the last byte of the first chunk is not a newline, so nothing is being tested"
+assert (
+    len(_WHOLE_LINE_B) < _CHUNK
+), "line B spans chunks, so it is not one retained line"
+assert (
+    len(_NEWLINE_CUT_STDOUT) > 3 * _CHUNK
+), "fewer than 4 chunks, so stopping after 3 would never happen and the case is vacuous"
+
+#: ONE line longer than the retained window, with no newline anywhere in it.
+#:
+#: This is the case the whole-line promise cannot cover: there is no line break
+#: to resume at, so the output opens mid-line however the trim is written. It is
+#: here to pin the documented exception, not to drive a fix.
+_NO_NEWLINE_STDOUT = _ARROW * (2 * _CHUNK)
+assert b"\n" not in _NO_NEWLINE_STDOUT, "the fixture has a newline, so a trim could run"
+assert (
+    len(_NO_NEWLINE_STDOUT) > 3 * _CHUNK
+), "fewer than 4 chunks, so stopping after 3 would never happen and the case is vacuous"
+assert _CHUNK % 3 != 0, (
+    "the chunk boundary falls on a character boundary, so the fragment would not "
+    "open on U+FFFD and half the case would be invisible"
+)
+
 
 class _ChunkedLog:
     """Faithful stand-in for ``ray.util.state.get_log``.
@@ -572,6 +610,74 @@ def test_a_complete_stream_of_exactly_the_limit_is_left_alone(monkeypatch):
     assert out[0] == _EXACT_RECORD.decode(), (
         "the first line of an intact stream was trimmed away: "
         f"{out[0][:40]!r}... ({len(out[0])} chars)"
+    )
+
+
+def test_a_cut_that_lands_after_a_newline_keeps_the_next_whole_line(monkeypatch):
+    """Bytes were dropped, and yet no trim is owed.
+
+    Keying the trim on ``dropped_bytes`` alone trims whenever anything went,
+    including when the dropped region ENDED on a newline -- where the retained
+    bytes already start at a whole line. The trim then eats that intact line and
+    adds its length to the omitted-bytes count, so the notice stays arithmetically
+    correct and nothing in the output says a complete line was thrown away. The
+    condition that holds is "did the cut land mid-line", which is the newline
+    test, not the byte count.
+    """
+    monkeypatch.setattr(
+        "bioengine.cluster.proxy_actor._MAX_LOG_BYTES_PER_STREAM",
+        2 * _CHUNK,
+        raising=False,
+    )
+    _install(
+        monkeypatch,
+        stdout=_NEWLINE_CUT_STDOUT,
+        stderr=b"",
+        fail_after={"out": (3, ConnectionError("Connection broken: IncompleteRead"))},
+    )
+    out = _call(_actor(), actor_id="a1", tail=-1)["stdout"]
+    assert "omitted" in out[0], (
+        "the front was cut without the stream saying so; first line was: " f"{out[0]!r}"
+    )
+    assert out[1] == _WHOLE_LINE_B.decode(), (
+        "the first retained line already began on a line boundary and was trimmed "
+        f"away anyway: {out[1][:40]!r}... ({len(out[1])} chars, expected "
+        f"{len(_WHOLE_LINE_B)})"
+    )
+    assert f"{_CHUNK} earlier bytes" in out[0], (
+        "the omitted-bytes count is not the evicted chunk alone, so a line was "
+        f"trimmed and counted as dropped: {out[0]!r}"
+    )
+
+
+def test_one_line_longer_than_the_window_opens_mid_line_and_says_so(monkeypatch):
+    """The documented exception. Passes in every arm by design.
+
+    A single line longer than the retained window leaves no newline to resume at,
+    so the output opens mid-line whatever the trim does. The choice this pins is
+    that the fragment is KEPT rather than discarded -- the alternative, dropping
+    everything when no line break survives, returns an empty stream for a replica
+    that did print something. The omitted-bytes notice still fires, so the reader
+    is told bytes went even though the first line cannot be made whole.
+    """
+    monkeypatch.setattr(
+        "bioengine.cluster.proxy_actor._MAX_LOG_BYTES_PER_STREAM",
+        2 * _CHUNK,
+        raising=False,
+    )
+    _install(
+        monkeypatch,
+        stdout=_NO_NEWLINE_STDOUT,
+        stderr=b"",
+        fail_after={"out": (3, ConnectionError("Connection broken: IncompleteRead"))},
+    )
+    out = _call(_actor(), actor_id="a1", tail=-1)["stdout"]
+    assert "omitted" in out[0], f"bytes went without the stream saying so: {out[0]!r}"
+    assert len(out) >= 2, "the fragment was discarded, leaving no output at all"
+    assert out[1], "the retained fragment came back empty"
+    assert out[1].startswith("�"), (
+        "the fragment does not open mid-character, so this fixture is no longer "
+        f"exercising the no-newline case: {out[1][:20]!r}"
     )
 
 
