@@ -77,6 +77,30 @@ class _Stub:
         return {"model_type": "not-cpsam"}
 
 
+COORDINATOR = "github|merge-coordinator"
+
+
+@pytest.fixture(autouse=True)
+def _a_coordinator_is_configured(monkeypatch):
+    """Publishing a community checkpoint is a coordinator's act, and the merges
+    in this file are driven as one.
+
+    NOT a convenience, and it matters more here than elsewhere: these arms steer
+    the merge into a LATER refusal and assert on the lock span either side of
+    it. With no coordinator configured, ``aggregate`` refuses first and never
+    enters that span, so `pytest.raises(ValueError, match="cpsam-only")` below
+    would fail on the wrong exception and the overlap assertions would be
+    measuring nothing. Who may merge is covered in
+    ``test_pool_coordinator_authority.py``.
+    """
+    import entry
+    import pool_authority
+
+    monkeypatch.setattr(
+        entry, "_POOL_COORDINATORS", pool_authority.parse_env(COORDINATOR)
+    )
+
+
 async def _merge(instance, pool_artifact_id: str) -> None:
     """One aggregate call, swallowing the sentinel refusal it is steered into."""
     with pytest.raises(ValueError, match="cpsam-only"):
@@ -89,6 +113,7 @@ async def _merge(instance, pool_artifact_id: str) -> None:
             witness_val_labels=[],
             gate_split={},
             witness_split={},
+            context={"user": {"id": COORDINATOR, "is_anonymous": False}},
         )
 
 

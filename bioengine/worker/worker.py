@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import importlib.metadata
 import json
 import logging
@@ -87,6 +88,47 @@ _PROBE_UNDETERMINED = "undetermined"
 # server-side failure as a RemoteException whose str() is the remote traceback,
 # so without a bound one log line becomes a screen of it.
 _EXCEPTION_DETAIL_MAX_CHARS = 300
+
+
+def _token_expiry(token: Optional[str]) -> Optional[float]:
+    """The ``exp`` claim of a JWT as a Unix timestamp, or ``None``.
+
+    ⚠ THIS DOES NOT VERIFY THE SIGNATURE, and nothing may treat its answer as
+    proof a credential is good. The claim is whatever the bearer of the token
+    put there; only the server decides. It is read for one purpose: to explain
+    a refusal in words that name the actual cause. "Authentication error:
+    Signature verification failed" is what the server says for a token that
+    expired days ago, and it sends a reader looking at the server or the
+    network rather than at their own environment.
+
+    Returns ``None`` for anything this cannot read with certainty -- a token
+    that is not three dot-separated segments, a payload that is not base64url
+    JSON, an object without a numeric ``exp``. A credential it cannot read is
+    one it says nothing about, because a wrong claim of expiry would send the
+    reader somewhere else wrong.
+
+    ``bool`` is excluded deliberately: it is a subclass of ``int``, so a
+    payload carrying ``"exp": true`` would otherwise be read as the epoch.
+    """
+    if not token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1]
+    # JWT base64url strips the padding; b64decode wants it back.
+    payload += "=" * (-len(payload) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except Exception:
+        return None
+    if not isinstance(claims, dict):
+        return None
+    exp = claims.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None
+    return float(exp)
+
 
 # How each cause reads in a sentence meant for a person. The identifiers above
 # are for code to branch on; printing one into operator text ("(not_served)")
@@ -1257,6 +1299,72 @@ class BioEngineWorker:
             # Ping the data server to check connectivity; clear if unreachable
             await self._ping_data_server()
 
+    def _expired_credential_note(self) -> Optional[str]:
+        """A sentence naming an already-expired credential, or ``None``.
+
+        ``None`` means "nothing to say", which covers both a credential that is
+        fine and one whose expiry could not be read. It never means "the
+        credential is good" -- see ``_token_expiry``.
+
+        The sentence names the expiry time and where the credential came from,
+        because the two failures this is for look identical from the error
+        alone: a credential given explicitly and a stale one inherited from the
+        environment. Only the second is fixed by looking at the environment,
+        and that is the one a reader does not think to check.
+
+        ⚠ The source is decided by COMPARING THE VALUE IN USE against
+        ``HYPHA_TOKEN``, not by remembering which argument carried it. The
+        command-line entry point resolves ``--token-file``, ``--token`` and
+        ``HYPHA_TOKEN`` into one ``token`` argument before constructing the
+        worker, so by the time this object exists there is nothing left to
+        remember: a flag set from "was the constructor's token argument empty"
+        reads False on every CLI start and names the wrong source in exactly
+        the case this note exists for. Measured against a real worker start.
+        """
+        expires_at = _token_expiry(self._token)
+        if expires_at is None or expires_at > time.time():
+            return None
+        age_s = time.time() - expires_at
+        expired_on = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at))
+        # Whole days where there are any, because "604800 seconds ago" does not
+        # read as "this has been broken for a week".
+        if age_s >= 86400:
+            how_long = f"{int(age_s // 86400)} day(s) ago"
+        elif age_s >= 3600:
+            how_long = f"{int(age_s // 3600)} hour(s) ago"
+        else:
+            how_long = f"{int(age_s // 60)} minute(s) ago"
+        # Each branch is taken only when its claim is PROVABLE from what this
+        # object holds. "The worker minted this one" is the branch that must not
+        # be guessed: told that, a reader stops checking their own credential,
+        # so it is claimed only when the startup credential is known AND differs.
+        bootstrap = getattr(self, "_bootstrap_token", None)
+        advice = (
+            "A server refusing it is behaving correctly, so look at the "
+            "credential rather than at the server or the network."
+        )
+        if self._token and self._token == os.environ.get("HYPHA_TOKEN"):
+            source = "it is the value in the HYPHA_TOKEN environment variable"
+        elif self._token and bootstrap is not None and self._token != bootstrap:
+            source = (
+                "it is a short-lived credential this worker minted for itself, "
+                "not one you supplied"
+            )
+            advice = (
+                "The credential you configured is probably fine: this is the "
+                "worker failing to renew its own, so look at the worker log "
+                "rather than at your token."
+            )
+        else:
+            source = (
+                "it did not come from HYPHA_TOKEN, so look at --token-file, "
+                "--token, or whatever started this worker"
+            )
+        return (
+            f"The credential in use EXPIRED {how_long}, at {expired_on} "
+            f"(read from its own unverified exp claim; {source}). {advice}"
+        )
+
     async def _connect_to_server(
         self,
         retry_budget_seconds: float = RECONNECT_BUDGET_S,
@@ -1297,19 +1405,38 @@ class BioEngineWorker:
                 self.logger.error(f"Error closing Hypha server connection: {e}")
 
         self.logger.info(f"Connecting to Hypha server at '{self.server_url}'...")
-        self.server = await connect_with_retry(
-            lambda: connect_to_server(
-                {
-                    "server_url": self.server_url,
-                    "token": self._token,
-                    "workspace": self.workspace,
-                    "client_id": self.client_id,
-                }
-            ),
-            description=f"Connection to Hypha server at '{self.server_url}'",
-            logger=self.logger,
-            total_seconds=retry_budget_seconds,
-        )
+        expired_note = self._expired_credential_note()
+        if expired_note:
+            # Said BEFORE the attempt, because the server's own refusal does not
+            # name expiry and the reader otherwise has nothing to go on. A
+            # warning rather than a refusal: the claim is unverified and the
+            # comparison is against THIS host's clock, so a skewed clock would
+            # otherwise block a credential the server is perfectly happy with.
+            self.logger.warning(expired_note)
+        try:
+            self.server = await connect_with_retry(
+                lambda: connect_to_server(
+                    {
+                        "server_url": self.server_url,
+                        "token": self._token,
+                        "workspace": self.workspace,
+                        "client_id": self.client_id,
+                    }
+                ),
+                description=f"Connection to Hypha server at '{self.server_url}'",
+                logger=self.logger,
+                total_seconds=retry_budget_seconds,
+            )
+        except Exception:
+            # Repeated next to the failure. The warning above can be thousands
+            # of lines back in a worker that has been reconnecting, and the
+            # refusal is the line a reader actually brings to someone else.
+            # "failed", not "refused": this catches every exception out of the
+            # retry, including a network fault on a host that merely also has an
+            # expired credential, and naming a refusal there would be wrong.
+            if expired_note:
+                self.logger.error(f"The connection failed. {expired_note}")
+            raise
 
         # Check if provided token has admin permission level to generate new tokens
         try:

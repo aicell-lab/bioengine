@@ -92,7 +92,11 @@ class SlurmWorkers:
             default_mem_in_gb_per_cpu: Default memory (GB) to allocate per CPU
             default_time_limit: Default SLURM job time limit (HH:MM:SS format)
             further_slurm_args: Additional SLURM arguments to include in job submissions
-                (e.g. ["--account=my-acct", "--partition=gpu", "-C", "thin"]).
+                (e.g. ["--account=<project>", "--partition=<partition>", "-C",
+                "<constraint>"]). Every token is a placeholder on purpose: partition
+                and constraint names are site-specific, so a concrete one reads as a
+                value that works everywhere and fails on any cluster that does not
+                happen to define it.
             gpu_slurm_flag: Template for the SLURM GPU directive. The literal token
                 "{n}" is replaced with the requested GPU count. Common values:
                 "--gpus={n}" (default; Berzelius, generic clusters) or
@@ -1094,8 +1098,10 @@ class SlurmWorkers:
         """
         current_time = time.time()
 
-        # Scale-down checks are skipped entirely while work is pending, and a gap
-        # in sampling says nothing about what the GPUs did meanwhile.
+        # This probe is skipped while work is pending (see `check_scaling`), so a
+        # gap in sampling is expected rather than exceptional -- and a gap says
+        # nothing about what the GPUs did meanwhile. Clearing restarts the idle
+        # count from now instead of crediting the unobserved interval as idle.
         sampling_gap = current_time - self.last_gpu_sample_time
         if sampling_gap > 2 * self.scale_down_check_interval:
             self.gpu_idle_since.clear()
@@ -1127,12 +1133,18 @@ class SlurmWorkers:
 
         return gpu_idle_nodes
 
-    async def _check_scale_down(self) -> None:
+    async def _check_scale_down(self, probe_gpus: bool = True) -> None:
         """
         Attempt to scale down the cluster by removing idle workers.
 
         Checks if scaling down is allowed based on cooldown periods and worker limits.
         If conditions are met, identifies the longest idle node and removes it.
+
+        Args:
+            probe_gpus: Also release nodes whose GPUs are physically idle. Off while
+                the cluster has pending demand: a replica still building its runtime
+                environment holds a reservation but draws no power, so the hardware
+                probe cannot tell it from a parked one and would tear it down mid-build.
 
         Raises:
             Exception: If worker removal fails
@@ -1214,7 +1226,8 @@ class SlurmWorkers:
 
         # Reservations alone keep a node with a parked replica out of the set
         # above forever, so ask the hardware as well.
-        nodes_to_close |= await self._find_gpu_idle_nodes(worker_nodes)
+        if probe_gpus:
+            nodes_to_close |= await self._find_gpu_idle_nodes(worker_nodes)
 
         for node_id in nodes_to_close:
             if node_id in self.worker_deletion_tasks:
@@ -1383,17 +1396,23 @@ class SlurmWorkers:
         Make scaling decisions based on resource utilization and pending tasks.
 
         Evaluates the current cluster state including pending tasks and worker jobs,
-        then decides whether to scale up (if there are pending tasks) or scale down
-        (if workers are idle). Updates the last scaling decision timestamp.
+        then decides whether to scale up (if there are pending tasks) and whether to
+        scale down (if workers are idle). Updates the last scaling decision timestamp.
 
         Raises:
             Exception: If Ray is not initialized or scaling decision fails
         """
-        # Logic: If at least one task needs resources, check scale up, otherwise check scale down
-        if self.ray_cluster.status["cluster"]["pending_resources"]["total"] > 0:
+        pending = self.ray_cluster.status["cluster"]["pending_resources"]["total"] > 0
+        if pending:
             await self._check_scale_up()
-        else:
-            await self._check_scale_down()
+        # Scale-down is checked either way. Pending demand that no permitted worker
+        # can satisfy — a request above `max_workers`, or above what one node holds —
+        # never clears, and while it stood this check was skipped, so an idle worker
+        # was held until the site reaped it. Measured on Berzelius: job 18634431 sat
+        # idle for 733s with one unsatisfiable pending actor and was not released,
+        # then went 2s after that actor was killed, reporting 302.3s of accumulated
+        # idleness it had already had all along.
+        await self._check_scale_down(probe_gpus=not pending)
 
     async def close_all(self):
         """
