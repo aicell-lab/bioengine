@@ -987,6 +987,44 @@ def is_valid_image_stem(stem: Any) -> bool:
     return stem not in (".", "..")
 
 
+def stem_can_aim_a_storage_key(stem: Any) -> bool:
+    """True if *stem* could point a key built from it at a different file.
+
+    DELIBERATELY NARROWER THAN :func:`is_valid_image_stem`, and the difference
+    is the whole point. That function is the rule for a stem this app *creates*
+    -- the upload and import routes apply it to a name before anything is
+    written. It is NOT a rule every stem in a dataset satisfies: a listing is
+    merged from whatever is under ``images/``, and ``merge_image_manifest``
+    takes ``Path(name).stem`` with no syntax check at all. Measured on this
+    module: ``merge_image_manifest({}, ['cell 01.png', 'img(1).png'], ...)``
+    yields the index keys ``cell 01`` and ``img(1)``, and neither passes
+    ``is_valid_image_stem``. Those images can be annotated and saved, because
+    ``annotation_save_paths`` never checked a stem either.
+
+    So applying the create-time rule when BUILDING a key refuses real members
+    of a real index, and takes interactive segmentation away from every caller
+    who holds them -- a logged-in annotator with no screening token included.
+    An earlier revision of :func:`embedding_path` did exactly that.
+
+    What a stem can still do is aim: a separator or a dot-dot climbs out of
+    ``embeddings/``, because the storage service resolves a key before it looks
+    anything up. That is the only property worth refusing here, and refusing it
+    costs no legitimate image, since a stem came from a single path component
+    and cannot contain a separator unless somebody put one there.
+
+    On the screening path this is a second fence rather than the first:
+    ``_authorise_image`` has already required the stem to be in the grant
+    before a key is built. A caller who is not screened has no grant to climb
+    out of, which is why the aimed exploit this guard answers came through the
+    model type.
+    """
+    if not isinstance(stem, str):
+        return True
+    if stem.strip() in ("", ".", ".."):
+        return True
+    return any(char in stem for char in ("/", "\\", "\0"))
+
+
 def default_stem_from_store_root(root: str) -> str:
     """A stem guessed from the last meaningful segment of a store root.
 
@@ -2542,7 +2580,27 @@ def header_matches_ext(ext: str, header: bytes) -> bool:
 
 
 def embedding_path(stem: str, model_type: str) -> str:
-    return f"embeddings/{stem}_{model_type}.npz"
+    """``embeddings/{stem}_{model_type}.npz``, with BOTH halves checked.
+
+    THE CHECK IS HERE, at the one place the key is built, and not at each call
+    site. Both halves are caller-supplied and both become path components, and
+    the storage service resolves ``..`` inside a key before looking anything
+    up, so either one can aim this key at a file the caller was never
+    authorised for. Putting the check at the choke point is what stops a future
+    caller reopening that by forgetting to validate; see
+    :func:`validate_model_type` for the measured exploit.
+
+    Raising rather than sanitising, on this module's existing rule: quietly
+    turning ``../x`` into something harmless hides the bug that produced it.
+    """
+    if stem_can_aim_a_storage_key(stem):
+        raise ValueError(
+            f"{REFUSED_UNKNOWN_IMAGE_STEM}: {stem!r} cannot be used as an "
+            "image name here, because it would point this key outside the "
+            "dataset's embeddings. Pass the image's name as the listing gives "
+            "it."
+        )
+    return f"embeddings/{stem}_{validate_model_type(model_type)}.npz"
 
 
 def embedding_removal_paths(stem: str, model_type: Optional[str] = None) -> List[str]:
@@ -2868,6 +2926,44 @@ KNOWN_MODEL_TYPES = (
 DEFAULT_MODEL_TYPE = "vit_l_lm"
 
 
+def validate_model_type(model_type: Any) -> str:
+    """*model_type* if this app stores embeddings under it, else raise.
+
+    AN ALLOW-LIST, NOT A CHARACTER FILTER, because the value becomes a path
+    component: ``embeddings/{stem}_{model_type}.npz``. A caller-chosen path
+    component is aimable. The storage service resolves ``..`` inside a key
+    before it looks anything up, so ``x/../img-003_vit_l_lm`` addresses a
+    DIFFERENT image's embedding while passing every check made on the stem
+    alone -- and a check on the stem alone is exactly what guarded this.
+
+    Measured on this app's own call path, not reasoned about: a screening link
+    scoped to two images read a third image's embedding that way, and the same
+    call answered "does that ungranted image have one" either way, which is an
+    existence oracle against a grant that promises no listing.
+
+    ``KNOWN_MODEL_TYPES`` is the allow-list rather than a second list to keep
+    true: :func:`parse_embedding_filename` already reads stored files with it,
+    so an embedding written under any other model type is one the dataset index
+    cannot see. The cost is that adding a model type means adding it there --
+    which was already true for the index.
+
+    This is :func:`is_valid_image_stem`'s rule applied to the other half of the
+    same filename, for the reason that one gives: a caller-supplied component
+    that could hold ``/`` or ``..`` is refused at the edge, rather than trusted
+    because today's lookup happens not to aim anything with it.
+
+    ``ValueError`` and not ``PermissionError`` on purpose -- see
+    ``REFUSED_UNKNOWN_MODEL_TYPE``.
+    """
+    if not isinstance(model_type, str) or model_type not in KNOWN_MODEL_TYPES:
+        raise ValueError(
+            f"{REFUSED_UNKNOWN_MODEL_TYPE}: {model_type!r} is not a model type "
+            "this app stores embeddings for. Pass one of: "
+            f"{', '.join(sorted(KNOWN_MODEL_TYPES))}."
+        )
+    return model_type
+
+
 def parse_embedding_filename(filename: str) -> Optional[Dict[str, str]]:
     """Parse ``{stem}_{model_type}.npz`` -> ``{stem, model_type}`` by
     matching a known μSAM model-type suffix (model types themselves contain
@@ -2964,6 +3060,28 @@ PUBLIC_DATASET_FIELDS = (
     "name",
     "description",
     "image_count",
+)
+
+# What a SCREENING LINK HOLDER is served from `get_dataset`, for the same
+# reason `PUBLIC_DATASET_FIELDS` exists one comment above: an allow-list is only
+# ever wrong by serving too little, and a redaction has to be right about every
+# field the record gains later, chosen by somebody who was not thinking about
+# screening.
+#
+# `labels` is what the request is for -- the annotate page cannot save into a
+# label it does not know the name of. `role` lets the page branch without
+# guessing from what is missing. `public` is already world-readable by
+# definition. `owner` is NOT here: it is a stable account identifier for a named
+# individual, and a link holder was sent one URL and never joined anything.
+#
+# Nothing per-image is here, and nothing per-image may be added. The dataset's
+# image list is what a screening link is scoped AGAINST, so serving it here
+# would undo the scope while every per-image check still passed.
+SCREENING_DATASET_FIELDS = (
+    "artifact_id",
+    "labels",
+    "public",
+    "role",
 )
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
@@ -3524,6 +3642,15 @@ SCREENING_REFUSED_WRONG_DATASET = "screening_wrong_dataset"
 # miss.
 SCREENING_REFUSED_NO_LABEL = "screening_no_label"
 
+# The second code in this table that is NOT about the link's validity. The link
+# is good and covers the image; what is refused is a WRITE that is not an
+# annotation. An embedding is keyed by (stem, model_type) and shared by everyone
+# who opens that image, so letting a link holder upload one lets an outsider
+# plant a file that survives revocation and is then served to every logged-in
+# annotator. The link authorises annotating the image, not seeding the caches
+# the dataset keeps beside it.
+SCREENING_REFUSED_NO_EMBEDDING = "screening_no_embedding"
+
 _SCREENING_REFUSAL_MESSAGES = {
     SCREENING_REFUSED_UNKNOWN: (
         "This screening link is not recognised. It may have been mistyped, or "
@@ -3548,6 +3675,14 @@ _SCREENING_REFUSAL_MESSAGES = {
         "it could not save anything. Add a label to the dataset first, then "
         "mint the link."
     ),
+    SCREENING_REFUSED_NO_EMBEDDING: (
+        "This image has no interactive-segmentation embedding computed yet, "
+        "and a screening link cannot compute one: the embedding is shared by "
+        "everyone who opens the image, so writing it is not part of annotating "
+        "it. Ask whoever sent the link to open the image once themselves, "
+        "which computes it; the link will work afterwards. Drawing and saving "
+        "annotations by hand is unaffected."
+    ),
 }
 
 # Not a screening code: an unknown label refuses any caller on any dataset, with
@@ -3555,6 +3690,20 @@ _SCREENING_REFUSAL_MESSAGES = {
 # annotator who hits it is usually holding a screening link -- so a page that
 # branches on the codes above was left matching one raw sentence.
 REFUSED_UNKNOWN_LABEL = "unknown_label"
+
+# Also not a screening code, and deliberately so: a value that is not a model
+# type is not a model type for ANY caller, so the refusal says nothing about who
+# is asking and cannot be used to probe what a grant covers. See
+# :func:`validate_model_type`, which is where the reason this exists is written
+# down.
+REFUSED_UNKNOWN_MODEL_TYPE = "unknown_model_type"
+
+# The stem half of the same filename, and NOT this app's create-time rule for
+# an image name: it refuses only a stem that could aim the key somewhere else.
+# `is_valid_image_stem` is stricter and belongs at the upload and import
+# routes; applying it here refused images a listing legitimately contains, for
+# every caller. :func:`stem_can_aim_a_storage_key` records the measurement.
+REFUSED_UNKNOWN_IMAGE_STEM = "unknown_image_stem"
 
 
 def new_screening_token() -> str:
@@ -3724,6 +3873,43 @@ def revoke_screening_grant(doc: Any, *, revoked_at: float) -> Dict[str, Any]:
     return out
 
 
+def screening_grant_dataset_refusal(
+    doc: Any, *, artifact_id: str, now: float
+) -> Optional[str]:
+    """None if this grant is usable on this dataset AT ALL, else a stable code.
+
+    THE SCOPE IS NOT CHECKED HERE. That is stated in the name rather than left
+    for a reader to notice, because this is the permissive half of the question
+    `screening_grant_refusal` asks: is the link live, and was it issued for this
+    dataset. It answers nothing about any particular image.
+
+    It exists because one request a screening caller has to make names no image.
+    The annotate page reads the dataset to learn which labels it may annotate
+    into before it can annotate into one, and there is no stem to check a scope
+    against at that moment.
+
+    A SEPARATE FUNCTION rather than an `image_stem=None` default on
+    `screening_grant_refusal`, and the difference is not stylistic. A default
+    would make the permissive question askable by accident on every per-image
+    path: a caller who simply forgot the stem would get a pass where they should
+    get a `TypeError`. Here the permissive answer has to be asked for by name,
+    and a method that reaches for it is visible in review.
+
+    A caller using this must return nothing that is per-image, since nothing
+    here establishes that the holder may see any given image.
+    """
+    parsed = parse_screening_grant(doc)
+    if parsed is None:
+        return SCREENING_REFUSED_UNKNOWN
+    if parsed["revoked_at"] is not None:
+        return SCREENING_REFUSED_REVOKED
+    if float(now) > parsed["expires_at"]:
+        return SCREENING_REFUSED_EXPIRED
+    if parsed["artifact_id"] != artifact_id:
+        return SCREENING_REFUSED_WRONG_DATASET
+    return None
+
+
 def screening_grant_refusal(
     doc: Any, *, artifact_id: str, image_stem: str, now: float
 ) -> Optional[str]:
@@ -3737,16 +3923,17 @@ def screening_grant_refusal(
     ahead of expired, because somebody withdrew it and that is what the holder
     needs to know; scope is checked after both, so a holder of a dead link is
     told it is dead rather than that they picked the wrong image.
+
+    The checks before the scope one are DELEGATED to
+    `screening_grant_dataset_refusal` rather than repeated, so the two cannot
+    come to disagree about whether a revoked link is revoked. The scope check is
+    the only thing this adds.
     """
+    code = screening_grant_dataset_refusal(doc, artifact_id=artifact_id, now=now)
+    if code is not None:
+        return code
+    # Non-None: the delegate returns `unknown` for anything it cannot parse.
     parsed = parse_screening_grant(doc)
-    if parsed is None:
-        return SCREENING_REFUSED_UNKNOWN
-    if parsed["revoked_at"] is not None:
-        return SCREENING_REFUSED_REVOKED
-    if float(now) > parsed["expires_at"]:
-        return SCREENING_REFUSED_EXPIRED
-    if parsed["artifact_id"] != artifact_id:
-        return SCREENING_REFUSED_WRONG_DATASET
     if image_stem not in parsed["image_stems"]:
         return SCREENING_REFUSED_OUT_OF_SCOPE
     return None
