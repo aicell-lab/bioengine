@@ -616,12 +616,28 @@ def _proxy_actor_read_concurrency() -> int:
 
     Reading the option off the actor class inverts that: the fix moves the arm
     and the test edit cannot.
+
+    READS BOTH WIDENING OPTIONS, and it has to. It used to read
+    ``max_concurrency`` alone, and the fix for this row took the other shape --
+    ``concurrency_groups={"reads": N}``. MEASURED: with the fix applied and this
+    function still reading only ``max_concurrency``, the derived width stayed 1
+    and the limitation arm stayed GREEN against an actor that no longer
+    serialises reads, while the product-fact arm correctly went RED. A width
+    reader that can see only one of the two shapes reports the other as
+    "nothing changed".
     """
     from bioengine.cluster.proxy_actor import BioEngineProxyActor
 
     options = getattr(BioEngineProxyActor, "_default_options", None) or {}
     declared = options.get("max_concurrency")
-    return int(declared) if declared else 1
+    if declared:
+        return int(declared)
+    # A named group widens only the methods assigned to it, which is exactly
+    # what the per-application status reads are, so for this arm's purposes the
+    # group's width IS the read width.
+    groups = options.get("concurrency_groups") or {}
+    reads = groups.get("reads")
+    return int(reads) if reads else 1
 
 
 #: Every option that can stop the proxy actor serialising reads onto one thread.
@@ -673,71 +689,159 @@ def _proxy_actor_options_call_kwargs() -> List[str]:
     )
 
 
-def test_the_proxy_actor_is_still_serialised():
-    """THE PRODUCT FACT the limitation arm's width is derived from.
+#: Methods that MUTATE state shared across calls. Measured by AST census of
+#: `proxy_actor.py` (direct touches, transitively through helpers, and through
+#: the `_touch_on_call` decorator's wrapper). These must stay in Ray's DEFAULT
+#: concurrency group, which Ray keeps strictly serialised -- that serialisation
+#: is what `claim_service_registration` exists to provide.
+_PROXY_ACTOR_MUTATORS = (
+    "claim_service_registration",
+    "clear_application_replicas",
+    "register_serve_replica",
+    "report_app_self_registration",
+    "report_gpu_memory",
+    "report_service_registration",
+    "set_app_secret_env_vars",
+    "set_pending_token",
+    "take_pending_token",
+)
 
-    THREE WAYS THE ACTOR CAN STOP SERIALISING, and the derived width sees only
-    the first:
+#: Read-only methods that MUST be widened, because a stall in one of them is
+#: what costs the other applications their status. The first three are the
+#: actor calls a per-application status read makes; the last two are the calls
+#: `get_app_status` makes before the per-application fan-out.
+_PROXY_ACTOR_STATUS_PATH_READS = (
+    "get_deployment_logs",
+    "get_app_self_registration",
+    "get_reported_token_issued_at",
+    "get_serve_instance_details",
+    "get_all_death_causes",
+)
 
-    1. `max_concurrency` in the `@ray.remote` decorator -> lands in
-       `_default_options`, which is what the width is read from.
-    2. `max_concurrency` or `concurrency_groups` passed to
-       `BioEngineProxyActor.options(...)` at the construction site -> never
-       reaches `_default_options` at all.
-    3. Public methods becoming `async def` -> not serialised onto one thread
-       even at `max_concurrency=1`.
 
-    Measured: with shapes 2 and 3 applied to the real actor, all three arms in
-    this file stayed GREEN. A fix taking either route would land against a suite
-    still asserting the limitation it removed, and this row's whole point is
-    that such a fix must not be invisible. So this arm asserts all three
-    directly, and failing it is the signal to re-read the pair rather than to
-    trust it.
+def _proxy_actor_group_for_methods() -> Dict[str, str]:
+    """Ray's own resolved {method_name: concurrency_group} map for the actor.
 
-    Measured at the time of writing: no `max_concurrency` and no
-    `concurrency_groups` in the decorator's options, neither of them at the
-    construction site, and 24 public methods of which 0 are coroutines.
+    Read from `__ray_metadata__.method_meta.concurrency_group_for_methods`
+    rather than from each function's `__ray_concurrency_group__` attribute:
+    that map is what Ray itself dispatches on, so an assertion against it
+    cannot pass while the running actor behaves differently.
+
+    RAISES if the map cannot be reached, rather than returning {} -- an empty
+    map would make every assertion below vacuously true, which is the precise
+    failure these arms exist to prevent.
+    """
+    from bioengine.cluster.proxy_actor import BioEngineProxyActor
+
+    metadata = getattr(BioEngineProxyActor, "__ray_metadata__", None)
+    method_meta = getattr(metadata, "method_meta", None)
+    mapping = getattr(method_meta, "concurrency_group_for_methods", None)
+    if mapping is None:
+        raise AssertionError(
+            "could not reach `__ray_metadata__.method_meta."
+            "concurrency_group_for_methods` on BioEngineProxyActor, so the "
+            "group assignments were NOT checked. Treat this as CANTRUN, not as "
+            "a pass: Ray may have moved it between versions, in which case "
+            "re-point this probe before reading the assertions below."
+        )
+    return dict(mapping)
+
+
+def test_the_proxy_actor_widens_reads_but_not_mutators():
+    """THE PRODUCT FACT that makes the fixed arm's result attributable.
+
+    Replaces `test_the_proxy_actor_is_still_serialised`, which asserted that no
+    widening option was declared anywhere. That was true until this row was
+    fixed and is now false by design; keeping it would have meant a suite
+    asserting the limitation it had just removed.
+
+    It pins BOTH HALVES, because either alone is a defect:
+
+    1. The reads ARE widened -- otherwise the stall is still there and the
+       fixed arm above is passing for some other reason.
+    2. The MUTATORS ARE NOT -- `claim_service_registration`'s entire purpose is
+       mutual exclusion, and it has no lock of its own; it relies on Ray
+       serialising the default group. Moving it into a widened group would make
+       two replicas able to claim one application's record concurrently, which
+       no arm in this file would otherwise notice.
+
+    AND IT REFUSES AN UNCLASSIFIED PUBLIC METHOD. A method added later is
+    neither in the mutator list nor in the read list, so it fails here and the
+    author has to say which it is. Without that, the natural way to add a
+    mutator -- copy a neighbour, including its `@ray.method` line -- puts it in
+    the widened group silently, and this arm would keep passing because it
+    never looked at the new name.
     """
     import inspect
 
     from bioengine.cluster.proxy_actor import BioEngineProxyActor
 
     options = getattr(BioEngineProxyActor, "_default_options", None) or {}
-    declared = {k: options[k] for k in _WIDENING_OPTIONS if options.get(k)}
-    assert not declared, (
-        f"the proxy actor's decorator now declares {declared!r}. The limitation "
-        "these arms pin may be gone; read the pair below rather than trusting it."
+    groups = options.get("concurrency_groups") or {}
+    reads_width = groups.get("reads")
+    assert reads_width, (
+        "the proxy actor no longer declares a `reads` concurrency group "
+        f"(concurrency_groups={groups!r}). The reads are serialised onto one "
+        "worker thread again, so a stall in one application's status read "
+        "costs every other application its status."
     )
-    # SHAPE 2. The construction site sets every other option of this actor, so it
-    # is the natural place for an implementer to add a width -- and nothing in
-    # `_default_options` would show it.
-    call_kwargs = _proxy_actor_options_call_kwargs()
-    widened_at_call = [k for k in call_kwargs if k in _WIDENING_OPTIONS]
-    assert not widened_at_call, (
-        f"`BioEngineProxyActor.options(...)` now passes {widened_at_call!r}, so "
-        "the actor is widened at its construction site. That does NOT appear in "
-        "`_default_options`, so the width these arms derive still reads 1 and "
-        "the limitation arm would keep passing against an actor that no longer "
-        "serialises. Re-read the pair rather than trusting it."
+    assert int(reads_width) >= 3, (
+        f"the `reads` group is only {reads_width} wide, which cannot serve the "
+        "three applications the arms in this file use concurrently."
     )
+
+    group_for = _proxy_actor_group_for_methods()
+
+    widened = [m for m in _PROXY_ACTOR_STATUS_PATH_READS if group_for.get(m) != "reads"]
+    assert not widened, (
+        f"status-path reads NOT in the `reads` group: {widened}. A read left in "
+        "the default group still holds the serialised thread, so the stall this "
+        "row fixed is back for any caller that reaches it."
+    )
+
+    escaped = [m for m in _PROXY_ACTOR_MUTATORS if group_for.get(m) is not None]
+    assert not escaped, (
+        f"these MUTATORS are no longer in the default group: "
+        f"{ {m: group_for[m] for m in escaped} }. Ray serialises the default "
+        "group and that serialisation is the only thing making "
+        "`claim_service_registration` mutually exclusive -- it holds no lock of "
+        "its own for that purpose. Two replicas could now claim one "
+        "application's registration record at the same time."
+    )
+
     metadata = getattr(BioEngineProxyActor, "__ray_metadata__", None)
     cls = getattr(metadata, "modified_class", None)
     assert cls is not None, (
-        "cannot reach the proxy actor's underlying class, so the async-method "
-        "half of this check did not run -- and a check that could not run is "
-        "not a pass"
+        "cannot reach the proxy actor's underlying class, so the "
+        "public-method half of this check did not run -- and a check that "
+        "could not run is not a pass"
     )
-    public = [
+    public = sorted(
         name
-        for name, fn in inspect.getmembers(cls, inspect.isfunction)
+        for name, _fn in inspect.getmembers(cls, inspect.isfunction)
         if not name.startswith("_")
-    ]
+    )
     assert public, "found no public methods on the proxy actor; the probe is wrong"
+
+    classified = set(_PROXY_ACTOR_MUTATORS) | {
+        name for name in public if group_for.get(name) == "reads"
+    }
+    unclassified = [name for name in public if name not in classified]
+    assert not unclassified, (
+        f"these public proxy-actor methods are classified neither as mutators "
+        f"nor as widened reads: {unclassified}. Decide which each one is. If it "
+        "mutates state shared across calls, leave it OUT of the `reads` group "
+        "and add it to _PROXY_ACTOR_MUTATORS. If it is read-only, give it "
+        '`@ray.method(concurrency_group="reads")` so a slow call cannot hold '
+        "the thread every other caller needs."
+    )
+
     coroutines = [n for n in public if inspect.iscoroutinefunction(getattr(cls, n))]
     assert not coroutines, (
-        f"{len(coroutines)} proxy-actor methods are now `async def` ({coroutines}); "
-        "the actor is no longer serialised onto one thread even at "
-        "max_concurrency=1, so the width derived from the option understates it."
+        f"{len(coroutines)} proxy-actor methods are now `async def` "
+        f"({coroutines}). An async method is not confined to its concurrency "
+        "group's threads, so the mutator serialisation asserted above no "
+        "longer holds for it."
     )
 
 
@@ -843,47 +947,40 @@ class _SharedActorStandIn(_Manager):
 
 
 @pytest.mark.asyncio
-async def test_a_stall_inside_the_shared_actor_is_not_fixed(bound):
-    """PINS THE LIMITATION, so the narrowing in the docstring is checkable.
+async def test_a_stall_inside_the_shared_actor_no_longer_costs_the_survivors(bound):
+    """THE FIX, asserted at the width the shipped actor actually declares.
 
-    A per-application read reaches ``BioEngineProxyActor`` three times and that
-    actor is single-threaded, so the stuck application keeps the one thread and
-    every other application's call queues behind it. ``wait_for`` cancels the
-    local await; it cannot cancel work already running in the actor. So the
-    survivors are lost too, and this arm asserts that CURRENT, UNFIXED outcome.
+    This replaces ``test_a_stall_inside_the_shared_actor_is_not_fixed``, which
+    pinned the opposite outcome. That arm was correct for as long as the proxy
+    actor ran every method on one worker thread; the actor now declares a
+    ``reads`` concurrency group, so a stalled status read no longer holds the
+    thread its neighbours need.
 
-    IT IS AN ASSERTION ABOUT A LIMITATION, NOT ABOUT A FIX. It exists so that
-    bounding the reads actor-side turns it RED and tells whoever does that what
-    changed, instead of letting a real improvement land silently against a suite
-    that never described the gap.
+    WHAT WOULD HAVE MADE THIS RED, and did: run it against the actor before the
+    group was added and the derived width is 1, the survivors queue behind the
+    stuck read, and all three come back ``STATUS_UNAVAILABLE``. That is the
+    measured before-state, and it is what the deleted arm asserted.
 
-    ITS WIDTH COMES FROM THE SHIPPED ACTOR by default, which is what makes a
-    decorator-level ``max_concurrency`` redden it. That is NOT the same as saying
-    a harness edit cannot move it: ``_SharedActorStandIn.concurrency`` is a class
-    attribute and setting it overrides the derived width, which is exactly what
-    the companion arm below does on purpose. What stops such an edit being READ
-    as a product fix is the ordering assertion below and
-    ``test_the_proxy_actor_is_still_serialised``, not an absence of anything
-    editable. The companion arm must stay GREEN through a real fix: that fix
-    moves THIS arm and the product-fact arm together.
+    THE WIDTH IS STILL DERIVED FROM THE SHIPPED ACTOR, never written here, so
+    reverting the product reverts this arm. Read the companion arm below before
+    believing a red here: if BOTH moved, the stand-in changed and not the
+    product.
     """
     limit = bound(0.3)
     m = _SharedActorStandIn(["stuck", "alpha", "omega"])
-    # The message has to distinguish the two ways a width of 1 can be lost,
-    # because only ONE of them says anything about the product.
     overridden = type(m).concurrency is not None
-    assert (
-        m.width == 1
-    ), "this arm describes the SERIALISED actor and its width is " f"{m.width}. " + (
-        "That width came from a STAND-IN OVERRIDE "
-        f"(_SharedActorStandIn.concurrency = {type(m).concurrency!r}), not "
-        "from the shipped actor -- so this is a HARNESS failure and says "
-        "nothing about the product."
-        if overridden
-        else "That width was derived from the shipped actor, so the actor "
-        "itself widened. If that is a deliberate fix, this arm is correct "
-        "to fail -- see test_the_proxy_actor_is_still_serialised, which "
-        "names which of the three widening shapes was taken."
+    assert not overridden, (
+        "_SharedActorStandIn.concurrency is overridden to "
+        f"{type(m).concurrency!r}, so this arm is measuring a HARNESS value and "
+        "not the shipped actor. That is a harness failure and says nothing "
+        "about the product."
+    )
+    assert m.width >= 3, (
+        "this arm describes the WIDENED actor, and the width derived from the "
+        f"shipped actor is {m.width}. Below 3 it cannot serve three "
+        "applications concurrently, so the actor has been narrowed again -- "
+        "which would make the fix for this row a regression, not a harness "
+        "problem."
     )
     started = time.monotonic()
     try:
@@ -893,30 +990,30 @@ async def test_a_stall_inside_the_shared_actor_is_not_fixed(bound):
     elapsed = time.monotonic() - started
 
     assert sorted(out) == ["alpha", "omega", "stuck"]
-    # THE ORDERING IS ASSERTED FIRST, and it is what stops a harness edit being
-    # read as a product fix. If the survivors did not pass the stall gate, they
-    # RACED the stuck read -- the original defect -- and nothing below is a
-    # statement about the product.
+    # Asserted FIRST, for the same reason the deleted arm asserted it first: if
+    # the survivors never passed the stall gate they raced the stuck read, and
+    # nothing below is a statement about the product.
     assert sorted(m.ordered) == ["alpha", "omega"], (
         "the survivors did not go through the stall gate, so they raced the "
         "stuck read instead of queueing behind an established stall. This is a "
         "HARNESS failure, not a finding about the product: do NOT read the "
-        f"result below as the limitation changing. ordered={m.ordered!r}"
+        f"result below as the fix working. ordered={m.ordered!r}"
     )
     unavailable = [a for a, v in out.items() if v["status"] == "STATUS_UNAVAILABLE"]
-    assert sorted(unavailable) == ["alpha", "omega", "stuck"], (
-        "the shared-thread stall no longer costs the survivors their status. "
-        "That is an IMPROVEMENT, not a regression: the reads are now bounded "
-        "where the stall actually happens. Delete this arm and narrow the two "
-        "limitation paragraphs it is cited from -- but FIRST check that "
-        "test_a_bounded_actor_lets_the_survivors_through is still green, "
-        "because if both arms moved together the stand-in changed, not the "
-        f"product. unavailable={unavailable!r}"
+    assert unavailable == ["stuck"], (
+        "a stall inside the shared actor still costs the OTHER applications "
+        "their status, which is the defect this row fixed. Check that the "
+        "proxy actor still declares its `reads` concurrency group and that the "
+        "status-path reads are still assigned to it -- "
+        f"test_the_proxy_actor_widens_reads_but_not_mutators pins both. "
+        f"unavailable={unavailable!r}"
     )
-    # The call RETURNED rather than hanging, which is the part that IS fixed even
-    # in this case. A lower bound only: every survivor must sit out the whole
-    # timeout, so a slower machine can only make this larger. No upper bound is
-    # asserted, because that is the kind of assertion that made this arm flaky.
+    # The survivors kept their REAL entry, not merely a non-unavailable one.
+    assert out["alpha"]["status"] == "RUNNING"
+    assert out["alpha"]["running_version"] == "1.2.3"
+    assert out["omega"]["available_methods"] == ["ping"]
+    # The stuck application is still lost at the bound, and that is correct: the
+    # group widens the actor, it does not make a hung read return.
     assert elapsed >= limit, f"the call returned before the bound: {elapsed:.3f}s"
 
 

@@ -143,6 +143,25 @@ def _touch_on_call(method: Callable) -> Callable:
     the clock. Internal helpers (whose names start with ``_``) are not
     wrapped — they are reached only via calls that already touched the
     timer at the public-method boundary.
+
+    ⚠ ``@ray.method(...)`` MUST GO *BELOW* THIS DECORATOR, NOT ABOVE IT.
+    It looks backwards and it is load-bearing. Ray collects a method's
+    ``@ray.method`` metadata in ``_ActorClassMethodMetadata.create``, which
+    calls ``inspect.unwrap(method)`` first. ``functools.wraps`` below sets
+    ``__wrapped__``, so that unwrap walks straight past the wrapper to the
+    undecorated function — and if ``@ray.method`` sat on top, the attribute it
+    set would be on the wrapper, which Ray has just discarded.
+
+    MEASURED on Ray 2.55.1: with ``@ray.method(concurrency_group="reads")``
+    written ABOVE ``@_touch_on_call`` on 15 methods,
+    ``__ray_metadata__.method_meta.concurrency_group_for_methods`` held exactly
+    ONE entry — ``get_gpu_memory_sizing``, the only one of the 15 with no
+    ``@_touch_on_call`` and therefore no ``__wrapped__``. The other 14
+    assignments were silently dropped while each function still reported
+    ``__ray_concurrency_group__ == "reads"``, so reading the attribute off the
+    method confirms nothing. Below the decorator, all 15 appear. Assert the
+    MAP, which is what Ray dispatches on; see
+    ``test_the_proxy_actor_widens_reads_but_not_mutators``.
     """
 
     @functools.wraps(method)
@@ -153,10 +172,39 @@ def _touch_on_call(method: Callable) -> Callable:
     return wrapper
 
 
+# How many of this actor's read-only methods may run at once.
+#
+# Ray gives an actor ONE worker thread unless told otherwise, and every method
+# here is a plain ``def``, so without this a single slow read serialises every
+# other caller behind it. A per-application status read reaches this actor three
+# times, so a worker holding N applications can have up to 3N reads in flight;
+# 16 covers the deployments these clusters actually run with room to spare.
+#
+# It is a BOUND, not an absence of one: the 17th concurrent read queues, so a
+# fix described as "a stall no longer costs the other applications their status"
+# is true up to this many simultaneous stalls and not beyond. That is a
+# deliberate trade — an unbounded group would let a pathological fan-out spawn
+# threads without limit.
+_READ_CONCURRENCY = 16
+
+
 @ray.remote(
     num_cpus=0,
     resources={"node:__internal_head__": 0.001},
     max_restarts=-1,  # Allow unlimited restarts
+    # Read-only methods run in their own group so a slow one cannot hold the
+    # thread every other caller needs. MUTATORS ARE DELIBERATELY LEFT IN THE
+    # DEFAULT GROUP, which Ray keeps strictly serialised: that is what
+    # ``claim_service_registration`` relies on, and widening it would break the
+    # mutual exclusion its whole purpose is to provide.
+    #
+    # MEASURED on Ray 2.55.1 (the shipping pin is ``>=2.53.0,<3.0.0``), with a
+    # sync actor shaped like this one: reads in a widened group returned while a
+    # default-group call was blocked; three 0.4s reads completed in 0.49s on
+    # three DISTINCT threads; and a default-group method did NOT run while
+    # another default-group call was blocked. The second of those is why
+    # ``_state_lock`` exists — see ``__init__``.
+    concurrency_groups={"reads": _READ_CONCURRENCY},
 )
 class BioEngineProxyActor:
     """
@@ -191,6 +239,10 @@ class BioEngineProxyActor:
     # it a GPU node's used-VRAM reports "NA" (idle / no live reporter). Sized
     # for ~3 missed Serve health cadences (~10s each).
     GPU_SAMPLE_STALE_SECONDS: float = 30
+
+    # Guards every attribute mutated after construction. Full rationale, and
+    # why it is HERE rather than assigned in __init__, is in __init__.
+    _state_lock = threading.RLock()
 
     def __init__(
         self,
@@ -326,8 +378,58 @@ class BioEngineProxyActor:
         # Structure: {node_id: {"used_gpu_memory": int, "timestamp": float}}
         self.node_gpu_memory: Dict[str, Dict[str, float]] = {}
 
+        # Guards every attribute above that is mutated after construction:
+        # application_replicas, replica_identities, service_registrations,
+        # app_self_registrations, _pending_tokens, _app_secret_env_vars,
+        # node_gpu_memory, _cached_geo_location and _last_per_node_gpu_info.
+        #
+        # WHY, given mutators stay serialised: the "reads" concurrency group
+        # runs read-only methods on several threads at once (measured: three
+        # concurrent reads on three distinct threads), so a read can now
+        # interleave with a mutator and with another read. Two consequences the
+        # old single-thread guarantee used to rule out for free:
+        #   - a read could iterate a dict a mutator is changing, which raises
+        #     "dictionary changed size during iteration" rather than returning
+        #     a wrong answer;
+        #   - a read could return a live inner dict that then changes WHILE RAY
+        #     SERIALISES IT for the reply, which fails the same way after the
+        #     method has already returned successfully.
+        # So reads copy what they return, under this lock.
+        #
+        # TWO INVARIANTS, both load-bearing:
+        #   1. NEVER hold this across I/O. register_serve_replica makes a Ray
+        #      state-API call between its duplicate check and its write, and
+        #      get_deployment_logs reads logs after consulting the registry;
+        #      holding the lock across either would serialise every reader
+        #      behind exactly the stall this group exists to prevent, turning a
+        #      liveness fix back into a liveness bug with extra steps.
+        #   2. It is an RLock, not a Lock, because get_cluster_state holds it
+        #      and calls a helper that takes it again. A plain Lock would
+        #      self-deadlock the actor on the FIRST status read.
+        #
+        # _last_called_at is deliberately NOT guarded: it is a lone float whose
+        # store and load are each atomic, and concurrent writers racing to the
+        # newest timestamp is the correct outcome, since any call counts as
+        # activity.
+        #
+        # DECLARED AS A CLASS ATTRIBUTE (above), NOT ASSIGNED HERE. Ray runs one
+        # instance of this actor per process, so a lock shared by the class and
+        # a lock per instance are the same lock in production — but only the
+        # class attribute exists when `__init__` has not run, and 55 test files
+        # build this actor with `object.__new__` to avoid needing a live Ray
+        # cluster. MEASURED: assigning it here instead put 52 tests across 9
+        # files on `AttributeError: 'BioEngineProxyActor' object has no
+        # attribute '_state_lock'`, none of them about concurrency. The cost of
+        # the class attribute is that several instances in one process share a
+        # lock, which only ever adds contention and cannot produce a wrong
+        # answer.
+
         # Idle self-eviction state. Counts construction as "activity" so
         # the actor is not killed before any worker has a chance to call it.
+        #
+        # Note this loop has ALWAYS run on its own thread, so this actor was
+        # never single-threaded as a process -- only its Ray-dispatched calls
+        # were serialised.
         self._last_called_at: float = time.time()
         self._idle_stop_event = threading.Event()
         self._idle_thread = threading.Thread(
@@ -341,6 +443,7 @@ class BioEngineProxyActor:
         logger.info(f"BioEngine version: {self.bioengine_version}")
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_bioengine_version(self) -> str:
         """Return the BioEngine version recorded when this actor was constructed."""
         return self.bioengine_version
@@ -371,22 +474,34 @@ class BioEngineProxyActor:
                 logger.error(f"Idle-check loop error (continuing): {e}", exc_info=True)
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_geo_location(self) -> Dict[str, Optional[Union[str, float]]]:
         """Return the head node's geographic location, fetched from the actor's egress IP.
 
         The first successful result is cached for the lifetime of the actor;
         results where every provider returned all-None are not cached, so the
         next call retries.
+
+        Two callers arriving on the "reads" group's distinct threads with a cold
+        cache will both fetch, and the second one's result wins. That is
+        accepted rather than prevented: holding ``_state_lock`` across the fetch
+        would serialise every other reader behind a network round trip, which is
+        the stall this group exists to avoid. The duplicated work is one extra
+        HTTP call, once per actor lifetime, and either answer is equally valid.
         """
-        if self._cached_geo_location is not None:
-            return self._cached_geo_location
+        with self._state_lock:
+            cached = self._cached_geo_location
+        if cached is not None:
+            return cached
 
         import asyncio
         from bioengine.utils import fetch_geolocation
 
+        # Deliberately OUTSIDE the lock -- see the docstring.
         geo = asyncio.run(fetch_geolocation(logger=logger))
         if geo.get("country_name"):
-            self._cached_geo_location = geo
+            with self._state_lock:
+                self._cached_geo_location = geo
         return geo
 
     def _get_pending_jobs(self) -> List[Dict[str, Any]]:
@@ -572,6 +687,23 @@ class BioEngineProxyActor:
             webui_url = f"http://{webui_url}"
         return webui_url
 
+    def _last_good_per_node_gpu_info(self) -> Tuple[Dict[str, Dict[str, Any]], bool]:
+        """The last good dashboard snapshot, copied, with whether there is one.
+
+        Every fallback path in ``_get_per_node_gpu_info`` returns this, so the
+        snapshot and the "is it available" flag are always read together under
+        one lock acquisition. Reading them as two separate expressions would let
+        a concurrent refresh land in between and return an empty mapping
+        alongside ``True`` -- a combination no caller expects, and one the
+        single-threaded actor could never produce.
+        """
+        with self._state_lock:
+            snapshot = {
+                node_id: dict(info)
+                for node_id, info in self._last_per_node_gpu_info.items()
+            }
+        return snapshot, bool(snapshot)
+
     def _get_per_node_gpu_info(
         self,
     ) -> Tuple[Dict[str, Dict[str, Any]], bool]:
@@ -584,7 +716,7 @@ class BioEngineProxyActor:
         """
         webui_url = self._get_dashboard_webui_url()
         if not webui_url:
-            return self._last_per_node_gpu_info, bool(self._last_per_node_gpu_info)
+            return self._last_good_per_node_gpu_info()
 
         url = f"{webui_url}/nodes?view=summary"
         # KubeRay (and some other managed Ray distributions) put the dashboard
@@ -609,10 +741,10 @@ class BioEngineProxyActor:
                 url,
                 exc_info=True,
             )
-            return self._last_per_node_gpu_info, bool(self._last_per_node_gpu_info)
+            return self._last_good_per_node_gpu_info()
 
         if not payload.get("result"):
-            return self._last_per_node_gpu_info, bool(self._last_per_node_gpu_info)
+            return self._last_good_per_node_gpu_info()
 
         summary = payload.get("data", {}).get("summary", [])
         per_node_gpu_info: Dict[str, Dict[str, Any]] = {}
@@ -637,9 +769,11 @@ class BioEngineProxyActor:
                 "gpu_device_name": ", ".join(device_names) or None,
             }
 
-        self._last_per_node_gpu_info = per_node_gpu_info
+        with self._state_lock:
+            self._last_per_node_gpu_info = per_node_gpu_info
         return per_node_gpu_info, True
 
+    @ray.method(concurrency_group="reads")
     def get_gpu_memory_sizing(self) -> Dict[str, Any]:
         """GPU sizing hints for VRAM-based deployment (used by AppBuilder).
 
@@ -688,12 +822,14 @@ class BioEngineProxyActor:
         ``@_touch_on_call`` — a background telemetry push must not keep an
         otherwise-idle proxy alive past its eviction window.
         """
-        self.node_gpu_memory[node_id] = {
-            "used_gpu_memory": used_gpu_memory,
-            "timestamp": time.time(),
-        }
+        with self._state_lock:
+            self.node_gpu_memory[node_id] = {
+                "used_gpu_memory": used_gpu_memory,
+                "timestamp": time.time(),
+            }
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_cluster_state(self) -> Dict[str, Any]:
         """
         Get comprehensive cluster resource information including per-node breakdown.
@@ -881,7 +1017,11 @@ class BioEngineProxyActor:
                     )["total_gpu_memory"]
                 else:
                     total_gpu_memory = "NA"
-                sample = self.node_gpu_memory.get(node_id)
+                with self._state_lock:
+                    sample = self.node_gpu_memory.get(node_id)
+                    # Copy: the value is read twice below, and a concurrent
+                    # report_gpu_memory replaces the whole entry.
+                    sample = None if sample is None else dict(sample)
                 if (
                     sample is not None
                     and now - sample["timestamp"] <= self.GPU_SAMPLE_STALE_SECONDS
@@ -938,6 +1078,7 @@ class BioEngineProxyActor:
         return cluster_state
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_deployment_replicas(
         self, application_id: str, deployment_name: str
     ) -> Dict[str, str]:
@@ -974,6 +1115,7 @@ class BioEngineProxyActor:
         return replica_info
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_serve_instance_details(self) -> Dict[str, Any]:
         """Fetch the Serve controller's full instance details.
 
@@ -1028,16 +1170,26 @@ class BioEngineProxyActor:
                        cluster, or if multiple actors with the same name exist.
         """
         registration_time = time.time()
-        self.application_replicas.setdefault(application_id, {})
-        self.application_replicas[application_id].setdefault(deployment_name, {})
 
-        # Check if the replica is already registered
-        if replica_id in self.application_replicas[application_id][deployment_name]:
-            actor_id, registration_time, _ = self.application_replicas[application_id][
-                deployment_name
-            ][replica_id]
+        # Check if the replica is already registered.
+        #
+        # This no longer creates the containers on the way in. It used to
+        # setdefault its way down and then make the Ray state-API call below,
+        # which published an EMPTY deployment entry that readers could see for
+        # the duration of that call -- and left one behind for good if the call
+        # raised. Nothing needs the entry to exist before the write, so it is
+        # created with the write instead, and a failed registration now leaves
+        # the registry exactly as it found it.
+        with self._state_lock:
+            existing = (
+                self.application_replicas.get(application_id, {})
+                .get(deployment_name, {})
+                .get(replica_id)
+            )
+        if existing is not None:
+            _, prior_registration_time, _ = existing
             formatted_time = time.strftime(
-                date_format, time.localtime(registration_time)
+                date_format, time.localtime(prior_registration_time)
             )
             raise ValueError(
                 f"Replica '{replica_id}' already registered for application "
@@ -1067,16 +1219,21 @@ class BioEngineProxyActor:
             )
         actor_id = actor[0].actor_id
 
-        # Register the replica with timestamp, actor ID, and timezone
-        self.application_replicas[application_id][deployment_name][replica_id] = (
-            actor_id,
-            registration_time,
-            timezone,
-        )
-        if identity is not None:
-            self.replica_identities.setdefault(application_id, {}).setdefault(
+        # Register the replica with timestamp, actor ID, and timezone.
+        # One lock acquisition for both maps: a reader must not be able to see
+        # the replica registered but its identity still missing.
+        with self._state_lock:
+            self.application_replicas.setdefault(application_id, {}).setdefault(
                 deployment_name, {}
-            )[replica_id] = identity
+            )[replica_id] = (
+                actor_id,
+                registration_time,
+                timezone,
+            )
+            if identity is not None:
+                self.replica_identities.setdefault(application_id, {}).setdefault(
+                    deployment_name, {}
+                )[replica_id] = identity
         logger.info(
             f"Registered replica '{replica_id}' for application '{application_id}', "
             f"deployment '{deployment_name}' with actor ID '{actor_id}' (replica timezone: {timezone})."
@@ -1093,13 +1250,16 @@ class BioEngineProxyActor:
         Args:
             application_id: Name of the Ray Serve application to clear.
         """
-        self.application_replicas.pop(application_id, None)
-        self.replica_identities.pop(application_id, None)
-        self.service_registrations.pop(application_id, None)
-        self.app_self_registrations.pop(application_id, None)
-        # An undeployed app has nobody left to collect its token.
-        self._pending_tokens.pop(application_id, None)
-        self._app_secret_env_vars.pop(application_id, None)
+        # One acquisition for all six: a reader must not see the app cleared
+        # from one map and still present in another.
+        with self._state_lock:
+            self.application_replicas.pop(application_id, None)
+            self.replica_identities.pop(application_id, None)
+            self.service_registrations.pop(application_id, None)
+            self.app_self_registrations.pop(application_id, None)
+            # An undeployed app has nobody left to collect its token.
+            self._pending_tokens.pop(application_id, None)
+            self._app_secret_env_vars.pop(application_id, None)
         logger.info(
             f"Cleared all registered replicas for application '{application_id}'."
         )
@@ -1122,14 +1282,16 @@ class BioEngineProxyActor:
         dead replica's tag and the worker would keep advertising an address
         that answers nothing until the new replica finishes starting.
         """
-        self.service_registrations[application_id] = {
-            "replica_id": replica_id,
-            "registered": False,
-            # Not yet known for the incoming replica, and deliberately not
-            # carried over from its predecessor: a new replica is constructed
-            # with the deploy-time token and may renew to a different time.
-            "token_issued_at": None,
-        }
+        with self._state_lock:
+            self.service_registrations[application_id] = {
+                "replica_id": replica_id,
+                "registered": False,
+                # Not yet known for the incoming replica, and deliberately not
+                # carried over from its predecessor: a new replica is
+                # constructed with the deploy-time token and may renew to a
+                # different time.
+                "token_issued_at": None,
+            }
         logger.info(
             f"Replica '{replica_id}' claimed the Hypha registration record of "
             f"application '{application_id}'; no services registered yet."
@@ -1164,27 +1326,37 @@ class BioEngineProxyActor:
         self-correcting: a claim from a successor that then never registers
         would otherwise hold a serving app at False indefinitely.
         """
-        current = self.service_registrations.get(application_id)
-        if (
-            current is not None
-            and not registered
-            and replica_id != current["replica_id"]
-        ):
-            logger.info(
-                f"Ignoring deregistration of '{application_id}' from replica "
-                f"'{replica_id}': the record belongs to replica "
-                f"'{current['replica_id']}'."
-            )
-            return
+        # The guard and the write are ONE atomic read-modify-write. Split, two
+        # reports could both read the same `current`, both decide they may
+        # write, and the loser's view of who owns the record would decide the
+        # outcome -- which is exactly the ownership question this guard exists
+        # to settle. Mutators are serialised in the default concurrency group,
+        # so this is uncontended in practice; the lock states the requirement
+        # rather than relying on that grouping staying as it is.
+        with self._state_lock:
+            current = self.service_registrations.get(application_id)
+            if (
+                current is not None
+                and not registered
+                and replica_id != current["replica_id"]
+            ):
+                owner = current["replica_id"]
+                logger.info(
+                    f"Ignoring deregistration of '{application_id}' from replica "
+                    f"'{replica_id}': the record belongs to replica "
+                    f"'{owner}'."
+                )
+                return
 
-        self.service_registrations[application_id] = {
-            "replica_id": replica_id,
-            "registered": registered,
-            # When the serving replica last minted its Hypha token. The worker
-            # only knows the deploy-time value, which renewal makes stale, so
-            # this is the one that says whether the app is really near a 401.
-            "token_issued_at": token_issued_at,
-        }
+            self.service_registrations[application_id] = {
+                "replica_id": replica_id,
+                "registered": registered,
+                # When the serving replica last minted its Hypha token. The
+                # worker only knows the deploy-time value, which renewal makes
+                # stale, so this is the one that says whether the app is really
+                # near a 401.
+                "token_issued_at": token_issued_at,
+            }
         logger.info(
             f"Application '{application_id}' reported its Hypha services as "
             f"{'registered' if registered else 'not registered'} "
@@ -1221,24 +1393,26 @@ class BioEngineProxyActor:
         ``verdict`` is a ``bioengine.utils.registration_verdict.RegistrationVerdict``
         value, passed as its string so the actor needs no import of it.
         """
-        self.app_self_registrations[application_id] = {
-            "verdict": verdict,
-            "checked_at": checked_at,
-            "recoveries": recoveries,
-            # MONOTONIC across this replica's life. `recoveries` is the CONSECUTIVE count and a
-            # success clears it, so a loss repaired inside one pass leaves no trace in it.
-            "repairs_total": repairs_total,
-            # When an absence was last CONFIRMED. This record is last-write-wins, so the report
-            # made at the moment of the absence is overwritten by the one made after the repair in
-            # the same pass; without a field that survives that, the durable record would show a
-            # healthy app and no sign the loss ever happened.
-            "last_absence_at": last_absence_at,
-            "giving_up": giving_up,
-            "replica_id": replica_id,
-            "note": note,
-        }
+        with self._state_lock:
+            self.app_self_registrations[application_id] = {
+                "verdict": verdict,
+                "checked_at": checked_at,
+                "recoveries": recoveries,
+                # MONOTONIC across this replica's life. `recoveries` is the CONSECUTIVE count and
+                # a success clears it, so a loss repaired inside one pass leaves no trace in it.
+                "repairs_total": repairs_total,
+                # When an absence was last CONFIRMED. This record is last-write-wins, so the
+                # report made at the moment of the absence is overwritten by the one made after
+                # the repair in the same pass; without a field that survives that, the durable
+                # record would show a healthy app and no sign the loss ever happened.
+                "last_absence_at": last_absence_at,
+                "giving_up": giving_up,
+                "replica_id": replica_id,
+                "note": note,
+            }
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_app_self_registration(
         self, application_id: str
     ) -> Optional[Dict[str, Any]]:
@@ -1249,10 +1423,12 @@ class BioEngineProxyActor:
         self-check, serves perfectly well and will never appear here. A caller
         must not render a missing record as a problem.
         """
-        record = self.app_self_registrations.get(application_id)
-        return None if record is None else dict(record)
+        with self._state_lock:
+            record = self.app_self_registrations.get(application_id)
+            return None if record is None else dict(record)
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_service_registration(self, application_id: str) -> Optional[bool]:
         """Last reported Hypha registration state, or None if never reported.
 
@@ -1260,10 +1436,12 @@ class BioEngineProxyActor:
         existed — a different BioEngine version, or an actor recreated after
         eviction — serves perfectly well without ever reporting here.
         """
-        record = self.service_registrations.get(application_id)
-        return None if record is None else record["registered"]
+        with self._state_lock:
+            record = self.service_registrations.get(application_id)
+            return None if record is None else record["registered"]
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_reported_token_issued_at(self, application_id: str) -> Optional[float]:
         """When the serving replica last minted its Hypha token, if it said.
 
@@ -1272,8 +1450,9 @@ class BioEngineProxyActor:
         and no record at all. In every one of them the deploy-time value the
         worker already holds is the best available answer.
         """
-        record = self.service_registrations.get(application_id)
-        return None if record is None else record.get("token_issued_at")
+        with self._state_lock:
+            record = self.service_registrations.get(application_id)
+            return None if record is None else record.get("token_issued_at")
 
     @_touch_on_call
     def set_pending_token(
@@ -1295,11 +1474,12 @@ class BioEngineProxyActor:
         the one with the most life left, and both were minted with the same
         scope, so there is nothing to preserve in the older one.
         """
-        self._pending_tokens[application_id] = {
-            "token": token,
-            "issued_at": issued_at,
-            "ttl_seconds": ttl_seconds,
-        }
+        with self._state_lock:
+            self._pending_tokens[application_id] = {
+                "token": token,
+                "issued_at": issued_at,
+                "ttl_seconds": ttl_seconds,
+            }
         # No token value, here or anywhere: these logs are readable through
         # get_app_status.
         logger.info(
@@ -1309,6 +1489,7 @@ class BioEngineProxyActor:
         )
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def has_pending_token(self, application_id: str) -> bool:
         """Whether a minted token is still waiting to be collected.
 
@@ -1316,7 +1497,8 @@ class BioEngineProxyActor:
         without consuming it. The proxy polls every few seconds, so this is
         normally False.
         """
-        return application_id in self._pending_tokens
+        with self._state_lock:
+            return application_id in self._pending_tokens
 
     @_touch_on_call
     def take_pending_token(self, application_id: str) -> Optional[Dict[str, Any]]:
@@ -1327,7 +1509,8 @@ class BioEngineProxyActor:
         loss is self-correcting: the replica goes on reporting the old issue
         time, so the worker's next pass mints again.
         """
-        return self._pending_tokens.pop(application_id, None)
+        with self._state_lock:
+            return self._pending_tokens.pop(application_id, None)
 
     @_touch_on_call
     def set_app_secret_env_vars(
@@ -1344,7 +1527,8 @@ class BioEngineProxyActor:
         Overwrites, so a redeploy's secrets replace the previous ones; the
         replicas holding the old values are being replaced along with them.
         """
-        self._app_secret_env_vars[application_id] = dict(secret_env_vars)
+        with self._state_lock:
+            self._app_secret_env_vars[application_id] = dict(secret_env_vars)
         # Names only. These logs are readable through get_app_status.
         logger.info(
             f"Stored {len(secret_env_vars)} secret env var(s) for application "
@@ -1353,6 +1537,7 @@ class BioEngineProxyActor:
         )
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_app_secret_env_vars(self, application_id: str) -> Dict[str, str]:
         """Hand an app's secrets to one of its starting replicas.
 
@@ -1362,9 +1547,11 @@ class BioEngineProxyActor:
         secrets — the caller decides whether that is a failure, since only it
         knows what it was told to expect.
         """
-        return dict(self._app_secret_env_vars.get(application_id) or {})
+        with self._state_lock:
+            return dict(self._app_secret_env_vars.get(application_id) or {})
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_replica_identities(
         self, application_id: str
     ) -> Dict[str, Dict[str, Dict[str, Optional[str]]]]:
@@ -1374,8 +1561,23 @@ class BioEngineProxyActor:
         replica at init. Entries for replicas that have since died linger until
         the app is cleared; the caller cross-references live replica IDs from
         the Serve controller and ignores the rest.
+
+        COPIED, two levels down, unlike the single-level copies its siblings
+        make. This used to hand back the live inner mapping. On a serialised
+        actor that was merely untidy; now that reads run concurrently with
+        register_serve_replica, a caller would be holding a mapping that grows
+        under it -- and because the value is handed to Ray to serialise AFTER
+        this method returns, a replica registering in that window raises
+        "dictionary changed size during iteration" from inside Ray, where no
+        try block here can see it and the traceback names none of this code.
         """
-        return self.replica_identities.get(application_id, {})
+        with self._state_lock:
+            return {
+                deployment_name: dict(replicas)
+                for deployment_name, replicas in self.replica_identities.get(
+                    application_id, {}
+                ).items()
+            }
 
     def _get_actor_death_cause(self, actor_id: str) -> Optional[Dict[str, str]]:
         """Why Ray says this actor died, or None if Ray does not say.
@@ -1435,6 +1637,7 @@ class BioEngineProxyActor:
         return {aid: cause for aid, cause in all_causes.items() if aid in wanted}
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_all_death_causes(self) -> Optional[Dict[str, Optional[Dict[str, str]]]]:
         """Every dead actor's cause, in ONE cluster-wide query. None if the query failed.
 
@@ -1505,6 +1708,7 @@ class BioEngineProxyActor:
         return {"reason": reason, "message": message}
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_actor_logs(
         self,
         actor_id: str,
@@ -1805,11 +2009,12 @@ class BioEngineProxyActor:
         record of an unexpected shape yields no metadata rather than an
         exception, which is the same outcome as no record at all.
         """
-        record = (
-            self.application_replicas.get(application_id, {})
-            .get(deployment_name, {})
-            .get(replica_id)
-        )
+        with self._state_lock:
+            record = (
+                self.application_replicas.get(application_id, {})
+                .get(deployment_name, {})
+                .get(replica_id)
+            )
         if not record:
             return None, None
         try:
@@ -1851,6 +2056,7 @@ class BioEngineProxyActor:
         return entry
 
     @_touch_on_call
+    @ray.method(concurrency_group="reads")
     def get_deployment_logs(
         self,
         application_id: str,
@@ -1952,10 +2158,19 @@ class BioEngineProxyActor:
                     e, replica_creation, replica_tz
                 )
 
-        # Logs of previously registered replicas
-        registered_replicas = self.application_replicas.get(application_id, {}).get(
-            deployment_name, {}
-        )
+        # Logs of previously registered replicas.
+        #
+        # Snapshotted under the lock, not iterated in place: a replica
+        # registering while this comprehension runs would raise "dictionary
+        # changed size during iteration". The lock is released before any log
+        # is read -- holding it across the log reads would put every other
+        # caller back behind the slowest one.
+        with self._state_lock:
+            registered_replicas = dict(
+                self.application_replicas.get(application_id, {}).get(
+                    deployment_name, {}
+                )
+            )
         dead_replica_ids = [
             replica_id
             for replica_id in registered_replicas.keys()
