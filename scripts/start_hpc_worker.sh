@@ -376,15 +376,36 @@ cleanup() {
 
     # If running in SLURM mode, cancel any remaining SLURM jobs
     if [[ "$MODE" == "slurm" ]]; then
-        echo "Cleaning up any remaining Ray worker jobs..."
-        WORKER_JOB_IDS=$(squeue -u $USER -n "ray_worker" -h -o "%i")
-        if [[ -n "$WORKER_JOB_IDS" ]]; then
-            while read -r jobid; do
-                scancel $jobid
-            done <<< "$WORKER_JOB_IDS"
-            echo "All Ray worker jobs have been successfully canceled."
+        # Cancel only THIS worker's jobs. The name must be derived exactly as
+        # SlurmWorkers._derive_job_name does it -- sha256 of the canonical worker
+        # workspace directory, first 8 hex characters -- because that single name
+        # is what decides which jobs a worker owns. A fixed name here would cancel
+        # every job of that name belonging to the unix account, including another
+        # worker's, which is the defect this replaces.
+        if [[ -n "${WORKER_WORKSPACE_DIR:-}" ]]; then
+            WORKER_JOB_NAME="ray_worker_$(printf '%s' "$WORKER_WORKSPACE_DIR" | sha256sum | cut -c1-8)"
         else
-            echo "No Ray worker jobs found to cancel."
+            WORKER_JOB_NAME=""
+        fi
+
+        if [[ -z "$WORKER_JOB_NAME" ]]; then
+            # FAIL CLOSED. Falling back to the old shared name would reintroduce
+            # exactly the cross-worker cancellation this guards against, so cancel
+            # nothing and say that nothing was cancelled rather than cancelling
+            # somebody else's jobs.
+            echo "Could not derive this worker's job name (no worker workspace dir);" \
+                 "NO Ray worker jobs were cancelled. Cancel them by name if needed."
+        else
+            echo "Cleaning up any remaining Ray worker jobs named $WORKER_JOB_NAME..."
+            WORKER_JOB_IDS=$(squeue -u $USER -n "$WORKER_JOB_NAME" -h -o "%i")
+            if [[ -n "$WORKER_JOB_IDS" ]]; then
+                while read -r jobid; do
+                    scancel $jobid
+                done <<< "$WORKER_JOB_IDS"
+                echo "All Ray worker jobs named $WORKER_JOB_NAME have been successfully canceled."
+            else
+                echo "No Ray worker jobs named $WORKER_JOB_NAME found to cancel."
+            fi
         fi
     fi
 }

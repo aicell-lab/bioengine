@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -138,7 +139,27 @@ class SlurmWorkers:
             self.image = image
         else:
             self.image = f"docker://{image}"
-        self.job_name = "ray_worker"
+        # A worker attributes its SLURM jobs by job NAME, in three places: the
+        # `--job-name` directive in the generated batch script, the `_get_jobs`
+        # filter, and the `squeue -n` query. While that name was one shared
+        # constant, two workers under a single unix account were one pool rather
+        # than two: each counted the other's jobs toward its own `max_workers`, so
+        # scale-up stopped provisioning, and the scale-down path would cancel a job
+        # it believed was its own. That is the running autoscaler, not a shutdown
+        # path, so it fires in ordinary operation.
+        #
+        # The name is derived from the worker workspace directory because that is
+        # what distinguishes two workers on one host AND is stable across restarts:
+        # a restarted worker re-adopts exactly its own jobs, which a random suffix
+        # would orphan. Making the name unique without also making attribution use
+        # it would be worse than the bug, since a worker would then find none of its
+        # own jobs; the three sites above all read this one attribute.
+        #
+        # `scripts/start_hpc_worker.sh` derives the same name the same way for its
+        # cleanup, so the two surfaces must not compute it differently.
+        # tests/test_slurm_worker_job_name_isolation.py runs both derivations and
+        # asserts they agree.
+        self.job_name = self._derive_job_name(worker_workspace_dir)
         self.worker_workspace_dir = str(worker_workspace_dir)
         self.default_num_gpus = default_num_gpus
         self.default_num_cpus = default_num_cpus
@@ -170,6 +191,30 @@ class SlurmWorkers:
         self.gpu_idle_since = {}
         self.worker_creation_task = None
         self.worker_deletion_tasks = {}
+
+    @staticmethod
+    def _derive_job_name(worker_workspace_dir: Union[str, Path]) -> str:
+        """The SLURM job name that identifies one worker's jobs and nobody else's.
+
+        A short sha256 of the canonical workspace directory. Truncated to 8 hex
+        characters so the name stays readable in ``squeue`` output; that is safe
+        because both queries read the name unwidthed (``-o "%i %j ..."`` and
+        ``-n <name>``), so the full string is compared rather than a display
+        truncation. The prefix is kept so the jobs are still recognisable as
+        BioEngine's at a glance.
+
+        Two workers pointed at the SAME workspace directory do get the same name.
+        That is correct rather than a gap: they also share the Ray cluster lock in
+        that directory and cannot both run, so there are no two job sets to keep
+        apart.
+
+        ``scripts/start_hpc_worker.sh`` computes this with ``sha256sum`` over the
+        same canonical path. Keep the two in step — the name is the single fact
+        that decides which jobs a worker owns.
+        """
+        canonical = os.path.realpath(str(worker_workspace_dir))
+        digest = hashlib.sha256(canonical.encode()).hexdigest()[:8]
+        return f"ray_worker_{digest}"
 
     def _create_sbatch_script(
         self,
