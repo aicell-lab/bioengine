@@ -579,3 +579,166 @@ async def test_resolution_matches_by_application_not_by_stored_id():
 def test_bad_trainer_configuration_is_REFUSED(item, match):
     with pytest.raises(trainers.TrainerConfigError, match=match):
         trainers.parse_external(json.dumps([item]))
+
+
+# ── 6. refusal codes reach a CALLER, and capabilities report them first ──────
+
+
+class _NoConnection:
+    """Enough of a connection for hypha-rpc's RPC to encode and decode."""
+
+    manager_id = None
+
+    def on_message(self, handler):
+        pass
+
+    def on_connected(self, handler):
+        pass
+
+    def on_disconnected(self, handler):
+        pass
+
+    async def emit_message(self, data):
+        pass
+
+    async def disconnect(self, reason=None):
+        pass
+
+
+async def _as_a_caller_sees_it(coro):
+    """Run *coro* the way a Hypha service method runs, and return the error
+    the CALLER receives. The wrapping is the two lines hypha-rpc's
+    ``RPC._wrap`` applies to a raising method (``format_traceback`` of the
+    server-side traceback); the wire encoding and the caller-side decoding are
+    hypha-rpc's own ``_encode`` / ``_decode``, so a code lost at the boundary
+    is lost here too."""
+    import traceback
+
+    from hypha_rpc.rpc import RPC
+    from hypha_rpc.utils import format_traceback
+
+    try:
+        await coro
+    except Exception:
+        server_side = Exception(format_traceback(traceback.format_exc()))
+    else:
+        raise AssertionError("the call was not refused")
+    rpc = RPC(_NoConnection(), client_id="caller", workspace="ws", silent=True)
+    return rpc._decode(rpc._encode(server_side))
+
+
+def test_the_codes_are_ONE_enumeration_and_unlisted_codes_are_rejected():
+    assert trainers.REFUSAL_CODES == {
+        v for k, v in vars(trainers.RefusalCode).items() if k.isupper()
+    }
+    for cls in (
+        trainers.UnknownModelType,
+        trainers.TrainerNotAllowed,
+        trainers.TrainerNotDeployed,
+        trainers.TrainerUnavailable,
+        trainers.TrainerResolutionError,
+        trainers.TrainerConfigError,
+    ):
+        assert cls.default_code in trainers.REFUSAL_CODES, cls
+    with pytest.raises(ValueError, match="not a listed RefusalCode"):
+        trainers.TrainerRefusal("x", code="invented_here")
+    # No raise site spells a code as a literal: they name RefusalCode members.
+    for name in ("entry.py", "trainers.py"):
+        assert not re.search(r"""code=["']""", (HERE / name).read_text()), name
+
+
+@pytest.mark.asyncio
+async def test_NOT_ALLOW_LISTED_reaches_the_caller_as_a_code(monkeypatch):
+    cls, inst, _ = _toy_app(monkeypatch, allow=None)
+    remote = await _as_a_caller_sees_it(
+        cls.start_training(
+            inst,
+            train_images=[np.zeros((8, 8))],
+            train_labels=[np.zeros((8, 8))],
+            model_type="toy-unet",
+            **START_KWARGS,
+        )
+    )
+    assert type(remote).__name__ == "RemoteException"
+    assert trainers.refusal_code_of(remote) == "trainer_not_allowlisted", str(remote)
+
+    # ...and capabilities said so BEFORE any training call.
+    inst.declared_gpu_memory_mb, inst.declared_gpu_device = 80000, "declared"
+    caps = await cls.get_training_capabilities(inst)
+    toy = next(m for m in caps["models"] if m["model_type"] == "toy-unet")
+    assert toy["reason_code"] == trainers.refusal_code_of(remote)
+
+
+@pytest.mark.asyncio
+async def test_UNKNOWN_MODEL_TYPE_reaches_the_caller_as_a_code(monkeypatch):
+    entry, cls = _entry()
+    inst = cls.__new__(cls)
+    remote = await _as_a_caller_sees_it(
+        cls.start_training(
+            inst,
+            train_images=[np.zeros((8, 8))],
+            train_labels=[np.zeros((8, 8))],
+            model_type="no-such-model",
+            **START_KWARGS,
+        )
+    )
+    assert trainers.refusal_code_of(remote) == "unknown_model_type", str(remote)
+    assert "no-such-model" in str(remote)
+
+
+@pytest.mark.asyncio
+async def test_a_MISSING_FEATURE_reaches_the_caller_as_a_code_and_is_listed(
+    monkeypatch,
+):
+    entry, cls = _entry()
+    inst = cls.__new__(cls)
+    inst._enabled_backends = {"microsam", "cellpose"}
+    remote = await _as_a_caller_sees_it(
+        cls.compute_embedding(
+            inst,
+            inputs=np.zeros((8, 8)),
+            model_type="cpsam",
+            return_url=False,
+            embedding_upload_url=None,
+            session_id=None,
+        )
+    )
+    assert trainers.refusal_code_of(remote) == "feature_unsupported", str(remote)
+    inst.declared_gpu_memory_mb, inst.declared_gpu_device = 80000, "declared"
+    caps = await cls.get_training_capabilities(inst)
+    feats = {m["model_type"]: m["features"] for m in caps["models"]}
+    assert "embedding" in feats["vit_b_lm"] and "embedding" not in feats["cpsam"]
+
+
+@pytest.mark.asyncio
+async def test_TRAINING_DISABLED_reaches_the_caller_as_a_code(monkeypatch):
+    import training_switch
+
+    entry, cls = _entry()
+    inst = cls.__new__(cls)
+    inst._training_enabled_arg = False
+    coro = cls.start_training(
+        inst, train_images=[], train_labels=[], model_type="vit_b_lm", **START_KWARGS
+    )
+    remote = await _as_a_caller_sees_it(coro)
+    assert trainers.refusal_code_of(remote) == "training_disabled", str(remote)
+    # Still the type every existing handler catches.
+    with pytest.raises(training_switch.TrainingDisabled):
+        await cls.start_training(
+            inst,
+            train_images=[],
+            train_labels=[],
+            model_type="vit_b_lm",
+            **START_KWARGS,
+        )
+    inst._enabled_backends = {"microsam", "cellpose"}
+    inst.declared_gpu_memory_mb, inst.declared_gpu_device = 80000, "declared"
+    caps = await cls.get_training_capabilities(inst)
+    assert {m["reason_code"] for m in caps["models"]} == {"training_disabled"}
+
+
+def test_a_message_WITHOUT_a_code_reads_as_none():
+    """The control for refusal_code_of: prose alone yields no code, and a
+    bracketed word that is not a listed code is not mistaken for one."""
+    assert trainers.refusal_code_of("ValueError: something went wrong") is None
+    assert trainers.refusal_code_of("[refusal:made_up] x") is None

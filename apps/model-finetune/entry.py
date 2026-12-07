@@ -310,6 +310,13 @@ TRAINING_PARAM_BACKENDS = trainers.training_param_trainers(trainers.BUILTINS)
 _BUILTIN_HANDLE_ATTR = {"microsam": "runtime", "cellpose": "cellpose_runtime"}
 
 
+class _CodedTrainingDisabled(trainers.TrainerRefusal, training_switch.TrainingDisabled):
+    """The training switch's refusal, carrying its refusal code. Still a
+    ``TrainingDisabled`` (and so a PermissionError) for every existing handler."""
+
+    default_code = trainers.RefusalCode.TRAINING_DISABLED
+
+
 def _trainer_registry(app) -> "trainers.TrainerRegistry":
     """Every trainer *app* can reach (``trainers.py``).
 
@@ -907,7 +914,7 @@ class EntryApp:
         trainer = _trainer_registry(self).for_model_type(model_type)
         if not trainer.enabled:
             enabled = getattr(self, "_enabled_backends", None) or set()
-            raise ValueError(
+            raise trainers.TrainerNotDeployed(
                 f"The '{trainer.name}' backend is not deployed on this worker "
                 f"(MODEL_FINETUNE_BACKENDS={','.join(sorted(enabled))}); "
                 f"model_type '{model_type}' is unavailable here."
@@ -1086,14 +1093,16 @@ class EntryApp:
                         )
 
         if refusal:
-            raise ValueError(refusal)
+            raise trainers.TrainingRequestRefused(
+                refusal, code=trainers.RefusalCode.BASE_CHECKPOINT_UNAVAILABLE
+            )
 
     async def _check_runtime_available(self, model_type: Optional[str] = None) -> None:
         runtime = self._runtime_for(model_type)
         try:
             await asyncio.wait_for(runtime.ping(), timeout=2.0)
         except Exception as e:
-            raise RuntimeError(
+            raise trainers.TrainerUnavailable(
                 "GPU runtime is not available yet — inference, embedding, ONNX "
                 "export, and training are unavailable until it starts."
             ) from e
@@ -1207,11 +1216,12 @@ class EntryApp:
         """
         report = await self._runtime_store(model_type)
         if report.get("writable") is False:
-            raise RuntimeError(
+            raise trainers.TrainerUnavailable(
                 "Training is unavailable on this worker: "
                 + str(report.get("detail") or "the runtime cannot write its run store")
                 + " No run was started. This is a worker-side fault rather "
-                "than a problem with the request."
+                "than a problem with the request.",
+                code=trainers.RefusalCode.STORE_UNWRITABLE,
             )
 
     async def _runtime_gpu_memory(
@@ -1862,9 +1872,10 @@ class EntryApp:
         """The interactive prompt decoder as ONNX bytes for onnxruntime-web."""
         spec = _spec_for(self, model_type)
         if not spec.has(trainers.FEATURE_ONNX_DECODER):
-            raise ValueError(
+            raise trainers.TrainingRequestRefused(
                 f"get_onnx_model needs an ONNX prompt decoder, which the "
-                f"'{spec.name}' trainer ({model_type}) does not have."
+                f"'{spec.name}' trainer ({model_type}) does not have.",
+                code=trainers.RefusalCode.FEATURE_UNSUPPORTED,
             )
         await self._check_runtime_available(model_type)
         return await self._runtime_for(model_type).export_onnx(
@@ -1875,9 +1886,10 @@ class EntryApp:
         """The trainer for *model_type*, refused unless it offers embeddings."""
         spec = _spec_for(self, model_type)
         if not spec.has(trainers.FEATURE_EMBEDDING):
-            raise ValueError(
+            raise trainers.TrainingRequestRefused(
                 f"{what} needs an encoder embedding, which the '{spec.name}' "
-                f"trainer ({model_type}) does not have."
+                f"trainer ({model_type}) does not have.",
+                code=trainers.RefusalCode.FEATURE_UNSUPPORTED,
             )
         return self._runtime_for(model_type)
 
@@ -2680,6 +2692,9 @@ class EntryApp:
                     "backend": trainer.name,
                     "builtin": spec.builtin,
                     "allowlisted": allow_refusal is None,
+                    # Optional trainer features (trainers.FEATURE_*), e.g.
+                    # "embedding" for the in-browser annotation path.
+                    "features": sorted(spec.features),
                     "min_gpu_memory_mb": required,
                     "family": trainer.model_family(m),
                     "size": trainer.model_size(m),
@@ -2691,18 +2706,23 @@ class EntryApp:
                         )
                     ),
                 }
+                # `reason_code` is the code start_training would refuse with
+                # (trainers.RefusalCode), so a page can say why BEFORE a call.
                 if not trainer.enabled:
                     rec["trainable"], rec["reason"] = (
                         False,
                         "backend not deployed on this worker",
                     )
+                    rec["reason_code"] = trainers.RefusalCode.TRAINER_NOT_DEPLOYED
                 elif not gpu:
                     rec["trainable"], rec["reason"] = None, "runtime unavailable"
+                    rec["reason_code"] = trainers.RefusalCode.TRAINER_UNAVAILABLE
                 elif not gpu.get("available"):
                     rec["trainable"], rec["reason"] = (
                         False,
                         "no GPU detected on the runtime",
                     )
+                    rec["reason_code"] = trainers.RefusalCode.NO_GPU
                 elif store.get("writable") is False:
                     # Before the VRAM comparison on purpose: a replica that cannot
                     # write its run store cannot train whatever its GPU has, and
@@ -2712,21 +2732,28 @@ class EntryApp:
                     rec["reason"] = str(
                         store.get("detail") or "the runtime cannot write its run store"
                     )
+                    rec["reason_code"] = trainers.RefusalCode.STORE_UNWRITABLE
                 elif (gpu.get("total_mb") or 0) < required:
                     rec["trainable"] = False
                     rec["reason"] = (
                         f"needs ~{required} MB, GPU has {gpu['total_mb']} MB"
                     )
+                    rec["reason_code"] = trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY
                 else:
                     rec["trainable"], rec["reason"] = True, "fits"
+                    rec["reason_code"] = None
+                # The same precedence start_training refuses in: the training
+                # switch first, then the allow-list, then the hardware.
                 if allow_refusal is not None:
                     # The allow-list decides whether the page may offer this
                     # trainer at all, whatever its hardware would allow.
                     rec["trainable"], rec["reason"] = False, allow_refusal
+                    rec["reason_code"] = trainers.RefusalCode.TRAINER_NOT_ALLOWLISTED
                 if refusal is not None:
                     # Last, so it wins over every hardware verdict: a serve-only
                     # worker cannot train any model whatever its GPU has.
                     rec["trainable"], rec["reason"] = False, refusal
+                    rec["reason_code"] = trainers.RefusalCode.TRAINING_DISABLED
                 models.append(rec)
         return {
             # The training switch as DATA, so a page can hide its training
@@ -2958,7 +2985,11 @@ class EntryApp:
         # THE TRAINING SWITCH, FIRST. Before any validation, dataset check or
         # session directory, so a serve-only worker refuses with one legible
         # answer that names the setting, and leaves nothing behind.
-        training_switch.check(_TRAINING_ENV_ALLOWS, self._training_enabled_arg)
+        try:
+            training_switch.check(_TRAINING_ENV_ALLOWS, self._training_enabled_arg)
+        except training_switch.TrainingDisabled as exc:
+            # Re-raised with its refusal code; still a TrainingDisabled.
+            raise _CodedTrainingDisabled(str(exc)) from None
 
         # WHICH TRAINER, AND WHETHER IT MAY TRAIN HERE, next -- before anything
         # is validated against it. An unknown model type and a trainer missing
@@ -3043,10 +3074,11 @@ class EntryApp:
                 for m in trainer_spec.model_types
                 if m not in trainer_spec.fixed_tile_size
             ]
-            raise ValueError(
+            raise trainers.TrainingRequestRefused(
                 f"{model_type} trains at a fixed tile size of {fixed_tile} — "
                 f"{trainer_spec.name} rejects any other value. Omit train_tile_size"
-                + (f", or use {' / '.join(free)}, which accepts it." if free else ".")
+                + (f", or use {' / '.join(free)}, which accepts it." if free else "."),
+                code=trainers.RefusalCode.FIXED_TILE_SIZE,
             )
 
         pool_provenance = None
@@ -3093,13 +3125,14 @@ class EntryApp:
                 for m in trainer_spec.model_types
                 if trainer.min_training_vram_mb(m) <= gpu["total_mb"]
             ]
-            raise ValueError(
+            raise trainers.TrainingRequestRefused(
                 f"{model_type} needs ~{required} MB of GPU memory to fine-tune, but "
                 f"this runtime's GPU ({gpu.get('device_name') or 'unknown'}) has only "
                 f"{gpu['total_mb']} MB. Models that fit here: "
                 f"{', '.join(fits) or 'none'}. Call get_training_capabilities() for "
                 f"the full per-model list, or reduce n_objects_per_batch and retry a "
-                f"smaller model."
+                f"smaller model.",
+                code=trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY,
             )
 
         backend = trainer_spec.name

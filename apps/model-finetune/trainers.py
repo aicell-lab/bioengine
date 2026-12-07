@@ -90,20 +90,110 @@ FEATURE_BASE_CHECKPOINT_PREFLIGHT = "base_checkpoint_preflight"
 FEATURE_POOL_CONTRIBUTION = "pool_contribution"  # contribute / aggregate
 
 
-class UnknownModelType(ValueError):
+class RefusalCode:
+    """Machine-readable reasons a trainer, or a training request, is refused.
+
+    ⚠ THESE STRINGS ARE A PUBLISHED CONTRACT. Pages branch on them (the Colab
+    page shows "micro-SAM only" before a user annotates, keyed off them), so
+    renaming or removing one is a BREAKING CHANGE for every consumer. Add new
+    codes; never rename or reuse one. Every refusal names one of these and
+    nothing else: `TrainerRefusal` rejects a code that is not listed here.
+
+    They reach a caller two ways, and both carry the same code:
+    * an exception raised over Hypha RPC: the caller receives a STRING (the
+      class does not survive the wire), and the message carries
+      ``[refusal:<code>]`` -- find it with `REFUSAL_PATTERN` / `refusal_code_of`;
+    * ``get_training_capabilities``: each model's ``reason_code``, so a page
+      knows a training call will be refused without making one.
+    """
+
+    UNKNOWN_MODEL_TYPE = "unknown_model_type"
+    TRAINER_NOT_ALLOWLISTED = "trainer_not_allowlisted"
+    TRAINER_NOT_DEPLOYED = "trainer_not_deployed"
+    TRAINER_UNAVAILABLE = "trainer_unavailable"
+    TRAINER_UNREACHABLE = "trainer_unreachable"
+    TRAINER_AMBIGUOUS = "trainer_ambiguous"
+    TRAINER_CONFIG_INVALID = "trainer_config_invalid"
+    FEATURE_UNSUPPORTED = "feature_unsupported"
+    FIXED_TILE_SIZE = "fixed_tile_size"
+    NO_GPU = "no_gpu"
+    INSUFFICIENT_GPU_MEMORY = "insufficient_gpu_memory"
+    STORE_UNWRITABLE = "store_unwritable"
+    BASE_CHECKPOINT_UNAVAILABLE = "base_checkpoint_unavailable"
+    TRAINING_DISABLED = "training_disabled"
+
+
+REFUSAL_CODES: FrozenSet[str] = frozenset(
+    v for k, v in vars(RefusalCode).items() if k.isupper()
+)
+#: How a refusal's code appears in its message: first, in a fixed form.
+REFUSAL_PATTERN = re.compile(r"\[refusal:([a-z_]+)\]")
+
+
+def refusal_code_of(text: Any) -> Optional[str]:
+    """The refusal code in an error as a caller sees it (any string or
+    exception, including a Hypha ``RemoteException``), or None."""
+    m = REFUSAL_PATTERN.search(str(text))
+    return m.group(1) if m and m.group(1) in REFUSAL_CODES else None
+
+
+class TrainerRefusal(Exception):
+    """Base of every refusal: carries ``code`` and puts it in the message.
+
+    Concrete refusals also subclass the builtin type they always were
+    (ValueError, PermissionError, RuntimeError), so existing handlers still
+    catch them."""
+
+    default_code: Optional[str] = None
+
+    def __init__(self, message: str, *, code: Optional[str] = None) -> None:
+        code = code or self.default_code
+        if code not in REFUSAL_CODES:
+            raise ValueError(f"{code!r} is not a listed RefusalCode")
+        self.code = code
+        self.detail = message
+        super().__init__(f"[refusal:{code}] {message}")
+
+
+class UnknownModelType(TrainerRefusal, ValueError):
     """No registered trainer owns the requested model type."""
 
+    default_code = RefusalCode.UNKNOWN_MODEL_TYPE
 
-class TrainerNotAllowed(PermissionError):
+
+class TrainerNotAllowed(TrainerRefusal, PermissionError):
     """A registered trainer is not on this deployment's allow-list."""
 
+    default_code = RefusalCode.TRAINER_NOT_ALLOWLISTED
 
-class TrainerResolutionError(RuntimeError):
+
+class TrainerNotDeployed(TrainerRefusal, ValueError):
+    """The built-in that owns the model type is not composed on this worker."""
+
+    default_code = RefusalCode.TRAINER_NOT_DEPLOYED
+
+
+class TrainerUnavailable(TrainerRefusal, RuntimeError):
+    """The trainer is registered but cannot take the request right now."""
+
+    default_code = RefusalCode.TRAINER_UNAVAILABLE
+
+
+class TrainingRequestRefused(TrainerRefusal, ValueError):
+    """The trainer cannot do what this request asks (a feature it lacks, a tile
+    size it rejects, more GPU memory than it has)."""
+
+
+class TrainerResolutionError(TrainerRefusal, RuntimeError):
     """An external trainer's service could not be resolved unambiguously."""
 
+    default_code = RefusalCode.TRAINER_UNREACHABLE
 
-class TrainerConfigError(ValueError):
+
+class TrainerConfigError(TrainerRefusal, ValueError):
     """``MODEL_FINETUNE_TRAINERS`` / ``..._ALLOWLIST`` is malformed."""
+
+    default_code = RefusalCode.TRAINER_CONFIG_INVALID
 
 
 @dataclass(frozen=True)
@@ -361,16 +451,18 @@ async def resolve_trainer_service(server, service: str, *, trainer: str = "?"):
         heads.append((desc or {}).get("head_address"))
     if any(not h for h in heads):
         raise TrainerResolutionError(
-            f"trainer {trainer!r}: {service!r} matches {len(matches)} services "
+            code=RefusalCode.TRAINER_AMBIGUOUS,
+            message=f"trainer {trainer!r}: {service!r} matches {len(matches)} services "
             f"and not all report their Ray head address, so whether they front one "
             f"cluster cannot be told -- refusing rather than risk splitting a run: "
-            f"{matches}"
+            f"{matches}",
         )
     if len(set(heads)) != 1:
         raise TrainerResolutionError(
-            f"trainer {trainer!r}: {service!r} matches services on DIFFERENT Ray "
+            code=RefusalCode.TRAINER_AMBIGUOUS,
+            message=f"trainer {trainer!r}: {service!r} matches services on DIFFERENT Ray "
             f"clusters {sorted(set(heads))}: {matches} -- refusing rather than "
-            "silently splitting a run across them"
+            "silently splitting a run across them",
         )
     return services[0]
 

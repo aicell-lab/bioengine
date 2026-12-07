@@ -551,6 +551,31 @@ application_env_vars={"*": {
 - `start_training`'s `model_type` accepts any registered model type, and refuses
   one that no trainer owns.
 
+**Every refusal carries a stable machine-readable code.** Over Hypha RPC a caller
+receives the error as a string, so the code is in the message, first, as
+`[refusal:<code>]` (match `\[refusal:([a-z_]+)\]`). `get_training_capabilities()`
+reports the same code per model as `reason_code` (null when it `fits`), so a
+page can say why a model cannot train without attempting a call. Each model
+also lists its trainer's optional `features` (e.g. `embedding`). The codes are a
+published contract and are only ever added to, never renamed:
+
+| code | when |
+|---|---|
+| `unknown_model_type` | no registered trainer owns the model type |
+| `trainer_not_allowlisted` | the trainer is not in `MODEL_FINETUNE_TRAINER_ALLOWLIST` |
+| `trainer_not_deployed` | the owning built-in is not composed on this worker (`MODEL_FINETUNE_BACKENDS`) |
+| `trainer_unavailable` | the trainer did not answer (e.g. its runtime is still starting) |
+| `trainer_unreachable` | an external trainer's service could not be found |
+| `trainer_ambiguous` | an external trainer matches services on different Ray clusters, or matches that do not report a head address |
+| `trainer_config_invalid` | `MODEL_FINETUNE_TRAINERS` / `..._ALLOWLIST` is malformed (fails the deployment) |
+| `feature_unsupported` | the trainer lacks the feature the call needs (embeddings, the ONNX decoder) |
+| `fixed_tile_size` | the model type accepts only one `train_tile_size` |
+| `no_gpu` | the trainer's runtime has no GPU |
+| `insufficient_gpu_memory` | the GPU is smaller than the model type needs |
+| `store_unwritable` | the runtime cannot write its run store |
+| `base_checkpoint_unavailable` | this site cannot obtain the model type's base weights (micro-SAM preflight) |
+| `training_disabled` | the training switch is off (`MODEL_FINETUNE_TRAINING` / `training_enabled`) |
+
 ### A replica whose `runtime_env` did not install now names the missing modules in its logs
 
 Each GPU runtime declares a `@bioengine.smoke_test` that imports its own ML stack
