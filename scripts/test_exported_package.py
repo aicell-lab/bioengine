@@ -189,9 +189,18 @@ EXIT_INTERRUPTED = 130
 # package", and a caller branching on this set -- which is what exporting it
 # invites -- would otherwise read a mistyped flag as a statement about a model.
 NOT_A_PACKAGE_VERDICT = frozenset(
-    {EXIT_UNTRUSTWORTHY, EXIT_TIMEOUT, EXIT_NO_REPORT,
-     EXIT_RUN_FAILED, EXIT_POLL_UNREACHABLE, EXIT_SUBMIT_FAILED,
-     EXIT_CANCELLED, EXIT_HARNESS_BROKEN, EXIT_USAGE, EXIT_INTERRUPTED}
+    {
+        EXIT_UNTRUSTWORTHY,
+        EXIT_TIMEOUT,
+        EXIT_NO_REPORT,
+        EXIT_RUN_FAILED,
+        EXIT_POLL_UNREACHABLE,
+        EXIT_SUBMIT_FAILED,
+        EXIT_CANCELLED,
+        EXIT_HARNESS_BROKEN,
+        EXIT_USAGE,
+        EXIT_INTERRUPTED,
+    }
 )
 
 
@@ -208,34 +217,48 @@ def _parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("model_id", help="zoo alias or <workspace>/<alias>")
     # NO --version: test() has no such parameter and passing one is a TypeError.
     # --stage is the only slot selector the service offers.
-    p.add_argument("--stage", action="store_true",
-                   help="test the STAGED version (report goes to staged/) "
-                        "instead of the committed one. For iteration; a claim "
-                        "that a package passes belongs to the committed version")
-    p.add_argument("--custom-environment", action="store_true",
-                   help="run the test in the conda environment the model's own "
-                        "weights description declares. Without this the service "
-                        "inherits the environment of the model's prior report "
-                        "and falls back to the default runtime when there is "
-                        "none -- so a FRESH export that needs its own "
-                        "environment is otherwise tested in the wrong one")
-    p.add_argument("--cache", choices=("default", "skip"), default="default",
-                   help="'skip' forces a real run AND publishes a fresh report")
+    p.add_argument(
+        "--stage",
+        action="store_true",
+        help="test the STAGED version (report goes to staged/) "
+        "instead of the committed one. For iteration; a claim "
+        "that a package passes belongs to the committed version",
+    )
+    p.add_argument(
+        "--custom-environment",
+        action="store_true",
+        help="run the test in the conda environment the model's own "
+        "weights description declares. Without this the service "
+        "inherits the environment of the model's prior report "
+        "and falls back to the default runtime when there is "
+        "none -- so a FRESH export that needs its own "
+        "environment is otherwise tested in the wrong one",
+    )
+    p.add_argument(
+        "--cache",
+        choices=("default", "skip"),
+        default="default",
+        help="'skip' forces a real run AND publishes a fresh report",
+    )
     p.add_argument("--timeout", type=float, default=1800.0)
     p.add_argument("--poll", type=float, default=15.0)
     p.add_argument("--server-url", default=SERVER_URL)
     p.add_argument("--service-id", default=SERVICE_ID)
-    p.add_argument("--allow-skipped-inference", action="store_true",
-                   help="accept inference_check=skipped as a pass. Only for a "
-                        "package that declares its own environment, and only "
-                        "while the declared-environment inference check is "
-                        "unimplemented")
+    p.add_argument(
+        "--allow-skipped-inference",
+        action="store_true",
+        help="accept inference_check=skipped as a pass. Only for a "
+        "package that declares its own environment, and only "
+        "while the declared-environment inference check is "
+        "unimplemented",
+    )
     p.add_argument("--json", action="store_true", help="print the report as JSON")
     return p.parse_args(argv)
 
 
 async def _connect(server_url: str, service_id: str):
     from hypha_rpc import connect_to_server
+
     # Anonymous on purpose: every model-runner call is anonymous, and a stale
     # token fails with a signature error that points at the service rather than
     # at the caller's shell.
@@ -246,10 +269,13 @@ async def _connect(server_url: str, service_id: str):
         # Passing this text to SystemExit instead -- which is what this did
         # until round 2 -- makes CPython print it and exit 1, and 1 is this
         # script's code for "the package failed its test".
-        print("VERDICT: UNKNOWN -- HARNESS-BROKEN: the service did not resolve "
-              "to a dict of callables; svc['test'] is how this service is "
-              "called and that is not available. No test was submitted, so "
-              "there is no verdict on the package.", file=sys.stderr)
+        print(
+            "VERDICT: UNKNOWN -- HARNESS-BROKEN: the service did not resolve "
+            "to a dict of callables; svc['test'] is how this service is "
+            "called and that is not available. No test was submitted, so "
+            "there is no verdict on the package.",
+            file=sys.stderr,
+        )
         raise SystemExit(EXIT_HARNESS_BROKEN)
     return server, svc
 
@@ -304,9 +330,11 @@ def _verdict(report: Dict[str, Any], allow_skipped: bool) -> tuple:
     if ic.get("error"):
         lines.append(f"  inference reason : {str(ic['error'])[:300]}")
     if report.get("report_is_trustworthy") is False:
-        lines.append("  report_is_trustworthy: FALSE -- the report disowns "
-                     "itself, so it is not a verdict about the package either "
-                     "way. Do NOT read it as 'the model is bad'; re-run it.")
+        lines.append(
+            "  report_is_trustworthy: FALSE -- the report disowns "
+            "itself, so it is not a verdict about the package either "
+            "way. Do NOT read it as 'the model is bad'; re-run it."
+        )
         return False, EXIT_UNTRUSTWORTHY, lines
 
     if status != "passed":
@@ -314,8 +342,10 @@ def _verdict(report: Dict[str, Any], allow_skipped: bool) -> tuple:
         return False, EXIT_STATUS_NOT_PASSED, lines
 
     if ic_status == "passed":
-        lines.append("VERDICT: PASS -- the package passed and an inference check "
-                     "actually ran in the environment model-runner serves in.")
+        lines.append(
+            "VERDICT: PASS -- the package passed and an inference check "
+            "actually ran in the environment model-runner serves in."
+        )
         return True, EXIT_OK, lines
 
     if ic_status == "skipped":
@@ -323,21 +353,24 @@ def _verdict(report: Dict[str, Any], allow_skipped: bool) -> tuple:
             lines.append(
                 "VERDICT: PASS UNDER --allow-skipped-inference -- the package "
                 "passed but NO inference was ever run on it. This is not the "
-                "same claim as a package that was actually exercised.")
+                "same claim as a package that was actually exercised."
+            )
             return True, EXIT_OK, lines
         lines.append(
             "VERDICT: FAIL -- status is 'passed' but the inference check was "
             "SKIPPED, so nothing ran an inference on this package. That is the "
             "state every declared-environment model is in. "
-            "Pass --allow-skipped-inference only if you mean the weaker claim.")
+            "Pass --allow-skipped-inference only if you mean the weaker claim."
+        )
         return False, EXIT_INFERENCE_SKIPPED, lines
 
     lines.append(f"VERDICT: FAIL -- inference_check is {ic_status!r}.")
     return False, EXIT_INFERENCE_OTHER, lines
 
 
-def _report_submit_failure(what: str, exc: BaseException,
-                           may_be_queued: bool = False) -> int:
+def _report_submit_failure(
+    what: str, exc: BaseException, may_be_queued: bool = False
+) -> int:
     """Print a cause and return the non-verdict code for a failed submit.
 
     ``may_be_queued`` exists because the two call sites can claim different
@@ -349,12 +382,16 @@ def _report_submit_failure(what: str, exc: BaseException,
     """
     causes = _error_summary(exc) or [f"{type(exc).__name__}: {str(exc)[:400]}"]
     if may_be_queued:
-        print(f"VERDICT: UNKNOWN -- {what} failed, so there is no run id to "
-              f"poll and no verdict on the package. A run may nevertheless "
-              f"have been queued on the server.")
+        print(
+            f"VERDICT: UNKNOWN -- {what} failed, so there is no run id to "
+            f"poll and no verdict on the package. A run may nevertheless "
+            f"have been queued on the server."
+        )
     else:
-        print(f"VERDICT: UNKNOWN -- {what} failed, so no test was ever "
-              f"submitted and there is no verdict on the package.")
+        print(
+            f"VERDICT: UNKNOWN -- {what} failed, so no test was ever "
+            f"submitted and there is no verdict on the package."
+        )
     for line in causes:
         print(f"  cause: {line}")
     return EXIT_SUBMIT_FAILED
@@ -374,14 +411,17 @@ async def main(argv=None) -> int:
         # printed its own reason.
         raise
     except KeyboardInterrupt:
-        raise                                   # CPython exits 130 for this
+        raise  # CPython exits 130 for this
     except asyncio.CancelledError:
-        print("VERDICT: UNKNOWN -- cancelled while connecting; no test was "
-              "submitted and there is no verdict on the package.")
-        return EXIT_INTERRUPTED                 # propagating it would exit 1
+        print(
+            "VERDICT: UNKNOWN -- cancelled while connecting; no test was "
+            "submitted and there is no verdict on the package."
+        )
+        return EXIT_INTERRUPTED  # propagating it would exit 1
     except BaseException as e:  # noqa: BLE001 - any failure here means the same
         return _report_submit_failure(
-            f"connecting to {args.server_url} for service {args.service_id}", e)
+            f"connecting to {args.server_url} for service {args.service_id}", e
+        )
 
     kwargs: Dict[str, Any] = {"model_id": args.model_id}
     if args.stage:
@@ -391,23 +431,26 @@ async def main(argv=None) -> int:
     if args.cache == "skip":
         kwargs["cache"] = "skip"
 
-    print(f"testing {args.model_id} "
-          f"(slot={'staged' if args.stage else 'committed'}, "
-          f"env={'declared' if args.custom_environment else 'service default'}, "
-          f"cache={args.cache}) on {args.service_id}")
+    print(
+        f"testing {args.model_id} "
+        f"(slot={'staged' if args.stage else 'committed'}, "
+        f"env={'declared' if args.custom_environment else 'service default'}, "
+        f"cache={args.cache}) on {args.service_id}"
+    )
     t0 = time.time()
     try:
         run_id = await svc["test"](**kwargs)
     except KeyboardInterrupt:
-        raise                                   # CPython exits 130 for this
+        raise  # CPython exits 130 for this
     except asyncio.CancelledError:
-        print("VERDICT: UNKNOWN -- cancelled while submitting; there is no run "
-              "id to poll and no verdict on the package. A run may "
-              "nevertheless have been queued on the server.")
-        return EXIT_INTERRUPTED                 # propagating it would exit 1
+        print(
+            "VERDICT: UNKNOWN -- cancelled while submitting; there is no run "
+            "id to poll and no verdict on the package. A run may "
+            "nevertheless have been queued on the server."
+        )
+        return EXIT_INTERRUPTED  # propagating it would exit 1
     except BaseException as e:  # noqa: BLE001 - see above
-        return _report_submit_failure("submitting the test", e,
-                                      may_be_queued=True)
+        return _report_submit_failure("submitting the test", e, may_be_queued=True)
     print(f"  test_run_id: {run_id}", flush=True)
 
     last: Optional[Dict[str, Any]] = None
@@ -420,11 +463,13 @@ async def main(argv=None) -> int:
             # never saw this run, so this is reachable in normal operation and
             # must not read as a verdict on the package.
             causes = _error_summary(e) or [f"{type(e).__name__}: {str(e)[:300]}"]
-            print(f"VERDICT: UNKNOWN -- polling {run_id} failed: "
-                  f"{'; '.join(causes)}\n"
-                  "The run may still be going. This is NOT a verdict on the "
-                  "package: run state is held per Entry replica and an id the "
-                  "replica does not know raises.")
+            print(
+                f"VERDICT: UNKNOWN -- polling {run_id} failed: "
+                f"{'; '.join(causes)}\n"
+                "The run may still be going. This is NOT a verdict on the "
+                "package: run state is held per Entry replica and an id the "
+                "replica does not know raises."
+            )
             return EXIT_POLL_UNREACHABLE
         state = (last or {}).get("state")
         if state in TERMINAL:
@@ -432,9 +477,11 @@ async def main(argv=None) -> int:
             break
         await asyncio.sleep(args.poll)
     else:
-        print(f"VERDICT: UNKNOWN -- no terminal state within {args.timeout:.0f}s. "
-              "A timeout is NOT a pass and NOT a failure of the package; rerun "
-              "or raise --timeout.")
+        print(
+            f"VERDICT: UNKNOWN -- no terminal state within {args.timeout:.0f}s. "
+            "A timeout is NOT a pass and NOT a failure of the package; rerun "
+            "or raise --timeout."
+        )
         return EXIT_TIMEOUT
 
     state = (last or {}).get("state")
@@ -448,8 +495,10 @@ async def main(argv=None) -> int:
     # printed none of it.
     if state == "failed":
         err = report.get("error") if isinstance(report, dict) else None
-        print("VERDICT: UNKNOWN -- the test RUN failed; no verdict on the "
-              "package was produced.")
+        print(
+            "VERDICT: UNKNOWN -- the test RUN failed; no verdict on the "
+            "package was produced."
+        )
         causes = _error_summary(err)
         for line in causes:
             print(f"  cause: {line}")
@@ -465,16 +514,21 @@ async def main(argv=None) -> int:
         # land in the verdict function printing "status is None". Verified
         # against `cancel_request` in the app's entry.py, which does
         # `update(job, state="cancelled", result={"error": "cancelled"})`.
-        print("VERDICT: UNKNOWN -- the test run was cancelled, so it produced "
-              "no verdict on the package.")
-        for line in _error_summary(report.get("error")
-                                   if isinstance(report, dict) else None):
+        print(
+            "VERDICT: UNKNOWN -- the test run was cancelled, so it produced "
+            "no verdict on the package."
+        )
+        for line in _error_summary(
+            report.get("error") if isinstance(report, dict) else None
+        ):
             print(f"  cause: {line}")
         return EXIT_CANCELLED
 
     if not isinstance(report, dict) or not report:
-        print(f"VERDICT: UNKNOWN -- state {state!r} carried no report. error: "
-              f"{str((last or {}).get('error'))[:300]}")
+        print(
+            f"VERDICT: UNKNOWN -- state {state!r} carried no report. error: "
+            f"{str((last or {}).get('error'))[:300]}"
+        )
         return EXIT_NO_REPORT
 
     if args.json:

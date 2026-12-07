@@ -44,7 +44,9 @@ _SCRIPT = (
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location("_exported_package_under_test", _SCRIPT)
+    spec = importlib.util.spec_from_file_location(
+        "_exported_package_under_test", _SCRIPT
+    )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -58,8 +60,11 @@ MOD = _load()
 
 def test_passed_with_a_real_inference_check_is_the_only_clean_pass() -> None:
     ok, code, lines = MOD._verdict(
-        {"status": "passed", "test_environment": "standard",
-         "inference_check": {"status": "passed"}},
+        {
+            "status": "passed",
+            "test_environment": "standard",
+            "inference_check": {"status": "passed"},
+        },
         allow_skipped=False,
     )
     assert (ok, code) == (True, MOD.EXIT_OK)
@@ -68,15 +73,21 @@ def test_passed_with_a_real_inference_check_is_the_only_clean_pass() -> None:
 
 def test_a_skipped_inference_check_is_not_a_pass() -> None:
     """The hazard the script exists for: status alone says 'passed'."""
-    report = {"status": "passed", "test_environment": "custom",
-              "inference_check": {"status": "skipped"}}
+    report = {
+        "status": "passed",
+        "test_environment": "custom",
+        "inference_check": {"status": "skipped"},
+    }
     ok, code, _ = MOD._verdict(report, allow_skipped=False)
     assert (ok, code) == (False, MOD.EXIT_INFERENCE_SKIPPED)
 
 
 def test_allow_skipped_inference_says_the_weaker_claim_out_loud() -> None:
-    report = {"status": "passed", "test_environment": "custom",
-              "inference_check": {"status": "skipped"}}
+    report = {
+        "status": "passed",
+        "test_environment": "custom",
+        "inference_check": {"status": "skipped"},
+    }
     ok, code, lines = MOD._verdict(report, allow_skipped=True)
     assert (ok, code) == (True, MOD.EXIT_OK)
     body = " ".join(lines)
@@ -92,8 +103,11 @@ def test_a_failing_status_is_a_package_verdict() -> None:
 
 
 def test_an_untrustworthy_report_overrides_a_passing_status() -> None:
-    report = {"status": "passed", "report_is_trustworthy": False,
-              "inference_check": {"status": "passed"}}
+    report = {
+        "status": "passed",
+        "report_is_trustworthy": False,
+        "inference_check": {"status": "passed"},
+    }
     ok, code, _ = MOD._verdict(report, allow_skipped=False)
     assert (ok, code) == (False, MOD.EXIT_UNTRUSTWORTHY), (
         "a report that disowns itself must not pass on the strength of the "
@@ -109,11 +123,20 @@ def test_an_unexpected_inference_check_value_has_its_own_code() -> None:
 
 def test_the_exit_codes_are_all_distinct() -> None:
     codes = [
-        MOD.EXIT_OK, MOD.EXIT_STATUS_NOT_PASSED, MOD.EXIT_INFERENCE_SKIPPED,
-        MOD.EXIT_INFERENCE_OTHER, MOD.EXIT_UNTRUSTWORTHY, MOD.EXIT_TIMEOUT,
-        MOD.EXIT_NO_REPORT, MOD.EXIT_RUN_FAILED, MOD.EXIT_POLL_UNREACHABLE,
-        MOD.EXIT_SUBMIT_FAILED, MOD.EXIT_CANCELLED, MOD.EXIT_HARNESS_BROKEN,
-        MOD.EXIT_USAGE, MOD.EXIT_INTERRUPTED,
+        MOD.EXIT_OK,
+        MOD.EXIT_STATUS_NOT_PASSED,
+        MOD.EXIT_INFERENCE_SKIPPED,
+        MOD.EXIT_INFERENCE_OTHER,
+        MOD.EXIT_UNTRUSTWORTHY,
+        MOD.EXIT_TIMEOUT,
+        MOD.EXIT_NO_REPORT,
+        MOD.EXIT_RUN_FAILED,
+        MOD.EXIT_POLL_UNREACHABLE,
+        MOD.EXIT_SUBMIT_FAILED,
+        MOD.EXIT_CANCELLED,
+        MOD.EXIT_HARNESS_BROKEN,
+        MOD.EXIT_USAGE,
+        MOD.EXIT_INTERRUPTED,
     ]
     assert len(set(codes)) == len(codes), codes
     assert MOD.EXIT_OK == 0, "a caller treats 0 as success; it cannot move"
@@ -122,9 +145,13 @@ def test_the_exit_codes_are_all_distinct() -> None:
 def test_not_a_package_verdict_names_exactly_the_non_verdicts() -> None:
     """A caller branches on this set, so it must not drift from the codes."""
     assert MOD.NOT_A_PACKAGE_VERDICT == {
-        MOD.EXIT_UNTRUSTWORTHY, MOD.EXIT_TIMEOUT, MOD.EXIT_NO_REPORT,
-        MOD.EXIT_RUN_FAILED, MOD.EXIT_POLL_UNREACHABLE,
-        MOD.EXIT_SUBMIT_FAILED, MOD.EXIT_CANCELLED,
+        MOD.EXIT_UNTRUSTWORTHY,
+        MOD.EXIT_TIMEOUT,
+        MOD.EXIT_NO_REPORT,
+        MOD.EXIT_RUN_FAILED,
+        MOD.EXIT_POLL_UNREACHABLE,
+        MOD.EXIT_SUBMIT_FAILED,
+        MOD.EXIT_CANCELLED,
         # Review found this one missing while the documented table already
         # called 64 "not a verdict on the package". A caller branching on this
         # set -- which exporting it invites -- would have read a mistyped flag
@@ -142,8 +169,12 @@ def test_not_a_package_verdict_names_exactly_the_non_verdicts() -> None:
         "1 is the code every defect in this class collapsed onto; it is a "
         "verdict about the package and must never be in this set"
     )
-    for verdict_code in (MOD.EXIT_OK, MOD.EXIT_STATUS_NOT_PASSED,
-                         MOD.EXIT_INFERENCE_SKIPPED, MOD.EXIT_INFERENCE_OTHER):
+    for verdict_code in (
+        MOD.EXIT_OK,
+        MOD.EXIT_STATUS_NOT_PASSED,
+        MOD.EXIT_INFERENCE_SKIPPED,
+        MOD.EXIT_INFERENCE_OTHER,
+    ):
         assert verdict_code not in MOD.NOT_A_PACKAGE_VERDICT
 
 
@@ -169,9 +200,15 @@ def test_the_parser_refuses_version() -> None:
 def test_a_usage_error_cannot_be_mistaken_for_a_package_verdict() -> None:
     """EXIT_USAGE must not collide with any verdict code."""
     verdicts = {
-        MOD.EXIT_OK, MOD.EXIT_STATUS_NOT_PASSED, MOD.EXIT_INFERENCE_SKIPPED,
-        MOD.EXIT_INFERENCE_OTHER, MOD.EXIT_UNTRUSTWORTHY, MOD.EXIT_TIMEOUT,
-        MOD.EXIT_NO_REPORT, MOD.EXIT_RUN_FAILED, MOD.EXIT_POLL_UNREACHABLE,
+        MOD.EXIT_OK,
+        MOD.EXIT_STATUS_NOT_PASSED,
+        MOD.EXIT_INFERENCE_SKIPPED,
+        MOD.EXIT_INFERENCE_OTHER,
+        MOD.EXIT_UNTRUSTWORTHY,
+        MOD.EXIT_TIMEOUT,
+        MOD.EXIT_NO_REPORT,
+        MOD.EXIT_RUN_FAILED,
+        MOD.EXIT_POLL_UNREACHABLE,
     }
     assert MOD.EXIT_USAGE not in verdicts
     with pytest.raises(SystemExit) as exc:
@@ -222,9 +259,7 @@ def _run_main(monkeypatch, svc, argv):
     return asyncio.run(MOD.main(argv))
 
 
-_REAL_ERROR = (
-    pathlib.Path(__file__).resolve().parent / "testdata_failed_run_error.txt"
-)
+_REAL_ERROR = pathlib.Path(__file__).resolve().parent / "testdata_failed_run_error.txt"
 
 
 def test_a_failed_run_is_not_a_failed_package(monkeypatch, capsys) -> None:
@@ -237,14 +272,16 @@ def test_a_failed_run_is_not_a_failed_package(monkeypatch, capsys) -> None:
     error at 800 characters and so printed only stack frames. A hand-written
     one-line error would have passed that broken code.
     """
-    svc = _StubSvc({
-        "state": "failed",
-        "result": {"error": _REAL_ERROR.read_text()},
-    })
-    code = _run_main(monkeypatch, svc, ["this-model-does-not-exist-xyz"])
-    assert code == MOD.EXIT_RUN_FAILED, (
-        "a run that never produced a report must not exit with a package verdict"
+    svc = _StubSvc(
+        {
+            "state": "failed",
+            "result": {"error": _REAL_ERROR.read_text()},
+        }
     )
+    code = _run_main(monkeypatch, svc, ["this-model-does-not-exist-xyz"])
+    assert (
+        code == MOD.EXIT_RUN_FAILED
+    ), "a run that never produced a report must not exit with a package verdict"
     assert code != MOD.EXIT_STATUS_NOT_PASSED, "this is the exact sign that flipped"
     out = capsys.readouterr().out
     assert "does not exist" in out, (
@@ -302,16 +339,14 @@ def test_error_summary_honours_its_limit() -> None:
     flipping the default from 3 to 1 still gave 26 passed. The default is
     asserted first now, which is the thing callers actually get.
     """
-    many = "\n".join(
-        f"ValueError: distinct failure number {i}" for i in range(5)
-    )
-    assert len(MOD._error_summary(many)) == 3, (
-        "the DEFAULT limit is what every caller in this script relies on"
-    )
+    many = "\n".join(f"ValueError: distinct failure number {i}" for i in range(5))
+    assert (
+        len(MOD._error_summary(many)) == 3
+    ), "the DEFAULT limit is what every caller in this script relies on"
     assert len(MOD._error_summary(many, limit=1)) == 1
-    assert len(MOD._error_summary(many, limit=99)) == 5, (
-        "a limit above the number of distinct causes must not pad or truncate"
-    )
+    assert (
+        len(MOD._error_summary(many, limit=99)) == 5
+    ), "a limit above the number of distinct causes must not pad or truncate"
 
 
 # --- connecting and submitting: nothing was queued, so nothing is a verdict ---
@@ -324,6 +359,7 @@ def test_a_failure_to_connect_is_not_a_package_verdict(monkeypatch, capsys) -> N
     bare `socket.gaierror` traceback, exit 1, and no VERDICT line at all. Same
     class of defect as round 1's F1.
     """
+
     async def _boom(server_url, service_id):
         raise OSError("[Errno -2] Name or service not known")
 
@@ -343,6 +379,7 @@ def test_a_refused_submit_is_not_a_package_verdict(monkeypatch, capsys) -> None:
     This is the exact shape of round 1's F1 (`TypeError` from an unknown kwarg).
     Removing the flag that triggered it did not close the path.
     """
+
     class _RaisingSvc(dict):
         def __init__(self):
             async def _test(**kwargs):
@@ -368,7 +405,8 @@ def test_a_refused_submit_is_not_a_package_verdict(monkeypatch, capsys) -> None:
 
 
 def test_the_real_connect_exits_harness_broken_not_a_package_verdict(
-        monkeypatch, capsys) -> None:
+    monkeypatch, capsys
+) -> None:
     """The REAL ``_connect``, against a service that is not a dict of callables.
 
     Round 2 of review found this path exiting **1** — this script's code for
@@ -384,6 +422,7 @@ def test_the_real_connect_exits_harness_broken_not_a_package_verdict(
     function rather than a stub of it — a stub would only re-state what this
     test already believes.
     """
+
     class _NotADict:
         """What a service resolves to when it is not the dict of callables."""
 
@@ -393,6 +432,7 @@ def test_the_real_connect_exits_harness_broken_not_a_package_verdict(
         class _Server:
             async def get_service(self, service_id):
                 return _NotADict()
+
         return _Server()
 
     fake.connect_to_server = _connect_to_server
@@ -403,12 +443,15 @@ def test_the_real_connect_exits_harness_broken_not_a_package_verdict(
 
     assert exc.value.code == MOD.EXIT_HARNESS_BROKEN
     assert exc.value.code in MOD.NOT_A_PACKAGE_VERDICT
-    assert exc.value.code != MOD.EXIT_STATUS_NOT_PASSED, \
-        "1 means the package failed its test; this is a broken harness"
-    assert isinstance(exc.value.code, int), \
-        "a string code makes CPython exit 1, which is the defect itself"
-    assert "HARNESS-BROKEN" in capsys.readouterr().err, \
-        "an int SystemExit prints nothing, so the reason must be printed here"
+    assert (
+        exc.value.code != MOD.EXIT_STATUS_NOT_PASSED
+    ), "1 means the package failed its test; this is a broken harness"
+    assert isinstance(
+        exc.value.code, int
+    ), "a string code makes CPython exit 1, which is the defect itself"
+    assert (
+        "HARNESS-BROKEN" in capsys.readouterr().err
+    ), "an int SystemExit prints nothing, so the reason must be printed here"
 
 
 def test_main_propagates_the_harness_broken_code_unchanged(monkeypatch) -> None:
@@ -417,6 +460,7 @@ def test_main_propagates_the_harness_broken_code_unchanged(monkeypatch) -> None:
     The code has to survive the trip: a HARNESS-BROKEN condition is not a
     submit failure, and it is not a verdict on any package either.
     """
+
     async def _sysexit(server_url, service_id):
         raise SystemExit(MOD.EXIT_HARNESS_BROKEN)
 
@@ -436,6 +480,7 @@ def test_a_cancelled_connect_is_not_a_package_verdict(monkeypatch) -> None:
     ``asyncio.run`` exits 130, but an uncaught ``CancelledError`` exits **1**.
     So this one is converted explicitly.
     """
+
     async def _cancel(server_url, service_id):
         raise asyncio.CancelledError()
 
@@ -452,6 +497,7 @@ def test_a_cancelled_submit_says_a_run_may_be_queued(monkeypatch, capsys) -> Non
     Cancelled mid-submit, the run may already be queued server-side — and with
     ``cache=skip`` a queued run goes on to publish a report.
     """
+
     class _CancelSvc(dict):
         def __init__(self):
             async def _test(**kwargs):
@@ -471,7 +517,8 @@ def test_a_cancelled_submit_says_a_run_may_be_queued(monkeypatch, capsys) -> Non
 
 
 def test_keyboard_interrupt_propagates_rather_than_becoming_a_submit_failure(
-        monkeypatch) -> None:
+    monkeypatch,
+) -> None:
     """Ctrl-C is not a refused submit, and 130 is already in the set.
 
     Left to propagate on purpose: CPython's own 130 is correct and is listed in
@@ -479,6 +526,7 @@ def test_keyboard_interrupt_propagates_rather_than_becoming_a_submit_failure(
     as "no verdict". Swallowing it into 9 would report a cause that never
     happened.
     """
+
     class _KbSvc(dict):
         def __init__(self):
             async def _test(**kwargs):
@@ -528,41 +576,60 @@ def test_a_completed_run_still_reaches_the_verdict_function(monkeypatch) -> None
     Without this, returning EXIT_RUN_FAILED unconditionally would pass every
     other case in this file.
     """
-    svc = _StubSvc({
-        "state": "completed",
-        "result": {"status": "passed", "test_environment": "standard",
-                   "inference_check": {"status": "passed"}},
-    })
+    svc = _StubSvc(
+        {
+            "state": "completed",
+            "result": {
+                "status": "passed",
+                "test_environment": "standard",
+                "inference_check": {"status": "passed"},
+            },
+        }
+    )
     assert _run_main(monkeypatch, svc, ["famous-model"]) == MOD.EXIT_OK
 
-    svc_skipped = _StubSvc({
-        "state": "completed",
-        "result": {"status": "passed", "test_environment": "custom",
-                   "inference_check": {"status": "skipped"}},
-    })
-    assert _run_main(monkeypatch, svc_skipped, ["declared-env-model"]) == \
-        MOD.EXIT_INFERENCE_SKIPPED
+    svc_skipped = _StubSvc(
+        {
+            "state": "completed",
+            "result": {
+                "status": "passed",
+                "test_environment": "custom",
+                "inference_check": {"status": "skipped"},
+            },
+        }
+    )
+    assert (
+        _run_main(monkeypatch, svc_skipped, ["declared-env-model"])
+        == MOD.EXIT_INFERENCE_SKIPPED
+    )
 
 
 def test_the_flags_are_actually_forwarded_to_test(monkeypatch) -> None:
     """A flag that is parsed but not sent is worse than no flag at all."""
     record = {}
-    svc = _StubSvc({"state": "completed",
-                    "result": {"status": "passed",
-                               "inference_check": {"status": "passed"}}},
-                   record=record)
-    _run_main(monkeypatch, svc,
-              ["m", "--stage", "--custom-environment", "--cache", "skip"])
+    svc = _StubSvc(
+        {
+            "state": "completed",
+            "result": {"status": "passed", "inference_check": {"status": "passed"}},
+        },
+        record=record,
+    )
+    _run_main(
+        monkeypatch, svc, ["m", "--stage", "--custom-environment", "--cache", "skip"]
+    )
     assert record.get("stage") is True
     assert record.get("custom_environment") is True
     assert record.get("cache") == "skip"
     assert "version" not in record, "there is no version parameter to forward"
 
     plain = {}
-    svc2 = _StubSvc({"state": "completed",
-                     "result": {"status": "passed",
-                                "inference_check": {"status": "passed"}}},
-                    record=plain)
+    svc2 = _StubSvc(
+        {
+            "state": "completed",
+            "result": {"status": "passed", "inference_check": {"status": "passed"}},
+        },
+        record=plain,
+    )
     _run_main(monkeypatch, svc2, ["m"])
     assert plain == {"model_id": "m"}, (
         "with no flags the call must carry model_id alone, so the service's own "
