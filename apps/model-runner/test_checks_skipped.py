@@ -331,7 +331,9 @@ def _infer_instance(tmp_path, rdf_behaviour: _Stub):
 
     inst._inference_dir = tmp_path
     inst._infer_jobs = {}
-    inst._normalize_model_id = lambda model_id: model_id
+    # Returns a PAIR since ids grew a workspace half; ``infer`` unpacks it.
+    inst._normalize_model_id = lambda model_id: ("bioimage-io", model_id)
+    inst._qualified_model_id = lambda workspace, alias: f"{workspace}/{alias}"
     inst._sweep_expired_infer_jobs = lambda: None
     inst._stage_timeline = lambda _job: {}
     inst.get_model_rdf = rdf_behaviour.get_model_rdf
