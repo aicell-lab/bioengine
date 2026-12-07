@@ -202,9 +202,26 @@ class SlurmWorkers:
           wrong across workers. ``--worker-workspace-dir`` is the host path the
           launcher resolves with ``realpath`` and passes through unchanged (it
           is deliberately NOT the fixed in-container mount that
-          ``--workspace-dir`` is rewritten to), and two concurrent workers must
-          already not share it -- they each write Ray session state, SLURM logs
-          and an image cache there. So distinct workers have distinct paths.
+          ``--workspace-dir`` is rewritten to).
+
+          **This is an assumption about how workers are started, not an
+          invariant this class enforces**, and it is worth knowing where it
+          stops holding. What does push back on a shared directory is
+          ``<workspace_dir>/ray/bioengine.lock``: a second worker on the same
+          host with the same ``--workspace-dir`` is refused with "Ray session
+          is already active". That is a weaker guarantee than it looks, in two
+          ways. The lock is keyed on ``--workspace-dir`` while this name is
+          keyed on ``--worker-workspace-dir``, so two workers given different
+          ``--workspace-dir`` and an explicitly shared
+          ``--worker-workspace-dir`` both start and share a name. And the
+          lock's staleness test is ``os.kill(pid, 0)``, which is host-local, so
+          a worker on a second login node sharing ``$HOME`` reads the first
+          worker's pid as dead, removes the lock and starts.
+
+          Both are operator-reachable configurations rather than defaults.
+          Two workers that do share the directory share a job set exactly as
+          the old constant made every worker do, and the test suite pins that
+          rather than leaving it as prose.
         * **Stable** across restarts of the SAME worker, or the fix would trade
           a cross-worker collision for orphaned jobs: a restarted worker with a
           fresh random name would no longer recognise the jobs its predecessor

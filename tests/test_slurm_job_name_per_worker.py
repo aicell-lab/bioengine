@@ -61,10 +61,16 @@ def _worker(workspace_dir):
 def _stub_squeue(bin_dir, rows):
     """A ``squeue`` that prints ``rows`` for ``-o``, and filters for ``-n``.
 
-    Both call sites are covered because both are real: ``_get_jobs`` asks for
-    the whole account and filters in Python, the per-job view pushes the filter
-    into ``squeue -n``. A stub that ignored ``-n`` would make the second one
-    look like the first.
+    All three call sites are covered because all three are real: ``_get_jobs``
+    asks for the whole account and filters in Python, while ``_get_job_ids``
+    and ``get_job_status`` push the filter into ``squeue -n``. A stub that
+    ignored ``-n`` would make the latter two look like the first.
+
+    The pipe-separated branch emits **exactly the eight fields**
+    ``%i|%T|%V|%S|%l|%M|%R|%N`` asks for, because ``get_job_status`` unpacks
+    into eight names and a row of any other width is discarded or raises. It
+    emitted nine until the dashboard view was first exercised, which is how
+    that site turned out to be untested: the row never reached the unpacking.
     """
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / "squeue"
@@ -82,7 +88,16 @@ def _stub_squeue(bin_dir, rows):
                 if wanted is not None and name != wanted:
                     continue
                 if "%i|%T" in " ".join(argv):
-                    print(f"{{job_id}}|{{state}}|||||||")
+                    # job_id|state|submit|start|time_limit|elapsed|reason|node
+                    if state == "RUNNING":
+                        fields = [job_id, state, "2026-01-01T00:00:00",
+                                  "2026-01-01T00:01:00", "2:00:00", "1:00",
+                                  "None", "node01"]
+                    else:
+                        fields = [job_id, state, "2026-01-01T00:00:00", "",
+                                  "2:00:00", "0:00", "Resources", ""]
+                    assert len(fields) == 8, fields
+                    print("|".join(fields))
                 else:
                     print(f"{{job_id}} {{name}} {{state}} 1:00 2:00:00")
             """
@@ -264,6 +279,78 @@ def test_the_per_job_view_is_scoped_to_the_asking_worker(two_workers):
     b_ids = set(asyncio.run(b._get_job_ids()))
     assert a_ids == {"1001", "1002"}, f"worker A saw {sorted(a_ids)}"
     assert b_ids == {"2001"}, f"worker B saw {sorted(b_ids)}"
+
+
+def test_the_dashboard_view_is_scoped_to_the_asking_worker(two_workers):
+    """The THIRD attribution site: ``get_job_status``'s own ``squeue -n``.
+
+    Lower stakes than the other two -- it feeds the status and dashboard view
+    rather than cancellation or the ``max_workers`` count, so getting it wrong
+    misreports rather than destroys. It is pinned anyway because the change
+    claims three sites, and an unpinned one is the site a later edit reverts
+    without anything going red: mutating this call back to the shared constant
+    left the rest of this file at 8 passed.
+
+    Asserted on the RETURNED snapshot and not on the argv, so it fails if the
+    name reaches ``squeue`` and the rows are then mixed up anyway.
+    """
+    a, b = two_workers
+
+    a_status = asyncio.run(a.get_job_status())
+    b_status = asyncio.run(b.get_job_status())
+
+    def ids(status):
+        return {entry["job_id"] for bucket in status.values() for entry in bucket}
+
+    assert ids(a_status) == {"1001", "1002"}, f"worker A saw {sorted(ids(a_status))}"
+    assert ids(b_status) == {"2001"}, f"worker B saw {sorted(ids(b_status))}"
+    assert not ids(a_status) & ids(b_status), (
+        "the two workers' dashboard views overlap, so each renders the other's "
+        "jobs as its own"
+    )
+    # Neither adopts the unrelated job of the same account.
+    assert "3001" not in ids(a_status) and "3001" not in ids(b_status)
+    # And the split itself still works, so the assertions above are not being
+    # satisfied by a snapshot that is empty for an unrelated reason.
+    assert [e["job_id"] for e in a_status["running"]] == ["1001"]
+    assert [e["job_id"] for e in a_status["queued"]] == ["1002"]
+
+
+def test_the_dashboard_view_does_not_adopt_a_job_of_the_old_shared_name(
+    tmp_path, monkeypatch
+):
+    """The same site, reddening on ADOPTION rather than on loss.
+
+    The test above fails under the mutation with "worker A saw []", because no
+    row in that fixture carries the old constant -- it shows the view losing
+    its own jobs, which is a real fault but not the one that matters. The
+    damage on the real site is the other direction: every worker asking for
+    ``-n ray_worker`` gets the SAME rows, so one worker renders another's jobs
+    as its own. This queue therefore holds a job named by the old constant
+    that belongs to NEITHER worker, and the view must not show it.
+    """
+    monkeypatch.setenv("USER", "shared-account")
+    worker = _worker(tmp_path / "worker-a")
+    rows = [
+        ("1001", worker.job_name, "RUNNING"),
+        # A job of this account named by the pre-change shared constant: a
+        # worker from an older release, or another tool entirely.
+        ("9001", "ray_worker", "RUNNING"),
+    ]
+    bin_dir = tmp_path / "bin"
+    _stub_squeue(bin_dir, rows)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    status = asyncio.run(worker.get_job_status())
+    seen = {entry["job_id"] for bucket in status.values() for entry in bucket}
+
+    assert "9001" not in seen, (
+        "the dashboard view adopted job 9001, which is named by the old shared "
+        f"constant and belongs to no worker here; saw {sorted(seen)}"
+    )
+    # Positive control in the same shape: without this, a view that returned
+    # nothing at all would satisfy the assertion above while measuring nothing.
+    assert seen == {"1001"}, f"saw {sorted(seen)}"
 
 
 # --------------------------------------------------------------------------- #
