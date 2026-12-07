@@ -94,6 +94,10 @@ class _PastTheGuard(Exception):
 class _Replica:
     """Just enough of ``EntryApp`` to reach the tile-size guard, and no further."""
 
+    # The training switch: `start_training` reads it first. None defers to the
+    # environment, which is unset here, so training is allowed.
+    _training_enabled_arg = None
+
     def __init__(self) -> None:
         self._training_tasks: dict = {}
 
@@ -195,6 +199,8 @@ def _sandbox_home(monkeypatch, tmp_path):
 
 class _CapturingReplica:
     """Runs ``start_training`` to the point where it hands params to the subprocess."""
+
+    _training_enabled_arg = None  # the training switch; see _Replica
 
     def __init__(self) -> None:
         self._training_tasks: dict = {}
