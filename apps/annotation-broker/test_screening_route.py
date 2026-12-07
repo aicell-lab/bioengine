@@ -58,7 +58,7 @@ class Am:
         return f"https://signed.invalid/read/{file_path}"
 
 
-def _broker(monkeypatch, *, role="manager", user="u1"):
+def _broker(monkeypatch, *, role="manager", user="u1", labels=None):
     """A broker whose only fakes are the store and the role lookup.
 
     `_authorise_image` -- the thing under test -- is NOT patched, and neither is
@@ -66,6 +66,11 @@ def _broker(monkeypatch, *, role="manager", user="u1"):
     about the capability, not about role resolution, and it is replaced with
     something that can still REFUSE: patching it to always succeed would make
     every "minting needs manager" arm unfailable.
+
+    `labels` is the dataset's label set. It defaults to the one label every
+    other arm uses, and is overridable so a dataset with NO label can be built:
+    that is a dataset an annotator cannot save into, and minting a link for one
+    hands somebody a URL that fails at the end.
     """
     b = bk.AnnotationBroker()
     am = Am()
@@ -73,7 +78,7 @@ def _broker(monkeypatch, *, role="manager", user="u1"):
 
     monkeypatch.setattr(b, "_canonical_id", lambda a: a)
 
-    meta = {"labels": [{"name": LABEL}]}
+    meta = {"labels": [{"name": LABEL}] if labels is None else list(labels)}
 
     def _metadata_or_raise(artifact_id):
         if artifact_id not in (ARTIFACT, OTHER_ARTIFACT):
@@ -143,11 +148,11 @@ async def _image(b, stem, token, artifact_id=ARTIFACT):
     )
 
 
-async def _save(b, stem, token):
+async def _save(b, stem, token, label=LABEL):
     return await bk.AnnotationBroker.get_save_urls(
         b,
         artifact_id=ARTIFACT,
-        label=LABEL,
+        label=label,
         image_stem=stem,
         screening_token=token,
         context={"user": {"is_anonymous": True, "id": "http-anonymous"}},
@@ -229,6 +234,98 @@ async def test_minting_refuses_an_empty_image_list(monkeypatch):
     with pytest.raises(ValueError):
         await _mint(b, stems=[])
     assert not docs
+
+
+@pytest.mark.asyncio
+async def test_minting_refuses_a_dataset_with_no_label(monkeypatch):
+    """A link for a dataset with no label is a link that cannot save.
+
+    Minting checks that every named image exists, for a reason the docstring
+    states: a link naming an absent image would mint and then refuse the
+    annotator, who cannot tell that from a bug. A dataset with no label is the
+    SAME failure one step later -- the images are all there, the link opens, the
+    annotator draws, and the save is refused. Refusing at mint time is the only
+    moment anybody who can fix it is still holding the result.
+    """
+    b, docs = _broker(monkeypatch, labels=[])
+
+    # CONTROL: the images are present, so nothing except the label set can be
+    # what the refusal is about. Without this, a refusal from the existing
+    # image check would read as this arm passing.
+    known = await b._image_manifest(ARTIFACT)
+    assert all(s in known for s in GRANTED), (
+        "CONTROL: the fixture's images are missing, so a refusal below could be "
+        f"the image check rather than the label check; manifest has {sorted(known)}"
+    )
+
+    with pytest.raises((ValueError, PermissionError)) as e:
+        await _mint(b)
+    assert core.SCREENING_REFUSED_NO_LABEL in str(e.value), (
+        "minting a screening link for a dataset with NO label was refused "
+        "without the stable code, so a page cannot tell this apart from any "
+        f"other mint refusal: {e.value}"
+    )
+    assert not docs, "a refused mint still wrote a grant"
+
+
+@pytest.mark.asyncio
+async def test_the_no_label_refusal_has_a_sentence_a_page_can_show(monkeypatch):
+    """The code is the contract, but the broker also carries the sentence.
+
+    Every other screening refusal is in ``_SCREENING_REFUSAL_MESSAGES`` so a
+    page need not invent its own wording. A new code that is not in that table
+    returns None from ``screening_refusal_message`` and silently leaves the page
+    with nothing to display, which is how a stable code ends up worse than the
+    sentence it replaced.
+    """
+    msg = core.screening_refusal_message(core.SCREENING_REFUSED_NO_LABEL)
+    assert isinstance(msg, str) and msg.strip(), (
+        "the no-label code has no sentence in the refusal table, so a page that "
+        f"branches on the code has nothing to show: {msg!r}"
+    )
+    assert "label" in msg.lower(), (
+        f"the sentence does not mention a label, so it does not say what to fix: {msg!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_dataset_with_a_label_still_mints(monkeypatch):
+    """MUST SURVIVE. The guard against a precondition that refuses everything.
+
+    A fix that reads the label set wrongly -- or checks the wrong dataset --
+    would refuse the ordinary case too, and every arm above that asserts a
+    refusal would still be green. This is the one that notices.
+    """
+    b, docs = _broker(monkeypatch)
+    out = await _mint(b)
+    assert out["token"] in out["url"]
+    assert docs, "an accepted mint wrote no grant"
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_label_refusal_carries_a_stable_code(monkeypatch):
+    """The refusal an annotator actually hits, once a bad link exists.
+
+    This is the end state the arm above prevents, and it is reachable another
+    way: the dataset HAS labels and the page asks for one it does not have. The
+    refusal is correct; what it lacks is a code, so a page cannot distinguish
+    "you picked a label that is gone" from any other save failure and shows the
+    raw sentence.
+    """
+    b, _docs = _broker(monkeypatch)
+    out = await _mint(b)
+    with pytest.raises(ValueError) as e:
+        await _save(b, GRANTED[0], out["token"], label="not-a-label")
+    text = str(e.value)
+    # CONTROL: this is the LABEL refusal and not some earlier one.
+    assert "not-a-label" in text, (
+        f"CONTROL: the refusal does not name the label asked for, so it is "
+        f"probably not the label check: {text}"
+    )
+    assert core.REFUSED_UNKNOWN_LABEL in text, (
+        "the unknown-label refusal carries no stable code, so a page can only "
+        f"match its sentence: {text}"
+    )
 
 
 @pytest.mark.asyncio

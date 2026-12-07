@@ -953,8 +953,18 @@ class AnnotationBroker:
         return totals
 
     def _require_label(self, meta: Dict[str, Any], label: str) -> None:
+        """Refuse a label the dataset does not have, with a stable code.
+
+        The code goes first, in the same `<code>: <sentence>` shape the
+        screening refusals use, because a page cannot branch on a sentence. The
+        sentence still names the label, which is what makes the refusal
+        actionable for a person.
+        """
         if not any(l.get("name") == label for l in meta.get("labels", []) or []):
-            raise ValueError(f"Unknown label '{label}' on this dataset.")
+            raise ValueError(
+                f"{core.REFUSED_UNKNOWN_LABEL}: Unknown label '{label}' on "
+                "this dataset."
+            )
 
     async def _read_split_or_raise(
         self, artifact_id: str, label: str, name: str
@@ -3860,8 +3870,10 @@ class AnnotationBroker:
         meta, caller, _role = await self._authorise_image(
             context, artifact_id, image_stem, screening_token, "annotator"
         )
-        if not any(l.get("name") == label for l in meta.get("labels", [])):
-            raise ValueError(f"Unknown label '{label}' for dataset '{artifact_id}'.")
+        # Routed through the shared helper rather than repeating the check: the
+        # inline copy this replaces was the only label refusal on the save path
+        # and it drifted, so adding a code in one place left the other without.
+        self._require_label(meta, label)
 
         timestamp = core.new_timestamp()
         paths = core.annotation_save_paths(label, caller["id"], image_stem, timestamp)
@@ -3948,9 +3960,13 @@ class AnnotationBroker:
         Minting is a SHARING act, so it needs `manager`, the same bar as
         changing who can see a dataset.
 
-        Every named image is checked to exist before anything is written. A
-        link for an image that is not there would mint successfully and then
-        refuse the annotator, who has no way to tell that from a bug.
+        Every named image is checked to exist before anything is written, and so
+        is the dataset's label set. A link for an image that is not there, or
+        for a dataset with no label to annotate into, would mint successfully
+        and then refuse the annotator, who has no way to tell that from a bug.
+        The label case fails one step later than the image case -- the link
+        opens, the images load, the annotator draws, and only the SAVE is
+        refused -- so it costs somebody their work rather than their time.
 
         The token is returned ONCE and is never stored: the grant document is
         keyed by its sha256, so this value cannot be recovered afterwards. Keep
@@ -3959,8 +3975,19 @@ class AnnotationBroker:
         `revoke_screening_link`.
         """
         artifact_id = self._canonical_id(artifact_id)
-        self._require_role(context, artifact_id, "manager")
+        meta, _caller, _role = self._require_role(context, artifact_id, "manager")
         caller = self._ctx_user(context)
+
+        # A dataset with no label is one an annotator cannot save into, so the
+        # link would be dead on arrival. Carries a stable code because the
+        # caller here is usually an agent, and an agent has to be able to tell
+        # "add a label first" apart from "that image is not in the dataset"
+        # without reading the sentence.
+        if not (meta.get("labels") or []):
+            raise ValueError(
+                f"{core.SCREENING_REFUSED_NO_LABEL}: "
+                f"{core.screening_refusal_message(core.SCREENING_REFUSED_NO_LABEL)}"
+            )
 
         stems = sorted({s for s in (image_stems or []) if isinstance(s, str) and s})
         if not stems:

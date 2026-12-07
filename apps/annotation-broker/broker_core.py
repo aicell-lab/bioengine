@@ -3516,6 +3516,13 @@ SCREENING_REFUSED_EXPIRED = "screening_expired"
 SCREENING_REFUSED_REVOKED = "screening_revoked"
 SCREENING_REFUSED_OUT_OF_SCOPE = "screening_out_of_scope"
 SCREENING_REFUSED_WRONG_DATASET = "screening_wrong_dataset"
+# The one code above that is raised at MINT time rather than at use time, and it
+# is in this table on purpose. The five above answer an annotator holding a link;
+# this one answers whoever is minting, before a link exists. Both are screening
+# refusals and a caller branches on them the same way, so splitting the namespace
+# would buy nothing and would give `screening_refusal_message` a second table to
+# miss.
+SCREENING_REFUSED_NO_LABEL = "screening_no_label"
 
 _SCREENING_REFUSAL_MESSAGES = {
     SCREENING_REFUSED_UNKNOWN: (
@@ -3536,7 +3543,18 @@ _SCREENING_REFUSAL_MESSAGES = {
     SCREENING_REFUSED_WRONG_DATASET: (
         "This screening link was issued for a different dataset."
     ),
+    SCREENING_REFUSED_NO_LABEL: (
+        "This dataset has no label to annotate into, so a screening link for "
+        "it could not save anything. Add a label to the dataset first, then "
+        "mint the link."
+    ),
 }
+
+# Not a screening code: an unknown label refuses any caller on any dataset, with
+# or without a link. It is here because the refusal had no code at all, and the
+# annotator who hits it is usually holding a screening link -- so a page that
+# branches on the codes above was left matching one raw sentence.
+REFUSED_UNKNOWN_LABEL = "unknown_label"
 
 
 def new_screening_token() -> str:
