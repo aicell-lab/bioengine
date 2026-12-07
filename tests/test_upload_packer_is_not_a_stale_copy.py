@@ -433,6 +433,7 @@ def test_the_packer_line_names_the_IMPORTED_copys_version_not_the_installed_one(
     )
     # ...and the path it names belongs to that same module, so the pair is
     # self-consistent rather than two facts about two different copies.
-    assert str(Path(mod.bioengine.__file__).resolve()) in line or str(
-        mod.bioengine.__file__
-    ) in line, line
+    assert (
+        str(Path(mod.bioengine.__file__).resolve()) in line
+        or str(mod.bioengine.__file__) in line
+    ), line
