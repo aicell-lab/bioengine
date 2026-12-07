@@ -35,12 +35,20 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sys
+import types
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import pytest
 
 from test_contribute_under_soup_sem import _install_stubs, _load_runtime_module
+
+# What the runtime's resident-model fields hold before a deposit, so an arm can
+# assert they are STILL holding it afterwards. A deposit must not evict the
+# resident model: this path holds only `_soup_sem`, while every mutator of those
+# fields holds `_gpu_lock`.
+RESIDENT = object()
+RESIDENT_KEY = "finetuned:/sessions/other/models/cp.pt"
 
 
 class _DeviceTensor:
@@ -108,26 +116,56 @@ def runtime_cls(tmp_path, monkeypatch):
     mod = _load_runtime_module()
     monkeypatch.delitem(sys.modules, "_rtc_isolated", raising=False)
     cls = getattr(mod.CellposeRuntime, "func_or_class", mod.CellposeRuntime)
+
+    # `cellpose` is NOT stubbed by `_install_stubs`, and it has to be here: the
+    # helper constructs a model of its own, and the real `CellposeModel` would
+    # go and fetch weights. The stub records the constructor's kwargs, which is
+    # how the arms assert `gpu=False` and which base was asked for.
+    constructed: List[Dict[str, Any]] = []
+
+    class _Models:
+        @staticmethod
+        def CellposeModel(**kwargs):
+            constructed.append(dict(kwargs))
+            return _FakeModel(_net_state_dict())
+
+    fake_cellpose = types.ModuleType("cellpose")
+    fake_cellpose.models = _Models
+    monkeypatch.setitem(sys.modules, "cellpose", fake_cellpose)
+
     cls._test_session_dir = sdir  # carried so a test can add init_checkpoint.pt
     cls._test_checkpoint = ckpt
+    cls._test_constructed = constructed
     return cls
 
 
-def _runtime(cls, *, loads):
+def _runtime(cls):
     """A no-``__init__`` runtime with ONLY what ``prepare_contribution`` touches.
 
     Deliberately WITHOUT a ``_base_state_dict`` attribute: supplying one here is the
     exact blindness this file exists to remove, so the method has to come off the class
     or the call cannot resolve at all.
+
+    ``_ensure_model`` IS supplied, as a TRIPWIRE that fails rather than works. The
+    first version of this fix routed the stock base through it, which rebinds
+    ``self._model`` and ``self._loaded_key`` — fields every other mutator touches
+    only under ``_gpu_lock``, which this path does not hold. Making it raise means a
+    regression to that shape reddens every arm in this file, not just the one arm
+    that names the problem.
     """
     rt = object.__new__(cls)
     rt._soup_sem = asyncio.Semaphore(1)
     rt._unwrap_sd = cls._unwrap_sd
     rt._upload_weights = lambda url, path: None
+    rt._model = RESIDENT
+    rt._loaded_key = RESIDENT_KEY
 
     def _ensure_model(checkpoint, model_type="cpsam"):
-        loads.append((checkpoint, model_type))
-        return _FakeModel(_net_state_dict())
+        raise AssertionError(
+            "the stock base was loaded through _ensure_model, which evicts and "
+            "rebinds the shared resident model. This path holds only _soup_sem, "
+            "so that can land inside another task's _gpu_lock window."
+        )
 
     rt._ensure_model = _ensure_model
     assert "_base_state_dict" not in vars(rt), "the arm must not stub what it tests"
@@ -174,8 +212,7 @@ async def test_a_stock_initialised_deposit_runs_to_completion(runtime_cls):
     measurement it exists to take. A fix that caught the AttributeError and left
     ``l2_from_base`` null would satisfy "runs to completion" and fail here.
     """
-    loads = []
-    rt = _runtime(runtime_cls, loads=loads)
+    rt = _runtime(runtime_cls)
     assert not (
         runtime_cls._test_session_dir / "init_checkpoint.pt"
     ).exists(), "this arm requires the stock-initialised branch"
@@ -187,9 +224,9 @@ async def test_a_stock_initialised_deposit_runs_to_completion(runtime_cls):
     assert info["l2_from_base"] is not None, "the drift field is still null"
     assert info["l2_from_base_basis"] == "stock"
     assert info["base_commitment"] is not None
-    assert loads == [
-        (None, "cpsam")
-    ], f"the stock base was not loaded through _ensure_model: {loads}"
+    built = runtime_cls._test_constructed
+    assert len(built) == 1, f"expected one stock-base construction, got {built}"
+    assert built[0].get("pretrained_model") == "cpsam_v2", built[0]
 
 
 @pytest.mark.asyncio
@@ -205,7 +242,7 @@ async def test_the_stock_base_comes_from_the_constructed_net_not_the_checkpoint_
     was. A fix that reached for ``torch.load`` of the stock file would pass every other
     arm in this file and fail this one.
     """
-    rt = _runtime(runtime_cls, loads=[])
+    rt = _runtime(runtime_cls)
 
     info = await asyncio.wait_for(
         rt.prepare_contribution("sess", "https://example.invalid/put"), timeout=30
@@ -227,7 +264,7 @@ def test_the_stock_dict_comes_back_on_the_cpu(runtime_cls):
     ``prepare_contribution``, because the stubbed ``pool`` there cannot refuse a device
     mismatch the real one would.
     """
-    rt = _runtime(runtime_cls, loads=[])
+    rt = _runtime(runtime_cls)
 
     stock = runtime_cls._base_state_dict(rt, "cpsam")
 
@@ -250,15 +287,52 @@ async def test_a_session_with_its_own_base_checkpoint_never_loads_the_stock_base
     base's diameter.
     """
     (runtime_cls._test_session_dir / "init_checkpoint.pt").write_bytes(b"a-real-base")
-    loads = []
-    rt = _runtime(runtime_cls, loads=loads)
+    rt = _runtime(runtime_cls)
 
     info = await asyncio.wait_for(
         rt.prepare_contribution("sess", "https://example.invalid/put"), timeout=30
     )
 
-    assert loads == [], f"the stock base was loaded on the session-init branch: {loads}"
+    built = runtime_cls._test_constructed
+    assert built == [], f"the stock base was loaded on the session-init branch: {built}"
     assert info["l2_from_base_basis"] == "session_init"
+
+
+def test_the_stock_base_does_not_touch_the_shared_resident_model(runtime_cls):
+    """GPU DISCIPLINE, and the arm that is RED against the first version of this fix.
+
+    ``_ensure_model`` evicts and rebinds ``self._model`` and ``self._loaded_key``.
+    Every other caller of that pair holds ``_gpu_lock``; the deposit path holds only
+    ``_soup_sem``, so routing the stock base through it lets a deposit mutate the
+    resident model inside a window another task took the GPU lock to protect —
+    measured, with a deposit running straight through while the lock was held
+    elsewhere rather than waiting for it.
+
+    Two things follow from reading the callers rather than running a worker.
+    ``training`` holds ``_gpu_lock`` across its whole subprocess right after
+    ``_release_model``, so a deposit in that window leaves a cpsam model resident on
+    cuda beside the training process. And against ``auto_segment``'s worker thread
+    the release can land between ``_segment``'s key check and its ``return
+    self._model``.
+
+    What this asserts is the fix's actual shape: a model of its own, on the CPU, and
+    the shared fields untouched. ``_ensure_model`` is a tripwire on the fixture, so
+    the regression also reddens every other arm — this one is what NAMES it.
+    """
+    rt = _runtime(runtime_cls)
+
+    stock = runtime_cls._base_state_dict(rt, "cpsam")
+
+    assert set(stock) == set(_net_state_dict()), "the helper returned the wrong dict"
+    assert rt._model is RESIDENT, "the deposit evicted the resident model"
+    assert rt._loaded_key == RESIDENT_KEY, "the deposit rebound the resident key"
+
+    built = runtime_cls._test_constructed
+    assert len(built) == 1, f"expected exactly one throwaway model, got {built}"
+    assert built[0].get("gpu") is False, (
+        f"the stock base was built on the accelerator: {built[0]!r}. A deposit must "
+        "not claim GPU memory a training run was holding the lock to keep free."
+    )
 
 
 def test_this_file_does_not_need_real_torch():
