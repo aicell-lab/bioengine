@@ -3148,8 +3148,13 @@ class EntryApp:
                 item = {
                     "split": split,
                     "index": i,
-                    "image": str(img_src),
-                    "label": str(lbl_src),
+                    # REDACTED, like every message `ngff_region` raises, and for
+                    # the same reason: this report is returned to the caller and
+                    # a structured source stringifies its whole record, store
+                    # credential included. Redacting only the exception left the
+                    # credential one field away from the text that was cleaned.
+                    "image": ngff_region.redact_store_credential(img_src),
+                    "label": ngff_region.redact_store_credential(lbl_src),
                 }
                 try:
                     img = await self._resolve_image(img_src)

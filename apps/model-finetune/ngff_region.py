@@ -25,9 +25,15 @@ that once let three skipped cases pass for a guard.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 NGFF_SOURCE_KIND = "ngff"
+
+# The other structured source kind the broker writes into a dataset: a list of
+# image URLs, one per channel. Named here only so the refusal can say WHY it
+# cannot read it; nothing in this app reads this kind.
+FILES_SOURCE_KIND = "files"
 
 # A store credential travels as a PATH SEGMENT, ``/t/<credential>/`` -- the shape
 # the broker's split_store_credential matches. It is kept out of the artifact on
@@ -104,7 +110,11 @@ class UnreadableTrainingSource(ValueError):
     def __init__(self, source: Any) -> None:
         self.code = REFUSED_SOURCE_NOT_READABLE
         kind = ""
-        if isinstance(source, dict):
+        # `Mapping`, not `dict`, to match the caller: `_resolve_image` refuses
+        # any Mapping, so reading the kind out of `dict` only would report "no
+        # 'kind' field" for a non-dict Mapping that HAS one -- contradicting
+        # the by-name promise in exactly the case where naming it matters.
+        if isinstance(source, Mapping):
             kind = str(source.get("kind") or "").strip()
         self.kind = kind
         named = f"kind={kind!r}" if kind else "no 'kind' field"
@@ -113,6 +123,16 @@ class UnreadableTrainingSource(ValueError):
             detail = (
                 " An OME-Zarr source IS readable here, but this one carries no "
                 "usable 'store_root', so there is nothing to open."
+            )
+        elif kind == FILES_SOURCE_KIND:
+            # The kind's own reason, in the message rather than only in this
+            # docstring: a reader who sees `kind='files'` otherwise has no way
+            # to tell an unimplemented kind from a malformed record.
+            detail = (
+                " A 'files' source lists one image URL per channel, so reading "
+                "it means fetching several files and assembling the channels "
+                "into one image. That assembly is not implemented here yet, "
+                "which is why this kind is refused rather than partly read."
             )
         super().__init__(
             redact_store_credential(
