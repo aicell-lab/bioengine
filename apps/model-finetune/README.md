@@ -352,19 +352,17 @@ environment variable at deploy time to run only the backend you need:
 - unset (default) → **both** backends (`microsam` + `cellpose`) → two GPUs;
 - `cellpose` → only the Cellpose runtime (cpsam / cpdino / cpdino-vitb) → **one GPU**;
 - `microsam` → only the micro-sam runtime (all `vit_*`, and the
-  `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**.
+  `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**;
+- `none` → **no** built-in runtime → **zero GPUs**. For a worker that trains only with external trainers.
 
-Unset, empty and whitespace-only all mean **both**, and every runtime you do
-name must be one of `microsam` or `cellpose` — a value naming anything else
-fails the deployment. Note that these are RUNTIMES, not trainer names:
-`microsam-interactive` is a trainer that rides on the `microsam` runtime, so
-naming it here is refused; enable `microsam` and it comes with it.
+The four rules in full, because three of them are easy to get backwards:
 
-There is no documented value meaning "no built-in at all", so a worker that
-trains only with external trainers composes, and reserves a GPU for, at least
-one built-in runtime it may never use. Do not read the absence of such a value
-as a guarantee that every configuration composes a runtime: it is a gap in what
-is offered, not a property the code enforces.
+1. **Unset, empty and whitespace-only all mean both.** They do not mean "none".
+2. **`none` means no built-in runtime at all** — nothing is composed, no GPU is reserved, and no multi-GB runtime pip env is built. Every built-in model type is then reported `trainable: false` with reason "backend not deployed on this worker", exactly as a singly-disabled backend is. External trainers are unaffected: they run on their own services and book nothing here.
+3. **Any value that parses to an empty list — `,` or `,,` — does the same thing as `none`.** This is kept working deliberately, so a deployment that found that spelling before there was a documented one does not break, but it is undocumented and `none` is the value to write.
+4. **`none` combined with a runtime name is refused** and fails the deployment with a message. "None, except cellpose" has no meaning, and guessing which half was meant would either compose a runtime the operator believed was off or drop one they named — both silently.
+
+Every runtime you do name must be one of `microsam` or `cellpose` — a value naming anything else fails the deployment, and the message now also offers `none`. Note that these are RUNTIMES, not trainer names: `microsam-interactive` is a trainer that rides on the `microsam` runtime, so naming it here is refused; enable `microsam` and it comes with it.
 
 A disabled backend is dropped from the app's composition graph, so it reserves no
 GPU and never builds its (multi-GB) pip env. Its model types are reported

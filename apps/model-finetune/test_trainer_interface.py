@@ -1140,6 +1140,87 @@ def test_interactive_micro_SAM_is_a_built_in_over_the_SAME_runtime():
     assert inter.spec.has(trainers.FEATURE_ONNX_DECODER)
 
 
+def test_NONE_is_the_documented_value_for_no_built_in_runtime():
+    """All four rules of ``MODEL_FINETUNE_BACKENDS``, in one place.
+
+    Before this, a worker that trains only with external trainers had no way to
+    say so: it composed, and reserved a whole GPU for, a built-in runtime it
+    never used. ``","`` happened to parse to an empty set and did the job, but
+    nothing documented it and the README asserted the opposite, so the
+    reservation was paid on a shared cluster.
+
+    The arms are written as a table rather than four asserts so that a change
+    which fixes one rule by breaking another cannot pass: unset meaning "both"
+    and ``"none"`` meaning "neither" are the two halves most easily swapped, and
+    they are checked against each other here.
+    """
+    entry, _ = _entry()
+    both = {"microsam", "cellpose"}
+    assert entry.NO_BUILTIN_RUNTIME == "none", (
+        "the documented spelling is part of the deployment contract; renaming it "
+        "silently turns every deployment that sets it into an unknown-backend refusal"
+    )
+    for raw, expected, why in (
+        (None, both, "unset means BOTH built-ins, not none"),
+        ("", both, "empty means BOTH, not none"),
+        ("   ", both, "whitespace-only means BOTH, not none"),
+        ("none", set(), "the documented value composes NO built-in runtime"),
+        ("NONE", set(), "it is case-insensitive like every other value here"),
+        (" none ", set(), "and it is stripped like every other value here"),
+        (",", set(), "the undocumented equivalent still works"),
+        (",,", set(), "and so does any value that parses to nothing"),
+        ("cellpose", {"cellpose"}, "naming one runtime is unaffected"),
+    ):
+        assert entry._parse_backends(raw) == expected, f"{raw!r}: {why}"
+
+
+def test_an_EMPTY_value_and_NONE_are_not_the_same_thing():
+    """The one pair a reader is most likely to conflate, asserted as a difference.
+
+    ``""`` means both built-ins and ``"none"`` means neither — opposite ends of
+    the range, one character apart in a deploy manifest. A single assertion that
+    they DIFFER fails under any change that collapses them, in either direction,
+    which four separate equality assertions would not: making unset mean nothing
+    would leave each of those four still true of its own value.
+    """
+    entry, _ = _entry()
+    assert entry._parse_backends("") != entry._parse_backends("none")
+    assert entry._parse_backends("") == entry._parse_backends(None)
+    # And the undocumented spelling is the same thing as the documented one,
+    # which is the compatibility promise: a deployment already using "," keeps
+    # working and gets exactly the behaviour "none" now documents.
+    assert entry._parse_backends(",") == entry._parse_backends("none")
+
+
+def test_NONE_mixed_with_a_runtime_is_REFUSED_rather_than_guessed():
+    """ "None, except cellpose" has no meaning, so it fails the deployment.
+
+    The alternative is worse than an error: resolving it to ``{"cellpose"}``
+    composes a runtime the operator believed they had turned off, and resolving
+    it to the empty set drops one they named. Both are silent.
+
+    Order matters in the implementation and is pinned here: ``"none"`` is not a
+    member of ``BUILTIN_RUNTIMES``, so if the unknown-name check ran first this
+    would refuse with "unknown backend(s) ['none']" — a message that sends the
+    reader looking for a typo in the one value that is correct. The match below
+    is on the message, not just on the exception type.
+    """
+    entry, _ = _entry()
+    for raw in ("none,cellpose", "cellpose,none", "none, microsam"):
+        with pytest.raises(ValueError, match="cannot be combined"):
+            entry._parse_backends(raw)
+    # A genuinely unknown name still gets the unknown-name message, so the new
+    # branch has not swallowed the old one.
+    with pytest.raises(ValueError, match="unknown backend"):
+        entry._parse_backends("bogus")
+    # And the unknown-name message now offers the new value, since a reader who
+    # guessed wrong is exactly the reader who needs to be told it exists.
+    try:
+        entry._parse_backends("bogus")
+    except ValueError as e:
+        assert "none" in str(e), "the refusal does not mention the no-built-in value"
+
+
 def test_the_BACKENDS_variable_is_DOCUMENTED_over_runtimes_not_trainer_names():
     """The refusal above is correct and was described wrongly in two places.
 
