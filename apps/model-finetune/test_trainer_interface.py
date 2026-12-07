@@ -1223,6 +1223,17 @@ def test_train_worker_reads_the_decoder_choice_from_the_run(
     mod.default_sam_loader, mod.train_sam = sam.default_sam_loader, sam.train_sam
     monkeypatch.setitem(sys.modules, "micro_sam", types.ModuleType("micro_sam"))
     monkeypatch.setitem(sys.modules, "micro_sam.training", mod)
+    # torch too: main() imports it for the device and the epoch count, and this
+    # asserts only which flags main passes, so it must not need the GPU stack
+    # (absent from an image without the runtime's requirements).
+    torch = types.ModuleType("torch")
+    torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+
+    def _no_load(*a, **k):
+        raise FileNotFoundError("no checkpoint in this test")
+
+    torch.load = _no_load
+    monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setattr(train_worker, "make_sampler", lambda: None)
     sid = training.new_session_id()
     training.write_status(sid, status="TRAINING")
