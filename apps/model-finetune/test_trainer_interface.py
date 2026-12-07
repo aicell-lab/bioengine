@@ -1140,6 +1140,47 @@ def test_interactive_micro_SAM_is_a_built_in_over_the_SAME_runtime():
     assert inter.spec.has(trainers.FEATURE_ONNX_DECODER)
 
 
+def test_the_BACKENDS_variable_is_DOCUMENTED_over_runtimes_not_trainer_names():
+    """The refusal above is correct and was described wrongly in two places.
+
+    ``_parse_backends`` validates against ``BUILTIN_RUNTIMES``, but its own
+    docstring said "comma list over ``trainers.BUILTIN_NAMES``" — a set that
+    includes ``microsam-interactive``, the one value the line two below it
+    refuses. The README's backend list had the matching gap. Someone configuring
+    a deployment from either text would write a value that fails the deployment,
+    which is how this was found.
+
+    So the assertion is about the TEXT, not the behaviour: the behaviour is
+    pinned by the ``pytest.raises`` above, and a docstring cannot be checked by
+    exercising the function. Read off disk, because the suite must hold where
+    neither ML stack is installed.
+    """
+    from pathlib import Path
+
+    here = Path(__file__).parent
+    entry_src = (here / "entry.py").read_text()
+    start = entry_src.index("def _parse_backends")
+    doc = entry_src[start : entry_src.index('"""', entry_src.index('"""', start) + 3)]
+
+    assert "BUILTIN_RUNTIMES" in doc, (
+        "the _parse_backends docstring must name the set it actually validates "
+        "against; BUILTIN_NAMES is a different, larger set"
+    )
+    # The two sets really are different, or the statement above is vacuous.
+    assert set(trainers.BUILTIN_NAMES) - set(trainers.BUILTIN_RUNTIMES) == {
+        "microsam-interactive"
+    }
+
+    readme = (here / "README.md").read_text()
+    section = readme[readme.index("### Selecting backends") :][:3000]
+    assert "RUNTIMES, not trainer names" in section, (
+        "the README's backend-selection section must say these are runtimes, "
+        "since naming the interactive trainer here fails the deployment"
+    )
+    for runtime in trainers.BUILTIN_RUNTIMES:
+        assert f"`{runtime}`" in section, f"{runtime} is not named in the README"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model_type, expected",

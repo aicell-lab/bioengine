@@ -354,10 +354,17 @@ environment variable at deploy time to run only the backend you need:
 - `microsam` → only the micro-sam runtime (all `vit_*`, and the
   `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**.
 
-There is no "no built-in" value: an empty value means both, and every value
-must name a runtime. So a worker that trains only with external trainers still
-composes, and reserves a GPU for, at least one built-in runtime it may never
-use.
+Unset, empty and whitespace-only all mean **both**, and every runtime you do
+name must be one of `microsam` or `cellpose` — a value naming anything else
+fails the deployment. Note that these are RUNTIMES, not trainer names:
+`microsam-interactive` is a trainer that rides on the `microsam` runtime, so
+naming it here is refused; enable `microsam` and it comes with it.
+
+There is no documented value meaning "no built-in at all", so a worker that
+trains only with external trainers composes, and reserves a GPU for, at least
+one built-in runtime it may never use. Do not read the absence of such a value
+as a guarantee that every configuration composes a runtime: it is a gap in what
+is offered, not a property the code enforces.
 
 A disabled backend is dropped from the app's composition graph, so it reserves no
 GPU and never builds its (multi-GB) pip env. Its model types are reported
@@ -535,21 +542,36 @@ call reaches the runtime, where there is no decoder for it to run.
 registered trainer under `trainers`, and every model under `models` with its
 `backend` (the trainer name) and `allowlisted`.
 
-**Any other trainer is its own BioEngine app, called over Hypha RPC**, and is
-added by deployment configuration without editing this app. It cannot be a
-composed sub-deployment: BioEngine composes one named, concretely annotated
-`__init__` parameter per sub-deployment, so the composed set is fixed by this
-app's source. The trainer app registers a service exposing:
+**Any other trainer is its own Hypha service, called over RPC**, and is added by
+deployment configuration without editing this app. It cannot be a composed
+sub-deployment: BioEngine composes one named, concretely annotated `__init__`
+parameter per sub-deployment, so the composed set is fixed by this app's source.
+
+**It does not have to be a BioEngine app.** This app resolves a trainer by
+service id and never asks how that service came to be registered, so both forms
+work and the choice is yours:
+
+| form | how it registers | what `service` is |
+|---|---|---|
+| a plain script or service | `connect_to_server` + `register_service`, as in the skeleton below | `<workspace>/<the id you passed to register_service>` |
+| a BioEngine app | `@bioengine.app`, deployed with an `application_id` | `<workspace>/<application_id>` |
+
+In both cases `service` is `<workspace>/<name>` and never a full service id (see
+below). A BioEngine app buys you the worker's deployment lifecycle, autoscaling
+and pip environment; a plain service is less to operate and is enough if you
+already have somewhere to run it. The skeleton below is the plain-service form.
+
+The trainer service exposes:
 
 | method | required | returns |
 |---|---|---|
-| `describe()` | yes | `{head_address, gpu?: {available, total_mb, device_name}}` |
+| `describe()` | yes | `{head_address, gpu?: {available, total_mb, device_name}}` — omit `gpu` if the trainer needs none; see below |
 | `prepare_data(session_id, train, val, params)` | yes | a dict that may carry references in `train_images` / `train_labels` / `val_images` / `val_labels` |
 | `train(session_id, model_type, params)` | yes | returns as soon as the job has STARTED (anything); raise to refuse it. `status` must know the session by the time `train` returns: the first poll follows at once, and `UNKNOWN` then ends the run |
 | `status(session_id)` | yes | see below |
 | `stop(session_id)` | no | stops the job; without it, `stop_training` only marks the run stopped here |
 | `evaluate(images, model_type, checkpoint, generate_kwargs)` | yes | see below |
-| `export(session_id, request, checkpoint)` | yes | `{zip_bytes}` or `{download_url}` of a BioImage.IO package zip |
+| `export(session_id, request, checkpoint)` | yes, and it cannot be declined — see below | `{zip_bytes}` or `{download_url}` of a BioImage.IO package zip |
 
 **`status(session_id)`** returns a dict whose `status` is one of these words:
 
@@ -580,13 +602,34 @@ image of that image's height and width, `0` for background and `1..N` for the
 N objects. It may add other keys. This app returns the list to `infer`'s caller
 unchanged.
 
+**`checkpoint` is `None` when the caller asked for the un-tuned starting model,
+and a trainer that has none should raise.** There is no refusal code for this
+and nothing translates the error: `infer` has no `except` around the `evaluate`
+call, so whatever the trainer raises reaches the caller as that exception's own
+message. Raise something a user can read — naming the trainer and saying it has
+no base model — because that text is the entire answer they get. Do not return
+an empty list or a zero mask instead: both are indistinguishable from a
+successful segmentation that found nothing.
+
+**`export` is genuinely mandatory, and there is no way to decline it.** A
+trainer whose output is not a BioImage.IO package still has to answer. Returning
+neither `zip_bytes` nor `download_url` is not a decline — the app raises
+`RuntimeError: trainer '<name>' returned no package (expected 'zip_bytes' or
+'download_url')`, with no refusal code — and raising `NotImplementedError`
+propagates to the caller the same way `evaluate` does. So if you cannot build a
+BioImage.IO package, raise with a message saying so plainly; the run itself is
+unaffected, since `export` is only reached when a user asks to export a
+finished run. What this app does with the answer is land it locally and stage it
+exactly as it does a built-in's, so `zip_bytes` and a `download_url` it can
+fetch are equivalent.
+
 A minimal trainer app, as a skeleton (the job runner is yours):
 
 ```python
 import ray
 from hypha_rpc import connect_to_server
 
-JOBS = {}  # session_id -> status dict; persist it if jobs outlive the process
+JOBS = {}  # session_id -> status dict; SHARE IT ACROSS REPLICAS — see below
 
 async def describe():
     return {"head_address": ray.get_runtime_context().gcs_address}
@@ -618,8 +661,22 @@ await server.register_service({
 })
 ```
 
-Deployed as a BioEngine app with `application_id="stardist-trainer"`, it is
-found as `<workspace>/stardist-trainer`.
+Registered with the id `stardist-trainer` in workspace `my-workspace`, it is
+found as `my-workspace/stardist-trainer` — the same value whether it was
+registered by this script or deployed as a BioEngine app with
+`application_id="stardist-trainer"`.
+
+**With more than one replica, the job table above MUST be shared.** This is the
+one thing the skeleton gets wrong if you copy it as-is, and it is sharper than
+"persist it if jobs outlive the process". Training is start-then-poll, and the
+poll is a separate RPC that any replica may answer — so a `status` call can land
+on a replica where `train` never ran. That replica finds nothing in its own
+`JOBS` and answers `UNKNOWN`, which this app treats as the run having ended
+(`FAILED` with `trainer_lost_run`), while the job is still running happily on
+the other replica. A process-local dict is therefore only safe at exactly one
+replica. Put the table somewhere every replica reads — a Ray actor, Redis, a
+shared file, the job scheduler itself — or pin the service to one replica and
+accept that a restart loses every in-flight run.
 
 `prepare_data` receives `[image, label]` array pairs this app has already
 resolved; `train` receives the run record (`training_params.json`): the
@@ -628,6 +685,17 @@ resolved; `train` receives the run record (`training_params.json`): the
 `prepare_data`'s return, and every OTHER key `prepare_data` returned whose value
 is JSON. An extra key never overrides a key the app writes or a parameter
 the caller passed, so name yours distinctly (e.g. `stardist_stats`).
+
+**A data key `prepare_data` omits is filled in by the app, not left out.** The
+five are not "from the trainer" — they are defaulted, so `train` always receives
+all five whatever `prepare_data` returned. `patch_shape` falls back to the
+`start_training` parameter of that name, and each of the four image lists falls
+back to `[]`. So a `prepare_data` that returns only its own references still
+sees `patch_shape: [512, 512]` and `train_images: []` in `train`. That is
+deliberate: `train` can read all five without checking for their presence. It
+also means an empty `train_images` does not tell you the dataset was empty — it
+tells you `prepare_data` chose not to pass the images that way, which is the
+normal case for a trainer that saved them itself and returned paths.
 `training_params` in the registration below is what the training page offers
 for this trainer; it does not filter what is passed, so `train` receives every
 `start_training` parameter and should ignore the ones it does not use. Training is **start, then poll**: the app
@@ -646,6 +714,18 @@ compared between matching services, so any value that is the same for every
 replica on one cluster and differs between clusters works. From inside a
 BioEngine app, `ray.get_runtime_context().gcs_address` is that value. With a
 single matching service it is not consulted.
+
+**A trainer that needs no GPU: set `min_gpu_memory_mb: 0` and omit `describe()`'s
+`gpu` key.** Those are two different places and both matter.
+`min_gpu_memory_mb` is the field that makes the model report as trainable — it
+is the amount this app compares against whatever GPU the runtime has, so `0`
+means "nothing to compare" and nothing can be too small. The `gpu` key is
+optional, and leaving it out is what says "no GPU, and that is fine": with
+`min_gpu_memory_mb: 0` the app reads an absent `gpu` as a trainer that fits.
+Reporting `gpu: {available: false}` explicitly is also accepted and reaches the
+same verdict — but it is the longer way to say the same thing, so prefer
+omitting the key. Report `gpu` only when the trainer actually has a device and
+the figure is worth comparing against.
 
 Register it, and allow it to train, with two variables (on the worker or per
 deployment via `application_env_vars`):

@@ -38,8 +38,10 @@ from pydantic import Field
 
 
 def _parse_backends(raw: Optional[str]) -> set:
-    """Built-in trainers this worker composes, from ``MODEL_FINETUNE_BACKENDS``
-    (comma list over ``trainers.BUILTIN_NAMES``); unset or empty → all of them. A disabled backend's
+    """Built-in GPU runtimes this worker composes, from ``MODEL_FINETUNE_BACKENDS``
+    (comma list over ``trainers.BUILTIN_RUNTIMES``, NOT ``BUILTIN_NAMES``: the
+    names include ``microsam-interactive``, which is a TRAINER riding on the
+    microsam runtime and is refused here); unset or empty → all of them. A disabled backend's
     runtime class is left ``None`` so its ``EntryApp.__init__`` annotation resolves
     to ``None`` at introspection — the composition graph drops it, so it reserves
     no GPU and never builds its pip env."""
