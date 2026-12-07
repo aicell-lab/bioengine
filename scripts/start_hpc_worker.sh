@@ -486,6 +486,16 @@ WORKER_WORKSPACE_DIR=$(get_arg_value "--worker-workspace-dir" $WORKSPACE_DIR)
 WORKER_WORKSPACE_DIR=$(realpath $WORKER_WORKSPACE_DIR)
 set_arg_value "--worker-workspace-dir" $WORKER_WORKSPACE_DIR
 
+# The worker records the SLURM job name it submits under INSIDE this directory, and
+# cleanup() below reads it back, so the head container has to be able to write here.
+# Nothing else required that: until now this path was only ever used by sbatch and on
+# the compute node, so a site whose apptainer config binds neither $HOME nor this path
+# would have left the write failing and every GPU job orphaned to its time limit.
+# Bound at the same path on both sides so the name the worker writes and the file this
+# script reads are the same file.
+mkdir -p $WORKER_WORKSPACE_DIR
+add_bind $WORKER_WORKSPACE_DIR $WORKER_WORKSPACE_DIR
+
 # Check if the flag `--debug` is set
 #
 # Called WITHOUT command substitution on purpose: read_shared_flag rewrites
@@ -545,16 +555,47 @@ cleanup() {
     $CONTAINER_CMD exec "$IMAGE" ray stop --force
 
     # If running in SLURM mode, cancel any remaining SLURM jobs
+    #
+    # Cancel only THIS worker's jobs. The name is derived per worker and
+    # recorded by the worker itself (see SLURM_JOB_NAME_FILE in
+    # bioengine/cluster/slurm_workers.py); it is read back here rather than
+    # recomputed, so the name a worker submits under and the name this cancels
+    # by cannot drift apart.
+    #
+    # This used to cancel every job this unix account had named "ray_worker",
+    # computed at exit time -- which on an account running two workers meant
+    # taking down the other one's jobs too.
     if [[ "$MODE" == "slurm" ]]; then
         echo "Cleaning up any remaining Ray worker jobs..."
-        WORKER_JOB_IDS=$(squeue -u $USER -n "ray_worker" -h -o "%i")
-        if [[ -n "$WORKER_JOB_IDS" ]]; then
-            while read -r jobid; do
-                scancel $jobid
-            done <<< "$WORKER_JOB_IDS"
-            echo "All Ray worker jobs have been successfully canceled."
+        JOB_NAME_FILE="$WORKER_WORKSPACE_DIR/.bioengine_slurm_job_name"
+        WORKER_JOB_NAME=""
+        if [[ -r "$JOB_NAME_FILE" ]]; then
+            read -r WORKER_JOB_NAME < "$JOB_NAME_FILE"
+        fi
+        if [[ -z "$WORKER_JOB_NAME" ]]; then
+            # Cancelling by a guessed name here is how a foreign worker's jobs
+            # used to die, so cancel nothing.
+            #
+            # Say only what is known. "This worker submitted no jobs" would be
+            # the common case and a dangerous thing to assert: if the worker did
+            # submit jobs and then failed to record its name -- an unwritable or
+            # unbound workspace directory -- that sentence is false precisely
+            # when GPU jobs are being left to run to their time limit.
+            echo "WARNING: no SLURM job name recorded at $JOB_NAME_FILE, so no jobs were cancelled."
+            echo "         If this worker did submit jobs, they are STILL RUNNING and will"
+            echo "         bill until their time limit. Check with:"
+            echo "             squeue -u $USER -o '%i %j %T'"
+            echo "         and cancel any ray_worker-* jobs of yours by hand."
         else
-            echo "No Ray worker jobs found to cancel."
+            WORKER_JOB_IDS=$(squeue -u $USER -n "$WORKER_JOB_NAME" -h -o "%i")
+            if [[ -n "$WORKER_JOB_IDS" ]]; then
+                while read -r jobid; do
+                    scancel $jobid
+                done <<< "$WORKER_JOB_IDS"
+                echo "All Ray worker jobs named $WORKER_JOB_NAME have been successfully canceled."
+            else
+                echo "No Ray worker jobs named $WORKER_JOB_NAME found to cancel."
+            fi
         fi
     fi
 }
