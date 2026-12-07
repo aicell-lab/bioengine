@@ -5730,15 +5730,9 @@ class AppsManager:
         # process and anything the proxy actor has already returned from. What
         # remains is a stall inside the proxy actor itself, which needs a bound
         # on the actor side (or an actor that is not single-threaded) and is
-        # tracked separately. A PAIR of arms pins it, not one:
-        # `test_a_stall_in_a_single_threaded_actor_costs_the_survivors_too`
-        # asserts the unfixed outcome, and
-        # `test_a_bounded_actor_lets_the_survivors_through` asserts the opposite
-        # outcome from the same stand-in widened to admit the other reads. So
-        # whoever fixes this finds the first arm red AND the second still green,
-        # which is what distinguishes a real improvement from a stand-in that
-        # drifted. A single arm here previously reported a lock race on a loaded
-        # runner as the limitation having disappeared.
+        # tracked separately. `test_a_stall_inside_the_shared_actor_is_not_fixed`
+        # PINS the unfixed behaviour, so whoever fixes it finds a red arm telling
+        # them what changed rather than a silent improvement.
         async def bounded_status(application_id: str) -> Dict[str, Any]:
             try:
                 return await asyncio.wait_for(
