@@ -32,7 +32,26 @@ def _resolving_method(**_kw):
     without them would pass a ``FieldInfo`` object straight into the body.
     The real runtime validates against the model first, so a test that did
     not do this would be testing a case production never sees.
+
+    IT ALSO HAS TO STAY TRANSPARENT TO ``inspect.signature``, which is not
+    decoration hygiene here but the thing one family of tests rests on
+    entirely. The screening capability is an ALLOW-LIST -- only the methods
+    that declare a ``screening_token`` accept one -- and the arms that enforce
+    it do so by reading the parameter list off the method. This wrapper's own
+    parameters are ``(self, *args, **kwargs)``, so before ``functools.wraps``
+    was applied here EVERY such assertion was vacuous: measured in the worker
+    image, all eleven methods those arms name reported
+    ``['self', 'args', 'kwargs']``, which means
+    ``"screening_token" not in params`` held for ``get_image_url`` and
+    ``get_save_urls`` too -- the two that most certainly do take one. The arm
+    would have gone on passing while somebody added a token to a listing
+    method, which is the single failure it exists to catch.
+
+    ``functools.wraps`` sets ``__wrapped__``, which ``inspect.signature``
+    follows by default. It changes nothing about how a call behaves; it only
+    stops the wrapper hiding what it wraps.
     """
+    import functools
     import inspect
 
     def decorate(fn):
@@ -43,6 +62,7 @@ def _resolving_method(**_kw):
             if isinstance(p.default, FieldInfo)
         }
 
+        @functools.wraps(fn)
         async def call(self, *args, **kwargs):
             bound = inspect.signature(fn).bind_partial(self, *args, **kwargs)
             for name, value in defaults.items():
@@ -50,7 +70,6 @@ def _resolving_method(**_kw):
                     kwargs[name] = value
             return await fn(self, *args, **kwargs)
 
-        call.__name__ = fn.__name__
         return call
 
     return decorate
