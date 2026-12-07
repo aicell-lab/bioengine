@@ -938,7 +938,20 @@ async def test_the_registration_log_names_the_service_not_the_connection(caplog)
     with caplog.at_level(logging.INFO, logger="test-bioengine-worker"):
         await worker._check_service_registration()
 
-    logged = "\n".join(record.getMessage() for record in caplog.records)
-    assert SERVICE_ID in logged, "no log line names the service that went missing"
-    assert "no longer serves" in logged, "the loss is not reported"
-    assert "Re-registered" in logged, "the recovery is not reported"
+    messages = [record.getMessage() for record in caplog.records]
+    # Asserted per LINE, not over the lines joined together. Joining them lets
+    # one line keep the id and cover for the other, so stripping the id from
+    # either one alone would stay green.
+    loss = [m for m in messages if "no longer serves" in m]
+    recovery = [m for m in messages if "Re-registered" in m]
+
+    assert loss, "the loss of the registration is not reported at all"
+    assert recovery, "the recovery is not reported at all"
+    for message in loss:
+        assert (
+            SERVICE_ID in message
+        ), f"the loss line does not name the service: {message}"
+    for message in recovery:
+        assert (
+            SERVICE_ID in message
+        ), f"the recovery line does not name the service: {message}"
