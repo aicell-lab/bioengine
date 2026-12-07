@@ -433,7 +433,7 @@ async def test_cancelling_the_outer_call_still_propagates(bound):
     m = _Manager(["alpha", "beta"], slow={"alpha": 5.0, "beta": 5.0})
 
     task = asyncio.create_task(m.call())
-    await asyncio.sleep(0.05)          # let the gather actually start
+    await asyncio.sleep(0.05)  # let the gather actually start
     assert m.reads_started, "cancelled before the reads began; arm proves nothing"
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -507,7 +507,10 @@ async def test_a_raising_read_still_leaves_a_traceback_in_the_worker_log(bound):
         for app_id in ("broken", "stuck"):
             if f"'{app_id}'" in msg:
                 logged[app_id] = exc
-    assert set(logged) == {"broken", "stuck"}, f"an app was not logged: {m.logger.errors}"
+    assert set(logged) == {
+        "broken",
+        "stuck",
+    }, f"an app was not logged: {m.logger.errors}"
 
     # The RAISING read carries its exception, so the traceback is recoverable...
     assert logged["broken"] is boom
