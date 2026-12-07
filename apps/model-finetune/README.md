@@ -517,9 +517,10 @@ returns embeddings from the session's FINE-TUNED encoder. A page that pairs the
 two decodes fine-tuned embeddings with the base decoder, a mixed-weights
 pairing. This applies to `microsam` sessions too. Until the decoder is served
 per session, an interactive session's improvement is intended to reach users
-through its exported package, but that export currently fails inside
-micro-SAM's own packaging step (`export_sam_model`), so at present it does not
-reach them at all. Also: `infer(model_id=...)` on an exported interactive
+through its exported package, but exporting a fine-tuned micro-SAM model
+currently fails inside micro-SAM's own packaging step (`export_sam_model`), for
+the automatic and interactive variants alike, so at present it does not reach
+them at all. Also: `infer(model_id=...)` on an exported interactive
 package is NOT refused by the feature check, because the package reports
 micro-SAM's own model type (`vit_b_lm`, not `vit_b_lm-interactive`). The
 call reaches the runtime, where there is no decoder for it to run.
