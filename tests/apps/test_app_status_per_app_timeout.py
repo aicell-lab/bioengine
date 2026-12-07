@@ -645,6 +645,23 @@ def _proxy_actor_options_call_kwargs() -> List[str]:
     list would make the assertions below vacuously true, which is the exact
     failure mode these arms exist to prevent: a check that could not run is not
     a pass.
+
+    A `**` SPLAT IS RESOLVED OR REFUSED, NEVER DROPPED. An earlier version read
+    `[kw.arg for kw in node.keywords if kw.arg is not None]`, and in `ast` a
+    keyword with `arg is None` is exactly a `**` splat -- so that comprehension
+    SILENTLY DISCARDED it. Measured on the shipped probe: writing the width as
+    `**{"max_concurrency": 8}` at the construction site left all three arms
+    GREEN, while the identical `max_concurrency=8` was caught. This is widening
+    shape 2, which never reaches `_default_options`, so the derived-width route
+    cannot see it either -- it was the one shape with no coverage from either
+    direction.
+
+    A splat whose value is a literal dict of string keys is resolved to those
+    names. Anything else -- `**opts`, a call, a comprehension, a non-string key
+    -- cannot be read statically, so it RAISES with a CANTRUN message rather
+    than returning a list that silently omits it. Reporting "no widening
+    keywords found" for a call the probe could not read is the same mistake in
+    a new place.
     """
     import ast
     from pathlib import Path
@@ -664,13 +681,109 @@ def _proxy_actor_options_call_kwargs() -> List[str]:
             and isinstance(func.value, ast.Name)
             and func.value.id == "BioEngineProxyActor"
         ):
-            return [kw.arg for kw in node.keywords if kw.arg is not None]
+            names: List[str] = []
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    names.append(kw.arg)
+                    continue
+                # `kw.arg is None` is a `**` splat. Resolve it when it is a
+                # literal mapping with string keys; refuse otherwise.
+                value = kw.value
+                keys = (
+                    value.keys
+                    if isinstance(value, ast.Dict)
+                    else [None]  # forces the refusal below
+                )
+                if not all(
+                    isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    for k in keys
+                ):
+                    raise AssertionError(
+                        "`BioEngineProxyActor.options(...)` passes a `**` splat "
+                        f"this probe cannot read statically ({ast.dump(value)[:120]}), "
+                        "so the construction-site half of this check did NOT "
+                        "run. Treat this as CANTRUN, not as a pass: resolve the "
+                        "splat here, or assert the width some other way, before "
+                        "reading the pair below. A splat is how shape 2 can be "
+                        "written without any named keyword appearing at all."
+                    )
+                names.extend(k.value for k in keys)
+            return names
     raise AssertionError(
         "could not find a `BioEngineProxyActor.options(...)` call in "
         f"{source_path.name}, so the construction-site half of this check did "
         "NOT run. Treat this as CANTRUN, not as a pass: if that call was "
         "renamed or removed, re-point this probe before reading the pair below."
     )
+
+
+def _probe_against_source(monkeypatch, tmp_path, source: str) -> List[str]:
+    """Run `_proxy_actor_options_call_kwargs` over `source` instead of the product.
+
+    The probe reads `bioengine.cluster.ray_cluster.__file__`, so pointing that
+    at a temporary file is enough to drive it over crafted input. This is how
+    the two arms below cover the splat branches WITHOUT mutating the product:
+    a product mutation can only be run by hand, while these run on every CI job.
+    """
+    import bioengine.cluster.ray_cluster as ray_cluster_module
+
+    path = tmp_path / "ray_cluster_stand_in.py"
+    path.write_text(source)
+    monkeypatch.setattr(ray_cluster_module, "__file__", str(path))
+    return _proxy_actor_options_call_kwargs()
+
+
+def test_a_literal_splat_at_the_construction_site_is_seen(monkeypatch, tmp_path):
+    """A `**{...}` literal is RESOLVED, not dropped.
+
+    Measured on the shipped probe before this change: `**{"max_concurrency": 8}`
+    at the construction site left all three arms GREEN, while the identical
+    `max_concurrency=8` was caught. In `ast` a keyword whose `arg` is `None` is
+    exactly a splat, and the old comprehension filtered those out, so the one
+    way of writing widening shape 2 that names no keyword was invisible --
+    and shape 2 never reaches `_default_options`, so the derived-width route
+    could not see it either.
+    """
+    names = _probe_against_source(
+        monkeypatch,
+        tmp_path,
+        'BioEngineProxyActor.options(name="x", **{"max_concurrency": 8})\n',
+    )
+    assert names == ["name", "max_concurrency"], names
+    # The consequence, stated as the thing that matters: a splat-written width
+    # is now in the set the product-fact arm screens against.
+    assert [k for k in names if k in _WIDENING_OPTIONS] == ["max_concurrency"]
+    # Control: with no splat the probe is unchanged, so the line above is not
+    # passing because the probe now reports extra names for every call.
+    assert _probe_against_source(
+        monkeypatch, tmp_path, 'BioEngineProxyActor.options(name="x")\n'
+    ) == ["name"]
+
+
+def test_an_unreadable_splat_is_a_REFUSAL_not_an_empty_answer(monkeypatch, tmp_path):
+    """`**opts` cannot be read statically, so the probe REFUSES.
+
+    Returning the named keywords and quietly omitting what the splat might hold
+    is the same defect as dropping it: the product-fact arm would then screen a
+    set it knows is incomplete and report that as a pass. A check that could not
+    run is not a pass, so this raises and says CANTRUN.
+    """
+    with pytest.raises(AssertionError, match="CANTRUN"):
+        _probe_against_source(
+            monkeypatch,
+            tmp_path,
+            'BioEngineProxyActor.options(name="x", **opts)\n',
+        )
+    # A non-string key is equally unreadable as a kwarg name, and must refuse
+    # for the same reason rather than crashing somewhere later.
+    with pytest.raises(AssertionError, match="CANTRUN"):
+        _probe_against_source(
+            monkeypatch, tmp_path, "BioEngineProxyActor.options(**{1: 2})\n"
+        )
+    # And the refusal is specific to a splat it cannot read: a call with no
+    # `options(...)` at all still raises its own, different message.
+    with pytest.raises(AssertionError, match="could not find"):
+        _probe_against_source(monkeypatch, tmp_path, "x = 1\n")
 
 
 def test_the_proxy_actor_is_still_serialised():
@@ -687,16 +800,57 @@ def test_the_proxy_actor_is_still_serialised():
     3. Public methods becoming `async def` -> not serialised onto one thread
        even at `max_concurrency=1`.
 
-    Measured: with shapes 2 and 3 applied to the real actor, all three arms in
-    this file stayed GREEN. A fix taking either route would land against a suite
-    still asserting the limitation it removed, and this row's whole point is
-    that such a fix must not be invisible. So this arm asserts all three
-    directly, and failing it is the signal to re-read the pair rather than to
-    trust it.
+    WHY THIS ARM EXISTS. Before it, shapes 2 and 3 applied to the real actor
+    left every arm in this file GREEN: a fix taking either route would have
+    landed against a suite still asserting the limitation it removed. So this
+    arm asserts all three shapes directly, and failing it is the signal to
+    re-read the pair rather than to trust it.
+
+    WHICH ARM EACH SHAPE REDDENS, measured rather than assumed -- and it is
+    **this** arm, not the limitation arm, for two of the three:
+
+    | shape applied to the real actor | limitation arm | THIS arm |
+    |---|---|---|
+    | 1, `max_concurrency` in the decorator | RED | RED |
+    | 2, `max_concurrency` at `.options(...)` | green | **RED** |
+    | 2, `concurrency_groups` at `.options(...)` | green | **RED** |
+    | 3, `get_cluster_state` becoming `async def` | green | **RED** |
+    | `_touch_on_call` dropping `functools.wraps` | green | **RED** |
+
+    The last row is not one of the three shapes -- it is the edit that makes
+    shape 3 invisible again, and it is in the table because the first guard
+    written for it did NOT redden (see below).
+
+    So THIS arm is the oracle for shapes 2 and 3, and the limitation arm is not.
+    Anyone citing "the limitation arm goes red" as the evidence for a fix taking
+    route 2 or 3 will wait for a red that never arrives. The earlier wording
+    here said all three arms stay green under shapes 2 and 3, which was true of
+    the file BEFORE this arm was added and reads as a current measurement; the
+    table above is the current one.
+
+    THE SHAPE-3 ROW IS ONLY TRUE BECAUSE OF `inspect.unwrap` BELOW, and it was
+    measured FALSE first. Every public method of this actor is wrapped by
+    `_touch_on_call`, which returns a plain `def wrapper`. `getattr(cls, name)`
+    therefore hands back a SYNC function whatever the underlying method is, so
+    `iscoroutinefunction` answered False for an `async def get_cluster_state`
+    and both arms stayed GREEN -- the decorator masked the whole shape-3 check
+    for all 24 methods. `functools.wraps` sets `__wrapped__`, so unwrapping
+    reaches the real method; without it this half of the arm was decoration.
+
+    AND THE FIRST GUARD WRITTEN FOR THAT -- `any public method has
+    `__wrapped__`` -- WAS ITSELF DECORATION. Measured: 24 of 24 public methods
+    carry `__wrapped__` with `functools.wraps` in `_touch_on_call` and 24 of 24
+    carry it WITHOUT, because Ray's `modified_class` adds a
+    `functools.wraps`-based wrapper of its own. So the existence check stayed
+    GREEN under exactly the mutant it was written to catch. What the guard below
+    asserts instead is where `unwrap` ARRIVES: as shipped, every method unwraps
+    to `BioEngineProxyActor.<name>`; with `functools.wraps` removed, 21 of them
+    stop at `_touch_on_call.<locals>.wrapper`.
 
     Measured at the time of writing: no `max_concurrency` and no
     `concurrency_groups` in the decorator's options, neither of them at the
-    construction site, and 24 public methods of which 0 are coroutines.
+    construction site, and 24 public methods of which 0 are coroutines **after
+    unwrapping**.
     """
     import inspect
 
@@ -733,11 +887,47 @@ def test_the_proxy_actor_is_still_serialised():
         if not name.startswith("_")
     ]
     assert public, "found no public methods on the proxy actor; the probe is wrong"
-    coroutines = [n for n in public if inspect.iscoroutinefunction(getattr(cls, n))]
+    # UNWRAP BEFORE ASKING. `_touch_on_call` wraps every public method in a
+    # plain `def wrapper`, so `getattr(cls, name)` is sync regardless of what
+    # the method itself is. Measured without this line: `async def
+    # get_cluster_state` left this arm GREEN. `inspect.unwrap` follows the
+    # `__wrapped__` that `functools.wraps` sets, which is what makes the
+    # shape-3 row in the docstring true.
+    coroutines = [
+        n
+        for n in public
+        if inspect.iscoroutinefunction(inspect.unwrap(getattr(cls, n)))
+    ]
     assert not coroutines, (
         f"{len(coroutines)} proxy-actor methods are now `async def` ({coroutines}); "
         "the actor is no longer serialised onto one thread even at "
         "max_concurrency=1, so the width derived from the option understates it."
+    )
+    # AND ASSERT THAT THE UNWRAPPING ARRIVES SOMEWHERE, so a future change to
+    # `_touch_on_call` that drops `functools.wraps` cannot silently restore the
+    # masking above. What is asserted is the unwrap TARGET, not the presence of
+    # `__wrapped__`: measured, `hasattr(fn, "__wrapped__")` is True for 24 of 24
+    # public methods WITH `functools.wraps` and for 24 of 24 WITHOUT it, because
+    # Ray's own `modified_class` adds a `functools.wraps`-based wrapper of its
+    # own. An existence check is therefore satisfied by Ray's wrapper and says
+    # nothing about this actor's decorator -- it stayed GREEN under exactly the
+    # mutant it was written to catch. The qualname of the target separates them:
+    # 0 methods mismatch as shipped, 21 mismatch with `functools.wraps` removed,
+    # and `get_cluster_state` then unwraps to `_touch_on_call.<locals>.wrapper`.
+    unreached = [
+        n
+        for n in public
+        if getattr(inspect.unwrap(getattr(cls, n)), "__qualname__", "")
+        != f"{cls.__name__}.{n}"
+    ]
+    assert not unreached, (
+        f"`inspect.unwrap` does not reach the real method for {len(unreached)} "
+        f"public proxy-actor methods ({unreached[:5]}...); the first unwraps to "
+        f"{inspect.unwrap(getattr(cls, unreached[0])).__qualname__!r} instead. A "
+        "wrapper in the chain no longer sets `__wrapped__` -- most likely "
+        "`_touch_on_call` stopped using `functools.wraps` -- so the async-method "
+        "check above reads the WRAPPER's syncness and shape 3 is invisible "
+        "again. A check that could not run is not a pass."
     )
 
 
