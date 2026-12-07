@@ -29,6 +29,7 @@ import httpx
 
 import ngff_region
 import numpy as np
+import training_switch
 import yaml
 from hypha_rpc import connect_to_server
 from pydantic import Field
@@ -53,6 +54,12 @@ def _parse_backends(raw: Optional[str]) -> set:
 
 
 _ENABLED_BACKENDS = _parse_backends(os.getenv("MODEL_FINETUNE_BACKENDS"))
+# Whether the worker environment allows TRAINING (``MODEL_FINETUNE_TRAINING``).
+# A different layer from the backend allow-list above: a serve-only worker keeps
+# every composed runtime up and refuses only ``start_training``. Parsed at import
+# so a misspelt value fails the deployment instead of silently allowing training.
+# See ``training_switch.py``.
+_TRAINING_ENV_ALLOWS = training_switch.env_allows_training()
 # How many fine-tunes may run at once. Default 1 keeps the historical behaviour
 # (serialize training so autoscaled replicas stay free for inference). Set >1
 # only when there is a distinct GPU per concurrent run (one runtime replica per
@@ -614,13 +621,34 @@ def _is_staged_source(source: str) -> bool:
 class EntryApp:
     """CPU entry: transport + routing to the GPU runtime + session orchestration."""
 
+    # The per-application training switch; __init__ overrides it from the
+    # deploy-time ``training_enabled`` argument. A class default so the switch
+    # reads as "defer to the environment" on any instance, not an AttributeError.
+    _training_enabled_arg: Optional[bool] = None
+
+    def _training_refusal(self) -> Optional[str]:
+        """Why training is off on this deployment, or None when it is allowed."""
+        return training_switch.refusal_reason(
+            _TRAINING_ENV_ALLOWS, self._training_enabled_arg
+        )
+
     def __init__(
         self,
         runtime: RuntimeApp = None,
         cellpose_runtime: CellposeRuntime = None,
         declared_gpu_memory_mb: Optional[int] = None,
         declared_gpu_device: Optional[str] = None,
+        training_enabled: Optional[bool] = None,
     ) -> None:
+        # Per-application half of the training switch (deploy-time
+        # application_kwargs). None defers to MODEL_FINETUNE_TRAINING; False
+        # forbids training; True cannot override an environment that forbids
+        # it — off wins. Serving is untouched either way.
+        if training_enabled is not None and not isinstance(training_enabled, bool):
+            raise TypeError(
+                f"training_enabled must be True, False or None, got {training_enabled!r}"
+            )
+        self._training_enabled_arg = training_enabled
         # A backend disabled via MODEL_FINETUNE_BACKENDS is not composed, so its
         # handle arrives as None; routing/capability methods reject it by name.
         self._enabled_backends = set(_ENABLED_BACKENDS)
@@ -2527,6 +2555,11 @@ class EntryApp:
         ``disabled`` (backend not deployed on this worker → ``trainable`` is
         False).
 
+        ``training_enabled`` / ``training_disabled_reason`` report the
+        training switch (``MODEL_FINETUNE_TRAINING`` on the worker, or the
+        ``training_enabled`` deploy argument): when it is off every model reads
+        ``trainable: False`` with that reason, while serving stays available.
+
         Also returns ``placement``, which says whether this cluster has enough
         GPUs for the backends that are enabled — each GPU runtime books a whole
         device, so two backends need two GPUs. When it does not,
@@ -2554,6 +2587,7 @@ class EntryApp:
         # the sum -- and with VRAM declared the GPU views cost nothing at all,
         # so what is left is a single bounded store probe.
         enabled = [b for b in ("microsam", "cellpose") if b in self._enabled_backends]
+        refusal = self._training_refusal()
 
         async def _nothing() -> Dict[str, Any]:
             return {}
@@ -2614,8 +2648,16 @@ class EntryApp:
                 rec["reason"] = f"needs ~{required} MB, GPU has {gpu['total_mb']} MB"
             else:
                 rec["trainable"], rec["reason"] = True, "fits"
+            if refusal is not None:
+                # Last, so it wins over every hardware verdict: a serve-only
+                # worker cannot train any model whatever its GPU has.
+                rec["trainable"], rec["reason"] = False, refusal
             models.append(rec)
         return {
+            # The training switch as DATA, so a page can hide its training
+            # controls without parsing a reason string. Serving is unaffected.
+            "training_enabled": refusal is None,
+            "training_disabled_reason": refusal,
             "gpus": {
                 "microsam": (
                     microsam
@@ -2818,8 +2860,17 @@ class EntryApp:
         the training itself runs in a subprocess on a GPU runtime replica. Poll
         ``get_training_status`` and, once ``checkpoint_available``, serve via
         ``infer(session_id=...)``.
+
+        Refused with ``TrainingDisabled`` on a serve-only deployment — one whose
+        worker sets ``MODEL_FINETUNE_TRAINING=disabled`` or that was deployed with
+        ``training_enabled=False``; the message names which.
         """
         import training
+
+        # THE TRAINING SWITCH, FIRST. Before any validation, dataset check or
+        # session directory, so a serve-only worker refuses with one legible
+        # answer that names the setting, and leaves nothing behind.
+        training_switch.check(_TRAINING_ENV_ALLOWS, self._training_enabled_arg)
 
         if (
             sum(
