@@ -2,7 +2,7 @@
 
 The runtime used to gate the skip-padding branch on ``cellpose and
 _fits_whole(...)``. Every *other* model whose input already fits fell through to
-the final ``else``, which calls ``predict_sample_without_blocking`` WITHOUT the
+the final ``else``, which calls ``predict_without_blocking`` WITHOUT the
 skip flags and therefore still pads the outer boundary by the declared halo. For
 a model with **fixed** space extents that is fatal rather than merely wasteful: a
 256x256 input to a fixed-256 model becomes 320x320 under a halo of 32 and the
@@ -222,7 +222,7 @@ def test_the_fits_whole_branch_is_reached_before_the_cellpose_branch() -> None:
 def test_the_fits_whole_branch_requests_both_skips() -> None:
     """Both flags, or the branch still pads (or crops a halo never added)."""
     branch = _fits_whole_branch(SCRIPT)
-    kwargs = _keywords_of_call(branch.body, "predict_sample_without_blocking")
+    kwargs = _keywords_of_call(branch.body, "predict_without_blocking")
     assert kwargs.get("skip_input_padding") is True, kwargs
     assert kwargs.get("skip_output_cropping") is True, kwargs
 
@@ -240,7 +240,7 @@ def test_the_cellpose_blocking_branch_still_passes_computed_block_sizes() -> Non
         if (ast.get_source_segment(SCRIPT, link.test) or "").strip() == "cellpose"
     ]
     assert cellpose_links, "no `elif cellpose:` branch left in the chain"
-    kwargs = _keywords_of_call(cellpose_links[0].body, "predict_sample_with_blocking")
+    kwargs = _keywords_of_call(cellpose_links[0].body, "predict_with_blocking")
     assert "ns" in kwargs, (
         "the Cellpose blocking branch no longer passes computed block sizes: %r"
         % kwargs
@@ -618,9 +618,9 @@ def test_a_fixed_non_cellpose_model_that_does_not_fit_goes_to_BLOCKING() -> None
     # that link's BODY. Walking every ``ast.If`` and taking the first whose
     # SOURCE contains the call is not enough: the outermost If of an if/elif
     # chain spans the whole chain, so it also sees
-    # `predict_sample_with_blocking` from the blocksize and cellpose branches
+    # `predict_with_blocking` from the blocksize and cellpose branches
     # and holds even if THIS branch stops tiling — a mutation swapping this
-    # branch to predict_sample_without_blocking stays green against it.
+    # branch to predict_without_blocking stays green against it.
     link = None
     for node in ast.walk(ast.parse(SCRIPT)):
         if not isinstance(node, ast.If):
@@ -632,11 +632,11 @@ def test_a_fixed_non_cellpose_model_that_does_not_fit_goes_to_BLOCKING() -> None
             link = body_src
             break
     assert link is not None, "no chain link's BODY computes _fixed_extent_too_small"
-    assert "predict_sample_with_blocking" in link, (
+    assert "predict_with_blocking" in link, (
         "the fixed-extent branch does not tile; it must, or a larger input is "
         "padded and the model refuses the padded size. Branch body:\n%s" % link[:500]
     )
-    assert "predict_sample_without_blocking" not in link, (
+    assert "predict_without_blocking" not in link, (
         "the fixed-extent branch still calls the padding path. Branch body:\n%s"
         % link[:500]
     )
@@ -665,7 +665,12 @@ def _dispatch_chain():
     for node in ast.walk(ast.parse(SCRIPT)):
         if isinstance(node, ast.If):
             src = ast.get_source_segment(SCRIPT, node) or ""
-            if "default_blocksize_parameter" in src and "predict_sample" in src:
+            # `predict_` rather than a full method name: the chain calls BOTH
+            # `predict_with_blocking` and `predict_without_blocking`, and naming
+            # either one here would make this locator depend on which branch
+            # happens to come first. It is already pinned by
+            # `default_blocksize_parameter`, which appears in no other `if`.
+            if "default_blocksize_parameter" in src and "predict_" in src:
                 target = node
                 break
     assert target is not None, "could not find the dispatch chain"
@@ -678,9 +683,9 @@ def _dispatch_chain():
             return "cellpose-blocking"
         if "_fixed_extent_too_small" in body:
             return "fixed-blocking"
-        if "predict_sample_with_blocking" in body:
+        if "predict_with_blocking" in body:
             return "blocksize-blocking"
-        if "predict_sample_without_blocking" in body:
+        if "predict_without_blocking" in body:
             return "final-else"
         return "unknown"
 
