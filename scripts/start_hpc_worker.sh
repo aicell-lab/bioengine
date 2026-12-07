@@ -131,6 +131,79 @@ take_flag() {
     BIOENGINE_WORKER_ARGS=("${cleaned[@]}")
 }
 
+# Function: read a boolean flag that BOTH this launcher and the worker need.
+#
+# take_flag is for flags only this script understands, so it strips them. This
+# one is for a flag the worker ALSO declares, so it has to answer the question
+# here AND still hand python something argparse accepts. It writes "true"/"false"
+# into READ_SHARED_FLAG_RESULT and, like take_flag, mutates
+# BIOENGINE_WORKER_ARGS in place -- so it must be called WITHOUT command
+# substitution, or the parent shell never sees the rewrite.
+#
+# ⚠ WHY THIS EXISTS, MEASURED. `--debug` used to be read with
+# `get_arg_value "--debug" "false"`, which returns the NEXT TOKEN and does not
+# remove the flag. That made the flag's meaning depend on its POSITION, and it
+# failed in opposite directions on either side:
+#
+#   --debug true          the launcher saw "true" and enabled the bind, then
+#                         forwarded `--debug true` to a store_true argument, and
+#                         the worker died at argument parsing with
+#                         "unrecognized arguments: true" before constructing
+#                         anything.
+#   --debug (last arg)    get_arg_value's `i+1 < len` test failed, so the
+#                         default "false" won: the bind SILENTLY did not happen
+#                         while the worker started normally. That is the
+#                         dangerous one -- `--debug` is how a checkout is bound
+#                         over the image's own code, so a validation run that
+#                         spells it this way measures the PUBLISHED image and
+#                         reads as a pass for the branch. Measured on a real
+#                         site: no bind line, no argparse complaint, worker up,
+#                         and the file the branch's worker writes absent.
+#   --debug --next-flag   worked, because the following token happened to be
+#                         truthy.
+#
+# So every spelling below is accepted wherever it appears, and python is handed
+# exactly the bare flag when it is on and nothing at all when it is off. An
+# explicit `--debug false` is honoured as off rather than treated as presence.
+read_shared_flag() {
+    local tag="$1"
+    READ_SHARED_FLAG_RESULT=false
+    local cleaned=()
+    local i=0
+    local n=${#BIOENGINE_WORKER_ARGS[@]}
+    while [ $i -lt $n ]; do
+        local arg="${BIOENGINE_WORKER_ARGS[i]}"
+        if [[ "$arg" == "$tag" ]]; then
+            local next=""
+            [ $((i+1)) -lt $n ] && next="${BIOENGINE_WORKER_ARGS[i+1]}"
+            case "$next" in
+                true|True|TRUE|1)
+                    READ_SHARED_FLAG_RESULT=true; i=$((i+2)); continue ;;
+                false|False|FALSE|0)
+                    READ_SHARED_FLAG_RESULT=false; i=$((i+2)); continue ;;
+                *)
+                    # Bare flag. The next token belongs to somebody else, so it
+                    # is NOT consumed -- consuming it is how the trailing form
+                    # used to be misread, one position earlier.
+                    READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue ;;
+            esac
+        elif [[ "$arg" == "$tag=true" || "$arg" == "$tag=1" ]]; then
+            READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue
+        elif [[ "$arg" == "$tag=false" || "$arg" == "$tag=0" ]]; then
+            READ_SHARED_FLAG_RESULT=false; i=$((i+1)); continue
+        fi
+        cleaned+=("$arg")
+        i=$((i+1))
+    done
+    BIOENGINE_WORKER_ARGS=("${cleaned[@]}")
+    # Re-added in the one spelling the worker's argparse accepts. Position is
+    # irrelevant to a store_true, and normalising here is what stops the
+    # forwarded form depending on how the operator typed it.
+    if [ "$READ_SHARED_FLAG_RESULT" = true ]; then
+        BIOENGINE_WORKER_ARGS+=("$tag")
+    fi
+}
+
 # Same pattern as take_flag but for value-bearing launcher-only flags
 # ("--tag value" or "--tag=value"). Writes the value into TAKE_VALUE_RESULT
 # (defaulting to $2) and strips the flag + its value from BIOENGINE_WORKER_ARGS
@@ -323,8 +396,14 @@ WORKER_WORKSPACE_DIR=$(realpath $WORKER_WORKSPACE_DIR)
 set_arg_value "--worker-workspace-dir" $WORKER_WORKSPACE_DIR
 
 # Check if the flag `--debug` is set
-DEBUG_MODE=$(get_arg_value "--debug" "false")
-if [[ ! "$DEBUG_MODE" == "false" ]]; then
+#
+# Called WITHOUT command substitution on purpose: read_shared_flag rewrites
+# BIOENGINE_WORKER_ARGS, and a subshell would discard that rewrite while still
+# returning the right answer -- so the bind would be decided correctly and the
+# worker would still receive the un-normalised form.
+read_shared_flag "--debug"
+DEBUG_MODE=$READ_SHARED_FLAG_RESULT
+if [[ "$DEBUG_MODE" == "true" ]]; then
     echo "Debug mode is enabled. Binding current working directory ($WORKING_DIR) to /app in the container."
     echo ""
 
