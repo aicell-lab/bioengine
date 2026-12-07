@@ -165,32 +165,101 @@ take_flag() {
 # So every spelling below is accepted wherever it appears, and python is handed
 # exactly the bare flag when it is on and nothing at all when it is off. An
 # explicit `--debug false` is honoured as off rather than treated as presence.
+#
+# ⚠ THE THREE RULES THAT MATTER, each put here because the obvious version of
+# this function broke one of them:
+#
+# 1. THE SAME WORDS ON BOTH SIDES OF THE SEPARATOR. `--debug True` and
+#    `--debug=True` must agree. A first cut listed True|TRUE in the space
+#    branch and only =true|=1 in the equals branch, so `--debug=True` matched
+#    nothing, was forwarded verbatim, and the worker died with
+#    "argument --debug: ignored explicit argument True". One function, one word,
+#    two answers depending on punctuation. Both branches now fold case and share
+#    one word list.
+#
+# 2. AN UNRECOGNISED VALUE IS AN ERROR, NOT A SHRUG. `--debug yes` used to take
+#    the "bare flag" branch: the bind was enabled, `yes` was LEFT in the
+#    forwarded arguments, and the worker died with "unrecognized arguments: yes"
+#    -- a spelling this launcher had just accepted. The worker declares no
+#    positionals, so a bare word after `--debug` can never be valid, and
+#    guessing which side it belongs to is what produced that. It stops here,
+#    loudly, before the container starts.
+#
+# 3. AN ABBREVIATION IS WORSE THAN A TYPO. The worker's argparse runs with
+#    allow_abbrev, so `--deb` and `--debu` parse as debug=True there, while an
+#    exact match here reads them as absent. Debug logging comes on, the /app
+#    bind does NOT happen, and the published image runs while the operator
+#    believes they are testing a checkout -- the same silent substitution this
+#    whole function exists to remove, reached through a shorter spelling. A
+#    prefix of the tag is therefore refused rather than ignored.
 read_shared_flag() {
     local tag="$1"
     READ_SHARED_FLAG_RESULT=false
     local cleaned=()
     local i=0
     local n=${#BIOENGINE_WORKER_ARGS[@]}
+    local accepted="true/1/yes/y/on or false/0/no/n/off (case-insensitive), or no value at all"
+
+    # One word list, folded to lower case, used by BOTH separators. Rule 1.
+    _shared_flag_word() {   # 0=true 1=false 2=not a boolean word
+        case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+            true|1|yes|y|on) return 0 ;;
+            false|0|no|n|off) return 1 ;;
+            *) return 2 ;;
+        esac
+    }
+
     while [ $i -lt $n ]; do
         local arg="${BIOENGINE_WORKER_ARGS[i]}"
+        local head="${arg%%=*}"
+
+        # Rule 3: a strict prefix of the tag. argparse would accept it; this
+        # would not; so neither does, and the operator is told.
+        if [[ "$head" == --?* && "$head" != "$tag" && "$tag" == "$head"* ]]; then
+            echo "Error: '$arg' is an abbreviation of $tag." >&2
+            echo "       The worker's argument parser accepts abbreviations and this script does" >&2
+            echo "       not, so this would turn the worker's debug logging on while silently" >&2
+            echo "       skipping the bind of the current checkout over the image -- the run would" >&2
+            echo "       then measure the published image. Spell it $tag." >&2
+            exit 1
+        fi
+
         if [[ "$arg" == "$tag" ]]; then
             local next=""
             [ $((i+1)) -lt $n ] && next="${BIOENGINE_WORKER_ARGS[i+1]}"
-            case "$next" in
-                true|True|TRUE|1)
-                    READ_SHARED_FLAG_RESULT=true; i=$((i+2)); continue ;;
-                false|False|FALSE|0)
-                    READ_SHARED_FLAG_RESULT=false; i=$((i+2)); continue ;;
-                *)
-                    # Bare flag. The next token belongs to somebody else, so it
-                    # is NOT consumed -- consuming it is how the trailing form
-                    # used to be misread, one position earlier.
-                    READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue ;;
-            esac
-        elif [[ "$arg" == "$tag=true" || "$arg" == "$tag=1" ]]; then
-            READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue
-        elif [[ "$arg" == "$tag=false" || "$arg" == "$tag=0" ]]; then
-            READ_SHARED_FLAG_RESULT=false; i=$((i+1)); continue
+            if [ -z "$next" ] || [[ "$next" == -* ]]; then
+                # Bare flag: nothing follows, or what follows is somebody
+                # else's argument. This is the trailing form, and it is ON.
+                READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue
+            fi
+            _shared_flag_word "$next"; local w=$?
+            if [ "$w" -eq 0 ]; then
+                READ_SHARED_FLAG_RESULT=true; i=$((i+2)); continue
+            elif [ "$w" -eq 1 ]; then
+                READ_SHARED_FLAG_RESULT=false; i=$((i+2)); continue
+            fi
+            # Rule 2.
+            echo "Error: $tag was given the value '$next', which is not a boolean." >&2
+            echo "       Accepted: $accepted." >&2
+            echo "       Leaving it in place would forward '$next' to the worker, which declares" >&2
+            echo "       no positional arguments and would exit with 'unrecognized arguments:" >&2
+            echo "       $next'. Refusing here instead of starting a container that cannot run." >&2
+            exit 1
+        elif [[ "$head" == "$tag" && "$arg" == *=* ]]; then
+            local val="${arg#*=}"
+            _shared_flag_word "$val"; local w=$?
+            if [ "$w" -eq 0 ]; then
+                READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue
+            elif [ "$w" -eq 1 ]; then
+                READ_SHARED_FLAG_RESULT=false; i=$((i+1)); continue
+            fi
+            # Rule 1 + rule 2: the equals form refuses exactly what the space
+            # form refuses, with the same word list.
+            echo "Error: $tag was given the value '$val', which is not a boolean." >&2
+            echo "       Accepted: $accepted." >&2
+            echo "       Forwarding '$arg' verbatim would make the worker exit with" >&2
+            echo "       'argument $tag: ignored explicit argument $val'." >&2
+            exit 1
         fi
         cleaned+=("$arg")
         i=$((i+1))
