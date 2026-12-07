@@ -513,7 +513,10 @@ def list_apps(as_json, worker_service_id, token, server_url):
     default=10,
     show_default=True,
     metavar="N",
-    help="Number of log lines to show per replica. Use -1 for all, 0 for none.",
+    help=(
+        "Number of log lines to show per replica. Use -1 for the whole stream "
+        "(capped at 4 MiB per stream, and it says so when it trims), 0 for none."
+    ),
 )
 @click.option("--json", "as_json", is_flag=True, help="Output full status as JSON.")
 @add_worker_options
@@ -607,7 +610,10 @@ def _print_single_status(app_id: str, info: dict) -> None:
     default=100,
     show_default=True,
     metavar="N",
-    help="Number of log lines to retrieve. Use -1 for all available logs, 0 for none.",
+    help=(
+        "Number of log lines to retrieve. Use -1 for the whole stream (capped at "
+        "4 MiB per stream, and it says so when it trims), 0 for none."
+    ),
 )
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
 @add_worker_options

@@ -24,7 +24,6 @@ from ray.util.state.common import (
     ListApiOptions,
     StateResource,
 )
-from ray.util.state.exception import RayStateApiException
 
 logger = logging.getLogger("ray")
 
@@ -34,6 +33,27 @@ logger = logging.getLogger("ray")
 #: knob: 94 dead replicas were measured on a single live worker, so the ceiling
 #: is set well above the largest number actually seen.
 _DEAD_ACTOR_QUERY_LIMIT = 10_000
+
+#: How many bytes of ONE log stream a single actor-log read may return.
+#:
+#: This is a safety bound, not a tuning knob, and it exists because the read it
+#: bounds is genuinely unbounded without it. Ray rotates each worker log at
+#: ``LOGGING_ROTATE_BYTES = 512 * 1024 * 1024`` with 5 backups
+#: (``ray/_common/ray_constants.py``, ray 2.55.1), so ONE replica's ``.out``
+#: file can be half a gigabyte, and ``get_app_status`` reads two streams for
+#: every replica of every deployment of every application. Reading all of that
+#: into this actor and then serialising it into one RPC reply is not a reply
+#: anyone receives.
+#:
+#: 4 MiB is 64x the 64 KiB that a whole-file read in fact returned before this
+#: limit existed -- the first chunk and nothing more -- and 128x below Ray's own
+#: rotation ceiling. The largest real stream measured while this was written was
+#: a few hundred lines, so it is far above anything seen in practice.
+#:
+#: When it does bite, the OLDEST bytes are the ones dropped and the first line
+#: of the stream says how many were. It is a stated limit, not a silent one.
+_MAX_LOG_BYTES_PER_STREAM = 4 * 1024 * 1024
+
 date_format = "%Y-%m-%d %H:%M:%S %Z"
 
 
@@ -1477,7 +1497,11 @@ class BioEngineProxyActor:
             tail: Number of lines to retrieve from the end of each log.
                   Use 0 for no log lines at all: the returned dict still carries
                   the metadata below and empty ``stdout``/``stderr``, and no log
-                  query is issued. Use -1 to get the entire log. Default is 100.
+                  query is issued. Use -1 to get the entire log, up to
+                  ``_MAX_LOG_BYTES_PER_STREAM`` per stream; past that the oldest
+                  bytes are dropped and the first line returned says how many,
+                  so a truncated stream always says it is truncated.
+                  Default is 100.
             timezone: Optional timezone string for the replica.
             creation_timestamp: Optional Unix timestamp when the replica was created.
 
@@ -1485,6 +1509,13 @@ class BioEngineProxyActor:
             Dictionary with log information. Always includes "stdout" and "stderr" keys.
             If timezone is provided, also includes "timezone" key.
             If creation_timestamp is provided, also includes "creation_timestamp" key.
+            A stream that could not be retrieved carries one ``Error retrieving
+            <stream> logs: ...`` line IN THAT STREAM ONLY: the other stream and
+            the metadata keys are returned as normal, because one stream failing
+            is not a reason to discard a stream that succeeded.
+            Bytes that are not valid UTF-8 are replaced rather than dropped, so a
+            stream holding binary output or a line half-written at a crash still
+            comes back.
             Example:
             {
                 "creation_timestamp": 1234567890.123,  # if provided
@@ -1527,35 +1558,188 @@ class BioEngineProxyActor:
             logs["stderr"] = []
             return logs
 
-        try:
-            stdout = next(
-                get_log(
-                    address=self.gcs_address,
-                    actor_id=actor_id,
-                    tail=tail,
-                    timeout=DEFAULT_RPC_TIMEOUT,
-                    suffix="out",
+        # ⚠ ONE STREAM'S FAILURE MUST NOT TAKE THE OTHER ONE WITH IT.
+        #
+        # These used to catch `RayStateApiException` only. Anything else -- a
+        # `UnicodeDecodeError` from the log text itself was the measured case --
+        # escaped this method entirely, and the broad `except Exception` in
+        # `get_deployment_logs` then replaced the WHOLE replica entry with an
+        # empty stdout and one error line. So a reader lost the stream that had
+        # already been fetched successfully, plus `creation_timestamp` and
+        # `timezone`, and could not tell "this replica printed nothing on stdout"
+        # from "we had its stdout and threw it away".
+        #
+        # `Exception` is deliberately broad: what reaches here is whatever the
+        # log file happens to contain plus whatever the state API does about it,
+        # neither of which this method can enumerate. A failure is reported in
+        # the stream it belongs to and nowhere else.
+        for stream, suffix in (("stdout", "out"), ("stderr", "err")):
+            try:
+                logs[stream] = self._read_log_stream(
+                    actor_id=actor_id, tail=tail, suffix=suffix
                 )
-            )
-            logs["stdout"] = stdout.splitlines()
-        except RayStateApiException as e:
-            logs["stdout"] = [f"Error retrieving stdout logs: {str(e)}"]
-
-        try:
-            stderr = next(
-                get_log(
-                    address=self.gcs_address,
-                    actor_id=actor_id,
-                    tail=tail,
-                    timeout=DEFAULT_RPC_TIMEOUT,
-                    suffix="err",
+            except Exception as e:
+                # Also logged, so a failure is visible to an operator reading the
+                # worker log and not only to whoever happens to read this reply.
+                logger.warning(
+                    f"Failed to retrieve {stream} of actor {actor_id}: "
+                    f"{type(e).__name__}: {e}"
                 )
-            )
-            logs["stderr"] = stderr.splitlines()
-        except RayStateApiException as e:
-            logs["stderr"] = [f"Error retrieving stderr logs: {str(e)}"]
+                logs[stream] = [f"Error retrieving {stream} logs: {str(e)}"]
 
         return logs
+
+    def _read_log_stream(self, actor_id: str, tail: int, suffix: str) -> List[str]:
+        """Read one of an actor's log streams and return it as lines.
+
+        Args:
+            actor_id: Ray actor ID to retrieve the stream from.
+            tail: Number of lines to retrieve from the end of the stream, or -1
+                  for the whole stream. Never 0 -- the caller returns before here.
+            suffix: ``"out"`` or ``"err"``.
+
+        Returns:
+            The stream's lines. If the stream was longer than
+            ``_MAX_LOG_BYTES_PER_STREAM`` the OLDEST bytes are dropped and the
+            first returned line says how many, so a short answer always says it
+            is short.
+        """
+        # ⚠ READ EVERY CHUNK, AND DECODE ONCE AFTER JOINING THEM.
+        #
+        # Two separate defects lived in the single `next(get_log(...))` this
+        # replaces. Both are in how Ray's generator works
+        # (ray/util/state/api.py, ray 2.55.1):
+        #
+        #     for chunk in r.iter_content(chunk_size=None):
+        #         if encoding is not None:
+        #             chunk = chunk.decode(encoding=encoding, errors=errors)
+        #         yield chunk
+        #
+        # 1. IT YIELDS MANY CHUNKS, and `next()` took the first one only. The
+        #    log agent sends 64 KiB blocks, so `tail=-1` -- the value documented
+        #    as "all available logs" -- returned the first 64 KiB of the file and
+        #    stopped. Measured on a real local Ray actor whose log file was
+        #    244,035 B / 4,002 lines: `tail=-1` returned 1,076 lines, 26.9% of
+        #    it. Worse, a whole-file read starts at offset 0, so those were the
+        #    OLDEST lines: the first line returned was `:job_id:...` and the last
+        #    was line 1073, while `tail=30` correctly returned lines 3970-3999.
+        #    So `-1` was not a bigger tail than 30 -- it was the wrong end of the
+        #    file, which is the opposite of what someone chasing a crash needs.
+        #
+        # 2. IT DECODES EACH CHUNK SEPARATELY, with `errors="strict"` by default.
+        #    A multi-byte UTF-8 character that straddles a chunk boundary is
+        #    therefore split across two `.decode()` calls and raises. `-1` is the
+        #    only value that reads from offset 0, so it is the only one that
+        #    crosses the boundary at 65536. Measured on a live external-cluster
+        #    worker: `Error retrieving logs: 'utf-8' codec can't decode bytes in
+        #    position 65534-65535: unexpected end of data`, on a replica that
+        #    returned its log fine at every smaller tail. Reproduced locally
+        #    with a run of 3-byte characters: `'utf-8' codec can't decode byte
+        #    0xe2 in position 65535`.
+        #
+        # Asking for `encoding=None` gets the raw bytes, and decoding the joined
+        # bytes ONCE fixes (2) properly: a character split across a boundary is
+        # whole again before anything tries to decode it. Passing
+        # `errors="replace"` per chunk instead would stop the exception while
+        # still corrupting every boundary character, which is why it is not what
+        # this does. `errors="replace"` is still used on the joined bytes,
+        # because a log file really can hold bytes that are not UTF-8 at all
+        # (binary output, a half-written line at a crash) and one such byte must
+        # not cost the reader the whole stream.
+        kept: List[bytes] = []
+        kept_bytes = 0
+        dropped_bytes = 0
+        for chunk in get_log(
+            address=self.gcs_address,
+            actor_id=actor_id,
+            tail=tail,
+            timeout=DEFAULT_RPC_TIMEOUT,
+            suffix=suffix,
+            encoding=None,  # raw bytes; see above -- we decode once, below
+        ):
+            kept.append(chunk)
+            kept_bytes += len(chunk)
+            # Evict whole chunks from the front while the ones behind the oldest
+            # already cover the limit. Whole-chunk eviction is what keeps this
+            # cheap: the alternative, trimming a single buffer on every chunk,
+            # re-copies the retained bytes once per chunk read.
+            while kept and kept_bytes - len(kept[0]) >= _MAX_LOG_BYTES_PER_STREAM:
+                dropped_bytes += len(kept[0])
+                kept_bytes -= len(kept[0])
+                kept.pop(0)
+        raw = b"".join(kept)
+        if len(raw) > _MAX_LOG_BYTES_PER_STREAM:
+            overflow = len(raw) - _MAX_LOG_BYTES_PER_STREAM
+            raw = raw[overflow:]
+            dropped_bytes += overflow
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if dropped_bytes:
+            # Say what was dropped, in the data. A truncated log that does not
+            # admit it is worse than no log: a reader concludes the replica
+            # started here.
+            lines.insert(
+                0,
+                f"[{dropped_bytes} earlier bytes of this stream were omitted: "
+                f"over the {_MAX_LOG_BYTES_PER_STREAM} byte per-stream limit. "
+                f"The newest output is below.]",
+            )
+        return lines
+
+    def _replica_metadata(
+        self, application_id: str, deployment_name: str, replica_id: str
+    ) -> Tuple[Optional[float], Optional[str]]:
+        """Look up a replica's ``(creation_timestamp, timezone)``, or ``(None, None)``.
+
+        Never raises. That is the point of it existing: it is called OUTSIDE the
+        try block that guards log retrieval, so the handler there can still
+        report when a replica was created and in which timezone. A registration
+        record of an unexpected shape yields no metadata rather than an
+        exception, which is the same outcome as no record at all.
+        """
+        record = (
+            self.application_replicas.get(application_id, {})
+            .get(deployment_name, {})
+            .get(replica_id)
+        )
+        if not record:
+            return None, None
+        try:
+            # Unpack: (actor_id, timestamp, timezone)
+            _, creation_timestamp, timezone = record
+        except (TypeError, ValueError):
+            logger.warning(
+                f"Replica registration for '{replica_id}' of deployment "
+                f"'{deployment_name}' has an unexpected shape; reporting its logs "
+                f"without a timestamp or timezone."
+            )
+            return None, None
+        return creation_timestamp, timezone
+
+    @staticmethod
+    def _log_error_entry(
+        error: BaseException,
+        creation_timestamp: Optional[float] = None,
+        timezone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build the replica entry used when log retrieval failed outright.
+
+        Carries whatever metadata the caller already had. Before this existed the
+        entry was ``{"stdout": [], "stderr": [one error line]}`` and nothing else,
+        so a failure took the replica's timestamp and timezone with it even though
+        they were never the thing that failed.
+
+        Note this is the LAST resort: ``get_actor_logs`` now isolates a failure to
+        the stream it happened in, so reaching here means something outside either
+        stream's retrieval went wrong.
+        """
+        entry: Dict[str, Any] = {}
+        if creation_timestamp is not None:
+            entry["creation_timestamp"] = creation_timestamp
+        if timezone is not None:
+            entry["timezone"] = timezone
+        entry["stdout"] = []
+        entry["stderr"] = [f"Error retrieving logs: {str(error)}"]
+        return entry
 
     @_touch_on_call
     def get_deployment_logs(
@@ -1640,31 +1824,24 @@ class BioEngineProxyActor:
 
         # Logs of active replicas
         for replica_id, actor_id in active_replicas.items():
+            # Read the metadata BEFORE the try, so the handler below still has it.
+            # It used to be read inside, which meant a failure anywhere in the
+            # block returned an entry with no `creation_timestamp` and no
+            # `timezone` -- and a log line cannot be placed in time without them.
+            replica_creation, replica_tz = self._replica_metadata(
+                application_id, deployment_name, replica_id
+            )
             try:
-                # Get replica metadata for timezone and creation timestamp
-                replica_info = (
-                    self.application_replicas.get(application_id, {})
-                    .get(deployment_name, {})
-                    .get(replica_id)
-                )
-                replica_tz = None
-                replica_creation = None
-                if replica_info:
-                    # Unpack: (actor_id, timestamp, timezone)
-                    _, replica_creation, replica_tz = replica_info
-
-                actor_logs = self.get_actor_logs(
+                logs[replica_id] = self.get_actor_logs(
                     actor_id=actor_id,
                     tail=tail,
                     timezone=replica_tz,
                     creation_timestamp=replica_creation,
                 )
-                logs[replica_id] = actor_logs
             except Exception as e:
-                logs[replica_id] = {
-                    "stdout": [],
-                    "stderr": [f"Error retrieving logs: {str(e)}"],
-                }
+                logs[replica_id] = self._log_error_entry(
+                    e, replica_creation, replica_tz
+                )
 
         # Logs of previously registered replicas
         registered_replicas = self.application_replicas.get(application_id, {}).get(
@@ -1764,10 +1941,9 @@ class BioEngineProxyActor:
                 )
                 logs[replica_id] = actor_logs
             except Exception as e:
-                logs[replica_id] = {
-                    "stdout": [],
-                    "stderr": [f"Error retrieving logs: {str(e)}"],
-                }
+                logs[replica_id] = self._log_error_entry(
+                    e, replica_creation, replica_tz
+                )
             # A replica killed mid-request writes no traceback, so its own logs
             # just stop. The cause lives in the GCS instead.
             logs[replica_id]["death_cause"] = self._get_actor_death_cause(actor_id)
