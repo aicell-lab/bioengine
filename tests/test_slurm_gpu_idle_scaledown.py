@@ -155,21 +155,22 @@ class _Sampler:
         # were observed busy and reports each release to ``_note_gpu_release``,
         # so a stand-in without these is no longer a stand-in for it.
         self.gpu_observed_busy = set()
-        self.unused_gpu_releases = 0
-        self.scale_up_backoff_until = 0
-        self.scale_up_backoff_logged = False
-        self.last_scale_up_shape = None
-        self.churned_shape = None
+        self.submitted_shapes = {}
+        self.shape_unused_releases = {}
+        self.shape_backoff_until = {}
+        self.shape_backoff_logged = {}
 
     async def _sample_gpu_is_busy(self, job_id):
         self.probed.append(job_id)
         return self.samples[job_id]
 
-    def _note_gpu_release(self, node_id, current_time):
+    _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+
+    def _note_gpu_release(self, node_id, job_id, current_time):
         # The real method, not a stub: these tests should keep exercising
         # production code, and the brake's own behaviour is covered next door
         # in test_slurm_gpu_churn_backoff.py.
-        return SlurmWorkers._note_gpu_release(self, node_id, current_time)
+        return SlurmWorkers._note_gpu_release(self, node_id, job_id, current_time)
 
 
 async def _find(worker, nodes):

@@ -43,6 +43,11 @@ ONE_HOUR = 3600
 #: it is main's own behaviour, not a target, so any increase is a regression.
 MAIN_HELD_SECONDS = RELEASE_THRESHOLD + 2 * CHECK_INTERVAL + CANCEL_TO_SUBMIT
 
+#: The two shapes the aiming cases use. Distinct in the GPU figure, so a
+#: brake aimed at one can never be mistaken for a brake aimed at the other.
+GPU_SHAPE = (1, 1, 1)
+CPU_SHAPE = (0, 4, 1)
+
 
 class _Clock:
     """Stands in for the module's ``time`` so an hour costs no wall-clock."""
@@ -115,11 +120,10 @@ class _Loop:
 
         # --- GPU-churn brake state (the subject of this file) ---------------
         self.gpu_observed_busy = set()
-        self.unused_gpu_releases = 0
-        self.scale_up_backoff_until = 0
-        self.scale_up_backoff_logged = False
-        self.last_scale_up_shape = None
-        self.churned_shape = None
+        self.submitted_shapes = {}
+        self.shape_unused_releases = {}
+        self.shape_backoff_until = {}
+        self.shape_backoff_logged = {}
 
         # --- the simulated world -------------------------------------------
         #: node_id -> slurm job id, or empty when the replica is unscheduled.
@@ -146,20 +150,29 @@ class _Loop:
     async def _add_worker(self, **kwargs):  # pragma: no cover - replaced per turn
         raise AssertionError("_turn installs a recording stand-in; see _turn")
 
-    def _note_gpu_release(self, node_id, current_time):
+    _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+
+    def _note_gpu_release(self, node_id, job_id, current_time):
         # The real method. The whole point of this file is the loop production
         # code actually runs, so the brake must not be reimplemented here.
-        return SlurmWorkers._note_gpu_release(self, node_id, current_time)
+        return SlurmWorkers._note_gpu_release(self, node_id, job_id, current_time)
 
     def _reset_gpu_churn_state(self):
         return SlurmWorkers._reset_gpu_churn_state(self)
 
     # -- the world's own transitions ----------------------------------------
 
-    def _submit(self):
+    def _submit(self, kwargs):
         self._next_job += 1
-        self.live_node = ("n%d" % self._next_job, str(self._next_job))
-        self.submissions.append((self.clock.time(), str(self._next_job)))
+        job = str(self._next_job)
+        self.live_node = ("n%d" % self._next_job, job)
+        self.submissions.append((self.clock.time(), job))
+        # The pairing production records in ``_add_worker``. Without it a
+        # release has no shape to aim a brake from and brakes nothing, so the
+        # whole file would measure the unbraked loop and still look busy.
+        self.submitted_shapes[job] = self._worker_shape(
+            kwargs["num_gpus"], kwargs["num_cpus"], kwargs["mem_in_gb_per_cpu"]
+        )
 
     def _release(self, node_id):
         self.releases.append((self.clock.time(), node_id))
@@ -188,7 +201,7 @@ async def _turn(loop, monkeypatch):
             await loop.worker_creation_task
             loop.worker_creation_task = None
         if submitted:
-            loop._submit()
+            loop._submit(submitted["kwargs"])
     else:
         node_id, job_id = loop.live_node
         nodes = {
@@ -342,11 +355,23 @@ class _Brake:
         self.logger = logger
         self.scale_down_threshold = threshold
         self.gpu_observed_busy = set()
-        self.unused_gpu_releases = 0
-        self.scale_up_backoff_until = 0
-        self.scale_up_backoff_logged = False
-        self.last_scale_up_shape = None
-        self.churned_shape = None
+        self.submitted_shapes = {}
+        self.shape_unused_releases = {}
+        self.shape_backoff_until = {}
+        self.shape_backoff_logged = {}
+
+
+def _release(brake, node_id, when, shape=GPU_SHAPE, job=None):
+    """Release ``node_id``, having recorded the shape its job was submitted with.
+
+    The pairing is what the brake is aimed from, so a helper that forgot to
+    record it would make every case below pass for the wrong reason -- the
+    unrecorded path brakes nothing at all. ``test_an_unrecorded_shape_brakes_nothing``
+    pins that path on purpose.
+    """
+    job = job if job is not None else f"job-{node_id}"
+    brake.submitted_shapes[job] = shape
+    return SlurmWorkers._note_gpu_release(brake, node_id, job, when)
 
 
 def test_the_brake_doubles_from_one_threshold_and_is_capped():
@@ -359,9 +384,9 @@ def test_the_brake_doubles_from_one_threshold_and_is_capped():
     brake = _Brake()
     seen = []
     for n in range(1, 7):
-        brake.scale_up_backoff_until = 0
-        SlurmWorkers._note_gpu_release(brake, "n%d" % n, 0)
-        seen.append(brake.scale_up_backoff_until)
+        brake.shape_backoff_until.clear()
+        _release(brake, "n%d" % n, 0)
+        seen.append(brake.shape_backoff_until[GPU_SHAPE])
 
     assert seen == [600, 1200, 2400, 3600, 3600, 3600], seen
     assert max(seen) == slurm_workers_module.GPU_CHURN_BACKOFF_MAX_SECONDS
@@ -374,28 +399,84 @@ def test_a_release_after_real_work_clears_the_brake_outright():
     application in genuine use is denied the GPU it just earned.
     """
     brake = _Brake()
-    SlurmWorkers._note_gpu_release(brake, "parked", 0)
-    assert brake.unused_gpu_releases == 1
-    assert brake.scale_up_backoff_until > 0
+    _release(brake, "parked", 0)
+    assert brake.shape_unused_releases[GPU_SHAPE] == 1
+    assert brake.shape_backoff_until[GPU_SHAPE] > 0
 
     brake.gpu_observed_busy.add("worked")
-    SlurmWorkers._note_gpu_release(brake, "worked", 1000)
+    _release(brake, "worked", 1000)
 
-    assert brake.unused_gpu_releases == 0
-    assert brake.scale_up_backoff_until == 0
+    assert GPU_SHAPE not in brake.shape_unused_releases
+    assert GPU_SHAPE not in brake.shape_backoff_until
+
+
+def test_real_work_clears_only_its_own_shape():
+    """The per-shape brakes must not be a shared scalar wearing a dict.
+
+    A node of one shape doing real work says nothing about a different shape
+    that is still churning, so clearing both would hand the churning one a
+    free resubmission.
+    """
+    brake = _Brake()
+    _release(brake, "gpu-parked", 0, shape=GPU_SHAPE)
+    _release(brake, "cpu-parked", 0, shape=CPU_SHAPE)
+    assert set(brake.shape_backoff_until) == {GPU_SHAPE, CPU_SHAPE}
+
+    brake.gpu_observed_busy.add("gpu-worked")
+    _release(brake, "gpu-worked", 1000, shape=GPU_SHAPE)
+
+    assert GPU_SHAPE not in brake.shape_backoff_until, "its own brake survived"
+    assert CPU_SHAPE in brake.shape_backoff_until, (
+        "a node of one shape doing real work cleared a DIFFERENT shape's brake, "
+        "so the per-shape brakes are not independent"
+    )
+
+
+def test_each_shape_counts_its_own_doubling_ladder():
+    """Two churning shapes must not accelerate each other's backoff."""
+    brake = _Brake()
+    _release(brake, "a1", 0, shape=GPU_SHAPE)
+    _release(brake, "b1", 0, shape=CPU_SHAPE)
+    _release(brake, "a2", 0, shape=GPU_SHAPE)
+
+    assert brake.shape_unused_releases[GPU_SHAPE] == 2
+    assert brake.shape_unused_releases[CPU_SHAPE] == 1, (
+        "the second GPU release advanced the CPU shape's ladder too, so the "
+        "counters are shared"
+    )
+    assert brake.shape_backoff_until[GPU_SHAPE] == 1200
+    assert brake.shape_backoff_until[CPU_SHAPE] == 600
+
+
+def test_an_unrecorded_shape_brakes_nothing():
+    """A node the worker adopted has no submitted shape to aim a brake from.
+
+    Guessing one would aim it at an unrelated request, which is the defect
+    this file's aiming cases exist to prevent. Nothing is braked instead.
+    """
+    brake = _Brake()
+    SlurmWorkers._note_gpu_release(brake, "adopted", "job-unknown", 0)
+
+    assert brake.shape_backoff_until == {}, (
+        "a release whose shape was never recorded armed a brake anyway, so it "
+        f"is aimed at a shape nobody asked for: {brake.shape_backoff_until}"
+    )
+    assert brake.shape_unused_releases == {}
 
 
 def test_a_quiet_cluster_forgets_a_brake_it_is_no_longer_about():
     """A stopped application must not hand its brake to the next one."""
     brake = _Brake()
-    SlurmWorkers._note_gpu_release(brake, "parked", 0)
-    SlurmWorkers._note_gpu_release(brake, "parked2", 0)
-    assert brake.unused_gpu_releases == 2
+    _release(brake, "parked", 0, shape=GPU_SHAPE)
+    _release(brake, "parked2", 0, shape=CPU_SHAPE)
+    assert sum(brake.shape_unused_releases.values()) == 2
 
     SlurmWorkers._reset_gpu_churn_state(brake)
 
-    assert brake.unused_gpu_releases == 0
-    assert brake.scale_up_backoff_until == 0
+    assert brake.shape_unused_releases == {}
+    assert brake.shape_backoff_until == {}
+    assert brake.shape_backoff_logged == {}
+    assert brake.submitted_shapes == {}
     assert brake.gpu_observed_busy == set()
 
 
@@ -438,11 +519,10 @@ async def test_the_reset_runs_before_the_scale_down_cooldown_can_skip_it():
             self.scale_down_check_interval = CHECK_INTERVAL
             self.last_scale_down_check = time.time()  # cooldown NOT elapsed
             self.gpu_observed_busy = {"old"}
-            self.unused_gpu_releases = 3
-            self.scale_up_backoff_until = time.time() + 3600
-            self.scale_up_backoff_logged = False
-            self.last_scale_up_shape = None
-            self.churned_shape = None
+            self.submitted_shapes = {"job-old": GPU_SHAPE}
+            self.shape_unused_releases = {GPU_SHAPE: 3}
+            self.shape_backoff_until = {GPU_SHAPE: time.time() + 3600}
+            self.shape_backoff_logged = {GPU_SHAPE: True}
             self.ray_cluster = SimpleNamespace(cluster_status_history=None)
 
         async def get_num_worker_jobs(self):
@@ -454,16 +534,38 @@ async def test_the_reset_runs_before_the_scale_down_cooldown_can_skip_it():
     quiet = _Quiet()
     await SlurmWorkers._check_scale_down(quiet, probe_gpus=True)
 
-    assert quiet.unused_gpu_releases == 0, (
+    assert quiet.shape_unused_releases == {}, (
         "the brake survived a quiet cluster because the reset is placed after "
         "an early return"
     )
-    assert quiet.scale_up_backoff_until == 0
+    assert quiet.shape_backoff_until == {}
+    assert quiet.submitted_shapes == {}
 
 
 # --------------------------------------------------------------------------- #
 # The brake must be aimed, not cluster-wide
 # --------------------------------------------------------------------------- #
+
+
+class _ShapedView:
+    """Serves ``_Shaped.required`` fresh on every access."""
+
+    def __init__(self, worker):
+        self._w = worker
+        self.cluster_status_history = None
+
+    @property
+    def status(self):
+        return {
+            "cluster": {
+                "pending_resources": {
+                    "total": 1,
+                    "actors": [{"required_resources": self._w.required}],
+                    "tasks": [],
+                    "jobs": [],
+                }
+            }
+        }
 
 
 class _Shaped:
@@ -486,89 +588,214 @@ class _Shaped:
         self.further_slurm_args = ""
 
         self.gpu_observed_busy = set()
-        self.unused_gpu_releases = 0
-        self.scale_up_backoff_until = 0
-        self.scale_up_backoff_logged = False
-        self.last_scale_up_shape = None
-        self.churned_shape = None
+        self.submitted_shapes = {}
+        self.shape_unused_releases = {}
+        self.shape_backoff_until = {}
+        self.shape_backoff_logged = {}
         self.scale_down_threshold = RELEASE_THRESHOLD
 
-        self.ray_cluster = SimpleNamespace(
-            status={
-                "cluster": {
-                    "pending_resources": {
-                        "total": 1,
-                        "actors": [{"required_resources": self.required}],
-                        "tasks": [],
-                        "jobs": [],
-                    }
-                }
-            },
-            cluster_status_history=None,
-        )
+        self._next_job = 500
+        # Read LIVE, so one worker can be asked for one shape and then another
+        # within a single run. A snapshot here would freeze the first shape and
+        # the between-submissions case below could not be written at all.
+        self.ray_cluster = _ShapedView(self)
 
     async def get_num_worker_jobs(self):
         return 0
 
-    def _note_gpu_release(self, node_id, current_time):
-        return SlurmWorkers._note_gpu_release(self, node_id, current_time)
+    _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+
+    def _note_gpu_release(self, node_id, job_id, current_time):
+        return SlurmWorkers._note_gpu_release(self, node_id, job_id, current_time)
 
 
 async def _ask(worker):
-    async def fake_add_worker(**kwargs):
-        worker.submitted.append(kwargs)
+    """One scale-up decision, returning the job id if one was submitted.
 
+    The stand-in records ``job id -> shape`` the way ``_add_worker`` does.
+    ``test_add_worker_records_the_shape_against_the_job_id`` pins that the
+    production method really does this, so the harness cannot drift into
+    recording a pairing the product does not.
+    """
+
+    async def fake_add_worker(**kwargs):
+        worker._next_job += 1
+        job = str(worker._next_job)
+        worker.submitted.append(kwargs)
+        worker.submitted_shapes[job] = worker._worker_shape(
+            kwargs["num_gpus"], kwargs["num_cpus"], kwargs["mem_in_gb_per_cpu"]
+        )
+        worker.last_job = job
+
+    worker.last_job = None
     worker._add_worker = fake_add_worker
+    # The scale-up cooldown is a STRICT ``>``, so two decisions taken at the
+    # same instant cannot both fire and the second ask would read as "the
+    # brake held" when it was really the cooldown. One second is enough and
+    # is far below every brake window in this file.
+    worker.clock.advance(1)
     await SlurmWorkers._check_scale_up(worker)
     if worker.worker_creation_task is not None:
         await worker.worker_creation_task
         worker.worker_creation_task = None
+    return worker.last_job
 
 
-async def test_a_braked_gpu_shape_does_not_hold_up_cpu_only_work(clocked):
-    """A parked GPU replica must not stall the rest of the cluster.
+async def test_a_submission_in_between_does_not_steal_the_brake(clocked):
+    """The brake belongs to the RELEASED node, not to the latest submission.
 
-    The brake is armed by a GPU release that never did work; a CPU-only
-    pending request is a different question and has to be satisfied at once.
+    Aiming it at "whatever was submitted last" is wrong in both directions at
+    once, and this is the run that shows both: an orphan GPU worker is
+    submitted, unrelated CPU-only work is submitted after it, and only then is
+    the GPU node released unused. If the brake is aimed at the most recent
+    submission it lands on the CPU shape -- so the churning GPU request is
+    resubmitted immediately AND the innocent CPU work is held back.
+
+    One worker, one timeline. The earlier version of this case built a fresh
+    harness per shape, which is exactly why it could not catch this.
     """
-    gpu = _Shaped(clocked, {"CPU": 1, "GPU": 1})
-    await _ask(gpu)
-    assert len(gpu.submitted) == 1, "the GPU request was never submitted"
-    gpu._note_gpu_release("n1", clocked.time())
-    assert gpu.scale_up_backoff_until > clocked.time(), "the brake was not armed"
+    w = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    gpu_job = await _ask(w)
+    assert gpu_job is not None, "the GPU request was never submitted"
+    assert w.submitted_shapes[gpu_job] == GPU_SHAPE
 
-    # Same worker state, but the pending work now asks for CPUs only.
-    cpu = _Shaped(clocked, {"CPU": 4})
-    cpu.unused_gpu_releases = gpu.unused_gpu_releases
-    cpu.scale_up_backoff_until = gpu.scale_up_backoff_until
-    cpu.churned_shape = gpu.churned_shape
-    await _ask(cpu)
+    # Unrelated CPU-only work arrives and is submitted BEFORE the release.
+    w.required = {"CPU": 4}
+    cpu_job = await _ask(w)
+    assert cpu_job is not None, "the CPU request was never submitted"
+    assert w.submitted_shapes[cpu_job] == CPU_SHAPE
 
-    assert len(cpu.submitted) == 1, (
-        "CPU-only pending work was refused a worker by a brake earned by a GPU "
-        "replica -- the brake is being applied cluster-wide, not to the shape "
-        "that churned"
+    # Now the GPU node is released without ever having used its GPU.
+    w._note_gpu_release("gpu-node", gpu_job, clocked.time())
+
+    assert GPU_SHAPE in w.shape_backoff_until, (
+        "the GPU shape that actually churned was not braked; the brake was "
+        f"aimed elsewhere: {w.shape_backoff_until}"
     )
-    assert cpu.submitted[0]["num_gpus"] == 0
+    assert CPU_SHAPE not in w.shape_backoff_until, (
+        "unrelated CPU-only work was braked because it happened to be the "
+        "most recent submission when the GPU node was released"
+    )
 
+    # And act on it, rather than only asserting the bookkeeping.
+    w.required = {"CPU": 4}
+    before = len(w.submitted)
+    await _ask(w)
+    assert (
+        len(w.submitted) == before + 1
+    ), "CPU-only work was refused a worker by a brake the GPU shape earned"
 
-async def test_the_brake_still_holds_the_shape_that_churned(clocked):
-    """The control for the test above: the aimed brake must still bite.
-
-    Without this, scoping the brake could satisfy the previous test by never
-    braking anything at all.
-    """
-    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1})
-    await _ask(worker)
-    worker._note_gpu_release("n1", clocked.time())
-
-    again = _Shaped(clocked, {"CPU": 1, "GPU": 1})
-    again.unused_gpu_releases = worker.unused_gpu_releases
-    again.scale_up_backoff_until = worker.scale_up_backoff_until
-    again.churned_shape = worker.churned_shape
-    await _ask(again)
-
-    assert again.submitted == [], (
+    w.required = {"CPU": 1, "GPU": 1}
+    before = len(w.submitted)
+    await _ask(w)
+    assert len(w.submitted) == before, (
         "the GPU shape that was just released unused was provisioned again "
-        "immediately -- the brake no longer applies to anything"
+        "immediately -- the brake is not aimed at the shape that churned"
+    )
+
+
+async def test_the_brake_lifts_when_its_own_window_expires(clocked):
+    """The control: the brake must be a delay, not a permanent refusal.
+
+    Without this, aiming the brake could be satisfied by one that never lifts.
+    """
+    w = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    job = await _ask(w)
+    w._note_gpu_release("gpu-node", job, clocked.time())
+    until = w.shape_backoff_until[GPU_SHAPE]
+
+    before = len(w.submitted)
+    await _ask(w)
+    assert len(w.submitted) == before, "the brake did not hold at all"
+
+    clocked.advance(until - clocked.time() + 1)
+    await _ask(w)
+    assert len(w.submitted) == before + 1, (
+        f"the brake was still holding after its window ({until:.0f}s) expired, "
+        "so it is a refusal rather than a delay"
+    )
+
+
+async def test_the_shape_key_survives_rays_float_resources(clocked):
+    """Ray reports resources as floats; the two sides must still agree.
+
+    ``(1.0, 1, 1) != (1, 1, 1)``, so a brake filed by the submission side
+    would never be found by the decision side. That failure is silent and
+    looks exactly like the pre-brake behaviour, so it needs its own case.
+    """
+    w = _Shaped(clocked, {"CPU": 1.0, "GPU": 1.0, "memory": 1024**3})
+    job = await _ask(w)
+    assert all(
+        isinstance(v, int) for v in w.submitted_shapes[job]
+    ), f"the recorded shape is not all ints: {w.submitted_shapes[job]!r}"
+
+    w._note_gpu_release("gpu-node", job, clocked.time())
+    before = len(w.submitted)
+    await _ask(w)
+    assert len(w.submitted) == before, (
+        "a float-valued pending request was resubmitted immediately: the shape "
+        "the brake was filed under does not equal the shape it is looked up by"
+    )
+
+
+async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
+    """Production, not the harness, must record ``job id -> shape``.
+
+    Every aiming case above leans on that pairing, and they all install a
+    stand-in for ``_add_worker``. If the real method stopped recording it, the
+    brake would have nothing to aim from and would silently brake nothing --
+    the pre-brake behaviour -- while those cases stayed green on a pairing only
+    the test harness writes. So the pairing is asserted against the real method
+    here, with the SLURM side of it faked and nothing else.
+    """
+
+    class _Submitter:
+        def __init__(self):
+            self.logger = logger
+            self.default_num_gpus = 0
+            self.default_num_cpus = 1
+            self.default_mem_in_gb_per_cpu = 1
+            self.default_time_limit = "01:00:00"
+            self.further_slurm_args = ""
+            self.submitted_shapes = {}
+            self.worker_creation_task = None
+
+        _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+
+        def _create_sbatch_script(self, **kwargs):
+            return "/tmp/does-not-matter.sh"
+
+        async def _submit_job(self, script, delete_script=True):
+            return "7654321"
+
+        async def _get_job_ids(self):
+            # Stop the join wait immediately: this case is about the record
+            # written before the wait, not about the wait.
+            return []
+
+        async def _cancel_jobs(self, job_ids):
+            self.cancelled = list(job_ids)
+
+    w = _Submitter()
+    # Float resources on purpose, so this also pins the int coercion at the
+    # place the record is written. The join wait then fails and ``_add_worker``
+    # handles that itself, so the outcome of the CALL is not what is asserted
+    # -- the record written before the wait is. Asserting on the raise instead
+    # would couple this case to the error handling it is not about, and it
+    # already moved once: with ``_cancel_jobs`` reachable, nothing propagates.
+    try:
+        await SlurmWorkers._add_worker(
+            w, num_gpus=1.0, num_cpus=2.0, mem_in_gb_per_cpu=3.0
+        )
+    except Exception:
+        pass
+    assert w.cancelled == ["7654321"], (
+        "the submit path was not reached, so this case proves nothing about "
+        "the record written on it"
+    )
+
+    assert w.submitted_shapes == {"7654321": (1, 2, 3)}, (
+        "_add_worker did not record the shape against the submitted job id, so "
+        "every brake aimed from a released node would have nothing to read: "
+        f"{w.submitted_shapes!r}"
     )
