@@ -5,17 +5,24 @@ describing where the pixels live. One mapping is readable — an OME-Zarr region
 recognised by shape — and every other mapping fell through to `np.asarray`.
 
 **`np.asarray` does not fail on a dict.** It returns a 0-d object array wrapping
-it. That array then travelled the whole training path as if it were pixels, so a
-dataset imported from remote image files trained to completion and reported
-success, having learnt from one opaque Python object per image. Nothing in the
-run said otherwise: no exception, no warning, and a checkpoint at the end.
+it, so resolution reported success for a source it had not read. The run then
+failed FOUR LAYERS LOWER, in image normalisation, with a numpy type error naming
+`dict` and nothing about a source, a kind, a URL or a channel.
+
+So the cost of this is a MISATTRIBUTED FAILURE, not a wrongly trained model —
+on the built-in trainers the run does die, and that is measured, not assumed.
+Whoever reads that traceback is sent to look at image normalisation for a fault
+lying entirely in which dataset they chose. For an EXTERNAL trainer not even
+that much is established: `prepare_data` is delegated to the trainer's own
+service, so the 0-d object array is serialised over RPC to third-party code and
+this app's normalisation may never run. That is the second reason to refuse at
+RESOLUTION, where the kind is still visible.
 
 WHAT THIS IS NOT. It does not read remote sources, and it does not choose
 between refusing them and reading them — that routing is a separate decision.
-It removes a THIRD behaviour neither of those wants. A loud refusal is strictly
-better than a trained model nobody can tell is worthless, and no reading of the
-routing question prefers the silent mis-read, which is why this does not wait
-on it.
+It removes a THIRD behaviour neither of those wants: an error that blames the
+wrong layer. No reading of the routing question prefers it, which is why this
+does not wait on the routing.
 
 The arms split in two: the mapping shapes that must now refuse by name, and
 four controls for the things that must keep working — a plain array, a list and
@@ -68,7 +75,8 @@ async def _resolve(replica, source):
 async def test_a_remote_files_source_is_refused_instead_of_mis_read():
     """THE defect. A `files`-kind record is one URL per channel, not an image.
 
-    Before this, the record became a 0-d object array and training ran on it.
+    Before this, the record became a 0-d object array, resolution reported
+    success, and the run died further down naming `dict`.
     """
     r = _Replica()
     source = {
@@ -246,15 +254,23 @@ def test_numpy_turns_a_mapping_into_a_zero_d_object_array_rather_than_failing():
     """The mechanism, asserted rather than asserted ABOUT.
 
     Green on both sides of the fix, deliberately: it is not a regression test,
-    it is the evidence that the old fallback could not have reported this. If
-    `np.asarray({...})` raised, there would have been no defect to fix, and the
-    whole premise of this file would be wrong. It is cheap and it makes the
-    claim checkable by someone who does not already believe it.
+    it is the evidence that the old fallback could not have reported this AT
+    RESOLUTION. If `np.asarray({...})` raised, resolution would already have
+    named the source and there would be nothing here to fix, so the premise of
+    this whole file turns on numpy's behaviour and is worth pinning rather than
+    asserting in a comment.
+
+    It does NOT claim nothing downstream raises — something does, in image
+    normalisation, four layers lower and naming only `dict`. What it pins is
+    why that happens: the object leaves here looking enough like an array to
+    get that far.
     """
     arr = np.asarray({"kind": "files", "urls": ["a", "b"]})
 
     assert arr.ndim == 0, f"expected a 0-d array, got shape {arr.shape}"
     assert arr.dtype == object
-    # And this is what made it travel: it has a shape, a dtype and a size, so
-    # nothing downstream that merely checks those can tell it from an image.
+    # And this is why it travels past resolution: it has a shape, a dtype and a
+    # size, so nothing that merely checks those can tell it from an image. The
+    # layer that does finally object is the one that tries to do ARITHMETIC on
+    # it, which is both far away and unable to say what was really wrong.
     assert arr.size == 1

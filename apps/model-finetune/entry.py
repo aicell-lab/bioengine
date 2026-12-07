@@ -1411,13 +1411,20 @@ class EntryApp:
         if isinstance(source, np.ndarray):
             return source
         # A MAPPING THAT REACHED HERE IS NOT AN IMAGE, and `np.asarray` does not
-        # say so: handed a dict it returns a 0-d object array, which then
-        # travelled the whole training path as if it were pixels. So a dataset
-        # imported from remote image files trained to completion and reported
-        # success, having learnt from one opaque object per image. The readable
-        # mapping is the OME-Zarr region handled above; everything else is
-        # refused by name. See `UnreadableTrainingSource` for which three shapes
-        # land here and why this is not the remote-source fix.
+        # say so: handed a dict it returns a 0-d object array, so resolution
+        # reported success for a source it had not read. The run then failed four
+        # layers lower, in image normalisation, with a numpy type error naming
+        # `dict` and nothing about a source, a kind, a URL or a channel — so the
+        # traceback sent the reader to normalisation for a fault that lay
+        # entirely in which dataset was chosen. For an EXTERNAL trainer not even
+        # that is established: `prepare_data` is delegated over RPC, so the 0-d
+        # array reaches third-party code and this app's normalisation may never
+        # run. Refusing HERE, where the kind is still visible, is the only place
+        # that can name the real cause.
+        #
+        # The readable mapping is the OME-Zarr region handled above; everything
+        # else is refused by name. See `UnreadableTrainingSource` for which three
+        # shapes land here and why this is not the remote-source fix.
         #
         # Narrowed to Mapping on purpose: a list or tuple of numbers IS a
         # legitimate array-like and must keep working, so the fallback stays.

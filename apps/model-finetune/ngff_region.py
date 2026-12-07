@@ -68,10 +68,23 @@ class UnreadableTrainingSource(ValueError):
     a string, or a mapping describing where the pixels live. The readable
     mapping is an OME-Zarr region, which ``is_region_source`` recognises by
     shape. Any OTHER mapping used to reach ``np.asarray``, which does not fail
-    on a dict: it returns a **0-d object array** wrapping it. That array then
-    travelled the whole training path as if it were an image, so a dataset
-    imported from remote image files trained to completion and reported success,
-    having learnt from one opaque Python object per image.
+    on a dict: it returns a **0-d object array** wrapping it, so resolution
+    reported success for a source it had not read.
+
+    The run then failed FOUR LAYERS LOWER, in image normalisation, with a numpy
+    type error naming ``dict`` and nothing about a source, a kind, a URL or a
+    channel. Measured on the built-in trainers: that message contains the word
+    ``dict`` and none of ``files``, ``kind``, ``source``, ``url``, ``channel``
+    or ``unsupported``. So the cost is a MISATTRIBUTED FAILURE, not a wrongly
+    trained model -- whoever reads that traceback is sent to look at image
+    normalisation for a fault that lies entirely in which dataset was chosen.
+
+    FOR AN EXTERNAL TRAINER even that much is not established. ``prepare_data``
+    is delegated to the trainer's own service, so the 0-d object array is
+    serialised over RPC to third-party code and this app's normalisation may
+    never run at all. What a plugin does with it cannot be known from here.
+    That is the second reason to refuse at RESOLUTION, where the kind is still
+    visible, rather than relying on something downstream to raise.
 
     The three mappings that land here, all of which this refuses:
 
@@ -84,8 +97,8 @@ class UnreadableTrainingSource(ValueError):
 
     This is NOT the fix for reading remote sources, and it does not choose
     between refusing them and reading them -- it removes a THIRD behaviour that
-    neither of those wants, because a loud refusal is better than a trained
-    model nobody can tell is worthless.
+    neither of those wants, because a refusal naming the source kind is better
+    than a type error naming ``dict``.
     """
 
     def __init__(self, source: Any) -> None:
