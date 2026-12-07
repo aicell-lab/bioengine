@@ -994,8 +994,10 @@ class SlurmWorkers:
         """
         current_time = time.time()
 
-        # Scale-down checks are skipped entirely while work is pending, and a gap
-        # in sampling says nothing about what the GPUs did meanwhile.
+        # This probe is skipped while work is pending (see `check_scaling`), so a
+        # gap in sampling is expected rather than exceptional -- and a gap says
+        # nothing about what the GPUs did meanwhile. Clearing restarts the idle
+        # count from now instead of crediting the unobserved interval as idle.
         sampling_gap = current_time - self.last_gpu_sample_time
         if sampling_gap > 2 * self.scale_down_check_interval:
             self.gpu_idle_since.clear()
