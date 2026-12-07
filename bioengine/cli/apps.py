@@ -516,7 +516,13 @@ def list_apps(as_json, worker_service_id, token, server_url):
     help=(
         "Number of log lines to show per replica. Use -1 for the whole stream "
         "(reads the entire log file, so it can be slow; at most 4 MiB per stream "
-        "comes back and it says so when it trims), 0 for none."
+        "comes back and it says so when it trims), 0 for none, or a positive "
+        "count; anything below -1 is refused from worker 0.16.172 and "
+        "answered with a 500 in both streams by an older one. What the two "
+        "special values MEAN is the worker's behaviour and not this CLI's, so "
+        "it depends on the version you are talking to: 0 means no lines from "
+        "worker 0.16.164 and about a thousand of them before it, and -1 means "
+        "the whole stream from 0.16.166 and the OLDEST 64 KiB before it."
     ),
 )
 @click.option("--json", "as_json", is_flag=True, help="Output full status as JSON.")
@@ -614,7 +620,13 @@ def _print_single_status(app_id: str, info: dict) -> None:
     help=(
         "Number of log lines to retrieve. Use -1 for the whole stream (reads the "
         "entire log file, so it can be slow; at most 4 MiB per stream comes back "
-        "and it says so when it trims), 0 for none."
+        "and it says so when it trims), 0 for none, or a positive count; "
+        "anything below -1 is refused from worker 0.16.172 and answered with "
+        "a 500 in both streams by an older one. What the two "
+        "special values MEAN is the worker's behaviour and not this CLI's, so "
+        "it depends on the version you are talking to: 0 means no lines from "
+        "worker 0.16.164 and about a thousand of them before it, and -1 means "
+        "the whole stream from 0.16.166 and the OLDEST 64 KiB before it."
     ),
 )
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
