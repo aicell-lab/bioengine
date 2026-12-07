@@ -180,6 +180,13 @@ def _evaluate_validation(
 # while the total number of images trained on stays as close as possible to
 # n_epochs x n_train. The per-epoch curve is folded back afterwards, so callers
 # still see exactly n_epochs epochs.
+#
+# A split epoch is no longer one pass over the data. Once nimg_per_epoch differs
+# from n_train, train_seg draws each cellpose epoch's images WITH replacement
+# (``np.random.choice``, cellpose/train.py:444), so in one requested epoch of
+# about n_train draws roughly 1/e (~37%) of the training images go unseen, and
+# others are seen twice. Over the whole run every image is still drawn about
+# n_epochs times on average.
 CELLPOSE_WARMUP_EPOCHS = 10
 # At least this many cellpose epochs, so the warm-up is at most 10/50 = 20%.
 CELLPOSE_MIN_EPOCHS = 50
@@ -243,12 +250,19 @@ def fold_epochs(losses, k, how):
     ``how='last'`` for the validation loss: the last cellpose epoch in the group
     that validated (None entries did not), or None when none did. A trailing
     partial group (a run that ended early) is dropped, as it is not an epoch.
+
+    That validation value is NOT measured at the end of its requested epoch.
+    train_seg validates only at ``iepoch == 5 or iepoch % 10 == 0``, so with
+    k = 10 requested epoch i reports the loss taken after cellpose epoch 10*i
+    (epoch 0 after cellpose epoch 5), i.e. near the START of epoch i. With
+    k < 10 some requested epochs contain no validated cellpose epoch and report
+    None, exactly as an unvalidated epoch did before the split.
     """
     if k <= 1:
         return list(losses)
     out = []
     for start in range(0, len(losses) - k + 1, k):
-        group = losses[start:start + k]
+        group = losses[start : start + k]
         if how == "mean":
             vals = [v for v in group if v is not None]
             out.append(sum(vals) / len(vals) if len(vals) == len(group) else None)
