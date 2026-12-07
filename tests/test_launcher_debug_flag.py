@@ -99,17 +99,25 @@ class Result:
         )
 
 
-def _run(args):
+def _run(args, strict=False):
     """Run the launcher's own --debug handling over ``args``.
 
     A non-zero exit is a legitimate outcome, not a harness failure: refusing a
     spelling it cannot forward safely is half of what this function is for. So
     the return code is reported rather than asserted away.
+
+    ``strict`` prepends ``set -e``. It is a parameter rather than the default
+    because the launcher does not set ``-e`` today, so the lax run is the one
+    that reflects production; the strict run exists to keep an answer carried in
+    an exit status from becoming an abort if it ever does. See
+    ``test_every_accepted_spelling_behaves_the_same_under_set_e``.
     """
     functions, decision, predicate = _slice_launcher()
     arg_literal = " ".join(f'"{a}"' for a in args)
-    script = textwrap.dedent(
-        """\
+    script = (
+        ("set -e\n" if strict else "")
+        + textwrap.dedent(
+            """\
         BIOENGINE_WORKER_ARGS=({args})
         WORKING_DIR=/does/not/matter
         {functions}
@@ -119,11 +127,12 @@ def _run(args):
         for a in "${{BIOENGINE_WORKER_ARGS[@]}}"; do echo "$a"; done
         echo "FORWARDED_END"
         """
-    ).format(
-        args=arg_literal,
-        functions=functions,
-        decision=decision,
-        predicate=predicate,
+        ).format(
+            args=arg_literal,
+            functions=functions,
+            decision=decision,
+            predicate=predicate,
+        )
     )
     proc = subprocess.run(
         [BASH, "-c", script], capture_output=True, text=True, timeout=60
@@ -237,6 +246,8 @@ REFUSED = [
     (["--mode", "slurm", "--deb"], "an abbreviation"),
     (["--mode", "slurm", "--debu"], "a longer abbreviation"),
     (["--mode", "slurm", "--deb=true"], "an abbreviation with a value"),
+    (["--mode", "slurm", "--debug", ""], "an empty value"),
+    (["--mode", "slurm", "--debug="], "an empty value, equals form"),
 ]
 
 
@@ -320,3 +331,37 @@ def test_a_consumed_value_does_not_eat_the_following_argument():
     assert r.forwarded[r.forwarded.index("--head-num-cpus") + 1] == "4", r.forwarded
     ok, why = _worker_accepts(r.forwarded)
     assert ok, why
+
+
+@pytest.mark.parametrize("args,label", ON_SPELLINGS + OFF_SPELLINGS)
+def test_every_accepted_spelling_behaves_the_same_under_set_e(args, label):
+    """An answer carried in an exit status must not become an abort under ``-e``.
+
+    The word test inside the launcher answers with its return code -- 0 for a
+    true word, 1 for a false one -- so a bare call makes "this flag is off" a
+    FAILING command. The launcher sets no ``-e``, so nothing is broken today;
+    but one added later would turn every off-spelling into an exit 1 with no
+    message, no result and no bind, which is precisely the silent substitution
+    the rest of this file exists to prevent. Measured before the fix, on
+    ``--debug false``: rc=1 and empty stdout under ``set -e``, against rc=0 and
+    ``RESULT=false`` without it.
+
+    Asserted as EQUALITY between the two runs rather than against hardcoded
+    expectations, so this keeps meaning the same thing if the accepted spellings
+    change.
+    """
+    lax = _run(args)
+    strict = _run(args, strict=True)
+    assert strict.rc == lax.rc, (
+        f"{label}: exit {lax.rc} without `set -e` and {strict.rc} with it. "
+        f"An answer carried in an exit status is being propagated instead of "
+        f"captured. stderr={strict.stderr!r}"
+    )
+    assert strict.enabled == lax.enabled, (
+        f"{label}: the bind decision changed under `set -e` "
+        f"({lax.enabled} -> {strict.enabled})"
+    )
+    assert strict.forwarded == lax.forwarded, (
+        f"{label}: the forwarded arguments changed under `set -e` "
+        f"({lax.forwarded!r} -> {strict.forwarded!r})"
+    )

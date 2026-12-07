@@ -201,6 +201,16 @@ read_shared_flag() {
     local accepted="true/1/yes/y/on or false/0/no/n/off (case-insensitive), or no value at all"
 
     # One word list, folded to lower case, used by BOTH separators. Rule 1.
+    #
+    # ⚠ IT ANSWERS WITH ITS EXIT STATUS, SO EVERY CALL MUST CATCH IT. A bare
+    # `_shared_flag_word "$x"; w=$?` reads correctly and is one `set -e` away
+    # from being the silent failure this whole function exists to remove: this
+    # script sets no `-e` today, but under one, the "false" answer -- exit 1 --
+    # aborts the launcher before anything starts, with no message and no result.
+    # Measured on this function, driven with `--debug false`: under `set -e`,
+    # rc=1 and empty stdout; under `set +e`, rc=0 and `RESULT=false`. So both
+    # call sites below use `|| w=$?`, where the left-hand side of `||` is exempt
+    # from `-e` and the status is captured instead of propagating.
     _shared_flag_word() {   # 0=true 1=false 2=not a boolean word
         case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
             true|1|yes|y|on) return 0 ;;
@@ -225,14 +235,26 @@ read_shared_flag() {
         fi
 
         if [[ "$arg" == "$tag" ]]; then
-            local next=""
-            [ $((i+1)) -lt $n ] && next="${BIOENGINE_WORKER_ARGS[i+1]}"
-            if [ -z "$next" ] || [[ "$next" == -* ]]; then
+            # ⚠ "ABSENT" AND "EMPTY" ARE DIFFERENT ANSWERS, AND `-z` CONFLATES
+            # THEM. Asking `[ -z "$next" ]` read `--debug ""` as the trailing
+            # form: it turned the bind on, did NOT consume the empty token, and
+            # forwarded it, so the worker exited with `unrecognized arguments: `
+            # -- the exact death rule 2 exists to prevent, reached from a
+            # spelling this function had just accepted. A wrapper writing
+            # `--debug "$VAR"` with VAR unset hits it. So ask about the
+            # POSITION instead, and let an empty string fall through to the
+            # word check, which refuses it just as `--debug=` is refused.
+            local next="" has_next=0
+            if [ $((i+1)) -lt $n ]; then
+                has_next=1
+                next="${BIOENGINE_WORKER_ARGS[i+1]}"
+            fi
+            if [ $has_next -eq 0 ] || [[ "$next" == -* ]]; then
                 # Bare flag: nothing follows, or what follows is somebody
                 # else's argument. This is the trailing form, and it is ON.
                 READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue
             fi
-            _shared_flag_word "$next"; local w=$?
+            local w=0; _shared_flag_word "$next" || w=$?
             if [ "$w" -eq 0 ]; then
                 READ_SHARED_FLAG_RESULT=true; i=$((i+2)); continue
             elif [ "$w" -eq 1 ]; then
@@ -247,7 +269,7 @@ read_shared_flag() {
             exit 1
         elif [[ "$head" == "$tag" && "$arg" == *=* ]]; then
             local val="${arg#*=}"
-            _shared_flag_word "$val"; local w=$?
+            local w=0; _shared_flag_word "$val" || w=$?
             if [ "$w" -eq 0 ]; then
                 READ_SHARED_FLAG_RESULT=true; i=$((i+1)); continue
             elif [ "$w" -eq 1 ]; then
