@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import importlib.metadata
 import json
 import logging
@@ -87,6 +88,47 @@ _PROBE_UNDETERMINED = "undetermined"
 # server-side failure as a RemoteException whose str() is the remote traceback,
 # so without a bound one log line becomes a screen of it.
 _EXCEPTION_DETAIL_MAX_CHARS = 300
+
+
+def _token_expiry(token: Optional[str]) -> Optional[float]:
+    """The ``exp`` claim of a JWT as a Unix timestamp, or ``None``.
+
+    ⚠ THIS DOES NOT VERIFY THE SIGNATURE, and nothing may treat its answer as
+    proof a credential is good. The claim is whatever the bearer of the token
+    put there; only the server decides. It is read for one purpose: to explain
+    a refusal in words that name the actual cause. "Authentication error:
+    Signature verification failed" is what the server says for a token that
+    expired days ago, and it sends a reader looking at the server or the
+    network rather than at their own environment.
+
+    Returns ``None`` for anything this cannot read with certainty -- a token
+    that is not three dot-separated segments, a payload that is not base64url
+    JSON, an object without a numeric ``exp``. A credential it cannot read is
+    one it says nothing about, because a wrong claim of expiry would send the
+    reader somewhere else wrong.
+
+    ``bool`` is excluded deliberately: it is a subclass of ``int``, so a
+    payload carrying ``"exp": true`` would otherwise be read as the epoch.
+    """
+    if not token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1]
+    # JWT base64url strips the padding; b64decode wants it back.
+    payload += "=" * (-len(payload) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")))
+    except Exception:
+        return None
+    if not isinstance(claims, dict):
+        return None
+    exp = claims.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None
+    return float(exp)
+
 
 # How each cause reads in a sentence meant for a person. The identifiers above
 # are for code to branch on; printing one into operator text ("(not_served)")
@@ -699,6 +741,12 @@ class BioEngineWorker:
         self.server: Optional[RemoteService] = None
         self.workspace = workspace
         self._token = token or os.environ.get("HYPHA_TOKEN")
+        # Which of the two sources supplied it, recorded here because it cannot
+        # be worked out later: `_token` is overwritten by every token the worker
+        # mints for itself. Used only to make an expiry message actionable --
+        # "look at your environment" is the wrong advice for a token that was
+        # passed in explicitly, and the right advice for one that was not.
+        self._token_came_from_environment = not token and bool(self._token)
         # The credential the worker STARTED with, kept so it is never lost. _token below is
         # overwritten by each short-lived token the worker mints for itself, and that overwrite
         # used to destroy the only copy of this one: a worker whose minted token expired while
@@ -1257,6 +1305,44 @@ class BioEngineWorker:
             # Ping the data server to check connectivity; clear if unreachable
             await self._ping_data_server()
 
+    def _expired_credential_note(self) -> Optional[str]:
+        """A sentence naming an already-expired credential, or ``None``.
+
+        ``None`` means "nothing to say", which covers both a credential that is
+        fine and one whose expiry could not be read. It never means "the
+        credential is good" -- see ``_token_expiry``.
+
+        The sentence names the expiry time and where the credential came from,
+        because the two failures this is for look identical from the error
+        alone: a token passed in explicitly and a stale one inherited from the
+        environment. Only the second is fixed by looking at the environment,
+        and that is the one a reader does not think to check.
+        """
+        expires_at = _token_expiry(self._token)
+        if expires_at is None or expires_at > time.time():
+            return None
+        age_s = time.time() - expires_at
+        expired_on = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at))
+        # Whole days where there are any, because "604800 seconds ago" does not
+        # read as "this has been broken for a week".
+        if age_s >= 86400:
+            how_long = f"{int(age_s // 86400)} day(s) ago"
+        elif age_s >= 3600:
+            how_long = f"{int(age_s // 3600)} hour(s) ago"
+        else:
+            how_long = f"{int(age_s // 60)} minute(s) ago"
+        source = (
+            "the HYPHA_TOKEN environment variable"
+            if self._token_came_from_environment
+            else "the token passed to this worker"
+        )
+        return (
+            f"The credential in use EXPIRED {how_long}, at {expired_on} "
+            f"(read from its own unverified exp claim; it came from {source}). "
+            "A server refusing it is behaving correctly, so look at the "
+            "credential rather than at the server or the network."
+        )
+
     async def _connect_to_server(
         self,
         retry_budget_seconds: float = RECONNECT_BUDGET_S,
@@ -1297,19 +1383,35 @@ class BioEngineWorker:
                 self.logger.error(f"Error closing Hypha server connection: {e}")
 
         self.logger.info(f"Connecting to Hypha server at '{self.server_url}'...")
-        self.server = await connect_with_retry(
-            lambda: connect_to_server(
-                {
-                    "server_url": self.server_url,
-                    "token": self._token,
-                    "workspace": self.workspace,
-                    "client_id": self.client_id,
-                }
-            ),
-            description=f"Connection to Hypha server at '{self.server_url}'",
-            logger=self.logger,
-            total_seconds=retry_budget_seconds,
-        )
+        expired_note = self._expired_credential_note()
+        if expired_note:
+            # Said BEFORE the attempt, because the server's own refusal does not
+            # name expiry and the reader otherwise has nothing to go on. A
+            # warning rather than a refusal: the claim is unverified and the
+            # comparison is against THIS host's clock, so a skewed clock would
+            # otherwise block a credential the server is perfectly happy with.
+            self.logger.warning(expired_note)
+        try:
+            self.server = await connect_with_retry(
+                lambda: connect_to_server(
+                    {
+                        "server_url": self.server_url,
+                        "token": self._token,
+                        "workspace": self.workspace,
+                        "client_id": self.client_id,
+                    }
+                ),
+                description=f"Connection to Hypha server at '{self.server_url}'",
+                logger=self.logger,
+                total_seconds=retry_budget_seconds,
+            )
+        except Exception:
+            # Repeated next to the failure. The warning above can be thousands
+            # of lines back in a worker that has been reconnecting, and the
+            # refusal is the line a reader actually brings to someone else.
+            if expired_note:
+                self.logger.error(f"The connection was refused. {expired_note}")
+            raise
 
         # Check if provided token has admin permission level to generate new tokens
         try:
