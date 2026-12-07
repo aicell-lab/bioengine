@@ -345,6 +345,16 @@ class ModelCache:
         is worse than useless here — it answers **200 with ``[]``** for a
         workspace that does not exist, which reads as "a real, empty
         workspace".
+
+        **This depends on ``self.client`` following redirects.** Measured
+        2026-12-07: the endpoint answers **307** for every workspace, real or
+        not, and only the redirect target carries the discriminating status
+        (200 vs 404). ``__init__`` builds the client with
+        ``follow_redirects=True``, so the status read below is the final one.
+        Drop that flag and this probe returns ``None`` for EVERY workspace --
+        it would stop discriminating silently, degrading every unknown
+        workspace to "unknown model" rather than raising an error, which is
+        the safe direction but is not the behaviour this method claims.
         """
         url = f"{self.server_url}/{workspace}/services"
         try:
