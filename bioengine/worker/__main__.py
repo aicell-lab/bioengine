@@ -22,7 +22,7 @@ Key Features:
 
 Usage:
     python -m bioengine.worker --mode slurm --admin-users admin@institution.edu
-    python -m bioengine.worker --mode single-machine --debug
+    python -m bioengine.worker --mode single-machine --head-num-cpus 2 --debug
     python -m bioengine.worker --mode external-cluster --server-url https://custom.hypha.io
 
 Authentication:
@@ -46,7 +46,7 @@ Example Deployment:
     # 1. Start a datasets server in one terminal:
     #    python -m bioengine.datasets --data-dir /path/to/datasets --workspace-dir /shared/bioengine/workspace
     # 2. Start the worker with the same workspace directory to auto-detect the server:
-    #    python -m bioengine.worker --mode single-machine --workspace-dir /shared/bioengine/workspace
+    #    python -m bioengine.worker --mode single-machine --head-num-cpus 2 --workspace-dir /shared/bioengine/workspace
 
 Author: BioEngine Development Team
 License: MIT

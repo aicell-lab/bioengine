@@ -391,9 +391,9 @@ class RayCluster:
                     "(--head-num-cpus 2 is enough to start), or head_num_cpus="
                     "<count> if you are constructing RayCluster directly. There "
                     "is no usable default -- the default of 0 reserves the head "
-                    "node for coordination only, which no other node would then "
-                    "be available to do the work for. The other two modes get "
-                    "their workers elsewhere and are unaffected."
+                    "node for coordination only, and in this mode there is no "
+                    "other node to run tasks. The other two modes get their "
+                    "workers elsewhere and are unaffected."
                 )
 
             # Set cluster configuration
