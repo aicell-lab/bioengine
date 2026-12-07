@@ -16,6 +16,7 @@ time, Ray's accounting lag, or node startup — all of which make the real loop
 *slower* than this one, never faster, so a bound proved here is not optimistic.
 """
 
+import inspect
 import logging
 import time
 from types import SimpleNamespace
@@ -47,6 +48,18 @@ MAIN_HELD_SECONDS = RELEASE_THRESHOLD + 2 * CHECK_INTERVAL + CANCEL_TO_SUBMIT
 #: brake aimed at one can never be mistaken for a brake aimed at the other.
 GPU_SHAPE = (1, 1, 1)
 CPU_SHAPE = (0, 4, 1)
+
+#: What ``enable_gpu_churn_brake`` ships as, READ OFF PRODUCTION rather than
+#: restated here. The brake is disarmed by default and is expected to stay that
+#: way until a busy signal a short call cannot slip between exists. The
+#: equivalence case below runs on this value, so flipping the shipped default
+#: turns that case RED instead of letting it go on passing against a literal
+#: ``False`` nobody would have thought to update.
+SHIPPED_BRAKE_DEFAULT = (
+    inspect.signature(SlurmWorkers.__init__)
+    .parameters["enable_gpu_churn_brake"]
+    .default
+)
 
 
 class _Clock:
@@ -96,7 +109,19 @@ class _Loop:
     rather than silently taking a default.
     """
 
-    def __init__(self, clock, *, gpu_busy=False, max_workers=4):
+    def __init__(
+        self,
+        clock,
+        *,
+        gpu_busy=False,
+        max_workers=4,
+        enable_gpu_churn_brake=SHIPPED_BRAKE_DEFAULT,
+    ):
+        # Defaults to what PRODUCTION ships, so a stand-in built without an
+        # opinion is the shipped worker -- and a probe written against this
+        # harness measures the configuration that actually goes out. Every
+        # case below that is about the brake arms it explicitly instead.
+        self.enable_gpu_churn_brake = enable_gpu_churn_brake
         self.logger = logger
         self.clock = clock
 
@@ -259,7 +284,7 @@ async def test_a_parked_replica_does_not_make_the_cluster_settle(clocked, monkey
     simulation's step size instead of the behaviour, so the assertion is on the
     bound.
     """
-    loop = _Loop(clocked)
+    loop = _Loop(clocked, enable_gpu_churn_brake=True)
     await _run_for(loop, monkeypatch, ONE_HOUR)
 
     assert len(loop.releases) >= 1, (
@@ -278,7 +303,7 @@ async def test_the_release_threshold_is_not_weakened(clocked, monkeypatch):
     Every release in the run has to happen within one check interval of the
     threshold, exactly as it does today.
     """
-    loop = _Loop(clocked)
+    loop = _Loop(clocked, enable_gpu_churn_brake=True)
     await _run_for(loop, monkeypatch, ONE_HOUR)
 
     assert loop.releases, "no release to measure"
@@ -300,7 +325,7 @@ async def test_the_release_threshold_is_not_weakened(clocked, monkeypatch):
 
 async def test_a_replica_that_uses_its_gpu_is_never_released(clocked, monkeypatch):
     """A busy GPU is not a churn candidate, so nothing here may touch it."""
-    loop = _Loop(clocked, gpu_busy=True)
+    loop = _Loop(clocked, gpu_busy=True, enable_gpu_churn_brake=True)
     await _run_for(loop, monkeypatch, ONE_HOUR)
 
     assert loop.releases == [], "released a node whose GPU was doing work"
@@ -318,7 +343,7 @@ async def test_a_used_app_gets_its_gpu_back_after_a_genuine_idle_release(
     This is the case a blanket "do not resubmit" would break, so it is the one
     that decides whether the remedy is acceptable at all.
     """
-    loop = _Loop(clocked, gpu_busy=True)
+    loop = _Loop(clocked, gpu_busy=True, enable_gpu_churn_brake=True)
 
     # Phase 1: the app is called and keeps its GPU.
     await _run_for(loop, monkeypatch, 600)
@@ -357,8 +382,11 @@ async def test_a_used_app_gets_its_gpu_back_after_a_genuine_idle_release(
 class _Brake:
     """The minimum surface ``_note_gpu_release`` touches."""
 
-    def __init__(self, threshold=RELEASE_THRESHOLD):
+    def __init__(
+        self, threshold=RELEASE_THRESHOLD, enable_gpu_churn_brake=SHIPPED_BRAKE_DEFAULT
+    ):
         self.logger = logger
+        self.enable_gpu_churn_brake = enable_gpu_churn_brake
         self.scale_down_threshold = threshold
         self.gpu_observed_busy = set()
         self.submitted_shapes = {}
@@ -387,7 +415,7 @@ def test_the_brake_doubles_from_one_threshold_and_is_capped():
     the idle interval that earned it; the cap means a first caller arriving
     late still waits at most an hour.
     """
-    brake = _Brake()
+    brake = _Brake(enable_gpu_churn_brake=True)
     seen = []
     for n in range(1, 7):
         brake.shape_backoff_until.clear()
@@ -404,7 +432,7 @@ def test_a_release_after_real_work_clears_the_brake_outright():
     A node that did work and went quiet must not leave a brake behind, or an
     application in genuine use is denied the GPU it just earned.
     """
-    brake = _Brake()
+    brake = _Brake(enable_gpu_churn_brake=True)
     _release(brake, "parked", 0)
     assert brake.shape_unused_releases[GPU_SHAPE] == 1
     assert brake.shape_backoff_until[GPU_SHAPE] > 0
@@ -423,7 +451,7 @@ def test_real_work_clears_only_its_own_shape():
     that is still churning, so clearing both would hand the churning one a
     free resubmission.
     """
-    brake = _Brake()
+    brake = _Brake(enable_gpu_churn_brake=True)
     _release(brake, "gpu-parked", 0, shape=GPU_SHAPE)
     _release(brake, "cpu-parked", 0, shape=CPU_SHAPE)
     assert set(brake.shape_backoff_until) == {GPU_SHAPE, CPU_SHAPE}
@@ -440,7 +468,7 @@ def test_real_work_clears_only_its_own_shape():
 
 def test_each_shape_counts_its_own_doubling_ladder():
     """Two churning shapes must not accelerate each other's backoff."""
-    brake = _Brake()
+    brake = _Brake(enable_gpu_churn_brake=True)
     _release(brake, "a1", 0, shape=GPU_SHAPE)
     _release(brake, "b1", 0, shape=CPU_SHAPE)
     _release(brake, "a2", 0, shape=GPU_SHAPE)
@@ -460,7 +488,7 @@ def test_an_unrecorded_shape_brakes_nothing():
     Guessing one would aim it at an unrelated request, which is the defect
     this file's aiming cases exist to prevent. Nothing is braked instead.
     """
-    brake = _Brake()
+    brake = _Brake(enable_gpu_churn_brake=True)
     SlurmWorkers._note_gpu_release(brake, "adopted", "job-unknown", 0)
 
     assert brake.shape_backoff_until == {}, (
@@ -472,7 +500,7 @@ def test_an_unrecorded_shape_brakes_nothing():
 
 def test_a_quiet_cluster_forgets_a_brake_it_is_no_longer_about():
     """A stopped application must not hand its brake to the next one."""
-    brake = _Brake()
+    brake = _Brake(enable_gpu_churn_brake=True)
     _release(brake, "parked", 0, shape=GPU_SHAPE)
     _release(brake, "parked2", 0, shape=CPU_SHAPE)
     assert sum(brake.shape_unused_releases.values()) == 2
@@ -492,7 +520,7 @@ async def test_an_unmeasurable_gpu_is_not_counted_as_work():
     Letting it clear the brake would make a wedged node -- which cannot be
     released either, by the existing rule -- also silently re-enable churn.
     """
-    worker = _Loop(_Clock())
+    worker = _Loop(_Clock(), enable_gpu_churn_brake=True)
     worker.gpu_busy = None
     nodes = {
         "n1": {
@@ -586,8 +614,9 @@ class _ShapedView:
 class _Shaped:
     """A scale-up stand-in whose pending request has a configurable shape."""
 
-    def __init__(self, clock, required):
+    def __init__(self, clock, required, enable_gpu_churn_brake=SHIPPED_BRAKE_DEFAULT):
         self.logger = logger
+        self.enable_gpu_churn_brake = enable_gpu_churn_brake
         self.clock = clock
         self.required = required
         self.submitted = []
@@ -676,7 +705,7 @@ async def test_a_submission_in_between_does_not_steal_the_brake(clocked):
     One worker, one timeline. The earlier version of this case built a fresh
     harness per shape, which is exactly why it could not catch this.
     """
-    w = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    w = _Shaped(clocked, {"CPU": 1, "GPU": 1}, enable_gpu_churn_brake=True)
     gpu_job = await _ask(w)
     assert gpu_job is not None, "the GPU request was never submitted"
     assert w.submitted_shapes[gpu_job] == GPU_SHAPE
@@ -721,7 +750,7 @@ async def test_the_brake_lifts_when_its_own_window_expires(clocked):
 
     Without this, aiming the brake could be satisfied by one that never lifts.
     """
-    w = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    w = _Shaped(clocked, {"CPU": 1, "GPU": 1}, enable_gpu_churn_brake=True)
     job = await _ask(w)
     w._note_gpu_release("gpu-node", job, clocked.time())
     until = w.shape_backoff_until[GPU_SHAPE]
@@ -745,7 +774,11 @@ async def test_the_shape_key_survives_rays_float_resources(clocked):
     would never be found by the decision side. That failure is silent and
     looks exactly like the pre-brake behaviour, so it needs its own case.
     """
-    w = _Shaped(clocked, {"CPU": 1.0, "GPU": 1.0, "memory": 1024**3})
+    w = _Shaped(
+        clocked,
+        {"CPU": 1.0, "GPU": 1.0, "memory": 1024**3},
+        enable_gpu_churn_brake=True,
+    )
     job = await _ask(w)
     assert all(
         isinstance(v, int) for v in w.submitted_shapes[job]
@@ -839,7 +872,7 @@ async def test_a_braked_shape_last_in_the_pending_list_does_not_starve_the_other
     reaches the CPU item on its very first step and passes even on the
     unwalked code, which would make this a case that cannot fail.
     """
-    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1}, enable_gpu_churn_brake=True)
     clock = clocked
 
     # Brake the GPU shape the way a real churn would: a GPU node released
@@ -883,7 +916,7 @@ async def test_when_every_pending_shape_is_braked_nothing_is_provisioned(clocked
     did, the walk would have replaced a starvation bug with a brake that never
     holds, and no other case in this file would notice.
     """
-    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1}, enable_gpu_churn_brake=True)
     clock = clocked
 
     _release(worker, "node-a", clock.time(), shape=GPU_SHAPE, job="900")
@@ -910,7 +943,7 @@ async def test_the_hold_off_message_reports_the_longest_of_several_brakes(
     the shortest would tell an operator to wait 600s when the cluster is held
     for 2400s, which reads as the brake being broken when it is working.
     """
-    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1}, enable_gpu_churn_brake=True)
     clock = clocked
 
     # Three releases of the GPU shape, one of the CPU shape, so the GPU ladder
@@ -1013,3 +1046,117 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
     assert (
         w.submitted_shapes["still-queued"] == GPU_SHAPE
     ), "a queued job's pairing was rewritten rather than kept"
+
+
+# --------------------------------------------------------------------------- #
+# The config switch: with it off, this is main
+# --------------------------------------------------------------------------- #
+
+#: The parked-replica loop's submit/release schedule on origin/main
+#: ``a473c8ad``, in seconds from the first turn, MEASURED by running this file's
+#: own harness against that commit's ``slurm_workers.py``: the pre-brake
+#: ``_check_scale_up`` and ``_find_gpu_idle_nodes``, loaded side by side with the
+#: branch's and driven through the same ``_turn``. These are not a target and
+#: not a derivation -- they are what the unbraked loop does, which is the churn
+#: this row is about.
+MAIN_PARKED_SUBMISSIONS = [0, 499, 998, 1497, 1996, 2495, 2994, 3493]
+MAIN_PARKED_RELEASES = [439, 938, 1437, 1936, 2435, 2934, 3433]
+
+
+async def _schedule(loop, monkeypatch, seconds=ONE_HOUR):
+    """Run the loop and return its submit/release times relative to the start."""
+    t0 = loop.clock.time()
+    await _run_for(loop, monkeypatch, seconds)
+    return (
+        [round(t - t0) for t, _ in loop.submissions],
+        [round(t - t0) for t, _ in loop.releases],
+    )
+
+
+async def test_the_disarmed_brake_changes_no_submit_decision(clocked, monkeypatch):
+    """As shipped, the brake must not change a single scale-up decision.
+
+    The brake rests on one instantaneous power sample per monitoring turn, so a
+    call that starts and finishes between two samples is never seen and the
+    replica is braked for work it really did. Until a busy signal a short call
+    cannot slip between exists, the brake ships OFF, and "off" has to mean
+    *byte-for-byte the old behaviour*, not "mostly the old behaviour".
+
+    So this runs the worst case for the brake -- the parked replica, which is
+    the only scenario where an armed brake does anything at all -- on the
+    SHIPPED default, and pins the whole schedule against main's.
+
+    The armed arm at the end is what stops this being vacuous. An equivalence
+    assertion that passed under both settings would prove only that the
+    scenario never reaches the brake; here the same scenario under the same
+    harness demonstrably diverges the moment the switch is on.
+    """
+    assert SHIPPED_BRAKE_DEFAULT is False, (
+        "the GPU-churn brake is shipped ARMED. It may only be armed on a site "
+        "once the autoscaler has a busy signal a short call cannot fall "
+        "between -- an instantaneous per-turn power sample is not one, and "
+        "arming it costs an interactive app its GPU for 600s or more instead "
+        "of about 19s. If this default was changed deliberately, that decision "
+        "belongs on the record, not in a test's expectations."
+    )
+
+    disarmed = _Loop(clocked, enable_gpu_churn_brake=SHIPPED_BRAKE_DEFAULT)
+    submissions, releases = await _schedule(disarmed, monkeypatch)
+
+    assert submissions == MAIN_PARKED_SUBMISSIONS, (
+        "the disarmed brake changed a scale-up decision: the loop asked SLURM "
+        f"for a GPU at {submissions}, where main a473c8ad asks at "
+        f"{MAIN_PARKED_SUBMISSIONS}"
+    )
+    assert releases == MAIN_PARKED_RELEASES, (
+        f"the disarmed brake changed a release: {releases} against main's "
+        f"{MAIN_PARKED_RELEASES}"
+    )
+    assert disarmed.shape_backoff_until == {}, (
+        "the disarmed brake filed a hold-off anyway: "
+        f"{disarmed.shape_backoff_until!r}. Nothing reads it while the switch "
+        "is off, but a brake that keeps accumulating state is one flipped "
+        "default away from being live"
+    )
+    assert disarmed.shape_unused_releases == {}, (
+        f"the disarmed brake counted unused releases: "
+        f"{disarmed.shape_unused_releases!r}"
+    )
+
+    # The control. Same harness, same scenario, switch on -- and the schedule
+    # has to move, or the two assertions above are measuring nothing.
+    armed = _Loop(_Clock(), enable_gpu_churn_brake=True)
+    monkeypatch.setattr("bioengine.cluster.slurm_workers.time", armed.clock)
+    armed_submissions, _ = await _schedule(armed, monkeypatch)
+    assert armed_submissions != MAIN_PARKED_SUBMISSIONS, (
+        "the armed brake made the same decisions as main, so this scenario "
+        "never reaches the brake and the equivalence above is vacuous"
+    )
+    assert armed.shape_backoff_until, (
+        "the armed brake filed no hold-off, so the switch is not reaching the "
+        "code it is supposed to gate"
+    )
+
+
+async def test_a_busy_replica_is_untouched_by_the_switch_either_way(
+    clocked, monkeypatch
+):
+    """The other branch of ``check_scaling``, for completeness.
+
+    A replica that uses its GPU is never released, so the brake has nothing to
+    file and both settings must look exactly like main. Measured against the
+    same main arm: one submission, no release.
+    """
+    off = _Loop(clocked, gpu_busy=True, enable_gpu_churn_brake=SHIPPED_BRAKE_DEFAULT)
+    off_submissions, off_releases = await _schedule(off, monkeypatch)
+
+    on = _Loop(_Clock(), gpu_busy=True, enable_gpu_churn_brake=True)
+    monkeypatch.setattr("bioengine.cluster.slurm_workers.time", on.clock)
+    on_submissions, on_releases = await _schedule(on, monkeypatch)
+
+    assert (
+        off_submissions == on_submissions == [0]
+    ), f"a busy replica was resubmitted: off={off_submissions} on={on_submissions}"
+    assert (
+        off_releases == on_releases == []
+    ), f"a busy replica's GPU was released: off={off_releases} on={on_releases}"

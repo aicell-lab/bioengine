@@ -154,6 +154,10 @@ class _Sampler:
         # GPU-churn brake state. ``_find_gpu_idle_nodes`` records which nodes
         # were observed busy and reports each release to ``_note_gpu_release``,
         # so a stand-in without these is no longer a stand-in for it.
+        # Armed, so these cases keep exercising the release-reporting path.
+        # Production ships the brake OFF; that is pinned next door in
+        # test_slurm_gpu_churn_backoff.py.
+        self.enable_gpu_churn_brake = True
         self.gpu_observed_busy = set()
         self.submitted_shapes = {}
         self.shape_unused_releases = {}

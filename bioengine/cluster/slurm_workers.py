@@ -86,6 +86,7 @@ class SlurmWorkers:
         scale_down_check_interval_seconds: int = 60,  # Check for idle workers every 60 seconds
         scale_down_threshold_seconds: int = 300,  # 5 minutes of idleness before scale down
         grace_period: int = 60,  # Grace period for job cancellation
+        enable_gpu_churn_brake: bool = False,  # OFF: see _note_gpu_release
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -123,6 +124,21 @@ class SlurmWorkers:
             scale_down_check_interval_seconds: Interval in seconds between scaling checks
             scale_down_threshold_seconds: Idle time in seconds before scaling down
             grace_period: Grace period in seconds for job cancellation
+            enable_gpu_churn_brake: Arm the GPU-churn brake. **Defaults to False
+                and is expected to stay off.** The brake stops the autoscaler
+                re-provisioning a GPU for a replica that was given one and never
+                used it, which saves real allocation on a parked deployment. The
+                reason it is off is that the "was it used" evidence is a single
+                instantaneous GPU-power sample per monitoring turn, so a call
+                that starts and finishes between two samples is never seen. For
+                an interactive app that is the normal case, and with the brake
+                armed such an app waits at least twice the scale-down threshold
+                for its next GPU instead of about one turn. Arming it needs a
+                busy signal a short call cannot slip between -- Ray Serve
+                request counts mapped to the node -- which does not exist yet.
+                With this off the scaler's submit decisions are the ones it made
+                before the brake existed; ``test_the_disarmed_brake_changes_no_submit_decision``
+                is what holds that true.
             log_file: Optional log file to write logs to
             debug: Enable debug logging
 
@@ -197,6 +213,7 @@ class SlurmWorkers:
         self.scale_down_check_interval = scale_down_check_interval_seconds
         self.scale_down_threshold = scale_down_threshold_seconds
         self.grace_period = grace_period
+        self.enable_gpu_churn_brake = bool(enable_gpu_churn_brake)
 
         # Initialize state variables
         self.last_scale_up_time = 0
@@ -1324,6 +1341,16 @@ class SlurmWorkers:
         under, and guessing one would aim it at an unrelated request.
         """
         shape = self.submitted_shapes.pop(job_id, None)
+
+        # DISARMED unless a site opted in. The pop above still runs, so the
+        # pairing is cleaned up either way and the dict cannot grow just because
+        # the brake is off; what is skipped is FILING a brake. Returning here
+        # rather than checking the flag at the consult site is deliberate: no
+        # brake is ever recorded, so there is no state for a later code path to
+        # read by mistake, and ``shape_backoff_until`` stays empty on a disarmed
+        # worker -- which is the invariant the equivalence test asserts.
+        if not self.enable_gpu_churn_brake:
+            return
 
         if node_id in self.gpu_observed_busy:
             if shape is not None:
