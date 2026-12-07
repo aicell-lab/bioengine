@@ -505,10 +505,24 @@ prompt head *and* the AIS decoder, so its sessions serve both annotation and
 (`with_segmentation_decoder=False`). That is the right choice when the labels
 are good for prompting but not for whole-image instance segmentation. It runs
 on the same composed runtime (no extra GPU; `MODEL_FINETUNE_BACKENDS=microsam`
-enables both). Its sessions serve `compute_embedding` and `get_onnx_model`.
-They refuse `infer` with `[refusal:feature_unsupported] [feature:automatic_segmentation]`,
-whatever model type the call names. Its export is micro-SAM's SAM-only package
-(prompt inputs, no decoder). `get_training_capabilities()` lists every
+enables both). Its sessions refuse `infer` with
+`[refusal:feature_unsupported] [feature:automatic_segmentation]`, whatever
+model type the call names, and its export is micro-SAM's SAM-only package
+(prompt inputs, no decoder).
+
+⚠ **The fine-tuned prompt head is not yet served to the browser.**
+`get_onnx_model` takes no session: it always exports the BASE model's prompt
+decoder for the model type. Meanwhile `compute_embedding(session_id=...)`
+returns embeddings from the session's FINE-TUNED encoder. A page that pairs the
+two decodes fine-tuned embeddings with the base decoder, a mixed-weights
+pairing. This applies to `microsam` sessions too. Until the decoder is served
+per session, an interactive session's improvement reaches users only through
+its exported package. Also: `infer(model_id=...)` on an exported interactive
+package is NOT refused by the feature check, because the package reports
+micro-SAM's own model type (`vit_b_lm`, not `vit_b_lm-interactive`). The
+call reaches the runtime, where there is no decoder for it to run.
+
+`get_training_capabilities()` lists every
 registered trainer under `trainers`, and every model under `models` with its
 `backend` (the trainer name) and `allowlisted`.
 
@@ -522,7 +536,7 @@ app's source. The trainer app registers a service exposing:
 |---|---|---|
 | `describe()` | yes | `{head_address, gpu?: {available, total_mb, device_name}}` |
 | `prepare_data(session_id, train, val, params)` | yes | a dict that may carry references in `train_images` / `train_labels` / `val_images` / `val_labels` |
-| `train(session_id, model_type, params)` | yes | returns as soon as the job has STARTED (anything); raise to refuse it |
+| `train(session_id, model_type, params)` | yes | returns as soon as the job has STARTED (anything); raise to refuse it. `status` must know the session by the time `train` returns: the first poll follows at once, and `UNKNOWN` then ends the run |
 | `status(session_id)` | yes | see below |
 | `stop(session_id)` | no | stops the job; without it, `stop_training` only marks the run stopped here |
 | `evaluate(images, model_type, checkpoint, generate_kwargs)` | yes | see below |
@@ -626,7 +640,7 @@ application_env_vars={"*": {
         "training_params": ["n_epochs", "learning_rate"],   # optional
         "min_gpu_memory_mb": 0,                   # optional
     }]),
-    "MODEL_FINETUNE_TRAINER_ALLOWLIST": "microsam,cellpose,stardist",
+    "MODEL_FINETUNE_TRAINER_ALLOWLIST": "microsam,microsam-interactive,cellpose,stardist",
 }}
 ```
 
@@ -639,7 +653,9 @@ application_env_vars={"*": {
   that do not all report a head address, are refused rather than risk splitting
   a run. A value containing `:` fails the deployment.
 - **The allow-list decides which registered trainers may train**, and so which
-  the training page may offer. A name that is not a registered trainer fails the
+  the training page may offer. It names TRAINERS, not runtimes:
+  `microsam-interactive` is its own entry, so an allow-list written before that
+  trainer existed (e.g. `microsam,cellpose`) leaves it switched off. A name that is not a registered trainer fails the
   deployment (so a typo cannot silently refuse the intended trainer). Unset or
   empty means the built-ins only, so
   registering a trainer does not by itself make it trainable; `*` allows every
