@@ -277,6 +277,93 @@ class AnnotationBroker:
             raise PermissionError("This requires a logged-in user.")
         return caller
 
+    # === screening grants ===
+    #
+    # A screening link lets somebody annotate a NAMED handful of a dataset's
+    # images and nothing else. It cannot be a platform token: Hypha permissions
+    # come from workspace scope and cannot be narrowed below it, so any token
+    # able to write this dataset's annotations carries the whole workspace's
+    # reach. The capability is the broker's own and is checked on every request.
+    #
+    # THE GUARD IS AN ALLOW-LIST. Only the methods that take a
+    # `screening_token` parameter accept one, and every other method keeps
+    # refusing an identity-less caller exactly as before. Enumerating instead
+    # what a screening token may NOT do would leave each new method defaulting
+    # to permitted, which is how the narrow scope gets quietly widened later by
+    # work that never thought about screening at all.
+
+    async def _screening_grant(
+        self, artifact_id: str, handle: Any, *, by_id: bool = False
+    ) -> Any:
+        """The stored grant document, or None.
+
+        `by_id` picks which handle this is: the bearer token (from a link) or
+        the non-secret screening id (from the issuing agent). Both resolve to
+        the same file, because the id IS the token's sha256.
+        """
+        path = (
+            core.screening_grant_path_for_id(handle)
+            if by_id
+            else core.screening_grant_path(handle)
+        )
+        if path is None:
+            # A malformed handle must not be distinguishable from an unknown
+            # one, so this returns None and the caller reports `unknown`
+            # rather than "your token is the wrong shape".
+            return None
+        return await self._read_json_file(artifact_id, path, None)
+
+    async def _authorise_image(
+        self,
+        context: Optional[Dict[str, Any]],
+        artifact_id: str,
+        image_stem: str,
+        screening_token: Optional[str],
+        minimum: str,
+    ) -> tuple:
+        """`(metadata, caller, role)` for a request about ONE image.
+
+        With no screening token this is exactly `_require_role`, so every
+        existing caller is unaffected. With one, the grant decides, and the
+        caller becomes the grant's synthetic annotator -- which is derived from
+        the grant rather than supplied, so whoever holds the link cannot choose
+        who the work appears to come from.
+
+        The refusal names a STABLE CODE first, because a page has to be able to
+        tell "expired" from "revoked" without matching an English sentence.
+        """
+        if not screening_token:
+            return self._require_role(context, artifact_id, minimum)
+        meta = self._metadata_or_raise(artifact_id)
+        grant = await self._screening_grant(artifact_id, screening_token)
+        code = core.screening_grant_refusal(
+            grant, artifact_id=artifact_id, image_stem=image_stem, now=time.time()
+        )
+        if code is not None:
+            raise PermissionError(f"{code}: {core.screening_refusal_message(code)}")
+        parsed = core.parse_screening_grant(grant)
+        return meta, {"id": parsed["annotator_id"], "email": None}, "screening"
+
+    async def _finished_stems(
+        self, artifact_id: str, user_folder: str, stems: List[str]
+    ) -> Dict[str, float]:
+        """Which of *stems* this annotator has marked finished, and when.
+
+        Read one file per stem rather than by listing the directory. A listing
+        is paginated, so a bound on it would be a cap that decides the answer,
+        and under-reading would report an unfinished screening as finished --
+        the direction that matters, since only a finished image may be scored.
+        """
+        out: Dict[str, float] = {}
+        for stem in stems:
+            doc = await self._read_json_file(
+                artifact_id, core.finished_state_path(user_folder, stem), None
+            )
+            at = core.parse_finished_state(doc)
+            if at is not None:
+                out[stem] = at
+        return out
+
     # === artifact-manager helpers ===
     # Call-shape notes (see colab_service.py / micro-sam's entry.py):
     #   - get_file needs KEYWORD args (artifact_id=..., file_path=...) — this
@@ -3570,6 +3657,13 @@ class AnnotationBroker:
         image_stem: str = Field(
             ..., description="Image stem (filename without extension)."
         ),
+        screening_token: Optional[str] = Field(
+            None,
+            description=(
+                "A screening link's token. Authorises this ONE image if the "
+                "link covers it and is neither expired nor revoked."
+            ),
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Where to read one image from. Featherweight first call for the
@@ -3599,7 +3693,9 @@ class AnnotationBroker:
         role check, and never stored in the artifact (design §12).
         """
         artifact_id = self._canonical_id(artifact_id)
-        meta, _caller, _role = self._require_role(context, artifact_id, "public")
+        meta, _caller, _role = await self._authorise_image(
+            context, artifact_id, image_stem, screening_token, "public"
+        )
         entry = await self._image_entry(artifact_id, image_stem)
 
         if not core.image_entry_is_local(entry):
@@ -3748,13 +3844,22 @@ class AnnotationBroker:
         image_stem: str = Field(
             ..., description="Image stem (filename without extension)."
         ),
+        screening_token: Optional[str] = Field(
+            None,
+            description=(
+                "A screening link's token. Authorises writing an annotation "
+                "for this ONE image, attributed to the link's own identity."
+            ),
+        ),
         context=None,
     ) -> Dict[str, Any]:
         artifact_id = self._canonical_id(artifact_id)
         """Presigned PUT URLs for a new (png, geojson) annotation pair,
         sharing one server-generated UTC timestamp. Also upserts
         ``label_<label>/users.json`` with the caller's identity."""
-        meta, caller, _role = self._require_role(context, artifact_id, "annotator")
+        meta, caller, _role = await self._authorise_image(
+            context, artifact_id, image_stem, screening_token, "annotator"
+        )
         if not any(l.get("name") == label for l in meta.get("labels", [])):
             raise ValueError(f"Unknown label '{label}' for dataset '{artifact_id}'.")
 
@@ -3803,6 +3908,251 @@ class AnnotationBroker:
             "timestamp": timestamp,
             "png_put_url": minted["png"],
             "geojson_put_url": minted["geojson"],
+        }
+
+    # === screening links ===
+
+    @bioengine.method(context=True)
+    async def mint_screening_link(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        image_stems: List[str] = Field(
+            ...,
+            description=(
+                "The ONLY images this link may read or annotate. Every one "
+                "must already be in the dataset."
+            ),
+        ),
+        ttl_hours: float = Field(
+            24.0,
+            description=(
+                "How long the link lives, in hours. Capped at 168 (seven days); "
+                "a larger value is reduced to the cap rather than refused."
+            ),
+        ),
+        base_url: str = Field(
+            "https://bioimage.io",
+            description="Origin of the annotate page the link should point at.",
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """A link somebody can annotate a few named images through, and nothing else.
+
+        ⚠ THE RETURNED URL IS A BEARER CREDENTIAL. Whoever holds it can write
+        annotations for the images it names, with no account and no further
+        check. That is what it is for, and it is why the scope is narrow, the
+        lifetime is short and capped, and it can be revoked. Do not post one
+        publicly, and do not treat it as read-only: it is write access to the
+        images it lists.
+
+        Minting is a SHARING act, so it needs `manager`, the same bar as
+        changing who can see a dataset.
+
+        Every named image is checked to exist before anything is written. A
+        link for an image that is not there would mint successfully and then
+        refuse the annotator, who has no way to tell that from a bug.
+
+        The token is returned ONCE and is never stored: the grant document is
+        keyed by its sha256, so this value cannot be recovered afterwards. Keep
+        it, or mint another. The `screening_id` is that sha256 and is NOT a
+        credential -- it is the handle for `get_screening_progress` and
+        `revoke_screening_link`.
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        self._require_role(context, artifact_id, "manager")
+        caller = self._ctx_user(context)
+
+        stems = sorted({s for s in (image_stems or []) if isinstance(s, str) and s})
+        if not stems:
+            raise ValueError("A screening link must name at least one image.")
+        known = await self._image_manifest(artifact_id)
+        missing = [s for s in stems if s not in known]
+        if missing:
+            raise ValueError(
+                f"Not in dataset '{artifact_id}': {', '.join(missing)}. "
+                "A screening link may only name images that are already there."
+            )
+
+        token = core.new_screening_token()
+        token_hash = core.screening_token_hash(token)
+        grant = core.screening_grant_document(
+            artifact_id=artifact_id,
+            image_stems=stems,
+            issuer=caller["id"],
+            token_hash=token_hash,
+            minted_at=time.time(),
+            ttl_s=float(ttl_hours) * 3600.0,
+        )
+        path = core.screening_grant_path(token)
+
+        async def _write():
+            await self._write_json_file(artifact_id, path, grant)
+
+        await self._ensure_staged(artifact_id, _write)
+
+        alias = artifact_id.split("/")[-1]
+        url = (
+            f"{base_url.rstrip('/')}/#/bioengine/annotate"
+            f"?dataset={alias}&screening={token}"
+        )
+        return {
+            "url": url,
+            "token": token,
+            "screening_id": token_hash,
+            "artifact_id": artifact_id,
+            "image_stems": stems,
+            "annotator_id": grant["annotator_id"],
+            "expires_at": grant["expires_at"],
+            "capped": float(ttl_hours) * 3600.0 > core.SCREENING_GRANT_MAX_TTL_S,
+        }
+
+    @bioengine.method(context=True)
+    async def revoke_screening_link(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        screening_id: str = Field(
+            ..., description="The `screening_id` returned when the link was minted."
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Withdraw a screening link. Idempotent.
+
+        A TOMBSTONE, not a deletion: the grant stays and records when it was
+        revoked, so a holder who follows the dead link is told it was withdrawn
+        rather than that it never existed. Deleting the document would collapse
+        those two answers into one.
+
+        Annotations already saved through the link are NOT touched. Revoking
+        stops further writing; it is not a way to undo somebody's work.
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        self._require_role(context, artifact_id, "manager")
+        path = core.screening_grant_path_for_id(screening_id)
+        if path is None:
+            raise ValueError("That is not a screening id.")
+        doc = await self._read_json_file(artifact_id, path, None)
+        if core.parse_screening_grant(doc) is None:
+            raise FileNotFoundError(
+                f"No screening link '{screening_id}' on '{artifact_id}'."
+            )
+        already = doc.get("revoked_at") is not None
+        updated = core.revoke_screening_grant(doc, revoked_at=time.time())
+
+        async def _write():
+            await self._write_json_file(artifact_id, path, updated)
+
+        if not already:
+            await self._ensure_staged(artifact_id, _write)
+        return {
+            "screening_id": screening_id,
+            "revoked_at": updated["revoked_at"],
+            "already_revoked": already,
+        }
+
+    @bioengine.method(context=True)
+    async def get_screening_progress(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        screening_id: str = Field(
+            ..., description="The `screening_id` returned when the link was minted."
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """How far a screening has got: per image, whether it is FINISHED.
+
+        Counted over the link's own images only. The same dataset can be
+        screened twice and a logged-in colleague may be annotating it as well,
+        so intersecting with the grant is what stops an unrelated image being
+        finished from making this screening look complete.
+
+        "Finished" is an explicit state somebody set, not "an annotation file
+        exists". The two are different claims, and only the first one may be
+        used to score a model: in a mask diff a proposal the annotator never
+        reached is indistinguishable from one they accepted, so scoring an
+        unfinished image flatters the model.
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        self._require_role(context, artifact_id, "manager")
+        path = core.screening_grant_path_for_id(screening_id)
+        if path is None:
+            raise ValueError("That is not a screening id.")
+        doc = await self._read_json_file(artifact_id, path, None)
+        parsed = core.parse_screening_grant(doc)
+        if parsed is None:
+            raise FileNotFoundError(
+                f"No screening link '{screening_id}' on '{artifact_id}'."
+            )
+        folder = core.sanitize_user_id(parsed["annotator_id"])
+        finished = await self._finished_stems(
+            artifact_id, folder, parsed["image_stems"]
+        )
+        progress = core.screening_progress(doc, finished_stems=finished)
+        now = time.time()
+        progress.update(
+            {
+                "screening_id": screening_id,
+                "artifact_id": artifact_id,
+                "annotator_id": parsed["annotator_id"],
+                "expires_at": parsed["expires_at"],
+                "revoked_at": parsed["revoked_at"],
+                # The link's own liveness, so a caller seeing "1 of 2" can tell
+                # "still going" from "stopped with one left".
+                "usable": core.screening_grant_refusal(
+                    doc,
+                    artifact_id=artifact_id,
+                    image_stem=parsed["image_stems"][0],
+                    now=now,
+                )
+                is None,
+                "finished_at": finished,
+            }
+        )
+        return progress
+
+    @bioengine.method(context=True)
+    async def mark_image_finished(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        image_stem: str = Field(
+            ..., description="Image stem (filename without extension)."
+        ),
+        screening_token: Optional[str] = Field(
+            None,
+            description=(
+                "A screening link's token, when the annotator arrived through "
+                "a link rather than signing in."
+            ),
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Record that this annotator considers this image done.
+
+        Per (image, annotator), so one person finishing an image says nothing
+        about anybody else's work on it. Idempotent in effect, but it does
+        refresh the instant: a re-save after more drawing genuinely finished
+        again, and the later timestamp is the true one.
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        _meta, caller, _role = await self._authorise_image(
+            context, artifact_id, image_stem, screening_token, "annotator"
+        )
+        # Refuse an image that is not in the dataset rather than writing a
+        # state file for a stem nobody can annotate.
+        await self._image_entry(artifact_id, image_stem)
+        folder = core.sanitize_user_id(caller["id"])
+        path = core.finished_state_path(folder, image_stem)
+        doc = core.finished_state_document(finished_at=time.time())
+
+        async def _write():
+            await self._write_json_file(artifact_id, path, doc)
+
+        await self._ensure_staged(artifact_id, _write)
+        return {
+            "artifact_id": artifact_id,
+            "image_stem": image_stem,
+            "annotator": folder,
+            "state": "finished",
+            "finished_at": doc["finished_at"],
         }
 
     @bioengine.method(context=True)

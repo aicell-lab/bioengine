@@ -3500,6 +3500,10 @@ SCREENING_ANNOTATOR_PREFIX = "screening-"
 # 32 bytes of entropy, urlsafe-base64 -> 43 characters from [A-Za-z0-9_-].
 SCREENING_TOKEN_BYTES = 32
 SCREENING_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{40,128}$")
+# sha256 hex as `hexdigest()` writes it: lowercase, exactly 64 characters. The
+# anchors are load-bearing -- `re.match` alone would accept a valid hash with
+# "/../x" glued on the end, which is precisely the escape being refused.
+SCREENING_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _SCREENING_ANNOTATOR_RE = re.compile(
     r"^" + re.escape(SCREENING_ANNOTATOR_PREFIX) + r"[0-9a-f]{12}$"
 )
@@ -3564,6 +3568,26 @@ def screening_grant_path(token: Any) -> Optional[str]:
     if digest is None:
         return None
     return f"{SCREENING_DIR}/{digest}.json"
+
+
+def screening_grant_path_for_id(screening_id: Any) -> Optional[str]:
+    """``.screening/<screening_id>.json`` for a WELL-FORMED id, else None.
+
+    The screening id is sha256(token): not reversible, so it is safe to hand
+    back to the issuing agent as the handle it uses to ask about a link and to
+    revoke it, which is better than making it pass the bearer secret around.
+
+    It is also a caller-supplied string that becomes part of a file path, so
+    the shape is checked rather than cleaned. A REFUSAL, not a sanitised path:
+    no legitimate caller needs a lenient reading of this, so quietly repairing
+    ``../manifest`` into something harmless would hide the bug that produced it
+    while leaving the next shape to be discovered the hard way.
+    """
+    if not isinstance(screening_id, str) or isinstance(screening_id, bool):
+        return None
+    if not SCREENING_ID_RE.match(screening_id):
+        return None
+    return f"{SCREENING_DIR}/{screening_id}.json"
 
 
 def screening_annotator_id(token_hash: str) -> str:

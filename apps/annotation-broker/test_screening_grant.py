@@ -398,3 +398,58 @@ def test_finished_state_path_is_per_user_and_per_image():
     assert a != b and a != c and b != c
     assert a.startswith(core.ANNOTATION_STATE_DIR + "/")
     assert a.endswith(".json")
+
+
+# --- looking a grant up by its NON-SECRET id ------------------------------
+#
+# The agent that minted a link needs to ask about it and to revoke it, and
+# making it hand back the bearer secret to do so would spread the secret
+# around for no gain. sha256(token) is not reversible, so it is safe to return
+# and safe to use as the handle. It is also an attacker-supplied string that
+# becomes part of a FILE PATH, which is the whole reason these cases exist.
+
+
+def test_the_screening_id_is_the_token_hash():
+    token = core.new_screening_token()
+    by_token = core.screening_grant_path(token)
+    by_id = core.screening_grant_path_for_id(core.screening_token_hash(token))
+    assert by_token == by_id
+
+
+def test_a_screening_id_that_is_not_a_hash_is_refused():
+    for bad in (
+        None,
+        "",
+        17,
+        True,
+        "a" * 63,
+        "a" * 65,
+        "A" * 64,  # uppercase hex is not what we write
+        "g" * 64,  # not hex at all
+        "a" * 32 + "-" * 32,
+    ):
+        assert core.screening_grant_path_for_id(bad) is None, bad
+
+
+@pytest.mark.parametrize(
+    "attack",
+    [
+        "../manifest",
+        "../../secrets",
+        "..%2fmanifest",
+        "a/../../../etc/passwd",
+        "./" + "a" * 62,
+        "a" * 64 + "/../../x",
+        "a" * 64 + "\x00.json",
+    ],
+)
+def test_a_screening_id_cannot_escape_the_screening_directory(attack):
+    """A refusal, not a sanitised path: there is no legitimate caller who needs
+    a lenient reading of this, so cleaning the input would only hide a bug."""
+    assert core.screening_grant_path_for_id(attack) is None
+
+
+def test_a_well_formed_id_stays_inside_the_screening_directory():
+    path = core.screening_grant_path_for_id("b" * 64)
+    assert path == f"{core.SCREENING_DIR}/{'b' * 64}.json"
+    assert ".." not in path
