@@ -250,6 +250,38 @@ def test_the_session_closed_cause_is_distinct_from_every_other():
     assert len(messages) == 4, messages
 
 
+def test_the_phrase_alone_does_not_license_saying_hypha_answered():
+    """Without the marker that the payload came off the wire, it is not an answer.
+
+    ``_PROBE_SESSION_CLOSED``'s sentence opens "Hypha answered that ...", so
+    matching on the wording alone would let a LOCAL failure that happens to
+    borrow those words be published as the server's verdict. That is this whole
+    change's defect pointed at a third system, and it is the reason the
+    classifier wants the phrase *and* hypha-rpc's ``RemoteError:`` marker --
+    which rpc.py prepends only when decoding an error object off the wire.
+
+    Measured in the worker image: nothing under site-packages raises this
+    phrase locally today, so this test is about the dependency set changing,
+    not about a failure anyone has seen. It still has to hold, because what
+    makes the sentence true is the marker and not the phrase.
+
+    The required fallback is ``undetermined`` -- cause not established -- and
+    specifically NOT ``unreachable``: "Hypha may well still be serving it" is
+    the claim that started this row.
+    """
+    local_echo = Exception("Connection has already been closed (client: local)")
+
+    assert classify_probe_failure(local_echo) == _PROBE_UNDETERMINED
+
+    message = probe_failure_message(SERVICE_ID, local_echo)
+    assert "Hypha answered" not in message, message
+    assert "session has been closed" not in message, message
+    assert "may well still be serving" not in message, message
+    # And it must still carry the words it did get, or the fallback is the
+    # blank-slot defect in yet another shape.
+    assert "already been closed" in message, message
+
+
 def test_the_servers_real_wording_is_still_recognised():
     """The narrowing must not cost the case it exists for.
 

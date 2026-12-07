@@ -143,6 +143,22 @@ _PROBE_SERVER_SAID_ABSENT = ("service not found",)
 # "connection is closed".
 _PROBE_SERVER_SAID_SESSION_CLOSED = ("has already been closed",)
 
+# ⚠ AND THE PHRASE ALONE IS NOT ENOUGH TO SAY "HYPHA ANSWERED". The sentence
+# this cause produces opens by asserting the server spoke, so something has to
+# attest that it did -- otherwise a local error whose text happens to contain
+# the phrase above would be reported as the server's answer, which is this
+# change's own defect aimed at a third system.
+#
+# hypha-rpc supplies exactly that attestation, structurally rather than by
+# wording: it prepends this marker ONLY when decoding an `_rtype == "error"`
+# object off the wire (hypha_rpc 0.21.40, rpc.py:3762-3768), so its presence
+# means the payload was produced remotely and handed to us. Measured in the
+# 0.16.159 worker image: no module under site-packages raises the phrase above
+# at all, so today nothing local reaches this branch -- but that is a fact
+# about one dependency set, not an invariant, and the requirement below is what
+# keeps the claim true when it changes.
+_PROBE_SERVER_ANSWER_MARKERS = ("remoteerror:",)
+
 # Transport failures that arrive as a plain exception type rather than an
 # OSError, so the type test alone cannot see them. hypha-rpc surfaces a dead or
 # closed connection this way, which is the single most likely real cause of a
@@ -284,7 +300,18 @@ def classify_probe_failure(error: BaseException) -> str:
         return _PROBE_NOT_SERVED
     # BEFORE the transport list, because this one IS an answer: the server is
     # telling us about our session, not failing to be reached.
-    if any(phrase in text for phrase in _PROBE_SERVER_SAID_SESSION_CLOSED):
+    #
+    # BOTH halves are required. The phrase says WHAT happened; the marker is
+    # what attests that the server is who said it, and the sentence this cause
+    # produces claims exactly that. A phrase-only match would let a local error
+    # borrowing the same words be reported as Hypha's answer.
+    #
+    # If the marker ever stops appearing, this falls through to
+    # `_PROBE_UNDETERMINED` -- which says the cause was not established, rather
+    # than naming the wrong one. That is the direction it has to fail in.
+    if any(phrase in text for phrase in _PROBE_SERVER_SAID_SESSION_CLOSED) and any(
+        marker in text for marker in _PROBE_SERVER_ANSWER_MARKERS
+    ):
         return _PROBE_SESSION_CLOSED
     if any(phrase in text for phrase in _PROBE_TRANSPORT_WORDS):
         return _PROBE_UNREACHABLE
