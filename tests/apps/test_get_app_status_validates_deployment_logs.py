@@ -161,9 +161,20 @@ async def test_the_map_validator_refuses_without_a_cluster_call():
     deleted, and this arm still requires the raise as well.
 
     What is NEW here is that ``check_connection.assert_not_called()`` can now be
-    the assertion that fails. Measured: moving the validator to after
-    ``check_connection`` leaves every arm on the empty fixture green, and fails
-    THIS one on that assertion.
+    the assertion that fails, so this arm names the CAUSE and not just the
+    symptom. Measured, moving the map validator to after ``check_connection``:
+
+    - this arm fails on ``assert_not_called`` -- "the validator ran, but only
+      after the cluster was queried", which is the actual change;
+    - the empty-fixture arm fails too, but on ``Failed: DID NOT RAISE
+      ValueError``, because that move also carries the validator past the early
+      return, so on that fixture it never runs at all. True verdict, wrong
+      cause.
+
+    So the empty-fixture arm is not blind to this mutation; it just mis-explains
+    it. An earlier draft of this docstring claimed "leaves every arm on the
+    empty fixture green", which is false -- and a test whose text overstates
+    what was measured is the exact defect this file was rewritten to remove.
     """
     manager = _make_manager_with_an_application()
 
