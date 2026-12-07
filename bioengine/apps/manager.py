@@ -552,15 +552,28 @@ def _status_unavailable(application_id: str, reason: str) -> Dict[str, Any]:
     ``message`` carries the reason AND the bound because the two-key shape has
     nowhere else to say why, and a card that can only say "unavailable" is the
     same dead end the bound was meant to fix.
+
+    ⚠ TWO SENTENCES THIS MESSAGE USED TO CARRY WERE REMOVED BECAUSE THEY WERE
+    NOT TRUE, both found in review.
+
+    * "The other applications in this reply are unaffected" is false exactly
+      when it matters most. A stall inside the shared proxy actor serialises
+      every application's read behind it (see ``bounded_status``), so the
+      realistic stall makes EVERY entry unavailable -- and each one would then
+      have printed that the others were fine. It is also vacuous in a
+      single-application reply, where there are no others.
+    * "Re-read this application on its own to see the error directly" is false
+      because a single-application call goes through this same bounded path and
+      returns this same entry again. The underlying exception reaches the
+      WORKER LOG, with a traceback, which is where the message now points.
     """
     return {
         "status": APP_STATUS_UNAVAILABLE,
         "message": (
-            f"Status for '{application_id}' could not be read: {reason}. The "
-            f"other applications in this reply are unaffected. Re-read this "
-            f"application on its own with "
-            f"get_app_status(application_ids=['{application_id}']) to see the "
-            f"error directly."
+            f"Status for '{application_id}' could not be read: {reason}. This "
+            f"says nothing about whether the application is healthy -- only "
+            f"that this worker could not determine it. The worker log carries "
+            f"the underlying cause, with a traceback where there was one."
         ),
     }
 
@@ -5381,15 +5394,29 @@ class AppsManager:
         Each application's status is read under its own time bound. If one
         application's read does not finish, or raises, that application's entry
         becomes ``{"status": "STATUS_UNAVAILABLE", "message": <the reason and the
-        bound>}`` and EVERY OTHER application's status is still returned in full.
-        So this call always returns, and it names the application it could not
-        read instead of failing as a whole.
+        bound>}`` rather than failing the call, so a caller learns which
+        application could not be read instead of losing the whole reply.
 
         ``STATUS_UNAVAILABLE`` means "this worker could not determine the status",
         NOT "the application is unhealthy" — it is the one status value that says
         nothing about the application itself, and an entry carrying it has no
-        ``deployments`` key. Re-read that application on its own
-        (``application_ids=[...]``) to see the underlying error.
+        ``deployments`` key and no ``service_ids``, so check an entry's ``status``
+        before indexing into it. The underlying cause goes to the worker log,
+        with a traceback where there was one; re-reading that one application on
+        its own does NOT surface it, because a single-application call takes this
+        same bounded path.
+
+        ⚠ THE BOUND DOES NOT GUARANTEE THAT THE OTHER APPLICATIONS SURVIVE, and
+        the case where it does not is the likely one. It bounds the
+        per-application read's own await, so it covers a stall in this process
+        and anything the proxy actor has already returned from. It cannot cancel
+        work running inside that actor, which is single-threaded — so a read that
+        stalls THERE holds the one thread, every other application's read queues
+        behind it, and they can be reported unavailable too. Reads this method
+        makes before the per-application fan-out are outside any bound at all.
+        A reply in which every application is ``STATUS_UNAVAILABLE`` is therefore
+        a real and expected outcome, and it points at the worker or the cluster
+        rather than at the applications.
 
         Consistency Validation:
         The method validates deployment state by comparing internal tracking with
@@ -5659,6 +5686,35 @@ class AppsManager:
         #
         # `asyncio.wait_for` CANCELS the inner coroutine on expiry, so a wedged
         # application does not keep running behind the reply.
+        #
+        # ⚠ WHAT THIS BOUND DOES **NOT** COVER, and the limitation is the common
+        # case rather than an exotic one, so do not read the paragraph above as
+        # "one stuck application can never cost the others their status".
+        #
+        # `wait_for` cancels the local await. It cannot cancel work already
+        # running inside a Ray actor. `BioEngineProxyActor` is created with no
+        # `max_concurrency` (see `ray_cluster.py`) and every one of its methods
+        # is a plain `def`, so Ray serialises it onto ONE worker thread. A
+        # per-application read reaches it three times -- `get_deployment_logs`,
+        # `get_app_self_registration` and `get_reported_token_issued_at` -- so an
+        # application whose read stalls INSIDE that actor holds the single thread,
+        # every other application's actor call queues behind it, and they time
+        # out too. Measured in review: with the stall inside the shared actor,
+        # all three applications came back unavailable, survivors included.
+        #
+        # Worse, the two reads this method makes BEFORE the gather --
+        # `get_serve_instance_details` and `get_all_death_causes` -- are outside
+        # any bound at all, so the NEXT call queues behind the same stall before
+        # it reaches this wrapper.
+        #
+        # So what is fixed here is precisely: a stall or an exception in the
+        # per-application read's own await, which includes anything in this
+        # process and anything the proxy actor has already returned from. What
+        # remains is a stall inside the proxy actor itself, which needs a bound
+        # on the actor side (or an actor that is not single-threaded) and is
+        # tracked separately. `test_a_stall_inside_the_shared_actor_is_not_fixed`
+        # PINS the unfixed behaviour, so whoever fixes it finds a red arm telling
+        # them what changed rather than a silent improvement.
         async def bounded_status(application_id: str) -> Dict[str, Any]:
             try:
                 return await asyncio.wait_for(
@@ -5676,8 +5732,7 @@ class AppsManager:
             except asyncio.TimeoutError:
                 self.logger.error(
                     f"Status read for application '{application_id}' exceeded "
-                    f"{_PER_APP_STATUS_TIMEOUT_SECONDS:g}s and was abandoned; "
-                    "the other applications in this reply are unaffected"
+                    f"{_PER_APP_STATUS_TIMEOUT_SECONDS:g}s and was abandoned"
                 )
                 return _status_unavailable(
                     application_id,
@@ -5689,9 +5744,16 @@ class AppsManager:
                 # discarded every other application's status. Reported in the
                 # same shape as a timeout: the caller cannot act differently on
                 # the distinction, and the message carries which it was.
+                #
+                # `exc_info=True` because this branch catches PROGRAMMING errors
+                # too, and without it one would be reduced to a single line of
+                # `type: str` -- quieter than the unhandled raise it replaces,
+                # which is a bad trade. The status entry tells the caller to look
+                # here, so the traceback has to actually be here.
                 self.logger.error(
                     f"Status read for application '{application_id}' failed: "
-                    f"{type(e).__name__}: {e}"
+                    f"{type(e).__name__}: {e}",
+                    exc_info=True,
                 )
                 return _status_unavailable(application_id, f"{type(e).__name__}: {e}")
 
