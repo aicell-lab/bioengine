@@ -264,24 +264,60 @@ async def test_a_third_image_is_refused_and_says_why(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_another_dataset_is_refused_with_the_same_token(monkeypatch):
-    b, _docs = _broker(monkeypatch)
+async def test_another_dataset_is_refused_as_the_wrong_dataset(monkeypatch):
+    """The dataset check refuses a grant that NAMES a different dataset.
+
+    This arm has to build the one state the live route cannot reach, and that
+    is the whole reason it is written this way. The grant document is read from
+    the dataset being asked about, so pointing a dataset-A token at dataset B
+    normally finds NO document and is refused as `unknown` -- see the arm
+    below, which pins that. `unknown` is a fine answer and arguably the better
+    one (it says nothing about whether the token exists elsewhere), but it
+    exercises the LOOKUP, not the dataset comparison.
+
+    So this copies the grant into the other dataset's store. Now the document
+    IS found there and the only thing left to refuse on is the `artifact_id`
+    the document itself names, which is what `screening_grant_refusal` is being
+    asked about. The assertion is strict in BOTH directions: `wrong_dataset`
+    must be present and `unknown` must be absent, so the arm cannot pass by
+    falling back to a missing file.
+    """
+    b, docs = _broker(monkeypatch)
     out = await _mint(b)
-    # The grant document is read from the dataset being asked about, so the
-    # cross-dataset arm must put the SAME grant in the other dataset too --
-    # otherwise it would pass merely because the file was not found, and would
-    # not test the dataset check at all.
-    _b2, docs = _broker(monkeypatch)
     grant_path = core.screening_grant_path(out["token"])
+    assert grant_path, "the token must have a well-formed grant path"
+    stored = docs.get((ARTIFACT, grant_path))
+    assert stored is not None, "minting must have written a grant for ARTIFACT"
+    docs[(OTHER_ARTIFACT, grant_path)] = dict(stored)
+
     with pytest.raises(PermissionError) as e:
         await _image(b, "img-001", out["token"], artifact_id=OTHER_ARTIFACT)
     msg = str(e.value)
-    assert (
-        core.SCREENING_REFUSED_WRONG_DATASET in msg
-        or core.SCREENING_REFUSED_UNKNOWN in msg
-    ), msg
-    assert grant_path  # the path is well-formed; the refusal is about scope
-    assert docs is not None
+    assert core.SCREENING_REFUSED_WRONG_DATASET in msg, msg
+    assert core.SCREENING_REFUSED_UNKNOWN not in msg, msg
+
+
+@pytest.mark.asyncio
+async def test_another_dataset_with_no_grant_of_its_own_is_refused_as_unknown(
+    monkeypatch,
+):
+    """The LIVE shape of cross-dataset reuse, pinned as `unknown`.
+
+    Measured against a real broker on a live worker: a token minted for one
+    dataset, presented against another, is refused `screening_unknown` rather
+    than `screening_wrong_dataset`, because grants live under the dataset they
+    were minted for and there is simply no document to find. This arm exists so
+    that behaviour is a decision on the record instead of an accident, and so
+    that the arm above cannot quietly become the only cross-dataset coverage.
+    """
+    b, docs = _broker(monkeypatch)
+    out = await _mint(b)
+    grant_path = core.screening_grant_path(out["token"])
+    assert (OTHER_ARTIFACT, grant_path) not in docs
+
+    with pytest.raises(PermissionError) as e:
+        await _image(b, "img-001", out["token"], artifact_id=OTHER_ARTIFACT)
+    assert core.SCREENING_REFUSED_UNKNOWN in str(e.value), str(e.value)
 
 
 @pytest.mark.asyncio
