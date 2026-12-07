@@ -157,6 +157,9 @@ class _Sampler:
         self.gpu_observed_busy = set()
         self.unused_gpu_releases = 0
         self.scale_up_backoff_until = 0
+        self.scale_up_backoff_logged = False
+        self.last_scale_up_shape = None
+        self.churned_shape = None
 
     async def _sample_gpu_is_busy(self, job_id):
         self.probed.append(job_id)

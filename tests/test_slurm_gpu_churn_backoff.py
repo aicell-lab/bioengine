@@ -117,6 +117,9 @@ class _Loop:
         self.gpu_observed_busy = set()
         self.unused_gpu_releases = 0
         self.scale_up_backoff_until = 0
+        self.scale_up_backoff_logged = False
+        self.last_scale_up_shape = None
+        self.churned_shape = None
 
         # --- the simulated world -------------------------------------------
         #: node_id -> slurm job id, or empty when the replica is unscheduled.
@@ -341,6 +344,9 @@ class _Brake:
         self.gpu_observed_busy = set()
         self.unused_gpu_releases = 0
         self.scale_up_backoff_until = 0
+        self.scale_up_backoff_logged = False
+        self.last_scale_up_shape = None
+        self.churned_shape = None
 
 
 def test_the_brake_doubles_from_one_threshold_and_is_capped():
@@ -434,6 +440,9 @@ async def test_the_reset_runs_before_the_scale_down_cooldown_can_skip_it():
             self.gpu_observed_busy = {"old"}
             self.unused_gpu_releases = 3
             self.scale_up_backoff_until = time.time() + 3600
+            self.scale_up_backoff_logged = False
+            self.last_scale_up_shape = None
+            self.churned_shape = None
             self.ray_cluster = SimpleNamespace(cluster_status_history=None)
 
         async def get_num_worker_jobs(self):
@@ -450,3 +459,116 @@ async def test_the_reset_runs_before_the_scale_down_cooldown_can_skip_it():
         "an early return"
     )
     assert quiet.scale_up_backoff_until == 0
+
+
+# --------------------------------------------------------------------------- #
+# The brake must be aimed, not cluster-wide
+# --------------------------------------------------------------------------- #
+
+
+class _Shaped:
+    """A scale-up stand-in whose pending request has a configurable shape."""
+
+    def __init__(self, clock, required):
+        self.logger = logger
+        self.clock = clock
+        self.required = required
+        self.submitted = []
+
+        self.worker_creation_task = None
+        self.last_scale_up_time = 0
+        self.scale_up_cooldown = 0
+        self.max_workers = 4
+        self.default_num_cpus = 1
+        self.default_num_gpus = 0
+        self.default_mem_in_gb_per_cpu = 1
+        self.default_time_limit = "01:00:00"
+        self.further_slurm_args = ""
+
+        self.gpu_observed_busy = set()
+        self.unused_gpu_releases = 0
+        self.scale_up_backoff_until = 0
+        self.scale_up_backoff_logged = False
+        self.last_scale_up_shape = None
+        self.churned_shape = None
+        self.scale_down_threshold = RELEASE_THRESHOLD
+
+        self.ray_cluster = SimpleNamespace(
+            status={
+                "cluster": {
+                    "pending_resources": {
+                        "total": 1,
+                        "actors": [{"required_resources": self.required}],
+                        "tasks": [],
+                        "jobs": [],
+                    }
+                }
+            },
+            cluster_status_history=None,
+        )
+
+    async def get_num_worker_jobs(self):
+        return 0
+
+    def _note_gpu_release(self, node_id, current_time):
+        return SlurmWorkers._note_gpu_release(self, node_id, current_time)
+
+
+async def _ask(worker):
+    async def fake_add_worker(**kwargs):
+        worker.submitted.append(kwargs)
+
+    worker._add_worker = fake_add_worker
+    await SlurmWorkers._check_scale_up(worker)
+    if worker.worker_creation_task is not None:
+        await worker.worker_creation_task
+        worker.worker_creation_task = None
+
+
+async def test_a_braked_gpu_shape_does_not_hold_up_cpu_only_work(clocked):
+    """A parked GPU replica must not stall the rest of the cluster.
+
+    The brake is armed by a GPU release that never did work; a CPU-only
+    pending request is a different question and has to be satisfied at once.
+    """
+    gpu = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    await _ask(gpu)
+    assert len(gpu.submitted) == 1, "the GPU request was never submitted"
+    gpu._note_gpu_release("n1", clocked.time())
+    assert gpu.scale_up_backoff_until > clocked.time(), "the brake was not armed"
+
+    # Same worker state, but the pending work now asks for CPUs only.
+    cpu = _Shaped(clocked, {"CPU": 4})
+    cpu.unused_gpu_releases = gpu.unused_gpu_releases
+    cpu.scale_up_backoff_until = gpu.scale_up_backoff_until
+    cpu.churned_shape = gpu.churned_shape
+    await _ask(cpu)
+
+    assert len(cpu.submitted) == 1, (
+        "CPU-only pending work was refused a worker by a brake earned by a GPU "
+        "replica -- the brake is being applied cluster-wide, not to the shape "
+        "that churned"
+    )
+    assert cpu.submitted[0]["num_gpus"] == 0
+
+
+async def test_the_brake_still_holds_the_shape_that_churned(clocked):
+    """The control for the test above: the aimed brake must still bite.
+
+    Without this, scoping the brake could satisfy the previous test by never
+    braking anything at all.
+    """
+    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    await _ask(worker)
+    worker._note_gpu_release("n1", clocked.time())
+
+    again = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    again.unused_gpu_releases = worker.unused_gpu_releases
+    again.scale_up_backoff_until = worker.scale_up_backoff_until
+    again.churned_shape = worker.churned_shape
+    await _ask(again)
+
+    assert again.submitted == [], (
+        "the GPU shape that was just released unused was provisioned again "
+        "immediately -- the brake no longer applies to anything"
+    )
