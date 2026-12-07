@@ -91,8 +91,9 @@ Examples:
   # SLURM HPC deployment with autoscaling
   %(prog)s --mode slurm --max-workers 10 --admin-users admin@institution.edu
 
-  # Single-machine development deployment  
-  %(prog)s --mode single-machine --debug --workspace-dir ./workspace
+  # Single-machine development deployment
+  # (--head-num-cpus is required in this mode: the head node runs the tasks)
+  %(prog)s --mode single-machine --head-num-cpus 2 --debug --workspace-dir ./workspace
 
   # Connect to existing Ray cluster
   %(prog)s --mode external-cluster --head-node-address 10.0.0.100
@@ -336,7 +337,9 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         type=int,
         metavar="COUNT",
         help="Number of CPU cores allocated to the head node for task execution. "
-        "Set to 0 to reserve head node for coordination only.",
+        "Set to 0 to reserve head node for coordination only. REQUIRED above 0 "
+        "in --mode single-machine, where the head node is the only node that "
+        "can run tasks; the default of 0 is refused there.",
     )
     ray_cluster_group.add_argument(
         "--head-num-gpus",
