@@ -334,11 +334,11 @@ def test_the_WEIGHT_HANDING_methods_are_the_gated_ones():
 
 
 def test_the_README_tells_a_reader_that_sharing_the_id_shares_the_run():
-    """DONE WHEN 2. The decision is only recorded if a reader can find it.
+    """The rule is only recorded if a reader can find it.
 
-    Checked as text because that is what the clause asks for -- a reader
-    learning, from the app's own documentation, that an identifier grants this
-    and cannot be taken back.
+    Checked as text because what matters is what a reader learns -- from the
+    app's own documentation, that an identifier grants this and cannot be
+    taken back.
     """
     readme = pathlib.Path(__file__).with_name("README.md").read_text().lower()
     for phrase, why in (
@@ -349,7 +349,7 @@ def test_the_README_tells_a_reader_that_sharing_the_id_shares_the_run():
 
 
 def test_the_TUTORIAL_says_it_too_where_the_id_is_first_obtained():
-    """DONE WHEN 2, the other half.
+    """The other half: the README is not the only place the rule has to appear.
 
     The README is where somebody looks for a rule; the notebook is where
     somebody first holds an identifier and is about to paste it to a colleague.

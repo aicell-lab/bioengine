@@ -53,7 +53,7 @@ REQUIRED_MODE = 0o600
 
 
 def test_THE_WRITER_NAMES_THE_MODE_ITSELF():
-    """DONE WHEN 1's "one DOCUMENTED mode", and the document has to be where the
+    """There is ONE documented mode, and the document has to be where the
     next change is made. A review found 0o600 appeared only in this test file
     and in its docstring, while `training.py`'s long comment at the mkstemp call
     explained atomicity and said nothing about the mode.
@@ -106,7 +106,7 @@ def test_a_NEW_status_file_is_created_0o600(store):
 
 
 def test_THE_WRITER_SETS_THE_MODE_ITSELF_on_a_PERMISSIVE_temp_file(store, monkeypatch):
-    """DONE WHEN 1's "the writer REQUESTS the mode", asserted behaviourally.
+    """The writer REQUESTS the mode rather than inheriting it, asserted behaviourally.
 
     This replaces a substring grep for `os.fchmod(fd, STATUS_FILE_MODE)` in the
     writer's source. A review defeated that grep by COMMENTING THE LINE OUT: the
