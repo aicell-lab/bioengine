@@ -61,9 +61,24 @@ _DEAD_ACTOR_QUERY_LIMIT = 10_000
 #: rotation ceiling. The largest real stream measured while this was written was
 #: a few hundred lines, so it is far above anything seen in practice.
 #:
-#: When it does bite, the OLDEST bytes are the ones dropped, the stream resumes
-#: at a whole line, and the first line says how many bytes went. It is a stated
-#: limit, not a silent one.
+#: When it does bite, the OLDEST bytes are the ones dropped and the first line
+#: says how many bytes went. It is a stated limit, not a silent one.
+#:
+#: The stream then resumes at a whole line WHENEVER ONE SURVIVES. Two details
+#: make that hold as far as it does. The trim is keyed on whether any bytes were
+#: dropped, not on whether the retained total came out over this number -- those
+#: differ, because the whole-chunk eviction stops at ``>=`` and so can leave the
+#: total exactly here, where a trim conditioned on ``> this`` is skipped just
+#: when the front has in fact been cut. And it is skipped when the last dropped
+#: byte was itself a newline, since the retained bytes then already begin on a
+#: whole line and trimming would discard an intact one.
+#:
+#: What it does NOT guarantee: a single line longer than the retained window
+#: leaves no newline to trim to, so the stream opens mid-line -- possibly on
+#: U+FFFD, from a split multi-byte character. Nothing is dropped silently, the
+#: omitted-bytes line is still there, but that first line is a fragment. One
+#: Ray log line is normally well under a megabyte; a multi-megabyte single line
+#: means something upstream printed a payload rather than a message.
 _MAX_LOG_BYTES_PER_STREAM = 4 * 1024 * 1024
 
 date_format = "%Y-%m-%d %H:%M:%S %Z"
@@ -1682,6 +1697,11 @@ class BioEngineProxyActor:
         kept: List[bytes] = []
         kept_bytes = 0
         dropped_bytes = 0
+        # Whether the LAST byte dropped off the front was itself a newline, in
+        # which case what survives already starts at a whole line and the trim
+        # below must not run. Without this, dropping a chunk that happens to end
+        # on a newline costs the whole first retained line.
+        dropped_ended_on_newline = False
         truncated_by: Optional[str] = None
         try:
             for chunk in get_log(
@@ -1699,9 +1719,11 @@ class BioEngineProxyActor:
                 # keeps this cheap: the alternative, trimming a single buffer on
                 # every chunk, re-copies the retained bytes once per chunk read.
                 while kept and kept_bytes - len(kept[0]) >= _MAX_LOG_BYTES_PER_STREAM:
-                    dropped_bytes += len(kept[0])
-                    kept_bytes -= len(kept[0])
-                    kept.pop(0)
+                    evicted = kept.pop(0)
+                    dropped_bytes += len(evicted)
+                    kept_bytes -= len(evicted)
+                    if evicted:
+                        dropped_ended_on_newline = evicted.endswith(b"\n")
         except Exception as e:
             if not kept:
                 raise
@@ -1714,12 +1736,41 @@ class BioEngineProxyActor:
         raw = b"".join(kept)
         if len(raw) > _MAX_LOG_BYTES_PER_STREAM:
             overflow = len(raw) - _MAX_LOG_BYTES_PER_STREAM
+            # This cut is the later one, so it, not the eviction above, decides
+            # where the retained region now begins. ``overflow >= 1`` here.
+            dropped_ended_on_newline = raw[overflow - 1 : overflow] == b"\n"
             raw = raw[overflow:]
             dropped_bytes += overflow
+        if dropped_bytes and not dropped_ended_on_newline:
             # Start at a whole line. The cut lands wherever the byte count falls,
             # so without this the first line is a fragment of one -- and, if the
             # cut split a multi-byte character, a fragment opening with U+FFFD.
             # A reader cannot tell that from a line the replica really wrote.
+            #
+            # ⚠ KEYED ON dropped_bytes, NOT ON len(raw) > the limit. The two are
+            # not the same condition, and the difference was a live defect. The
+            # fragment comes from dropping bytes off the FRONT, which the
+            # whole-chunk eviction above also does -- and that loop stops at
+            # ``>=``, so it can leave the retained bytes EXACTLY at the limit.
+            # ``len(raw) > limit`` is then false, no trim ran, and the stream
+            # opened on a fragment: with full 64 KiB chunks that is every
+            # stream over the limit whose read also stopped partway, not a rare
+            # boundary case. Keying on "did anything get dropped" also leaves a
+            # COMPLETE log of exactly the limit alone -- which a bare ``>=``
+            # here would have trimmed and then mislabelled as truncated, since
+            # the notice below fires on the same counter.
+            #
+            # ⚠ AND SKIPPED when the last dropped byte was a newline: the
+            # retained bytes already open on a whole line, so trimming would
+            # throw an intact line away. "Some bytes were dropped" does not
+            # imply "the front is now mid-line".
+            #
+            # The one case this cannot honour is a single line longer than the
+            # retained window: ``find`` returns -1, there is no newline to trim
+            # to, and the stream opens mid-line. Discarding everything would be
+            # worse than a fragment, so the fragment is kept and the limit is
+            # stated rather than guaranteed away -- see the note on
+            # _MAX_LOG_BYTES_PER_STREAM.
             newline = raw.find(b"\n")
             if newline != -1:
                 dropped_bytes += newline + 1
