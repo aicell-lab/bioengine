@@ -16,8 +16,13 @@ result on ``bioimageio.core.test_model``, and re-zip; no package rewrite.
 
 ``license`` in the request is not honoured — ``export_sam_model`` hard-codes
 CC-BY-4.0 on the RDF.
+
+One thing is NOT left to micro-sam: the ``concatenable`` flag on the input axes
+it declares. See ``_input_axes_not_concatenable`` — without that, no micro-sam
+export validates at all, on either of its two paths.
 """
 
+import contextlib
 import json
 import shutil
 import sys
@@ -88,6 +93,125 @@ def _slug(name: str) -> str:
     return "-".join(p for p in keep.split("-") if p) or "micro-sam"
 
 
+# The input axes micro-sam declares are patched to ``concatenable=False`` before
+# its description is built. Both of these are the ones the two failing checks
+# read; nothing else is touched.
+_PATCHED_INPUT_AXES = ("SpaceInputAxis", "IndexInputAxis")
+
+_PATCH_INERT_NOTE = (
+    "export_axis_patch_inert: micro-sam built no input axis through this "
+    "worker's shim, so the concatenable default was not applied. This is NOT "
+    "failed here on purpose: an unpatched description either validates (nothing "
+    "was needed) or raises the upstream error (visible, and the same failure as "
+    "before this workaround existed), so inertness cannot produce a package that "
+    "is quietly wrong. It does mean the workaround is no longer load-bearing and "
+    "should be re-checked against the installed micro-sam."
+)
+
+
+class _NonConcatenableInputAxes:
+    """A stand-in for the ``spec`` module micro-sam builds its axes with.
+
+    Everything is forwarded to the real ``bioimageio.spec.model.v0_5`` except the
+    two input-axis constructors, which get ``concatenable=False`` when the caller
+    did not say. An explicit value from the caller always wins, so this can only
+    fill a gap and never overrides a decision micro-sam actually made.
+    """
+
+    def __init__(self, real):
+        self._real = real
+        self.axes_defaulted = 0
+
+    def __getattr__(self, name):  # everything we do not override
+        return getattr(self._real, name)
+
+    def _axis(self, name, args, kwargs):
+        if "concatenable" not in kwargs:
+            kwargs = dict(kwargs, concatenable=False)
+            self.axes_defaulted += 1
+        return getattr(self._real, name)(*args, **kwargs)
+
+    def SpaceInputAxis(self, *args, **kwargs):  # noqa: N802 - mirrors spec's name
+        return self._axis("SpaceInputAxis", args, kwargs)
+
+    def IndexInputAxis(self, *args, **kwargs):  # noqa: N802 - mirrors spec's name
+        return self._axis("IndexInputAxis", args, kwargs)
+
+
+@contextlib.contextmanager
+def _input_axes_not_concatenable():
+    """Make micro-sam declare its input axes as NOT concatenable, while exporting.
+
+    WITHOUT THIS NO MICRO-SAM EXPORT VALIDATES, on either of micro-sam's two
+    paths, at any image size. ``concatenable`` is a field on an input axis whose
+    default is ``"reproducible"``, and micro-sam never sets it, so every
+    parameterized axis it declares is concatenable by default. Two separate rules
+    about concatenable axes then reject the description inside
+    ``spec.ModelDescr(...)``, before any package file exists:
+
+    * The automatic-instance-segmentation path raises ``inputs[image].axes[y]:
+      test_tensor axis size N must be larger than minimum size N for
+      concatenable='reproducible'``. micro-sam sets the minimum to the test
+      image's own shape on purpose, to stop the spec's size probes cropping
+      instances — and that same image is the test tensor, so the two are equal by
+      construction and no image size can satisfy it.
+    * The interactive path raises ``Concatenable input axes must be referenced by
+      an output axis size: [...]`` naming the prompt and embedding axes, which
+      exist only on that path and which no output axis references.
+
+    Both checks read ``axis.concatenable`` and nothing else, so turning it off is
+    the whole fix, and the validator names that remedy itself ("Either set
+    ``concatenable: false`` for these input axes"). It is also the honest
+    statement about this model: SAM embeds a whole image, and a list of clicks is
+    not something to tile over.
+
+    This is a LOCAL WORKAROUND for an upstream defect, applied here because
+    nothing we can pass to ``export_sam_model`` reaches the axes — they are built
+    inside ``_build_model_description``, whose signature has no axis, minimum,
+    halo or separate-test-image parameter.
+
+    The patch is on ``model_export``'s module-level ``spec`` name rather than on
+    the ``bioimageio.spec`` module itself, so no other importer of the spec can
+    see it, and it is restored on the way out even if the export raises.
+    """
+    import bioimageio.spec.model.v0_5 as spec
+    from micro_sam.bioimageio import model_export
+
+    for name in _PATCHED_INPUT_AXES:
+        cls = getattr(spec, name, None)
+        fields = getattr(cls, "model_fields", None) or {}
+        if "concatenable" not in fields:
+            raise RuntimeError(
+                f"export_axis_patch_unsupported: bioimageio.spec's {name} has no "
+                "'concatenable' field, so this worker cannot keep micro-sam's "
+                "description out of the validator's concatenable rules. Refusing "
+                "before the export rather than failing later with an upstream "
+                "error that says nothing about this."
+            )
+
+    shim = _NonConcatenableInputAxes(spec)
+    # Prove the mechanism works on this spec version before relying on it: a
+    # shim that silently stopped injecting would otherwise look identical to a
+    # micro-sam that no longer needs it.
+    probe = shim.SpaceInputAxis(
+        id=spec.AxisId("y"), size=spec.ParameterizedSize(min=2, step=1)
+    )
+    if probe.concatenable is not False:
+        raise RuntimeError(
+            "export_axis_patch_unsupported: constructing an input axis through "
+            f"this worker's shim left concatenable={probe.concatenable!r}, so the "
+            "default is not reaching the axis."
+        )
+    shim.axes_defaulted = 0
+
+    original = model_export.spec
+    model_export.spec = shim
+    try:
+        yield shim
+    finally:
+        model_export.spec = original
+
+
 def _test_model_gate(pkg_dir: Path) -> None:
     from bioimageio.core import test_model
 
@@ -122,15 +246,18 @@ def main(session_id: str, export_dir: str) -> None:
         export_kwargs["authors"] = authors
 
     zip_path = export_path / f"{_slug(name)}.zip"
-    export_sam_model(
-        image=image,
-        label_image=label_image,
-        model_type=model_type,
-        name=name,
-        output_path=str(zip_path),
-        checkpoint_path=str(ckpt),
-        **export_kwargs,
-    )
+    with _input_axes_not_concatenable() as axes:
+        export_sam_model(
+            image=image,
+            label_image=label_image,
+            model_type=model_type,
+            name=name,
+            output_path=str(zip_path),
+            checkpoint_path=str(ckpt),
+            **export_kwargs,
+        )
+    if not axes.axes_defaulted:
+        print(_PATCH_INERT_NOTE, flush=True)
 
     pkg_dir = export_path / "package"
     if pkg_dir.exists():
