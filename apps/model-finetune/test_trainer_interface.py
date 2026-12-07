@@ -96,6 +96,15 @@ def test_the_serving_schema_still_lists_exactly_the_built_in_model_types():
         "cpsam",
         "cpdino",
         "cpdino-vitb",
+        "vit_l_lm-interactive",
+        "vit_b_lm-interactive",
+        "vit_t_lm-interactive",
+        "vit_l_em_organelles-interactive",
+        "vit_b_em_organelles-interactive",
+        "vit_t_em_organelles-interactive",
+        "vit_b-interactive",
+        "vit_l-interactive",
+        "vit_h-interactive",
     )
 
 
@@ -130,6 +139,14 @@ class _FakeRuntime:
         self.calls.append(("export_bioimageio", kw["session_id"]))
         return {"package_dir": "/x", "zip": "/x.zip", "zip_size": 1, "files": []}
 
+    async def encode(self, **kw):
+        self.calls.append(("encode", kw["model_type"]))
+        return {"model_type": kw["model_type"]}
+
+    async def base_checkpoint_status(self, model_type):
+        self.calls.append(("base_checkpoint_status", model_type))
+        return {"model_type": model_type, "parts": []}
+
 
 @pytest.fixture
 def stage_spy(monkeypatch):
@@ -162,7 +179,12 @@ def _builtin_app():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "model_type, trainer", [("vit_b_lm", "microsam"), ("cpsam", "cellpose")]
+    "model_type, trainer",
+    [
+        ("vit_b_lm", "microsam"),
+        ("cpsam", "cellpose"),
+        ("vit_b_lm-interactive", "microsam-interactive"),
+    ],
 )
 async def test_each_BUILT_IN_trains_through_prepare_data_and_train(
     stage_spy, monkeypatch, model_type, trainer
@@ -203,9 +225,12 @@ async def test_each_BUILT_IN_trains_through_prepare_data_and_train(
     assert training.read_status(sid)["status"] == "COMPLETED", training.read_status(sid)
     assert stage_spy == [(trainer, "prepare_data"), (trainer, "train")]
     assert laid_out == [(sid, 1, (16, 16))]
-    composed = inst.runtime if trainer == "microsam" else inst.cellpose_runtime
-    other = inst.cellpose_runtime if trainer == "microsam" else inst.runtime
-    assert composed.calls == [("train", model_type)]
+    on_microsam = trainer.startswith("microsam")
+    composed = inst.runtime if on_microsam else inst.cellpose_runtime
+    other = inst.cellpose_runtime if on_microsam else inst.runtime
+    # The runtime is asked in its own model type: the interactive trainer's
+    # "-interactive" names exist only in front of it.
+    assert composed.calls == [("train", model_type.replace("-interactive", ""))]
     assert other.calls == []
 
 
@@ -255,7 +280,7 @@ def test_the_registry_holds_the_built_ins_as_registered_trainers():
     reg = trainers.build_registry(
         handles={}, enabled={"microsam", "cellpose"}, environ={}
     )
-    assert reg.names() == ["microsam", "cellpose"]
+    assert reg.names() == ["microsam", "cellpose", "microsam-interactive"]
     assert all(isinstance(t, trainers.BuiltinTrainer) for t in reg.trainers())
     assert reg.for_model_type("cpsam").name == "cellpose"
     assert reg.for_model_type("vit_h").name == "microsam"
@@ -325,7 +350,10 @@ class ToyTrainer:
     async def status(self, session_id):
         if not self.reachable:
             raise ConnectionError("trainer unreachable")
-        return self.jobs.get(session_id, {"status": "TRAINING"})
+        # What the README asks of a trainer that does not know the session
+        # (its pod was replaced, its job table lost): say so. Answering
+        # TRAINING here would keep a dead run alive for ever.
+        return self.jobs.get(session_id, {"status": "UNKNOWN"})
 
     async def stop(self, session_id):
         self.stopped.append(session_id)
@@ -888,3 +916,404 @@ def test_the_refusal_quotes_the_allow_list_that_DECIDED_it(monkeypatch):
     )
     msg = reg.refusal("toy")
     assert "'microsam'" in msg and "something" not in msg, msg
+
+
+# ── 8. only an explicit TRAINING keeps a remote run alive ────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, code",
+    [
+        ({}, "trainer_status_invalid"),  # a forgotten job, answered empty
+        (None, "trainer_status_invalid"),
+        ({"status": "SUCCEEDED"}, "trainer_status_invalid"),  # an unknown word
+        ({"status": 3}, "trainer_status_invalid"),
+        ({"status": "UNKNOWN"}, "trainer_lost_run"),  # the README's answer
+    ],
+    ids=["empty", "none", "unknown-word", "not-a-string", "unknown-session"],
+)
+async def test_a_status_that_is_not_TRAINING_ENDS_the_run(monkeypatch, answer, code):
+    """A run held TRAINING by an answer that does not say TRAINING holds the
+    slot for ever and never reaches the stale sweep, because each poll
+    refreshes the record. Every answer but TRAINING / a terminal word ends it,
+    and the record says why in a code."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    toy.jobs[sid] = answer
+    task = inst._training_tasks.get(sid)
+    for _ in range(300):
+        if training.read_status(sid).get("status") != "TRAINING":
+            break
+        await asyncio.sleep(0.01)
+    rec = training.read_status(sid)
+    assert rec["status"] == "FAILED", rec
+    assert trainers.refusal_code_of(rec["message"]) == code, rec
+    assert not rec.get("checkpoint_ref"), rec
+    if task is not None:
+        await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_job_the_trainer_FORGOT_does_not_read_TRAINING(monkeypatch):
+    """The review's probe for the fixture itself: the toy forgets the job (its
+    pod replaced), and its default answer for an unknown session must end the
+    run rather than keep it alive."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    toy.jobs.pop(sid)
+    for _ in range(300):
+        if training.read_status(sid).get("status") != "TRAINING":
+            break
+        await asyncio.sleep(0.01)
+    rec = training.read_status(sid)
+    assert rec["status"] == "FAILED", rec
+    assert trainers.refusal_code_of(rec["message"]) == "trainer_lost_run", rec
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint", [None, "", "   ", 7], ids=repr)
+async def test_COMPLETED_without_a_checkpoint_is_REFUSED(monkeypatch, checkpoint):
+    """Nothing stands in for the checkpoint: the session id used to be
+    substituted, so export and inference later asked the trainer for a
+    checkpoint called after the session, which it never made."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    toy.jobs[sid] = {"status": "COMPLETED", "checkpoint": checkpoint}
+    for _ in range(300):
+        if training.read_status(sid).get("status") != "TRAINING":
+            break
+        await asyncio.sleep(0.01)
+    rec = training.read_status(sid)
+    assert rec["status"] == "FAILED", rec
+    assert trainers.refusal_code_of(rec["message"]) == "trainer_no_checkpoint", rec
+    assert not rec.get("checkpoint_ref"), rec
+    assert training.get_status(sid)["checkpoint_available"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_REMOTE_run_does_not_take_the_local_GPU_slot(monkeypatch):
+    """A remote trainer trains on its own cluster, so it neither waits for nor
+    holds the local slot -- the same rule re-attach follows, which never takes
+    it. With the slot held by a local run, a remote run still starts at once."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    await inst._training_sem.acquire()  # a local run holds the GPU
+    try:
+        sid = await _start_toy(cls, inst)  # would read QUEUED behind the slot
+        assert training.read_status(sid)["status"] == "TRAINING"
+        toy.finish(sid)
+        await asyncio.wait_for(inst._training_tasks[sid], 5)
+        assert training.read_status(sid)["status"] == "COMPLETED"
+    finally:
+        inst._training_sem.release()
+
+
+# ── 9. a "region" feature is not an object ───────────────────────────────────
+
+
+def _square(x0, y0, x1, y1, **props):
+    return {
+        "type": "Feature",
+        "properties": props,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]],
+        },
+    }
+
+
+def test_a_REGION_feature_is_neither_drawn_nor_given_an_id(caplog):
+    """Two objects inside one annotated region: exactly two instance ids, and
+    not one pixel of the region outside them is labelled."""
+    doc = {
+        "type": "FeatureCollection",
+        "features": [
+            _square(0, 0, 40, 40, kind="region"),
+            _square(4, 4, 12, 12, kind="object"),
+            _square(20, 20, 30, 30),
+        ],
+    }
+    with caplog.at_level("INFO", logger=training.__name__):
+        mask = training.rasterize_geojson(doc, width=48, height=48)
+    assert sorted(set(np.unique(mask).tolist()) - {0}) == [1, 2], np.unique(mask)
+    region = np.zeros((48, 48), bool)
+    region[0:41, 0:41] = True
+    objects = mask > 0
+    # Nothing of the region is labelled except where an object sits on it.
+    assert not (region & ~_object_footprint(48)).__and__(objects).any()
+    assert mask[36, 36] == 0 and mask[2, 2] == 0
+    logged = [r for r in caplog.records if "region" in r.getMessage()]
+    assert len(logged) == 1 and "1" in logged[0].getMessage(), [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+def _object_footprint(n):
+    fp = np.zeros((n, n), bool)
+    fp[4:13, 4:13] = True
+    fp[20:31, 20:31] = True
+    return fp
+
+
+# sha256 of origin/main's rasterize_geojson output for _NO_REGION_DOC at 64x64,
+# taken before the region skip existed (main at the commit this branch merged).
+_MAIN_NO_REGION_SHA256 = (
+    "da4aaf9bd2959b251cd318d16aedd5e01d421c41f8615e3a1644f96d91f4931a"
+)
+_NO_REGION_DOC = {
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "type": "Feature",
+            "properties": {"label": "cell"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[4, 4], [20, 4], [20, 18], [4, 18], [4, 4]]],
+            },
+        },
+        {
+            "type": "Feature",
+            "properties": {},
+            "geometry": {
+                "type": "MultiPolygon",
+                "coordinates": [
+                    [[[30, 30], [44, 30], [44, 40], [30, 40], [30, 30]]],
+                    [[[50, 6], [60, 6], [55, 16], [50, 6]]],
+                ],
+            },
+        },
+        {
+            "type": "Feature",
+            "properties": {"kind": "object"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [[8, 44], [26, 44], [26, 60], [8, 60], [8, 44]],
+                    [[12, 48], [16, 48], [16, 52], [12, 52], [12, 48]],
+                ],
+            },
+        },
+    ],
+}
+
+
+def test_a_document_WITHOUT_regions_rasterizes_byte_identical_to_main():
+    import hashlib
+
+    mask = training.rasterize_geojson(_NO_REGION_DOC, width=64, height=64)
+    assert (mask.dtype.str, mask.shape) == ("<u2", (64, 64))
+    assert hashlib.sha256(mask.tobytes()).hexdigest() == _MAIN_NO_REGION_SHA256
+
+
+# ── 10. micro-SAM split: automatic and interactive-only ──────────────────────
+
+
+def test_interactive_micro_SAM_is_a_built_in_over_the_SAME_runtime():
+    entry, _ = _entry()
+    reg = trainers.build_registry(
+        handles={"microsam": "h"}, enabled={"microsam"}, environ={}
+    )
+    auto, inter = reg.for_name("microsam"), reg.for_name("microsam-interactive")
+    assert inter.handle == auto.handle == "h"
+    assert reg.for_model_type("vit_b_lm").name == "microsam"
+    assert reg.for_model_type("vit_b_lm-interactive").name == "microsam-interactive"
+    assert inter.enabled and auto.enabled
+    # One runtime is one GPU and one MODEL_FINETUNE_BACKENDS value, not two.
+    assert entry.GPU_BACKENDS == ("microsam", "cellpose")
+    assert entry._parse_backends(None) == {"microsam", "cellpose"}
+    with pytest.raises(ValueError, match="microsam-interactive"):
+        entry._parse_backends("microsam-interactive")
+    off = trainers.build_registry(handles={}, enabled={"cellpose"}, environ={})
+    assert not off.for_name("microsam-interactive").enabled
+    # Only the automatic trainer segments without a prompt.
+    assert auto.spec.has(trainers.FEATURE_AUTOMATIC_SEGMENTATION)
+    assert not inter.spec.has(trainers.FEATURE_AUTOMATIC_SEGMENTATION)
+    assert inter.spec.has(trainers.FEATURE_EMBEDDING)
+    assert inter.spec.has(trainers.FEATURE_ONNX_DECODER)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_type, expected",
+    [
+        (
+            "vit_b_lm-interactive",
+            {
+                "model_type": "vit_b_lm-interactive",
+                "runtime_model_type": "vit_b_lm",
+                "with_segmentation_decoder": False,
+            },
+        ),
+        ("vit_b_lm", {"model_type": "vit_b_lm"}),  # the shape every run had
+    ],
+)
+async def test_an_interactive_run_tells_the_subprocess_to_skip_the_decoder(
+    monkeypatch, model_type, expected
+):
+    entry, cls, inst = _builtin_app()
+    monkeypatch.setattr(
+        training,
+        "materialize_pairs",
+        lambda sid, t, v, f, ps: {
+            "patch_shape": ps,
+            "train_images": ["i"],
+            "train_labels": ["l"],
+            "val_images": [],
+            "val_labels": [],
+        },
+    )
+    sid = training.new_session_id()
+    training.write_status(sid, status="PREPARING", model_type=model_type)
+    img = np.zeros((32, 32), np.uint8)
+    await cls._run_training(
+        inst,
+        sid,
+        model_type,
+        [img],
+        [img],
+        [img],
+        [img],
+        {"model_type": model_type, "val_fraction": 0.2, "patch_shape": (16, 16)},
+    )
+    params = training.read_training_params(sid)
+    got = {
+        k: params[k]
+        for k in ("model_type", "runtime_model_type", "with_segmentation_decoder")
+        if k in params
+    }
+    assert got == expected, params
+
+
+class _FakeSam:
+    """micro_sam.training, recording what train_worker asks of it."""
+
+    def __init__(self):
+        self.loaders, self.trains = [], []
+
+    def default_sam_loader(self, **kw):
+        self.loaders.append(kw)
+        return object()
+
+    def train_sam(self, **kw):
+        self.trains.append(kw)
+
+
+@pytest.mark.parametrize(
+    "extra, decoder, sam_type",
+    [
+        (
+            {"runtime_model_type": "vit_b_lm", "with_segmentation_decoder": False},
+            False,
+            "vit_b_lm",
+        ),
+        ({}, True, "vit_b_lm-interactive"),  # a run predating the fields
+    ],
+    ids=["interactive", "legacy-default"],
+)
+def test_train_worker_reads_the_decoder_choice_from_the_run(
+    monkeypatch, extra, decoder, sam_type
+):
+    import sys
+    import types
+
+    import train_worker
+
+    sam = _FakeSam()
+    mod = types.ModuleType("micro_sam.training")
+    mod.default_sam_loader, mod.train_sam = sam.default_sam_loader, sam.train_sam
+    monkeypatch.setitem(sys.modules, "micro_sam", types.ModuleType("micro_sam"))
+    monkeypatch.setitem(sys.modules, "micro_sam.training", mod)
+    monkeypatch.setattr(train_worker, "make_sampler", lambda: None)
+    sid = training.new_session_id()
+    training.write_status(sid, status="TRAINING")
+    training.write_training_params(
+        sid,
+        {
+            "model_type": "vit_b_lm-interactive",
+            "patch_shape": [16, 16],
+            "batch_size": 1,
+            "n_epochs": 1,
+            "learning_rate": 1e-5,
+            "train_images": ["i"],
+            "train_labels": ["l"],
+            "val_images": ["i"],
+            "val_labels": ["l"],
+            **extra,
+        },
+    )
+    train_worker.main(sid)
+    assert [l["with_segmentation_decoder"] for l in sam.loaders] == [decoder, decoder]
+    (call,) = sam.trains
+    assert call["with_segmentation_decoder"] is decoder
+    assert call["model_type"] == sam_type
+
+
+@pytest.mark.asyncio
+async def test_AIS_on_an_interactive_model_type_is_REFUSED_naming_the_feature():
+    entry, cls, inst = _builtin_app()
+    err = await _as_a_caller_sees_it(
+        cls.infer(
+            inst,
+            input_arrays=[np.zeros((8, 8), np.uint8)],
+            embeddings=None,
+            model_type="vit_b_lm-interactive",
+            min_size=None,
+            session_id=None,
+            model_id=None,
+            model_token=None,
+            postprocessing=None,
+        )
+    )
+    assert trainers.refusal_code_of(err) == "feature_unsupported", err
+    assert trainers.refusal_feature_of(err) == "automatic_segmentation", err
+    assert inst.runtime.calls == []
+
+
+@pytest.mark.asyncio
+async def test_AIS_on_an_interactive_SESSION_is_refused_whatever_type_is_named():
+    """The caller names an automatic model type, but the session it serves
+    trained no decoder; its own trainer decides."""
+    entry, cls, inst = _builtin_app()
+    sid = training.new_session_id()
+    training.write_status(
+        sid,
+        status="COMPLETED",
+        backend="microsam-interactive",
+        model_type="vit_b_lm-interactive",
+    )
+    with pytest.raises(trainers.TrainingRequestRefused) as exc:
+        await cls.infer(
+            inst,
+            input_arrays=[np.zeros((8, 8), np.uint8)],
+            embeddings=None,
+            model_type="vit_b_lm",
+            min_size=None,
+            session_id=sid,
+            model_id=None,
+            model_token=None,
+            postprocessing=None,
+        )
+    assert exc.value.feature == trainers.FEATURE_AUTOMATIC_SEGMENTATION
+    assert sid in str(exc.value)
+    assert inst.runtime.calls == []
+
+
+@pytest.mark.asyncio
+async def test_embeddings_and_preflight_reach_the_runtime_in_its_own_model_type():
+    entry, cls, inst = _builtin_app()
+    trainer = cls._embedding_trainer(inst, "vit_t_lm-interactive", "compute_embedding")
+    await trainer.encode(image=None, model_type="vit_t_lm-interactive", checkpoint=None)
+    await trainer.base_checkpoint_status("vit_t_lm-interactive")
+    assert inst.runtime.calls == [
+        ("encode", "vit_t_lm"),
+        ("base_checkpoint_status", "vit_t_lm"),
+    ]
+    assert trainer.min_training_vram_mb("vit_t_lm-interactive") == (
+        training.min_training_vram_mb("vit_t_lm")
+    )
+
+
+def test_a_feature_refusal_without_a_listed_feature_is_rejected():
+    with pytest.raises(ValueError):
+        trainers.TrainingRequestRefused("x", code="feature_unsupported", feature="nope")
+    assert trainers.refusal_feature_of("[refusal:feature_unsupported] x") is None

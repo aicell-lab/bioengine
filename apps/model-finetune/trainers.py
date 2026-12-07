@@ -88,6 +88,16 @@ FEATURE_EMBEDDING = "embedding"  # compute_embedding / infer(embeddings=...)
 FEATURE_ONNX_DECODER = "onnx_decoder"  # get_onnx_model
 FEATURE_BASE_CHECKPOINT_PREFLIGHT = "base_checkpoint_preflight"
 FEATURE_POOL_CONTRIBUTION = "pool_contribution"  # contribute / aggregate
+# Masks with no prompt: infer / evaluate on images or embeddings. A trainer
+# that fine-tunes only the interactive prompt head has no decoder to do it.
+FEATURE_AUTOMATIC_SEGMENTATION = "automatic_segmentation"
+FEATURES: Tuple[str, ...] = (
+    FEATURE_EMBEDDING,
+    FEATURE_ONNX_DECODER,
+    FEATURE_BASE_CHECKPOINT_PREFLIGHT,
+    FEATURE_POOL_CONTRIBUTION,
+    FEATURE_AUTOMATIC_SEGMENTATION,
+)
 
 
 class RefusalCode:
@@ -120,7 +130,15 @@ class RefusalCode:
     INSUFFICIENT_GPU_MEMORY = "insufficient_gpu_memory"
     STORE_UNWRITABLE = "store_unwritable"
     BASE_CHECKPOINT_UNAVAILABLE = "base_checkpoint_unavailable"
+    # An external trainer's answer about a running job did not let the app
+    # record an outcome. Each ends the run FAILED with the code in its message.
+    TRAINER_LOST_RUN = "trainer_lost_run"
+    TRAINER_STATUS_INVALID = "trainer_status_invalid"
+    TRAINER_NO_CHECKPOINT = "trainer_no_checkpoint"
     TRAINING_DISABLED = "training_disabled"
+    # A GeoJSON label whose only features are regions (properties.kind ==
+    # "region"): regions are not drawn, so there is no object to train on.
+    ANNOTATION_ONLY_REGIONS = "annotation_only_regions"
 
 
 REFUSAL_CODES: FrozenSet[str] = frozenset(
@@ -137,6 +155,17 @@ def refusal_code_of(text: Any) -> Optional[str]:
     return m.group(1) if m and m.group(1) in REFUSAL_CODES else None
 
 
+#: A ``feature_unsupported`` refusal also names the missing feature, so a
+#: caller can tell "no automatic segmentation" from "no embeddings".
+FEATURE_PATTERN = re.compile(r"\[feature:([a-z_]+)\]")
+
+
+def refusal_feature_of(text: Any) -> Optional[str]:
+    """The missing feature a refusal names, or None."""
+    m = FEATURE_PATTERN.search(str(text))
+    return m.group(1) if m and m.group(1) in FEATURES else None
+
+
 class TrainerRefusal(Exception):
     """Base of every refusal: carries ``code`` and puts it in the message.
 
@@ -146,13 +175,23 @@ class TrainerRefusal(Exception):
 
     default_code: Optional[str] = None
 
-    def __init__(self, message: str, *, code: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: Optional[str] = None,
+        feature: Optional[str] = None,
+    ) -> None:
         code = code or self.default_code
         if code not in REFUSAL_CODES:
             raise ValueError(f"{code!r} is not a listed RefusalCode")
+        if feature is not None and feature not in FEATURES:
+            raise ValueError(f"{feature!r} is not a listed feature")
         self.code = code
+        self.feature = feature
         self.detail = message
-        super().__init__(f"[refusal:{code}] {message}")
+        tag = f" [feature:{feature}]" if feature else ""
+        super().__init__(f"[refusal:{code}]{tag} {message}")
 
 
 class UnknownModelType(TrainerRefusal, ValueError):
@@ -225,9 +264,35 @@ class TrainerSpec:
     min_gpu_memory_mb: int = 0
     family: str = "unknown"
     size: str = "unknown"
+    #: The composed runtime this built-in rides on when it shares one with
+    #: another built-in; None means its own name. Specs sharing a runtime are
+    #: one GPU and one ``MODEL_FINETUNE_BACKENDS`` entry.
+    runtime: Optional[str] = None
+    #: Public model type -> the name the runtime knows it by.
+    runtime_model_types: Mapping[str, str] = field(default_factory=dict)
+    #: Written into a run's training params over the caller's, so the
+    #: training subprocess can tell this trainer's runs apart.
+    training_overrides: Mapping[str, Any] = field(default_factory=dict)
 
     def has(self, feature: str) -> bool:
         return feature in self.features
+
+    @property
+    def runtime_name(self) -> str:
+        return self.runtime or self.name
+
+    def runtime_model_type(self, model_type: Optional[str]) -> Optional[str]:
+        return self.runtime_model_types.get(model_type, model_type)
+
+    def run_params(self, model_type: str) -> Dict[str, Any]:
+        """What this trainer adds to a run's training params. Empty for a
+        trainer whose model types are the runtime's own."""
+        if not self.runtime_model_types and not self.training_overrides:
+            return {}
+        return {
+            "runtime_model_type": self.runtime_model_type(model_type),
+            **self.training_overrides,
+        }
 
     def checkpoint_location(self, session_dir: Path, session_id: str) -> Optional[Path]:
         if self.checkpoint_relpath is None:
@@ -243,22 +308,29 @@ _COMMON_PARAMS = (
     "n_samples",
 )
 
+_MICROSAM_MODEL_TYPES = (
+    "vit_l_lm",
+    "vit_b_lm",
+    "vit_t_lm",
+    "vit_l_em_organelles",
+    "vit_b_em_organelles",
+    "vit_t_em_organelles",
+    "vit_b",
+    "vit_l",
+    "vit_h",
+)
+
 MICROSAM = TrainerSpec(
     name="microsam",
-    model_types=(
-        "vit_l_lm",
-        "vit_b_lm",
-        "vit_t_lm",
-        "vit_l_em_organelles",
-        "vit_b_em_organelles",
-        "vit_t_em_organelles",
-        "vit_b",
-        "vit_l",
-        "vit_h",
-    ),
+    model_types=_MICROSAM_MODEL_TYPES,
     builtin=True,
     features=frozenset(
-        {FEATURE_EMBEDDING, FEATURE_ONNX_DECODER, FEATURE_BASE_CHECKPOINT_PREFLIGHT}
+        {
+            FEATURE_EMBEDDING,
+            FEATURE_ONNX_DECODER,
+            FEATURE_BASE_CHECKPOINT_PREFLIGHT,
+            FEATURE_AUTOMATIC_SEGMENTATION,
+        }
     ),
     training_params=_COMMON_PARAMS + ("n_objects_per_batch", "patch_size"),
     # torch_em writes <dir>/checkpoints/<name>/best.pt
@@ -270,7 +342,7 @@ CELLPOSE = TrainerSpec(
     name="cellpose",
     model_types=("cpsam", "cpdino", "cpdino-vitb"),
     builtin=True,
-    features=frozenset({FEATURE_POOL_CONTRIBUTION}),
+    features=frozenset({FEATURE_POOL_CONTRIBUTION, FEATURE_AUTOMATIC_SEGMENTATION}),
     training_params=_COMMON_PARAMS + ("diam_mean", "train_tile_size"),
     # cpsam raises for any bsize != 256 (cellpose/train.py); cpdino is free.
     fixed_tile_size={"cpsam": 256},
@@ -281,9 +353,36 @@ CELLPOSE = TrainerSpec(
     local_gpu=True,
 )
 
+#: micro-SAM, fine-tuning ONLY the interactive prompt head: the same composed
+#: runtime as MICROSAM, trained with ``with_segmentation_decoder=False``. Its
+#: checkpoint has no AIS decoder, so it serves embeddings and the ONNX prompt
+#: decoder but refuses automatic segmentation. Its model types are micro-SAM's
+#: with an ``-interactive`` suffix, translated back before the runtime sees
+#: them; the registry matches model types exactly, so the suffix cannot route
+#: to the automatic trainer.
+MICROSAM_INTERACTIVE = TrainerSpec(
+    name="microsam-interactive",
+    model_types=tuple(f"{m}-interactive" for m in _MICROSAM_MODEL_TYPES),
+    builtin=True,
+    features=frozenset(
+        {FEATURE_EMBEDDING, FEATURE_ONNX_DECODER, FEATURE_BASE_CHECKPOINT_PREFLIGHT}
+    ),
+    training_params=MICROSAM.training_params,
+    checkpoint_relpath=MICROSAM.checkpoint_relpath,
+    local_gpu=True,
+    runtime=MICROSAM.name,
+    runtime_model_types={f"{m}-interactive": m for m in _MICROSAM_MODEL_TYPES},
+    training_overrides={"with_segmentation_decoder": False},
+)
+
 #: The built-ins, in the order the app has always listed them.
-BUILTINS: Tuple[TrainerSpec, ...] = (MICROSAM, CELLPOSE)
+BUILTINS: Tuple[TrainerSpec, ...] = (MICROSAM, CELLPOSE, MICROSAM_INTERACTIVE)
 BUILTIN_NAMES: Tuple[str, ...] = tuple(s.name for s in BUILTINS)
+#: The composed runtimes behind the built-ins -- what MODEL_FINETUNE_BACKENDS
+#: names and what costs a GPU each.
+BUILTIN_RUNTIMES: Tuple[str, ...] = tuple(
+    dict.fromkeys(s.runtime_name for s in BUILTINS)
+)
 BUILTIN_MODEL_TYPES: Tuple[str, ...] = tuple(m for s in BUILTINS for m in s.model_types)
 #: The trainer a record with no ``backend`` field used (every record predating
 #: that field), and the one a call with no model type routes to.
@@ -385,6 +484,9 @@ def parse_external(raw: Optional[str]) -> Tuple[TrainerSpec, ...]:
                 builtin=False,
                 training_params=tuple(params),
                 serve_session_model_type=True,
+                # `evaluate` is a required stage, so every external trainer
+                # segments without a prompt.
+                features=frozenset({FEATURE_AUTOMATIC_SEGMENTATION}),
                 service=service,
                 min_gpu_memory_mb=vram,
                 family=str(item.get("family", "unknown")),
@@ -542,11 +644,25 @@ class BuiltinTrainer(Trainer):
         if item.startswith("_") or item in STAGES:
             raise AttributeError(item)
         handle = self.__dict__.get("handle")
+        spec = self.__dict__["spec"]
         if handle is None:
-            raise AttributeError(
-                f"the {self.__dict__['spec'].name!r} runtime is not composed here"
-            )
-        return getattr(handle, item)
+            raise AttributeError(f"the {spec.name!r} runtime is not composed here")
+        attr = getattr(handle, item)
+        mapping = spec.runtime_model_types
+        if not mapping or not callable(attr):
+            return attr
+
+        # A trainer over a shared runtime (microsam-interactive) owns model
+        # types the runtime does not know; translate them on the way in.
+        def call(*args, **kwargs):
+            args = tuple(mapping.get(a, a) if isinstance(a, str) else a for a in args)
+            if isinstance(kwargs.get("model_type"), str):
+                kwargs["model_type"] = mapping.get(
+                    kwargs["model_type"], kwargs["model_type"]
+                )
+            return attr(*args, **kwargs)
+
+        return call
 
     async def prepare_data(self, *, session_id, train, val, params) -> Dict[str, Any]:
         # Runs on the CPU entry, exactly as before the interface existed: both
@@ -564,7 +680,9 @@ class BuiltinTrainer(Trainer):
 
     async def train(self, *, session_id, model_type, params) -> Any:
         return await self.handle.train(
-            session_id=session_id, model_type=model_type, params=params
+            session_id=session_id,
+            model_type=self.spec.runtime_model_type(model_type),
+            params=params,
         )
 
     async def evaluate(
@@ -572,7 +690,7 @@ class BuiltinTrainer(Trainer):
     ):
         return await self.handle.auto_segment(
             images=images,
-            model_type=model_type,
+            model_type=self.spec.runtime_model_type(model_type),
             checkpoint=checkpoint,
             generate_kwargs=generate_kwargs or {},
         )
@@ -594,17 +712,17 @@ class BuiltinTrainer(Trainer):
     def min_training_vram_mb(self, model_type: str) -> int:
         import training
 
-        return training.min_training_vram_mb(model_type)
+        return training.min_training_vram_mb(self.spec.runtime_model_type(model_type))
 
     def model_family(self, model_type: str) -> str:
         import training
 
-        return training.model_family(model_type)
+        return training.model_family(self.spec.runtime_model_type(model_type))
 
     def model_size(self, model_type: str) -> str:
         import training
 
-        return training.model_size(model_type)
+        return training.model_size(self.spec.runtime_model_type(model_type))
 
 
 class RemoteTrainer(Trainer):
@@ -711,7 +829,7 @@ class RemoteTrainer(Trainer):
         last_answer = time.time()
         while True:
             try:
-                st = dict(await (await self._svc()).status(session_id=session_id) or {})
+                st = await (await self._svc()).status(session_id=session_id)
                 last_answer = time.time()
             except asyncio.CancelledError:
                 raise
@@ -725,18 +843,30 @@ class RemoteTrainer(Trainer):
                     ) from exc
                 await asyncio.sleep(self.POLL_S)
                 continue
-            state = str(st.get("status") or "TRAINING").upper()
+            state = self._state_of(session_id, st)
             progress = {
                 k: st[k]
                 for k in ("n_epochs_completed", "message", "metrics")
                 if st.get(k) is not None
             }
             if state == "COMPLETED":
+                checkpoint = st.get("checkpoint")
+                if not isinstance(checkpoint, str) or not checkpoint.strip():
+                    # Never substituted: a COMPLETED with nothing to serve or
+                    # export is not a finished fine-tune, and recording one
+                    # would let "reached COMPLETED" pass on a trainer that
+                    # produced no weights.
+                    raise TrainingRequestRefused(
+                        f"trainer {self.name!r} reported session {session_id} "
+                        f"COMPLETED without a 'checkpoint' (got {checkpoint!r}); "
+                        "a finished run must name the checkpoint it produced",
+                        code=RefusalCode.TRAINER_NO_CHECKPOINT,
+                    )
                 training.write_status(
                     session_id,
                     status="COMPLETED",
                     end_time=time.time(),
-                    checkpoint_ref=str(st.get("checkpoint") or session_id),
+                    checkpoint_ref=checkpoint,
                     **{"message": "completed", **progress},
                 )
                 return st
@@ -749,17 +879,48 @@ class RemoteTrainer(Trainer):
                     **{"message": f"trainer reported {state}", **progress},
                 )
                 return st
-            # Still running, and the trainer said so: that is the heartbeat.
+            # state == "TRAINING", said explicitly: only that is a heartbeat.
             training.write_status_best_effort(session_id, **progress)
             await asyncio.sleep(self.POLL_S)
 
+    #: The only words ``status`` may answer. TRAINING is the ONLY one that keeps
+    #: a run alive; anything else ends it, so an answer this app cannot read
+    #: never refreshes the record and never holds a run open for ever.
+    STATES = ("TRAINING", "COMPLETED", "FAILED", "STOPPED", "UNKNOWN")
+
+    def _state_of(self, session_id: str, st: Any) -> str:
+        """The state word in a ``status`` answer, refusing anything else."""
+        word = st.get("status") if isinstance(st, dict) else None
+        if not isinstance(word, str) or word.upper() not in self.STATES:
+            raise TrainingRequestRefused(
+                f"trainer {self.name!r} answered status for session {session_id} "
+                f"with {st!r}; expected 'status' to be one of {', '.join(self.STATES)}",
+                code=RefusalCode.TRAINER_STATUS_INVALID,
+            )
+        word = word.upper()
+        if word == "UNKNOWN":
+            # E.g. its pod was replaced and lost its job table. The run cannot
+            # finish, so it ends here instead of reading TRAINING for ever.
+            raise TrainerUnavailable(
+                f"trainer {self.name!r} does not know session {session_id} "
+                "any more, so the run cannot complete",
+                code=RefusalCode.TRAINER_LOST_RUN,
+            )
+        return word
+
     async def stop(self, session_id: str) -> None:
-        """Forward a user stop to the trainer, if it offers one. Best-effort."""
-        try:
+        """Forward a user stop to the trainer, if it offers one. Best-effort,
+        and bounded as a whole: resolving the service is a Hypha round trip
+        per matching service, and a stop must not hang on it."""
+
+        async def _stop():
             svc = await self._svc()
             stop = getattr(svc, "stop", None)
             if stop is not None:
-                await asyncio.wait_for(stop(session_id=session_id), timeout=10.0)
+                await stop(session_id=session_id)
+
+        try:
+            await asyncio.wait_for(_stop(), timeout=10.0)
         except Exception:
             pass
 
@@ -947,7 +1108,9 @@ def build_registry(
     env = os.environ if environ is None else environ
     enabled = set(enabled)
     trainers: List[Trainer] = [
-        BuiltinTrainer(spec, handles.get(spec.name), enabled=spec.name in enabled)
+        BuiltinTrainer(
+            spec, handles.get(spec.runtime_name), enabled=spec.runtime_name in enabled
+        )
         for spec in BUILTINS
     ]
     trainers += [

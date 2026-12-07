@@ -42,7 +42,9 @@ def _parse_backends(raw: Optional[str]) -> set:
     runtime class is left ``None`` so its ``EntryApp.__init__`` annotation resolves
     to ``None`` at introspection — the composition graph drops it, so it reserves
     no GPU and never builds its pip env."""
-    builtins = set(trainers.BUILTIN_NAMES)
+    # Runtimes, not trainer names: microsam-interactive rides on the microsam
+    # runtime, so enabling "microsam" composes both and there is no third GPU.
+    builtins = set(trainers.BUILTIN_RUNTIMES)
     if not raw or not raw.strip():
         return builtins
     picked = {b.strip().lower() for b in raw.split(",") if b.strip()}
@@ -50,7 +52,7 @@ def _parse_backends(raw: Optional[str]) -> set:
     if unknown:
         raise ValueError(
             f"MODEL_FINETUNE_BACKENDS: unknown backend(s) {sorted(unknown)}; "
-            f"valid values are {' and '.join(repr(b) for b in trainers.BUILTIN_NAMES)}."
+            f"valid values are {' and '.join(repr(b) for b in trainers.BUILTIN_RUNTIMES)}."
         )
     return picked
 
@@ -144,7 +146,9 @@ ModelType = Literal[trainers.BUILTIN_MODEL_TYPES]
 # (bioengine/apps/builder.py), so the app's GPU floor is simply how many of
 # these are on. Named here because _gpu_placement_report has to count them.
 # External trainers run elsewhere and book nothing here.
-GPU_BACKENDS = tuple(s.name for s in trainers.BUILTINS if s.local_gpu)
+GPU_BACKENDS = tuple(
+    dict.fromkeys(s.runtime_name for s in trainers.BUILTINS if s.local_gpu)
+)
 
 # How long the whole base-checkpoint preflight may take, across all of a model
 # type's parts. Bounded because it sits on the admission path: a preflight that
@@ -348,6 +352,41 @@ def _spec_for(app, model_type: Optional[str]) -> "trainers.TrainerSpec":
     """What the registry knows about the trainer owning *model_type* -- data
     only, no call; calls go through ``_runtime_for``."""
     return _trainer_registry(app).for_model_type(model_type).spec
+
+
+_FEATURE_NEEDS = {
+    trainers.FEATURE_EMBEDDING: "an encoder embedding",
+    trainers.FEATURE_ONNX_DECODER: "an ONNX prompt decoder",
+    trainers.FEATURE_AUTOMATIC_SEGMENTATION: (
+        "automatic segmentation (a segmentation decoder)"
+    ),
+}
+
+
+def _require_feature(spec, feature: str, what: str, model_type) -> None:
+    """Refuse *what* unless *spec*'s trainer offers *feature*. The refusal
+    names the feature as well as the trainer."""
+    if not spec.has(feature):
+        raise trainers.TrainingRequestRefused(
+            f"{what} needs {_FEATURE_NEEDS.get(feature, feature)}, which the "
+            f"'{spec.name}' trainer ({model_type}) does not have.",
+            code=trainers.RefusalCode.FEATURE_UNSUPPORTED,
+            feature=feature,
+        )
+
+
+def _require_session_feature(app, session_id, feature: str, what: str) -> None:
+    """The same, for the trainer a SESSION was trained by: an interactive-only
+    session's checkpoint has no decoder whatever model type the caller names."""
+    if not session_id:
+        return
+    import training
+
+    trainer = _trainer_registry(app).get(training.session_backend(session_id))
+    if trainer is not None:
+        _require_feature(
+            trainer.spec, feature, f"{what} on session {session_id}", trainer.name
+        )
 
 
 def _read_pip(name: str) -> List[str]:
@@ -1495,10 +1534,27 @@ class EntryApp:
             # not settled in this repository, so rather than assume one, this
             # refuses the outcome that is wrong under either.
             #
-            # Deliberately not region-specific: features that draw nothing on a
-            # full image are the same defect with the same cause.
+            # An empty mask has TWO causes, and they need opposite advice.
+            # Objects that draw nothing are the frame mismatch above, on a
+            # crop or a full image alike. But `rasterize_geojson` also skips
+            # every region feature (properties.kind == "region"), so a document
+            # holding only regions -- the region drawn, no object outlined in it
+            # yet -- is empty with correct coordinates; telling that user to
+            # offset them would move good polygons out of frame. Regions are
+            # therefore not counted in `bounds`, and are refused on their own.
             if mask.max() == 0:
                 bounds = training.polygon_coordinate_bounds(payload)
+                regions = training.count_region_features(payload)
+                if not bounds and regions:
+                    total = len(payload.get("features") or [])
+                    raise trainers.TrainingRequestRefused(
+                        f"The annotation for this image has no object to train "
+                        f"on: 0 of {total} feature(s) drawn, {regions} skipped "
+                        f"as regions (properties.kind == 'region'). A region "
+                        f"marks an area, not an object; outline at least one "
+                        f"object before training on this image.",
+                        code=trainers.RefusalCode.ANNOTATION_ONLY_REGIONS,
+                    )
                 if bounds:
                     raise ValueError(
                         f"The annotation for this image has "
@@ -1761,6 +1817,11 @@ class EntryApp:
             )
         if (input_arrays is None) == (embeddings is None):
             raise ValueError("Provide exactly one of 'input_arrays' or 'embeddings'.")
+        # Before the checkpoint is looked up: an interactive-only session has
+        # no decoder whatever model type the caller names.
+        _require_session_feature(
+            self, session_id, trainers.FEATURE_AUTOMATIC_SEGMENTATION, "infer"
+        )
         checkpoint = self._session_checkpoint(session_id) if session_id else None
         if embeddings is not None:
             # Only a trainer offering the embedding feature has an encoder
@@ -1771,6 +1832,12 @@ class EntryApp:
             )
             trainer = self._embedding_trainer(
                 emb_model or model_type, "infer(embeddings=...)"
+            )
+            _require_feature(
+                _spec_for(self, emb_model or model_type),
+                trainers.FEATURE_AUTOMATIC_SEGMENTATION,
+                "infer(embeddings=...)",
+                emb_model or model_type,
             )
             await self._check_runtime_available(emb_model or model_type)
             return await trainer.auto_segment_from_embedding(
@@ -1797,6 +1864,12 @@ class EntryApp:
             for param, kwarg in spec.session_generate_kwargs.items():
                 if sparams.get(param) is not None:
                     generate_kwargs[kwarg] = sparams[param]
+        _require_feature(
+            _spec_for(self, served_type),
+            trainers.FEATURE_AUTOMATIC_SEGMENTATION,
+            "infer",
+            served_type,
+        )
         await self._check_runtime_available(served_type)
         images = [await self._resolve_image(src) for src in input_arrays]
         return await self._runtime_for(served_type).evaluate(
@@ -1872,13 +1945,12 @@ class EntryApp:
         ),
     ) -> bytes:
         """The interactive prompt decoder as ONNX bytes for onnxruntime-web."""
-        spec = _spec_for(self, model_type)
-        if not spec.has(trainers.FEATURE_ONNX_DECODER):
-            raise trainers.TrainingRequestRefused(
-                f"get_onnx_model needs an ONNX prompt decoder, which the "
-                f"'{spec.name}' trainer ({model_type}) does not have.",
-                code=trainers.RefusalCode.FEATURE_UNSUPPORTED,
-            )
+        _require_feature(
+            _spec_for(self, model_type),
+            trainers.FEATURE_ONNX_DECODER,
+            "get_onnx_model",
+            model_type,
+        )
         await self._check_runtime_available(model_type)
         return await self._runtime_for(model_type).export_onnx(
             model_type=model_type, quantize=quantize
@@ -1886,13 +1958,9 @@ class EntryApp:
 
     def _embedding_trainer(self, model_type: Optional[str], what: str):
         """The trainer for *model_type*, refused unless it offers embeddings."""
-        spec = _spec_for(self, model_type)
-        if not spec.has(trainers.FEATURE_EMBEDDING):
-            raise trainers.TrainingRequestRefused(
-                f"{what} needs an encoder embedding, which the '{spec.name}' "
-                f"trainer ({model_type}) does not have.",
-                code=trainers.RefusalCode.FEATURE_UNSUPPORTED,
-            )
+        _require_feature(
+            _spec_for(self, model_type), trainers.FEATURE_EMBEDDING, what, model_type
+        )
         return self._runtime_for(model_type)
 
     # === fine-tuning orchestration (async-job model) ===
@@ -2096,7 +2164,17 @@ class EntryApp:
         # submission" and
         # is why the field is described as every slot being held rather than
         # as the slot.
-        slot_busy = self._training_sem.locked()
+        # A trainer composed here trains on THIS cluster's GPU and so takes the
+        # training slot; an external trainer runs on its own cluster and does
+        # not, exactly as a re-attached watch of its run does not.
+        try:
+            run_spec = _spec_for(self, model_type)
+            uses_local_gpu = run_spec.local_gpu
+            trainer_run_params = run_spec.run_params(model_type)
+        except Exception:
+            uses_local_gpu = True
+            trainer_run_params = {}
+        slot_busy = uses_local_gpu and self._training_sem.locked()
         try:
             if slot_busy:
                 training.write_status_best_effort(
@@ -2157,6 +2235,9 @@ class EntryApp:
                     "val_images": data["val_images"],
                     "val_labels": data["val_labels"],
                     **resolved,
+                    # e.g. microsam-interactive: the runtime's own model type
+                    # and with_segmentation_decoder=False for the subprocess.
+                    **trainer_run_params,
                 },
             )
             # Long-running: this await holds one GPU runtime replica for the whole
@@ -2169,6 +2250,11 @@ class EntryApp:
             # record still has to be refreshed while it waits, or the operator
             # listing reports a healthy queued run as stale. That is what
             # `_preparing_heartbeat` covers; it runs through this phase.
+            if not uses_local_gpu:
+                await self._runtime_for(model_type).train(
+                    session_id=session_id, model_type=model_type, params=params
+                )
+                return
             if self._training_sem.locked():
                 training.write_status(
                     session_id,
@@ -2731,17 +2817,28 @@ class EntryApp:
         registry = _trainer_registry(self)
         refusal = self._training_refusal()
         every = registry.trainers()
-        enabled = [t.name for t in every if t.enabled]
-
-        async def _nothing() -> Dict[str, Any]:
-            return {}
+        # ONE probe per RUNTIME, not per trainer: microsam-interactive rides on
+        # the microsam runtime, and asking that GPU twice per poll would double
+        # the cost of the page's poll for an identical answer.
+        probe_for: Dict[str, str] = {}
+        for t in every:
+            if t.enabled:
+                probe_for.setdefault(t.spec.runtime_name, t.name)
+        probes = list(probe_for.values())
 
         views = await asyncio.gather(
-            *(self._gpu_view(t.name) if t.enabled else _nothing() for t in every),
-            *(self._backend_store_view(b) for b in enabled),
+            *(self._gpu_view(b) for b in probes),
+            *(self._backend_store_view(b) for b in probes),
         )
-        gpus = {t.name: views[i] for i, t in enumerate(every)}
-        stores = dict(zip(enabled, views[len(every) :]))
+        gpu_by_rt = dict(zip(probe_for, views[: len(probes)]))
+        store_by_rt = dict(zip(probe_for, views[len(probes) :]))
+        gpus = {
+            t.name: (gpu_by_rt.get(t.spec.runtime_name, {}) if t.enabled else {})
+            for t in every
+        }
+        stores = {
+            t.name: store_by_rt.get(t.spec.runtime_name) for t in every if t.enabled
+        }
 
         models = []
         for trainer in every:

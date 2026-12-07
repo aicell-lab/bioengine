@@ -13,6 +13,7 @@ module stays introspectable with only ``bioengine[worker]`` + the stdlib.
 
 import contextlib
 import json
+import logging
 import os
 import re
 import tempfile
@@ -25,6 +26,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import trainers
+
+_log = logging.getLogger(__name__)
 
 STATUS_STALE_SECONDS = 600
 
@@ -2361,7 +2364,9 @@ def polygon_coordinate_bounds(payload: Any) -> Optional[Dict[str, float]]:
 
     for feat in feats:
         geom = feat.get("geometry") if isinstance(feat, dict) else None
-        if not isinstance(geom, dict):
+        if not isinstance(geom, dict) or is_region_feature(feat):
+            # A region is not an object, so it is not counted among the
+            # polygons whose coordinates explain an empty mask.
             continue
         if str(geom.get("type") or "") not in ("Polygon", "MultiPolygon"):
             continue
@@ -2408,6 +2413,12 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
     is no runtime signal to notice, which is why the convention is written here,
     in both RPC schemas and in the README rather than only in this file.
 
+    A REGION FEATURE IS SKIPPED: one whose ``properties.kind`` is ``"region"``
+    marks an annotated AREA, not an object. Drawn, it would become one giant
+    training instance, silently. It is neither drawn nor given an id, and the
+    count skipped is logged once per image. What a region MEANS for training
+    (the area outside it is unannotated) is not applied here.
+
     Ported from cellpose-finetuning's ``_rasterize_geojson_to_tiff`` (the
     bioimage.io colab polygon convention).
     """
@@ -2419,8 +2430,12 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
     label_img = PILImage.new("I;16", (width, height), 0)
     draw = ImageDraw.Draw(label_img)
     instance_id = 0
+    regions_skipped = 0
     for feature in features:
         if not isinstance(feature, dict):
+            continue
+        if is_region_feature(feature):
+            regions_skipped += 1
             continue
         geom = feature.get("geometry") or {}
         gtype = geom.get("type")
@@ -2438,7 +2453,31 @@ def rasterize_geojson(payload: Dict[str, Any], width: int, height: int) -> np.nd
                 continue
             instance_id += 1
             draw.polygon(outer, fill=instance_id)
+    if regions_skipped:
+        _log.info(
+            "rasterize_geojson: skipped %d region feature(s) (properties.kind == "
+            "'region'); they are annotated areas, not objects",
+            regions_skipped,
+        )
     return np.array(label_img, dtype=np.uint16)
+
+
+#: ``properties.kind`` of a GeoJSON feature that marks an annotated AREA.
+REGION_KIND = "region"
+
+
+def is_region_feature(feature: Any) -> bool:
+    """Whether a GeoJSON feature is a region (an annotated area), not an object."""
+    props = feature.get("properties") if isinstance(feature, dict) else None
+    return isinstance(props, dict) and props.get("kind") == REGION_KIND
+
+
+def count_region_features(payload: Any) -> int:
+    """How many of a FeatureCollection's features are regions."""
+    feats = payload.get("features") if isinstance(payload, dict) else None
+    if not isinstance(feats, list):
+        return 0
+    return sum(1 for f in feats if is_region_feature(f))
 
 
 def _to_hwc_or_hw(image: np.ndarray) -> np.ndarray:
