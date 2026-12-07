@@ -86,7 +86,7 @@ class _Http:
 class _Replica:
     """The entry replica with ONLY its object store replaced.
 
-    ``preflight_training_dataset``, ``_save_label_to_temp``,
+    ``preflight_training_dataset``, ``_save_staged_label_to_temp``,
     ``_save_npy_to_temp`` and ``_resolve_label_array`` are all the real methods.
     That is the point: the defect lived in how they fit together, not inside any
     one of them, so a suite that stubs any of them cannot see it.
@@ -103,7 +103,7 @@ class _Replica:
 
         Binding methods one at a time with ``_method_of`` is not enough: the real
         ``preflight_training_dataset`` looks ``self._resolve_label_array`` and
-        ``self._save_label_to_temp`` up on THIS object, so a stub that does not
+        ``self._save_staged_label_to_temp`` up on THIS object, so a stub that does not
         carry them makes every pair fail validation and the arm then reports a
         broken fixture rather than a lost mask.
 
@@ -130,10 +130,17 @@ class _Replica:
         # it, and a stub without one would not exercise that.
         return f"{_BASE}{file_path}?X-Amz-Signature=stub"
 
-    async def _load_image_from_source(self, source: str):
-        # The `.npy` read-back path, stubbed at the transport only. What is
-        # measured through it is whether a plain `.npy` can carry a mask.
-        return np.load(BytesIO(self.store[source.split("?")[0]]))
+    async def _load_image_from_source(self, source: str, raw: bool = False):
+        """Stubbed at the transport only, with the real signature.
+
+        ``raw`` matters: the staged-bundle read goes through this method rather
+        than straight to the HTTP client, which is what keeps the staged-source
+        403/404 handling -- a presigned URL expires an hour after it is minted,
+        and that path turns the expiry into a message saying so instead of a bare
+        HTTP error. A stub without ``raw`` would make that call a TypeError.
+        """
+        data = self.store[source.split("?")[0]]
+        return data if raw else np.load(BytesIO(data))
 
 
 # --- fixtures --------------------------------------------------------------
