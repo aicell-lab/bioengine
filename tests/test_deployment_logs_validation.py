@@ -157,11 +157,16 @@ def test_the_documented_shapes_are_accepted(good):
 
 @pytest.mark.parametrize("key", ["logs_tail", "n_previous_replica"])
 def test_minus_one_is_accepted_because_it_is_a_documented_feature(key):
-    """NOT a lower bound. ``proxy_actor.get_deployment_logs`` documents -1 as
-    "the entire log" for ``tail`` and "all dead replicas" for
-    ``n_previous_replica``. The scaling validator next door enforces
-    ``num_replicas >= 1``, so mirroring it without reading the proxy would have
-    refused a working feature — this pins that it does not."""
+    """``proxy_actor.get_deployment_logs`` documents -1 as "the entire log" for
+    ``tail`` and "all dead replicas" for ``n_previous_replica``. The scaling
+    validator next door enforces ``num_replicas >= 1``, so mirroring it without
+    reading the proxy would have refused a working feature — this pins that it
+    does not.
+
+    There IS a lower bound now, at -1 rather than at 0: everything below -1
+    returns a 500 out of Ray's log agent, measured, and is refused. That is in
+    ``tests/test_log_count_bounds.py``. This case is the control for it —
+    moving the bound one step toward 0 breaks exactly the feature above."""
     _validate_deployment_logs_map({DEP: {key: -1}})
 
 

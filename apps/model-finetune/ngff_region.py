@@ -25,9 +25,15 @@ that once let three skipped cases pass for a guard.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 NGFF_SOURCE_KIND = "ngff"
+
+# The other structured source kind the broker writes into a dataset: a list of
+# image URLs, one per channel. Named here only so the refusal can say WHY it
+# cannot read it; nothing in this app reads this kind.
+FILES_SOURCE_KIND = "files"
 
 # A store credential travels as a PATH SEGMENT, ``/t/<credential>/`` -- the shape
 # the broker's split_store_credential matches. It is kept out of the artifact on
@@ -54,6 +60,89 @@ def redact_store_credential(text: Any) -> str:
 
 class RegionSourceError(ValueError):
     """A region reference that cannot be read as written."""
+
+
+# A stable code, so a caller or a page can tell "this dataset cannot be trained
+# on yet" from any other training failure without matching an English sentence.
+REFUSED_SOURCE_NOT_READABLE = "training_source_not_readable"
+
+
+class UnreadableTrainingSource(ValueError):
+    """A structured image source the trainer cannot read, refused BY NAME.
+
+    WHY THIS EXISTS RATHER THAN A FALLBACK. An image source arrives as an array,
+    a string, or a mapping describing where the pixels live. The readable
+    mapping is an OME-Zarr region, which ``is_region_source`` recognises by
+    shape. Any OTHER mapping used to reach ``np.asarray``, which does not fail
+    on a dict: it returns a **0-d object array** wrapping it, so resolution
+    reported success for a source it had not read.
+
+    The run then failed FOUR LAYERS LOWER, in image normalisation, with a numpy
+    type error naming ``dict`` and nothing about a source, a kind, a URL or a
+    channel. Measured on the built-in trainers: that message contains the word
+    ``dict`` and none of ``files``, ``kind``, ``source``, ``url``, ``channel``
+    or ``unsupported``. So the cost is a MISATTRIBUTED FAILURE, not a wrongly
+    trained model -- whoever reads that traceback is sent to look at image
+    normalisation for a fault that lies entirely in which dataset was chosen.
+
+    FOR AN EXTERNAL TRAINER even that much is not established. ``prepare_data``
+    is delegated to the trainer's own service, so the 0-d object array is
+    serialised over RPC to third-party code and this app's normalisation may
+    never run at all. What a plugin does with it cannot be known from here.
+    That is the second reason to refuse at RESOLUTION, where the kind is still
+    visible, rather than relying on something downstream to raise.
+
+    The three mappings that land here, all of which this refuses:
+
+    * a kind this trainer cannot read yet -- the ``files`` kind, one URL per
+      channel, which needs a multi-channel assembly that does not exist here;
+    * an ``ngff`` record with no usable ``store_root``, which cannot be opened
+      and whose own reason ``parse_region_source`` already states;
+    * anything unrecognised, which is the case a fallback is least entitled to
+      guess at.
+
+    This is NOT the fix for reading remote sources, and it does not choose
+    between refusing them and reading them -- it removes a THIRD behaviour that
+    neither of those wants, because a refusal naming the source kind is better
+    than a type error naming ``dict``.
+    """
+
+    def __init__(self, source: Any) -> None:
+        self.code = REFUSED_SOURCE_NOT_READABLE
+        kind = ""
+        # `Mapping`, not `dict`, to match the caller: `_resolve_image` refuses
+        # any Mapping, so reading the kind out of `dict` only would report "no
+        # 'kind' field" for a non-dict Mapping that HAS one -- contradicting
+        # the by-name promise in exactly the case where naming it matters.
+        if isinstance(source, Mapping):
+            kind = str(source.get("kind") or "").strip()
+        self.kind = kind
+        named = f"kind={kind!r}" if kind else "no 'kind' field"
+        detail = ""
+        if kind == NGFF_SOURCE_KIND:
+            detail = (
+                " An OME-Zarr source IS readable here, but this one carries no "
+                "usable 'store_root', so there is nothing to open."
+            )
+        elif kind == FILES_SOURCE_KIND:
+            # The kind's own reason, in the message rather than only in this
+            # docstring: a reader who sees `kind='files'` otherwise has no way
+            # to tell an unimplemented kind from a malformed record.
+            detail = (
+                " A 'files' source lists one image URL per channel, so reading "
+                "it means fetching several files and assembling the channels "
+                "into one image. That assembly is not implemented here yet, "
+                "which is why this kind is refused rather than partly read."
+            )
+        super().__init__(
+            redact_store_credential(
+                f"{REFUSED_SOURCE_NOT_READABLE}: this image is described by a "
+                f"structured source ({named}) that training cannot read, so it "
+                "is refused rather than guessed at." + detail + " Nothing was "
+                "trained. Use a dataset whose images training can read, or wait "
+                "for support for this source kind."
+            )
+        )
 
 
 def is_region_source(source: Any) -> bool:
