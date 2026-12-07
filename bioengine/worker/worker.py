@@ -65,6 +65,44 @@ _REGISTRATION_FLAP_THRESHOLD = 5
 # rebuild.
 _DISCONNECT_TIMEOUT_S = 5.0
 
+# What a failed registration probe is allowed to claim about WHY it failed.
+# Three states and no plausible default: the first line an operator reads after
+# a worker goes quiet names a system to go and look at, so "the server told us
+# the service is gone" and "we never reached the server" must not share a
+# sentence. They have opposite remedies, and a probe that times out has measured
+# nothing about the server at all.
+_PROBE_NOT_SERVED = "not_served"
+_PROBE_UNREACHABLE = "unreachable"
+_PROBE_UNDETERMINED = "undetermined"
+
+# Phrases Hypha itself uses when it ANSWERED and the service is not registered.
+# Deliberately a positive marker rather than a fallback: matched, the server
+# spoke, which is the only thing that licenses reporting its verdict. Unmatched
+# means undetermined, never "not served" -- defaulting the other way is the
+# defect this replaces.
+_PROBE_SERVER_SAID_ABSENT = ("service not found", "not found", "does not exist")
+
+# Transport failures that arrive as a plain exception type rather than an
+# OSError, so the type test alone cannot see them. hypha-rpc surfaces a dead or
+# closed connection this way, which is the single most likely real cause of a
+# failed probe -- classifying it as undetermined would be honest but useless.
+# Still a POSITIVE marker, and still never the default.
+_PROBE_TRANSPORT_WORDS = (
+    "connection closed",
+    "connection is closed",
+    "connection refused",
+    "connect call failed",
+    "connection reset",
+    "connection aborted",
+    "not connected",
+    "disconnected",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "unreachable",
+    "cannot connect",
+)
+
 # Emails that stand for "nobody in particular", so a request keyed on one could
 # never be granted to a person. Hypha itself reports email=None for every
 # anonymous caller and flags them with is_anonymous, which is the signal to
@@ -79,6 +117,93 @@ _UNAUTHENTICATED_EMAILS = frozenset(
 # re-file would make the public request method a spam vector, so lifting one is
 # 'clear', an admin action.
 _ACCESS_REQUEST_DECISIONS = ("grant", "deny", "clear")
+
+
+def describe_exception(error: BaseException) -> str:
+    """An exception rendered so the reader always learns something.
+
+    ``f"{exc}"`` is empty for a whole family of exceptions, and a log line that
+    interpolates one reads as a confident answer with no reason attached rather
+    than as a question that failed. The measured case is the registration probe:
+    ``asyncio.wait_for`` raises ``TimeoutError``, whose ``str()`` is ``""``, so
+    the message rendered as ``... serves '<id>' ().`` -- the one slot that could
+    have named the cause, blank, in the line an operator reads first.
+
+    So the class name is always present and the message only when it says
+    something.
+    """
+    text = str(error).strip()
+    name = type(error).__name__
+    return f"{name}: {text}" if text else name
+
+
+def classify_probe_failure(error: BaseException) -> str:
+    """Why a registration probe failed: did the server answer, or did we not reach it?
+
+    Returns one of ``_PROBE_NOT_SERVED``, ``_PROBE_UNREACHABLE`` or
+    ``_PROBE_UNDETERMINED``. Pure, so both branches are reachable from a test
+    without a Hypha server.
+
+    The two causes have opposite remedies -- one points at Hypha, the other at
+    this host's network -- and the previous single message asserted the first
+    for both. Measured: an unreachable probe reported that Hypha no longer
+    served the service while an independent observer watched Hypha serve it for
+    another ~290s.
+
+    ⚠ UNREACHABILITY IS DECIDED BY EXCEPTION TYPE, NOT BY MESSAGE TEXT.
+    ``TimeoutError`` and ``OSError`` (which covers ``ConnectionRefusedError``,
+    ``ConnectionResetError`` and the rest of the socket family) mean the round
+    trip did not complete, so nothing was learned about the server. That is a
+    structural fact about the call, and it is checked FIRST -- a connection
+    error whose text happens to contain "not found" must not be read as the
+    server's verdict.
+
+    ⚠ AND "NOT SERVED" NEEDS THE SERVER'S OWN WORDS. It is matched positively
+    against the phrases Hypha uses, never inferred from "no transport error".
+    Anything else is ``_PROBE_UNDETERMINED`` and says so out loud, because a new
+    transport failure mode defaulting to "the server says it is gone" is exactly
+    the misreport being fixed.
+
+    The server's words are checked BEFORE the transport phrase list, since a
+    reply is a stronger signal than a word in a message; and both are checked
+    after the type test, which is the only structural one of the three.
+    """
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError, OSError)):
+        return _PROBE_UNREACHABLE
+    text = str(error).lower()
+    if any(phrase in text for phrase in _PROBE_SERVER_SAID_ABSENT):
+        return _PROBE_NOT_SERVED
+    if any(phrase in text for phrase in _PROBE_TRANSPORT_WORDS):
+        return _PROBE_UNREACHABLE
+    return _PROBE_UNDETERMINED
+
+
+def probe_failure_message(service_id: str, error: BaseException) -> str:
+    """The first-detection line, naming the cause it actually established.
+
+    One function so the three wordings cannot drift apart, and so a test can
+    assert that they differ without starting a worker.
+    """
+    cause = classify_probe_failure(error)
+    detail = describe_exception(error)
+    if cause == _PROBE_NOT_SERVED:
+        return (
+            f"Hypha answered and no longer serves '{service_id}' ({detail}). "
+            "Rebuilding the connection and re-registering..."
+        )
+    if cause == _PROBE_UNREACHABLE:
+        return (
+            f"Could not reach Hypha to check whether it still serves "
+            f"'{service_id}' ({detail}). Hypha may well still be serving it; "
+            "this says only that the check did not complete. Rebuilding the "
+            "connection and re-registering..."
+        )
+    return (
+        f"Could not determine whether Hypha still serves '{service_id}': the "
+        f"check failed with {detail}, which is neither a transport failure nor "
+        "a reply from the server. Rebuilding the connection and "
+        "re-registering..."
+    )
 
 
 # What ``get_status`` tells a caller who is not a worker admin.
@@ -1162,15 +1287,30 @@ class BioEngineWorker:
             return exc
 
     def _absorb_or_condemn_registration(self, error: Exception, log) -> None:
+        # Both messages describe the error through describe_exception for the
+        # reason given there: a bare interpolation of TimeoutError renders as
+        # nothing at all, which reads as a reason that was withheld.
         unreachable_for = time.time() - self._registration_ok_at
         if unreachable_for >= _REGISTRATION_GRACE_S:
+            # ⚠ "has been unreachable" IS A KNOWN OVERSTATEMENT, LEFT ALONE
+            # DELIBERATELY. What the grace clock measures is how long no probe
+            # has SUCCEEDED, which a dead network and a server that keeps
+            # answering "not registered" both produce — so this sentence names a
+            # cause it has not established, the same way first detection used
+            # to. It is NOT reworded here: it is a different line from the one
+            # this change is about, two tests pin the word as their proxy for
+            # "it escalated", and rewording it would widen the change into a
+            # test file another branch is already editing. The established cause
+            # is appended instead, which adds the missing fact without
+            # contradicting the pin.
             raise RuntimeError(
                 f"Hypha service '{self.full_service_id}' has been unreachable "
-                f"for {unreachable_for:.0f}s and cannot be restored: {error}"
+                f"for {unreachable_for:.0f}s and cannot be restored "
+                f"({classify_probe_failure(error)}): {describe_exception(error)}"
             ) from error
         log(
             f"Failed to restore the Hypha service registration, retrying next "
-            f"tick: {error}"
+            f"tick: {describe_exception(error)}"
         )
 
     async def _check_service_registration(self) -> None:
@@ -1276,10 +1416,9 @@ class BioEngineWorker:
         # Only the first failure of a streak is a warning. A Hypha outage is
         # retried every tick, and logging each attempt would bury the recovery.
         log = self.logger.warning if first_failure else self.logger.debug
-        log(
-            f"Hypha no longer serves '{self.full_service_id}' ({probe_error}). "
-            "Rebuilding the connection and re-registering..."
-        )
+        # The wording is chosen by what the probe actually established, not by
+        # what failing a probe usually means -- see classify_probe_failure.
+        log(probe_failure_message(self.full_service_id, probe_error))
         try:
             await self._connect_to_server()
             await self._register_bioengine_worker_service()
