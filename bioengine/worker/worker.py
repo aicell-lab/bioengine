@@ -73,6 +73,14 @@ _DISCONNECT_TIMEOUT_S = 5.0
 # nothing about the server at all.
 _PROBE_NOT_SERVED = "not_served"
 _PROBE_UNREACHABLE = "unreachable"
+# A FOURTH STATE, because the other three all misdescribe it. Hypha can answer,
+# over a socket that is still open, that this worker's own SESSION has been
+# closed -- and a closed session takes its registrations with it, which is a
+# fact about the service and not only about the connection. Calling it
+# unreachable tells the operator to look at a network that is working and that
+# the service is probably fine; calling it undetermined claims nothing was
+# learned when the server said precisely what happened.
+_PROBE_SESSION_CLOSED = "session_closed"
 _PROBE_UNDETERMINED = "undetermined"
 
 # Cap on how much of an exception's own text a log line carries. Hypha returns a
@@ -86,6 +94,7 @@ _EXCEPTION_DETAIL_MAX_CHARS = 300
 _PROBE_CAUSE_PHRASES = {
     _PROBE_NOT_SERVED: "the server answered and does not serve it",
     _PROBE_UNREACHABLE: "the server could not be reached",
+    _PROBE_SESSION_CLOSED: "the server answered that this worker's session was closed",
     _PROBE_UNDETERMINED: "the cause could not be determined",
 }
 
@@ -109,6 +118,31 @@ _PROBE_CAUSE_PHRASES = {
 # is what the server actually says and the short ones were never needed.
 _PROBE_SERVER_SAID_ABSENT = ("service not found",)
 
+# Hypha's answer when it has closed this worker's OWN session, delivered over a
+# socket that is still open:
+#
+#     RemoteError:Connection has already been closed (client: <ws>/<client-id>)
+#
+# MEASURED on hypha.aicell.io, 2026-12-07, with a third client as a CONTROL --
+# which is the measurement that decides how this is classified, and the reason
+# it is not in the transport list. A second client attempts to connect with a
+# client_id that is already in use; the newcomer is refused
+# ("Client already exists and is active") and the INCUMBENT's session is closed
+# server-side. At that same moment:
+#
+#     the incumbent's own probe -> RemoteError:Connection has already been closed
+#     an independent observer   -> KeyError: 'Service not found: <id>@*'
+#
+# So the registration is gone as well, and both "could not reach Hypha" and
+# "the cause could not be determined" are false statements about it. The first
+# is worse than the second: it sends the operator to inspect a network that is
+# working and tells them the service is probably still being served.
+#
+# The words between "connection" and "closed" are why this needs its own
+# phrase: it is invisible to a substring test for "connection closed" or
+# "connection is closed".
+_PROBE_SERVER_SAID_SESSION_CLOSED = ("has already been closed",)
+
 # Transport failures that arrive as a plain exception type rather than an
 # OSError, so the type test alone cannot see them. hypha-rpc surfaces a dead or
 # closed connection this way, which is the single most likely real cause of a
@@ -117,18 +151,6 @@ _PROBE_SERVER_SAID_ABSENT = ("service not found",)
 _PROBE_TRANSPORT_WORDS = (
     "connection closed",
     "connection is closed",
-    # ⚠ MEASURED, and not reachable by the two phrases above. When Hypha itself
-    # declares the worker's own session dead it answers, over a websocket that
-    # is still open, "Connection has already been closed (client: <ws>/<id>)".
-    # The words in between defeat a "connection closed" / "connection is
-    # closed" substring test, so this landed in `undetermined` -- whose
-    # sentence says the failure "is neither a transport failure nor the
-    # server's verdict", which is simply untrue of it: the connection is
-    # exactly what failed, and the server said so. Observed on
-    # hypha.aicell.io, 2026-12-07, after a second client tried to take over
-    # the first's client_id: the newcomer is refused, and the incumbent's
-    # session is closed server-side while its socket stays up.
-    "has already been closed",
     "connection refused",
     "connect call failed",
     "connection reset",
@@ -260,6 +282,10 @@ def classify_probe_failure(error: BaseException) -> str:
     text = str(error).lower()
     if any(phrase in text for phrase in _PROBE_SERVER_SAID_ABSENT):
         return _PROBE_NOT_SERVED
+    # BEFORE the transport list, because this one IS an answer: the server is
+    # telling us about our session, not failing to be reached.
+    if any(phrase in text for phrase in _PROBE_SERVER_SAID_SESSION_CLOSED):
+        return _PROBE_SESSION_CLOSED
     if any(phrase in text for phrase in _PROBE_TRANSPORT_WORDS):
         return _PROBE_UNREACHABLE
     return _PROBE_UNDETERMINED
@@ -277,6 +303,20 @@ def probe_failure_message(service_id: str, error: BaseException) -> str:
         return (
             f"Hypha answered and no longer serves '{service_id}' ({detail}). "
             "Rebuilding the connection and re-registering..."
+        )
+    if cause == _PROBE_SESSION_CLOSED:
+        # Says what the server said, and then the consequence it implies for
+        # the registration -- which an independent observer confirmed is gone
+        # at that moment (see _PROBE_SERVER_SAID_SESSION_CLOSED). It must NOT
+        # borrow the unreachable wording: "could not reach Hypha" and "may
+        # well still be serving it" are both false here, and pointing an
+        # operator at a working network is the defect this change exists to
+        # remove, merely aimed at a different system.
+        return (
+            f"Hypha answered that this worker's session has been closed "
+            f"({detail}). A closed session takes its registrations with it, so "
+            f"'{service_id}' is no longer served. Rebuilding the connection and "
+            "re-registering..."
         )
     if cause == _PROBE_UNREACHABLE:
         # A TIMEOUT GETS THE BOUND, NOT A BARE CLASS NAME. The measured incident

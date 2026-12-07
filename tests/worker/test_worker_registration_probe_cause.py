@@ -39,6 +39,7 @@ from bioengine.worker.worker import (
     BioEngineWorker,
     _EXCEPTION_DETAIL_MAX_CHARS,
     _PROBE_NOT_SERVED,
+    _PROBE_SESSION_CLOSED,
     _PROBE_UNDETERMINED,
     _PROBE_UNREACHABLE,
     classify_probe_failure,
@@ -202,25 +203,51 @@ SESSION_DECLARED_CLOSED = Exception(
 )
 
 
-def test_a_session_the_server_declares_closed_is_a_transport_failure():
-    """It is not "undetermined": the cause was established, by the server.
+def test_a_session_the_server_declares_closed_is_neither_of_the_first_two():
+    """The measurement that decides this is the CONTROL, not the wording.
 
-    ``undetermined`` exists for a failure nothing can interpret, and its
-    sentence says the failure is "neither a transport failure nor the server's
-    verdict". For this one that is false twice over — the connection is exactly
-    what failed, and Hypha is the one that said so. Reporting it as
-    uninterpretable is the same kind of error as the line this change fixes,
-    just quieter: a slot that looks filled and misdescribes what is known.
+    In the scenario this error comes from, an independent third client asked
+    about the same service at the same moment and got
+    ``KeyError: 'Service not found: <id>@*'``. So the registration is gone with
+    the session, and the two obvious classifications are both false statements:
+
+    * ``unreachable`` says "could not reach Hypha" and "Hypha may well still be
+      serving it" — a working network blamed, and a gone service called fine.
+      That is this change's own defect pointed at a different system, which is
+      strictly worse than saying nothing.
+    * ``undetermined`` says the failure is "neither a transport failure nor the
+      server's verdict" when the server answered in as many words.
+
+    So it gets its own cause and its own sentence.
     """
-    assert classify_probe_failure(SESSION_DECLARED_CLOSED) == _PROBE_UNREACHABLE
+    assert classify_probe_failure(SESSION_DECLARED_CLOSED) == _PROBE_SESSION_CLOSED
 
     message = probe_failure_message(SERVICE_ID, SESSION_DECLARED_CLOSED)
-    # And it must still not claim the registration is gone, which is the thing
-    # this whole change exists to stop.
-    assert "answered and no longer serves" not in message
-    assert "could not be determined" not in message
-    # The operator gets the server's own words, not a paraphrase of them.
+    # The two wordings it must never borrow, named individually so a failure
+    # says WHICH false claim came back.
+    assert "Could not reach Hypha" not in message, message
+    assert "may well still be serving" not in message, message
+    assert "could not be determined" not in message, message
+    # And what it must say instead: the server's own words, and the
+    # consequence for the registration that the control measured.
     assert "Connection has already been closed" in message
+    assert "session has been closed" in message
+    assert "no longer served" in message
+    assert SERVICE_ID in message
+
+
+def test_the_session_closed_cause_is_distinct_from_every_other():
+    """A fourth cause earns its keep only if it reads differently from the
+    other three; otherwise it is an enum nobody can act on."""
+    errors = (
+        SESSION_DECLARED_CLOSED,
+        SERVER_SAID_ABSENT,
+        PROBE_TIMED_OUT,
+        SOMETHING_ELSE,
+    )
+    assert len({classify_probe_failure(e) for e in errors}) == 4
+    messages = {probe_failure_message(SERVICE_ID, e) for e in errors}
+    assert len(messages) == 4, messages
 
 
 def test_the_servers_real_wording_is_still_recognised():
@@ -401,9 +428,19 @@ def test_operator_text_carries_no_raw_enum_tokens():
     `(not_served)` in a sentence is an enum leaking into the line this change
     exists to make readable.
     """
-    for error in (SERVER_SAID_ABSENT, PROBE_TIMED_OUT, SOMETHING_ELSE):
+    for error in (
+        SERVER_SAID_ABSENT,
+        PROBE_TIMED_OUT,
+        SOMETHING_ELSE,
+        SESSION_DECLARED_CLOSED,
+    ):
         message = probe_failure_message(SERVICE_ID, error)
-        for token in (_PROBE_NOT_SERVED, _PROBE_UNREACHABLE, _PROBE_UNDETERMINED):
+        for token in (
+            _PROBE_NOT_SERVED,
+            _PROBE_UNREACHABLE,
+            _PROBE_UNDETERMINED,
+            _PROBE_SESSION_CLOSED,
+        ):
             assert token not in message, f"{token!r} leaked into: {message}"
 
 
