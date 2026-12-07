@@ -472,9 +472,16 @@ class ModelCache:
                     # Renaming the directory out from under such a reader turns
                     # its in-flight test or inference into a FileNotFoundError
                     # that surfaces as a failed model, not as a cache event.
-                    # Leaving it is free: it migrates on the next start, and
-                    # until then it is still found by the legacy one-level
-                    # branch of _iter_cached_model_dirs.
+                    # Leaving it is CHEAP, not free, and the difference is
+                    # worth stating: until a later start migrates it, the
+                    # legacy one-level branch of _iter_cached_model_dirs still
+                    # finds it, so it stays evictable rather than holding the
+                    # budget invisibly. But a request for the same model
+                    # arriving under the new layout misses, re-downloads it
+                    # under <workspace>/, and the deferred copy is then removed
+                    # as the stale one. So the cost is one re-download of one
+                    # model, bounded by the rolling-update window -- paid to
+                    # avoid breaking a request that is in flight right now.
                     logger.info(
                         f"⏭️ Not migrating '{entry.name}' yet: another replica "
                         "is using it. It will migrate on a later start."
@@ -792,7 +799,7 @@ class ModelCache:
                 # (created by BioimageioPackage.__aenter__, removed by __aexit__).
                 # Lock files older than 10 minutes are treated as stale (e.g. from
                 # a crashed replica) and ignored to prevent indefinite eviction block.
-                in_use_lock_max_age_s = 600  # 10 minutes
+                in_use_lock_max_age_s = self.IN_USE_LOCK_MAX_AGE_S
                 in_use_files = await asyncio.to_thread(
                     lambda: list(item.glob(".in_use_*"))
                 )

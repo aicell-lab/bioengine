@@ -1078,9 +1078,159 @@ def test_an_unparseable_lock_name_does_not_block_the_migration(tmp_path):
 
 
 def test_the_in_use_check_and_the_eviction_scan_share_one_staleness_limit(tmp_path):
-    """Two copies of 600 could drift into disagreeing about 'in use'."""
+    """One number, not two copies of 600 that can drift apart.
+
+    This arm asserted the eviction scan's own LITERAL until review round 2
+    pointed out that the comment claimed a shared constant while two literals
+    remained -- so the test was pinning the duplication it was meant to
+    forbid. It now pins the single source instead.
+    """
     import inspect
 
-    source = inspect.getsource(type(_bare_cache(tmp_path))._get_cached_models_info)
-    assert "in_use_lock_max_age_s = 600" in source
-    assert _bare_cache(tmp_path).IN_USE_LOCK_MAX_AGE_S == 600
+    cache_cls = type(_bare_cache(tmp_path))
+    scan_source = inspect.getsource(cache_cls._get_cached_models_info)
+    assert "IN_USE_LOCK_MAX_AGE_S" in scan_source, (
+        "the eviction scan no longer reads the shared constant, so its "
+        "staleness limit can drift from the migration's"
+    )
+    assert "= 600" not in scan_source, "a second literal 600 reappeared"
+    assert cache_cls.IN_USE_LOCK_MAX_AGE_S == 600
+
+
+# ---------------------------------------------------------------------------
+# Round 2 refused on coverage, not on code: the custom_environment inheritance
+# gate sits in `test()`, OUTSIDE `_execute_test`, so every arm above drove past
+# it. Its seven single-site mutants proved it: that one site stayed GREEN while
+# five others went red. A mutant that forces the predicate at all six sites at
+# once cannot tell which sites are actually covered -- it reddens on the first
+# one that is.
+#
+# A regression there would test a foreign model in the ZOO namesake's declared
+# environment: a verdict shaped by somebody else's model, which is the clause-1
+# harm by another route.
+# ---------------------------------------------------------------------------
+
+
+def _app_for_test_entrypoint(prior_environment=None):
+    """A stand-in that drives the REAL ``test()`` as far as job creation.
+
+    ``_execute_test`` is stubbed to record what it was handed and run nothing,
+    so this measures exactly the decision ``test()`` makes before scheduling.
+    """
+    cls = _entry_cls()
+    app = cls.__new__(cls)
+    rec = {"published_reads": [], "handed": []}
+
+    async def _read_published_report(alias, stage):
+        rec["published_reads"].append(alias)
+        if prior_environment is None:
+            return None
+        return {"test_environment": prior_environment}
+
+    async def _execute_test(**kwargs):
+        rec["handed"].append(kwargs)
+        return {}
+
+    app._read_published_report = _read_published_report
+    app._execute_test = _execute_test
+    app._test_jobs = {}
+    app._test_jobs_ttl_sec = 3600
+    for name in (
+        "_new_test_job",
+        "_sweep_expired_test_jobs",
+        "_update_test_job",
+        "_normalize_model_id",
+        "_reports_belong_to_the_zoo",
+        "_qualified_model_id",
+    ):
+        setattr(app, name, _method_of(app, name))
+    return app, rec
+
+
+def _call_test(app, model_id):
+    real_test = _entry_cls().test
+    real_test = getattr(real_test, "__wrapped__", real_test)
+
+    async def _go():
+        job_id = await real_test(
+            app,
+            model_id=model_id,
+            stage=True,
+            custom_environment=None,
+            cache="skip",
+            context={"user": {"id": "someone"}},
+        )
+        # Let the scheduled background task reach the stubbed _execute_test.
+        await asyncio.sleep(0)
+        return job_id
+
+    return asyncio.run(_go())
+
+
+def test_a_foreign_model_does_not_inherit_the_zoo_models_environment(tmp_path):
+    """The site round 2 refused on. A foreign model must not be tested in the
+    environment the zoo namesake declared."""
+    app, rec = _app_for_test_entrypoint(prior_environment="custom")
+    job_id = _call_test(app, "some-other-ws/affable-shark")
+
+    assert rec["published_reads"] == [], (
+        "read the zoo model's report to choose a foreign model's test "
+        f"environment: {rec['published_reads']}"
+    )
+    assert app._test_jobs[job_id]["custom_environment"] is False
+
+
+def test_a_zoo_model_does_still_inherit_its_own_environment_choice(tmp_path):
+    """The control. Without it, deleting the inheritance outright would look
+    exactly like the foreign-workspace gate working."""
+    app, rec = _app_for_test_entrypoint(prior_environment="custom")
+    job_id = _call_test(app, "affable-shark")
+
+    assert rec["published_reads"] == ["affable-shark"]
+    assert app._test_jobs[job_id]["custom_environment"] is True
+
+
+def test_the_second_run_compare_is_not_made_against_the_zoo(tmp_path):
+    """The lesser site round 2 named: a failing FOREIGN model must not be
+    re-tested merely because the zoo namesake has a passing verdict.
+
+    Cheap to pin now that the harness exists; the cost of a regression is one
+    needless full re-run per failing foreign model.
+    """
+    app, rec = _app_for_execute_test(tmp_path)
+    app._compute_report_score = lambda report: 0.0
+    asyncio.run(
+        _method_of(app, "_execute_test")(
+            job={"job_id": "tj-test", "custom_environment": False},
+            model_id="affable-shark",
+            stage=True,
+            custom_environment=False,
+            cache="skip",
+            caller={"id": "someone"},
+            workspace="some-other-ws",
+        )
+    )
+    assert rec["published_reads"] == [], (
+        "compared a foreign model's failing run against the zoo's verdict: "
+        f"{rec['published_reads']}"
+    )
+
+
+def test_a_failing_zoo_model_is_still_compared_against_its_published_verdict(
+    tmp_path,
+):
+    """The companion control for the arm above."""
+    app, rec = _app_for_execute_test(tmp_path)
+    app._compute_report_score = lambda report: 0.0
+    asyncio.run(
+        _method_of(app, "_execute_test")(
+            job={"job_id": "tj-test", "custom_environment": False},
+            model_id="affable-shark",
+            stage=True,
+            custom_environment=False,
+            cache="skip",
+            caller={"id": "someone"},
+            workspace="bioimage-io",
+        )
+    )
+    assert rec["published_reads"] == ["affable-shark"]
