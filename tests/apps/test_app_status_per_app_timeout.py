@@ -797,13 +797,18 @@ def test_the_proxy_actor_is_still_serialised():
     2. `max_concurrency` or `concurrency_groups` passed to
        `BioEngineProxyActor.options(...)` at the construction site -> never
        reaches `_default_options` at all.
-    3. Public methods becoming `async def` -> not serialised onto one thread
-       even at `max_concurrency=1`.
+    3. The class becoming one Ray reads as asyncio -> Ray runs it on an event
+       loop and `max_concurrency=1` no longer serialises it. Note what this is
+       NOT: "a method is written `async def`". Ray decides by running
+       `has_async_methods` over the class members AS THEY ARE, so an `async
+       def` behind a sync decorator does not widen anything, and an async
+       GENERATOR does. The table below has both, measured.
 
     WHY THIS ARM EXISTS. Before it, shapes 2 and 3 applied to the real actor
     left every arm in this file GREEN: a fix taking either route would have
     landed against a suite still asserting the limitation it removed. So this
-    arm asserts all three shapes directly, and failing it is the signal to
+    arm asserts all three shapes directly -- shape 3 by asking Ray's own
+    predicate rather than by re-deriving it -- and failing it is the signal to
     re-read the pair rather than to trust it.
 
     WHICH ARM EACH SHAPE REDDENS, measured rather than assumed -- and it is
@@ -814,12 +819,18 @@ def test_the_proxy_actor_is_still_serialised():
     | 1, `max_concurrency` in the decorator | RED | RED |
     | 2, `max_concurrency` at `.options(...)` | green | **RED** |
     | 2, `concurrency_groups` at `.options(...)` | green | **RED** |
-    | 3, `get_cluster_state` becoming `async def` | green | **RED** |
-    | `_touch_on_call` dropping `functools.wraps` | green | **RED** |
+    | 3, an async-aware `_touch_on_call` + an `async def` method | green | **RED** |
+    | 3, an async GENERATOR method (`isasyncgenfunction`) | green | **RED** |
+    | an `async def` method behind the unchanged SYNC wrapper | green | green |
 
-    The last row is not one of the three shapes -- it is the edit that makes
-    shape 3 invisible again, and it is in the table because the first guard
-    written for it did NOT redden (see below).
+    THE LAST ROW IS DELIBERATE AND IS NOT A GAP. Ray judges the class without
+    unwrapping, so an `async def` hidden behind `_touch_on_call`'s sync wrapper
+    leaves `has_async_methods` FALSE: the actor stays serialised at
+    `max_concurrency=1` and is merely BROKEN -- it hands back an un-awaited
+    coroutine. It is a defect, but not a widening, and this arm is about
+    widening. An earlier version of this arm unwrapped `__wrapped__` before
+    asking and went RED there while announcing "the actor is no longer
+    serialised", which is the opposite of what Ray does with that code.
 
     So THIS arm is the oracle for shapes 2 and 3, and the limitation arm is not.
     Anyone citing "the limitation arm goes red" as the evidence for a fix taking
@@ -828,24 +839,33 @@ def test_the_proxy_actor_is_still_serialised():
     the file BEFORE this arm was added and reads as a current measurement; the
     table above is the current one.
 
-    THE SHAPE-3 ROW IS ONLY TRUE BECAUSE OF `inspect.unwrap` BELOW, and it was
-    measured FALSE first. Every public method of this actor is wrapped by
-    `_touch_on_call`, which returns a plain `def wrapper`. `getattr(cls, name)`
-    therefore hands back a SYNC function whatever the underlying method is, so
-    `iscoroutinefunction` answered False for an `async def get_cluster_state`
-    and both arms stayed GREEN -- the decorator masked the whole shape-3 check
-    for all 24 methods. `functools.wraps` sets `__wrapped__`, so unwrapping
-    reaches the real method; without it this half of the arm was decoration.
+    THE SHAPE-3 HALF ASKS RAY RATHER THAN RE-DERIVING ITS RULE, and it took
+    three attempts to get there, each of which looked finished:
 
-    AND THE FIRST GUARD WRITTEN FOR THAT -- `any public method has
-    `__wrapped__`` -- WAS ITSELF DECORATION. Measured: 24 of 24 public methods
-    carry `__wrapped__` with `functools.wraps` in `_touch_on_call` and 24 of 24
-    carry it WITHOUT, because Ray's `modified_class` adds a
-    `functools.wraps`-based wrapper of its own. So the existence check stayed
-    GREEN under exactly the mutant it was written to catch. What the guard below
-    asserts instead is where `unwrap` ARRIVES: as shipped, every method unwraps
-    to `BioEngineProxyActor.<name>`; with `functools.wraps` removed, 21 of them
-    stop at `_touch_on_call.<locals>.wrapper`.
+    1. `iscoroutinefunction(getattr(cls, name))` -- decoration. Every public
+       method is wrapped by `_touch_on_call`, which returns a plain `def
+       wrapper`, so this answered False whatever the method was and all 24
+       methods went unchecked.
+    2. the same, with `inspect.unwrap` first -- RED on the wrong thing. It
+       reddens where Ray still serialises (see the table's last row), and said
+       so in words that claimed the opposite.
+    3. `any public method exposes __wrapped__`, written to protect 2 -- also
+       decoration. Measured: 24 of 24 public methods carry `__wrapped__` with
+       `functools.wraps` in `_touch_on_call` and 24 of 24 carry it WITHOUT,
+       because Ray's `modified_class` adds a `functools.wraps`-based wrapper of
+       its own. It stayed GREEN under exactly the mutant it was written to
+       catch.
+
+    What replaced all three is `ray._private.async_compat.has_async_methods` --
+    the predicate Ray itself uses to decide whether an actor class is asyncio
+    -- asserted with a mirrored `inspect` enumeration beside it, kept only to
+    name the offending members and to fail if the two ever disagree. The import
+    is wrapped so that a Ray reshuffle REFUSES rather than passes.
+
+    That is also what closed the hole none of 1-3 could see: an async
+    GENERATOR. Ray counts `isasyncgenfunction` as async, so adding `async def
+    stream_cluster_state(self): yield ...` widens the actor for real, and every
+    `iscoroutinefunction`-based version of this check passed with one present.
 
     Measured at the time of writing: no `max_concurrency` and no
     `concurrency_groups` in the decorator's options, neither of them at the
@@ -887,47 +907,61 @@ def test_the_proxy_actor_is_still_serialised():
         if not name.startswith("_")
     ]
     assert public, "found no public methods on the proxy actor; the probe is wrong"
-    # UNWRAP BEFORE ASKING. `_touch_on_call` wraps every public method in a
-    # plain `def wrapper`, so `getattr(cls, name)` is sync regardless of what
-    # the method itself is. Measured without this line: `async def
-    # get_cluster_state` left this arm GREEN. `inspect.unwrap` follows the
-    # `__wrapped__` that `functools.wraps` sets, which is what makes the
-    # shape-3 row in the docstring true.
-    coroutines = [
-        n
-        for n in public
-        if inspect.iscoroutinefunction(inspect.unwrap(getattr(cls, n)))
+    # ASK RAY, DO NOT RE-DERIVE IT. Whether this actor is serialised onto one
+    # thread is Ray's decision, made by `has_async_methods` on the modified
+    # class (`ray.actor`, at the point the actor class is built), and Ray does
+    # NOT unwrap: it reads the class members as they are. So that predicate is
+    # the oracle here, and anything this file computes itself is at best a
+    # mirror of it.
+    #
+    # Two measurements say why this is not pedantry, both on Ray 2.55.1:
+    #
+    #  - An `async def` method behind the unchanged SYNC `_touch_on_call`
+    #    wrapper leaves `has_async_methods` FALSE. The actor stays serialised,
+    #    and is merely broken -- it returns an un-awaited coroutine. An earlier
+    #    version of this arm unwrapped `__wrapped__` first, went RED on that
+    #    mutant, and said "the actor is no longer serialised", which is the
+    #    opposite of what Ray does with it.
+    #  - An async GENERATOR method widens the actor for real, because Ray
+    #    counts `isasyncgenfunction` as async too, and no `iscoroutinefunction`
+    #    check sees it. Both this arm and the limitation arm passed with one
+    #    added.
+    try:
+        from ray._private.async_compat import has_async_methods
+    except Exception as err:  # pragma: no cover - import shape, not behaviour
+        raise AssertionError(
+            "cannot import Ray's own async predicate "
+            f"(ray._private.async_compat.has_async_methods): {err!r}. The "
+            "async-method half of this check did NOT run, so treat this as "
+            "CANTRUN and not as a pass. If Ray moved it, find where "
+            "`ray.actor` decides whether an actor class is asyncio and assert "
+            "THAT -- re-deriving the rule here is what this comment exists to "
+            "prevent."
+        ) from err
+    # The names, by Ray's own rule, so the failure says which members did it.
+    # Deliberately NOT unwrapped, because Ray does not unwrap either.
+    async_members = [
+        name
+        for name, fn in inspect.getmembers(cls, inspect.isroutine)
+        if not name.startswith("_")
+        and (inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn))
     ]
-    assert not coroutines, (
-        f"{len(coroutines)} proxy-actor methods are now `async def` ({coroutines}); "
-        "the actor is no longer serialised onto one thread even at "
-        "max_concurrency=1, so the width derived from the option understates it."
+    blamed = async_members or "no PUBLIC member explains it; look at the private ones"
+    assert not has_async_methods(cls), (
+        f"Ray now reads this actor as asyncio ({blamed}), so it is no longer "
+        "serialised onto one thread and the width derived from "
+        "`_default_options` understates it. Re-read the pair rather than "
+        "trusting it."
     )
-    # AND ASSERT THAT THE UNWRAPPING ARRIVES SOMEWHERE, so a future change to
-    # `_touch_on_call` that drops `functools.wraps` cannot silently restore the
-    # masking above. What is asserted is the unwrap TARGET, not the presence of
-    # `__wrapped__`: measured, `hasattr(fn, "__wrapped__")` is True for 24 of 24
-    # public methods WITH `functools.wraps` and for 24 of 24 WITHOUT it, because
-    # Ray's own `modified_class` adds a `functools.wraps`-based wrapper of its
-    # own. An existence check is therefore satisfied by Ray's wrapper and says
-    # nothing about this actor's decorator -- it stayed GREEN under exactly the
-    # mutant it was written to catch. The qualname of the target separates them:
-    # 0 methods mismatch as shipped, 21 mismatch with `functools.wraps` removed,
-    # and `get_cluster_state` then unwraps to `_touch_on_call.<locals>.wrapper`.
-    unreached = [
-        n
-        for n in public
-        if getattr(inspect.unwrap(getattr(cls, n)), "__qualname__", "")
-        != f"{cls.__name__}.{n}"
-    ]
-    assert not unreached, (
-        f"`inspect.unwrap` does not reach the real method for {len(unreached)} "
-        f"public proxy-actor methods ({unreached[:5]}...); the first unwraps to "
-        f"{inspect.unwrap(getattr(cls, unreached[0])).__qualname__!r} instead. A "
-        "wrapper in the chain no longer sets `__wrapped__` -- most likely "
-        "`_touch_on_call` stopped using `functools.wraps` -- so the async-method "
-        "check above reads the WRAPPER's syncness and shape 3 is invisible "
-        "again. A check that could not run is not a pass."
+    # And the mirror must agree with Ray, so that a future Ray release which
+    # widens its own rule is noticed here rather than silently narrowing this
+    # check to whatever `inspect` happened to cover when it was written.
+    assert not async_members, (
+        f"{async_members} look async to `inspect` while Ray's own predicate "
+        "says this actor is not asyncio. One of the two is now wrong: either "
+        "Ray stopped counting a shape it used to count, or these members are "
+        "private to the actor in a way this probe cannot see. Either way the "
+        "shape-3 half of this arm is no longer measuring what it claims."
     )
 
 
