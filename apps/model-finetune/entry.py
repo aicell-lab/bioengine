@@ -18,6 +18,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
@@ -1535,6 +1536,26 @@ class EntryApp:
             return await self._load_image_from_source(source)
         if isinstance(source, np.ndarray):
             return source
+        # A MAPPING THAT REACHED HERE IS NOT AN IMAGE, and `np.asarray` does not
+        # say so: handed a dict it returns a 0-d object array, so resolution
+        # reported success for a source it had not read. The run then failed four
+        # layers lower, in image normalisation, with a numpy type error naming
+        # `dict` and nothing about a source, a kind, a URL or a channel — so the
+        # traceback sent the reader to normalisation for a fault that lay
+        # entirely in which dataset was chosen. For an EXTERNAL trainer not even
+        # that is established: `prepare_data` is delegated over RPC, so the 0-d
+        # array reaches third-party code and this app's normalisation may never
+        # run. Refusing HERE, where the kind is still visible, is the only place
+        # that can name the real cause.
+        #
+        # The readable mapping is the OME-Zarr region handled above; everything
+        # else is refused by name. See `UnreadableTrainingSource` for which three
+        # shapes land here and why this is not the remote-source fix.
+        #
+        # Narrowed to Mapping on purpose: a list or tuple of numbers IS a
+        # legitimate array-like and must keep working, so the fallback stays.
+        if isinstance(source, Mapping):
+            raise ngff_region.UnreadableTrainingSource(source)
         return np.asarray(source)
 
     async def _resolve_label_array(
@@ -3485,8 +3506,13 @@ class EntryApp:
                 item = {
                     "split": split,
                     "index": i,
-                    "image": str(img_src),
-                    "label": str(lbl_src),
+                    # REDACTED, like every message `ngff_region` raises, and for
+                    # the same reason: this report is returned to the caller and
+                    # a structured source stringifies its whole record, store
+                    # credential included. Redacting only the exception left the
+                    # credential one field away from the text that was cleaned.
+                    "image": ngff_region.redact_store_credential(img_src),
+                    "label": ngff_region.redact_store_credential(lbl_src),
                 }
                 try:
                     img = await self._resolve_image(img_src)

@@ -7,6 +7,33 @@
 # nifty/vigra/z5py blocker is gone. onnx(runtime) is only for the in-browser
 # prompt-decoder export (get_onnx_model).
 micro-sam==1.8.11
+# THE BIOIMAGEIO STACK IS CAPPED, and all three caps are one decision. micro-sam
+# builds its model description through bioimageio.spec and gates the package with
+# bioimageio.core, and neither is named by micro-sam's own pins, so an unpinned
+# resolve moved them underneath this app. bioimageio.core 0.12.0 (and the
+# bioimageio.spec 0.5.15.0 it requires) makes EVERY micro-SAM export fail before
+# a package exists, on both of micro-sam's paths and at every image size: the
+# input axes micro-sam declares are concatenable by default, and two validator
+# rules new in that spec release reject the description for it. core 0.11.0
+# resolves spec 0.5.12.0, where neither rule exists.
+#
+# pydantic<2.14 is NOT separable from the other two. spec 0.5.12.0 with pydantic
+# 2.14.4 dies in its own serializer — "Error calling function
+# `package_file_descr_serializer`: TypeError: 'index_key' is expected to be an
+# integer or a string" — so capping core and spec alone resolves to a set that
+# cannot export at all. Measured: core 0.11.0 / spec 0.5.12.0 / pydantic 2.13.5
+# exports both paths with no local patches, 7/7 rows of the self-test passing.
+#
+# WHAT LIFTING THESE COSTS, so a future reader does not lift them blindly: core
+# 0.12.0 added a blockwise reproduce test, which no capped version has, and under
+# it micro-SAM's automatic package fails with a negative length on the decoder's
+# `object` axis. Whether that is a defect in core's handling of a data-dependent
+# axis or a true statement about micro-SAM's package is unsettled, and settling
+# it is the prerequisite for lifting these three lines. test_runtime_bioimageio_pin.py
+# fails if any of them is loosened.
+bioimageio.core<0.12
+bioimageio.spec<0.5.13
+pydantic<2.14
 # NOT PyPI segment-anything==1.0: that snapshot's ResizeLongestSide.apply_image_torch
 # reads shape[0],shape[1] (batch,channel) instead of shape[2],shape[3], so it resizes
 # a BCHW batch by its batch/channel dims — silently distorting every training forward

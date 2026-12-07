@@ -213,9 +213,19 @@ def create_file_list_from_directory(
     format expected by create_application_from_files. It automatically handles text
     and binary files, and can modify the manifest ID with a suffix for testing.
 
-    ``__pycache__`` and ``.git`` are always skipped, and so is anything git would
-    ignore when the directory is inside a work tree — a committed version is
-    immutable, so a local leftover swept in here is permanent and absent from git.
+    ``__pycache__``, ``.git``, any ``.env``-shaped file and any ``.pyc`` are
+    always skipped, and so is anything git would ignore when the directory is
+    inside a work tree — a committed version is immutable, so a local leftover
+    swept in here is permanent and absent from git.
+
+    WHY THE FIRST FOUR DO NOT RELY ON GIT. ``git check-ignore`` needs a work
+    tree, and two callers have none: a Ray actor packing a directory it was
+    handed, and any caller packing a directory outside a repository. On that
+    path the git filter answers nothing at all, so anything excluded ONLY by
+    ``.gitignore`` ships. ``.env`` used to be in exactly that position — it is
+    git-ignored in this repository, which made it look covered, and it was
+    covered only where git could answer. It is a credential file, so it is now
+    unconditional like ``.git``.
 
     Args:
         directory_path: Path to the directory containing application files
@@ -255,13 +265,26 @@ def create_file_list_from_directory(
 
     for file_path, relative_path in zip(candidates, relatives):
         # A committed artifact version is immutable, so a local leftover swept in
-        # here can never be removed and does not appear in git. `.env` is itself
-        # git-ignored, which makes this a credential path and not only clutter.
-        # __pycache__ and .git are skipped unconditionally: the Ray-actor caller has
-        # no work tree for git to answer from, and `git check-ignore` never reports
-        # `.git` as ignored, so uploading a directory that is itself a repository
-        # root would otherwise publish `.git/config` and any token in a remote URL.
-        if "__pycache__" in relative_path.parts or ".git" in relative_path.parts:
+        # here can never be removed and does not appear in git.
+        #
+        # These four are skipped UNCONDITIONALLY, because the git filter below
+        # cannot be relied on to catch them: the Ray-actor caller has no work tree
+        # for git to answer from, and `git check-ignore` never reports `.git` as
+        # ignored even where there IS one. So uploading a directory that is itself
+        # a repository root would otherwise publish `.git/config` and any token in
+        # a remote URL, and a `.env` next to the manifest would ship wherever git
+        # is silent.
+        #
+        # `.env` is matched by PREFIX, so `.env.local`, `.env.production` and
+        # `.env.bak` are covered too; a file honestly named `environment.py` or
+        # `env_utils.py` is not, because the test is on the whole component. There
+        # is no legitimate reason to publish a dotenv into an immutable artifact.
+        if (
+            "__pycache__" in relative_path.parts
+            or ".git" in relative_path.parts
+            or any(part.startswith(".env") for part in relative_path.parts)
+            or relative_path.suffix == ".pyc"
+        ):
             # Unconditional and FIRST. These are excluded whatever git thinks, so they must not
             # be reported as git-ignored drops: `__pycache__/` is in this repo's own .gitignore
             # and in most global excludes, and checking git first turned every .pyc into a
