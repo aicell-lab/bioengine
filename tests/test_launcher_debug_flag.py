@@ -167,9 +167,9 @@ def test_no_spelling_hands_argparse_something_it_rejects(args, label):
         f"arguments; the worker's store_true will reject it. forwarded={forwarded}"
     )
     for token in ("true", "True", "1", "false", "0"):
-        assert token not in forwarded, (
-            f"{label}: {token!r} is still in the forwarded arguments: {forwarded}"
-        )
+        assert (
+            token not in forwarded
+        ), f"{label}: {token!r} is still in the forwarded arguments: {forwarded}"
 
 
 def test_an_explicit_false_is_off_rather_than_present():
@@ -223,6 +223,6 @@ def test_the_other_arguments_survive_unchanged():
         ("--head-num-gpus", "0"),
     ):
         assert pair[0] in forwarded, f"{pair[0]} was dropped: {forwarded}"
-        assert forwarded[forwarded.index(pair[0]) + 1] == pair[1], (
-            f"{pair[0]}'s value changed: {forwarded}"
-        )
+        assert (
+            forwarded[forwarded.index(pair[0]) + 1] == pair[1]
+        ), f"{pair[0]}'s value changed: {forwarded}"
