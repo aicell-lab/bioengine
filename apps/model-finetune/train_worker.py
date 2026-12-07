@@ -4,8 +4,9 @@ Launched by ``RuntimeApp.train`` as ``python train_worker.py <session_id>`` so
 training runs in a child process — the OS reclaims all training VRAM when it
 exits, keeping the runtime replica's serving state clean. Reads the materialized
 data paths + hyperparameters from the session dir (written by the entry), runs
-``micro_sam.training.train_sam`` with the AIS decoder, and writes the terminal
-status. Runs in the runtime's pip env (micro-sam / torch-em installed).
+``micro_sam.training.train_sam`` -- with the AIS decoder unless the run's
+trainer (microsam-interactive) set ``with_segmentation_decoder: false`` -- and
+writes the terminal status. Runs in the runtime's pip env (micro-sam / torch-em installed).
 """
 
 import sys
@@ -93,6 +94,12 @@ def main(session_id: str) -> None:
     sdir = training.session_dir(session_id)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     patch = tuple(p["patch_shape"])
+    # Set by the trainer spec (trainers.py). microsam-interactive trains the
+    # prompt head only -- no AIS decoder -- under its own public model type,
+    # which micro-SAM knows as `runtime_model_type`. A run written before
+    # these fields existed trained the decoder, so that stays the default.
+    with_decoder = bool(p.get("with_segmentation_decoder", True))
+    sam_model_type = p.get("runtime_model_type") or p["model_type"]
 
     training.write_status(session_id, status="TRAINING", message="training started")
     stop = threading.Event()
@@ -105,7 +112,7 @@ def main(session_id: str) -> None:
         raw_key=None,
         label_key=None,
         patch_shape=patch,
-        with_segmentation_decoder=True,
+        with_segmentation_decoder=with_decoder,
         batch_size=p["batch_size"],
         sampler=make_sampler(),
         # The label transform's size filter — kept equal to the sampler's.
@@ -130,12 +137,12 @@ def main(session_id: str) -> None:
         )
         train_sam(
             name=session_id,
-            model_type=p["model_type"],
+            model_type=sam_model_type,
             train_loader=train_loader,
             val_loader=val_loader,
             n_epochs=p["n_epochs"],
             n_objects_per_batch=p.get("n_objects_per_batch", 8),
-            with_segmentation_decoder=True,
+            with_segmentation_decoder=with_decoder,
             save_root=str(sdir),
             device=device,
             lr=p["learning_rate"],

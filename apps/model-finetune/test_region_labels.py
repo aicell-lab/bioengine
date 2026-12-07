@@ -155,3 +155,38 @@ def test_a_partly_visible_polygon_is_accepted():
     inst = _entry_with(_fc(_poly(-20, -20, 30, 30)))
     mask = _resolve(inst, (64, 64))
     assert mask.max() > 0
+
+
+# ── a document holding only REGIONS is a different empty mask ───────────────
+
+
+def _region(x0, y0, x1, y1):
+    feat = _poly(x0, y0, x1, y1)
+    feat["properties"] = {"kind": "region"}
+    return feat
+
+
+def test_an_annotation_of_ONLY_REGIONS_is_refused_as_such_not_as_a_frame_mismatch():
+    """A region drawn and nothing outlined in it yet. Its coordinates are
+    inside the canvas, so the frame-mismatch advice (offset by the region
+    origin) would be wrong; the refusal names the regions, with a code."""
+    import trainers
+
+    inst = _entry_with(_fc(_region(100, 100, 400, 400)))
+    with pytest.raises(ValueError) as err:
+        _resolve(inst, (512, 512))
+    msg = str(err.value)
+    assert trainers.refusal_code_of(msg) == "annotation_only_regions", msg
+    assert "1 skipped as regions" in msg, msg
+    assert "region origin" not in msg, f"frame advice given for regions: {msg}"
+
+
+def test_objects_WITH_a_region_outside_the_crop_still_get_the_frame_diagnosis():
+    """The control for the arm above: the region code is only for a document
+    with no object at all. Objects that miss the canvas are still the frame
+    mismatch, and the region's coordinates do not enter the span."""
+    inst = _entry_with(_fc(_region(0, 0, 500, 500), _poly(40000, 30000, 40100, 30100)))
+    with pytest.raises(ValueError) as err:
+        _resolve(inst, (512, 512))
+    msg = str(err.value)
+    assert "region origin" in msg and "x 40000..40100" in msg, msg

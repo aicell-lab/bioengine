@@ -8,7 +8,9 @@ and builds a **standard combined SAM+decoder** BioImage.IO package — the
 interactive prompt head *and* the AIS decoder in one ``{"model_state",
 "decoder_state"}`` checkpoint, run without prompts for automatic instance
 segmentation — from the session's ``best.pt`` via
-``micro_sam.bioimageio.export_sam_model``. micro-sam 1.8.11 (PR #1348) emits the
+``micro_sam.bioimageio.export_sam_model``. A ``microsam-interactive`` session
+trained no decoder, and ``export_sam_model`` reads that off the checkpoint
+itself: it then builds the SAM-only package exposing the prompt inputs. micro-sam 1.8.11 (PR #1348) emits the
 image-only AIS RDF natively — image-derived y/x minima, the embeddings
 ``reproducibility_tolerance``, and an eval/CPU-deterministic self-test — so we
 just unzip, optionally bake provenance into ``rdf.yaml``'s ``config``, gate the
@@ -111,6 +113,9 @@ def main(session_id: str, export_dir: str) -> None:
         raise FileNotFoundError(f"No checkpoint for session '{session_id}'.")
 
     model_type = params["model_type"]
+    # microsam-interactive's public model type is "<vit>-interactive"; micro-SAM
+    # knows it by the runtime model type its trainer spec recorded.
+    sam_model_type = params.get("runtime_model_type") or model_type
     image = _load_array(params["train_images"][0])
     label_image = _pick_label_with_two_instances(params["train_labels"])
 
@@ -125,7 +130,7 @@ def main(session_id: str, export_dir: str) -> None:
     export_sam_model(
         image=image,
         label_image=label_image,
-        model_type=model_type,
+        model_type=sam_model_type,
         name=name,
         output_path=str(zip_path),
         checkpoint_path=str(ckpt),

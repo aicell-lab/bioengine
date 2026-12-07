@@ -213,6 +213,10 @@ launch instead of OOMing mid-train.
   rather than trained on; a **y-up** one is not, because it rasterizes mirrored
   with every polygon still inside the image, so nothing raises and the run trains
   on wrong masks. Flip y before uploading if your annotator writes y-up.
+  A feature with `properties.kind == "region"` marks an annotated area, not an
+  object: it is not drawn and takes no instance id (the count skipped is logged
+  per image). A FeatureCollection holding only regions is refused with
+  `[refusal:annotation_only_regions]`.
   `n_objects_per_batch`/`patch_size` are micro-sam knobs; `diam_mean` (mean object
   diameter, px) is the cellpose knob (cpsam and cpdino alike). Only one session
   trains at a time across both backends (`QUEUED` while another holds the slot).
@@ -347,7 +351,13 @@ environment variable at deploy time to run only the backend you need:
 
 - unset (default) → **both** backends (`microsam` + `cellpose`) → two GPUs;
 - `cellpose` → only the Cellpose runtime (cpsam / cpdino / cpdino-vitb) → **one GPU**;
-- `microsam` → only the micro-sam runtime (all `vit_*`) → **one GPU**.
+- `microsam` → only the micro-sam runtime (all `vit_*`, and the
+  `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**.
+
+There is no "no built-in" value: an empty value means both, and every value
+must name a runtime. So a worker that trains only with external trainers still
+composes, and reserves a GPU for, at least one built-in runtime it may never
+use.
 
 A disabled backend is dropped from the app's composition graph, so it reserves no
 GPU and never builds its (multi-GB) pip env. Its model types are reported
@@ -473,6 +483,241 @@ await worker.deploy_app(
     application_env_vars={"*": {"MODEL_FINETUNE_TRAINING": "disabled"}},
 )
 ```
+
+### Trainers: the interface, external trainers and the allow-list
+
+Everything that trains is a **trainer**, reached through one interface
+(`trainers.py`) with four stages:
+
+| stage | called by | built-ins do |
+|---|---|---|
+| `prepare_data(session_id, train, val, params)` | `start_training`, after inputs are resolved | lay the pairs out on disk (`training.materialize_pairs`) |
+| `train(session_id, model_type, params)` | the run task, under the training slot | fine-tune in a subprocess on the GPU runtime |
+| `evaluate(images, model_type, checkpoint, generate_kwargs)` | `infer`, `evaluate_community` | run the checkpoint (`auto_segment`) |
+| `export(session_id, request)` | `export_model` | build the BioImage.IO package |
+
+micro-SAM (`microsam`), interactive-only micro-SAM (`microsam-interactive`)
+and Cellpose-SAM (`cellpose`) are the **built-in** trainers, registered like any
+other. What differs between them is data on each trainer's `TrainerSpec`: the
+model types it owns, the `start_training` parameters it honours, where its
+checkpoint lands, and the optional features it offers (`embedding` and
+`onnx_decoder` for both micro-SAM trainers, `automatic_segmentation` for
+`microsam` and `cellpose`, `pool_contribution` for Cellpose).
+
+**micro-SAM trains two ways.** `microsam` (model types `vit_*`) fine-tunes the
+prompt head *and* the AIS decoder, so its sessions serve both annotation and
+`infer`. `microsam-interactive` (model types `<vit model>-interactive`, e.g.
+`vit_b_lm-interactive`) fine-tunes the prompt head only
+(`with_segmentation_decoder=False`). That is the right choice when the labels
+are good for prompting but not for whole-image instance segmentation. It runs
+on the same composed runtime (no extra GPU; `MODEL_FINETUNE_BACKENDS=microsam`
+enables both). Its sessions refuse `infer` with
+`[refusal:feature_unsupported] [feature:automatic_segmentation]`, whatever
+model type the call names, and its export is micro-SAM's SAM-only package
+(prompt inputs, no decoder).
+
+⚠ **The fine-tuned prompt head is not yet served to the browser.**
+`get_onnx_model` takes no session: it always exports the BASE model's prompt
+decoder for the model type. Meanwhile `compute_embedding(session_id=...)`
+returns embeddings from the session's FINE-TUNED encoder. A page that pairs the
+two decodes fine-tuned embeddings with the base decoder, a mixed-weights
+pairing. This applies to `microsam` sessions too. Until the decoder is served
+per session, an interactive session's improvement is intended to reach users
+through its exported package, but exporting a fine-tuned micro-SAM model
+currently fails inside micro-SAM's own packaging step (`export_sam_model`), for
+the automatic and interactive variants alike, so at present it does not reach
+them at all. Also: `infer(model_id=...)` on an exported interactive
+package is NOT refused by the feature check, because the package reports
+micro-SAM's own model type (`vit_b_lm`, not `vit_b_lm-interactive`). The
+call reaches the runtime, where there is no decoder for it to run.
+
+`get_training_capabilities()` lists every
+registered trainer under `trainers`, and every model under `models` with its
+`backend` (the trainer name) and `allowlisted`.
+
+**Any other trainer is its own BioEngine app, called over Hypha RPC**, and is
+added by deployment configuration without editing this app. It cannot be a
+composed sub-deployment: BioEngine composes one named, concretely annotated
+`__init__` parameter per sub-deployment, so the composed set is fixed by this
+app's source. The trainer app registers a service exposing:
+
+| method | required | returns |
+|---|---|---|
+| `describe()` | yes | `{head_address, gpu?: {available, total_mb, device_name}}` |
+| `prepare_data(session_id, train, val, params)` | yes | a dict that may carry references in `train_images` / `train_labels` / `val_images` / `val_labels` |
+| `train(session_id, model_type, params)` | yes | returns as soon as the job has STARTED (anything); raise to refuse it. `status` must know the session by the time `train` returns: the first poll follows at once, and `UNKNOWN` then ends the run |
+| `status(session_id)` | yes | see below |
+| `stop(session_id)` | no | stops the job; without it, `stop_training` only marks the run stopped here |
+| `evaluate(images, model_type, checkpoint, generate_kwargs)` | yes | see below |
+| `export(session_id, request, checkpoint)` | yes | `{zip_bytes}` or `{download_url}` of a BioImage.IO package zip |
+
+**`status(session_id)`** returns a dict whose `status` is one of these words:
+
+| `status` | meaning | other keys |
+|---|---|---|
+| `"TRAINING"` | the job is running | `n_epochs_completed?`, `message?`, `metrics?` |
+| `"COMPLETED"` | finished | **`checkpoint` (required, a non-empty string)**: the reference this app later passes back to `evaluate` and `export`; `message?`, `metrics?` |
+| `"FAILED"` | the job failed | `message?` |
+| `"STOPPED"` | the job was stopped | `message?` |
+| `"UNKNOWN"` | the trainer has no job by that id (e.g. its pod was replaced and lost its job table) | — |
+
+**Only `"TRAINING"` keeps a run alive.** For a session it does not know, a
+trainer must answer `{"status": "UNKNOWN"}`, never `TRAINING`: the run then
+ends `FAILED` with `trainer_lost_run`. Any other answer — `{}`, `None`, a word
+not in the table — ends the run `FAILED` with `trainer_status_invalid`, and
+`COMPLETED` without a `checkpoint` ends it `FAILED` with
+`trainer_no_checkpoint`; nothing is substituted for a missing checkpoint. A
+trainer with no `status` method at all is refused before its job is started,
+with `trainer_status_invalid` (and if the method disappears mid-run, the run
+ends at once with the same code rather than reading as unreachable).
+
+**`evaluate(images, model_type, checkpoint, generate_kwargs)`** receives a list
+of images (each a 2D `HxW` or `HxWxC` numpy array), the model type, the
+`checkpoint` the run's `COMPLETED` answer gave (or `None` for the base model)
+and free-form `generate_kwargs`. It returns one result per image, in order, as a
+list of dicts each holding at least `masks`: an `HxW` integer instance label
+image of that image's height and width, `0` for background and `1..N` for the
+N objects. It may add other keys. This app returns the list to `infer`'s caller
+unchanged.
+
+A minimal trainer app, as a skeleton (the job runner is yours):
+
+```python
+import ray
+from hypha_rpc import connect_to_server
+
+JOBS = {}  # session_id -> status dict; persist it if jobs outlive the process
+
+async def describe():
+    return {"head_address": ray.get_runtime_context().gcs_address}
+
+async def prepare_data(session_id, train, val, params):
+    paths = save_pairs(session_id, train, val)            # yours
+    return {"train_images": paths.images, "train_labels": paths.labels}
+
+async def train(session_id, model_type, params):
+    JOBS[session_id] = {"status": "TRAINING"}
+    start_job(session_id, model_type, params, JOBS)       # yours; returns at once
+    return {"started": True}
+
+async def status(session_id):
+    return JOBS.get(session_id, {"status": "UNKNOWN"})    # never TRAINING here
+
+async def evaluate(images, model_type, checkpoint, generate_kwargs):
+    return [{"masks": segment(img, checkpoint)} for img in images]   # HxW ints
+
+async def export(session_id, request, checkpoint):
+    return {"zip_bytes": build_package(checkpoint, request)}
+
+server = await connect_to_server({"server_url": SERVER_URL, "token": TOKEN})
+await server.register_service({
+    "id": "stardist-trainer",
+    "config": {"visibility": "protected"},
+    "describe": describe, "prepare_data": prepare_data, "train": train,
+    "status": status, "evaluate": evaluate, "export": export,
+})
+```
+
+Deployed as a BioEngine app with `application_id="stardist-trainer"`, it is
+found as `<workspace>/stardist-trainer`.
+
+`prepare_data` receives `[image, label]` array pairs this app has already
+resolved; `train` receives the run record (`training_params.json`): the
+`start_training` parameters, the five data keys (`patch_shape`,
+`train_images`, `train_labels`, `val_images`, `val_labels`) from
+`prepare_data`'s return, and every OTHER key `prepare_data` returned whose value
+is JSON. An extra key never overrides a key the app writes or a parameter
+the caller passed, so name yours distinctly (e.g. `stardist_stats`).
+`training_params` in the registration below is what the training page offers
+for this trainer; it does not filter what is passed, so `train` receives every
+`start_training` parameter and should ignore the ones it does not use. Training is **start, then poll**: the app
+writes `TRAINING`, calls `train`, then calls `status` every 30 s until it
+answers anything but `TRAINING`, recording `COMPLETED` (with `checkpoint` as the
+run's `checkpoint_ref`), `FAILED` or `STOPPED`. An external run never takes
+this worker's training slot. Each answered poll keeps the run
+record live; a trainer that does not answer for 10 minutes lets the run read
+`STOPPED` and is then recorded `FAILED`. The job belongs to the trainer, not
+to a call, so when this app's replica restarts it re-attaches to every run
+still `TRAINING` on an external trainer. `stop_training` calls `stop` if the
+trainer offers it.
+
+`head_address` identifies the Ray cluster the trainer runs on. It is only
+compared between matching services, so any value that is the same for every
+replica on one cluster and differs between clusters works. From inside a
+BioEngine app, `ray.get_runtime_context().gcs_address` is that value. With a
+single matching service it is not consulted.
+
+Register it, and allow it to train, with two variables (on the worker or per
+deployment via `application_env_vars`):
+
+```python
+application_env_vars={"*": {
+    "MODEL_FINETUNE_TRAINERS": json.dumps([{
+        "name": "stardist",                       # lowercase identifier
+        "service": "my-workspace/stardist-trainer",  # <workspace>/<application_id>
+        "model_types": ["stardist-2d"],           # must not overlap another trainer
+        "training_params": ["n_epochs", "learning_rate"],   # optional
+        "min_gpu_memory_mb": 0,                   # optional
+    }]),
+    "MODEL_FINETUNE_TRAINER_ALLOWLIST": "microsam,microsam-interactive,cellpose,stardist",
+}}
+```
+
+- **`service` is never a full service id.** A BioEngine service id carries the
+  worker's client id, which on Kubernetes is the pod name, so a stored id goes
+  stale whenever the pod is replaced. The service is resolved on every call by
+  matching `<workspace>/…:<application_id>`. Several matches are accepted only
+  when every one reports the same `head_address`, which is the normal case
+  during a rolling replacement. Matches on different Ray clusters, or matches
+  that do not all report a head address, are refused rather than risk splitting
+  a run. A value containing `:` fails the deployment.
+- **The allow-list decides which registered trainers may train**, and so which
+  the training page may offer. It names TRAINERS, not runtimes:
+  `microsam-interactive` is its own entry, so an allow-list written before that
+  trainer existed (e.g. `microsam,cellpose`) leaves it switched off. A name that is not a registered trainer fails the
+  deployment (so a typo cannot silently refuse the intended trainer). Unset or
+  empty means the built-ins only, so
+  registering a trainer does not by itself make it trainable; `*` allows every
+  registered trainer. `start_training` on a trainer that is not listed raises
+  `TrainerNotAllowed` naming the trainer, and its models read
+  `trainable: false, allowlisted: false` in `get_training_capabilities()`.
+  Serving is not gated by it, and the training switch above still wins over it.
+- A malformed `MODEL_FINETUNE_TRAINERS` fails the deployment at import with an
+  error naming the field.
+- `start_training`'s `model_type` accepts any registered model type, and refuses
+  one that no trainer owns.
+
+**Every refusal carries a stable machine-readable code.** Over Hypha RPC a caller
+receives the error as a string, so the code is in the message, first, as
+`[refusal:<code>]` (match `\[refusal:([a-z_]+)\]`). `get_training_capabilities()`
+reports the same code per model as `reason_code` (null when it `fits`), so a
+page can say why a model cannot train without attempting a call. Each model
+also lists its trainer's optional `features` (e.g. `embedding`). The codes are a
+published contract and are only ever added to, never renamed:
+
+| code | when |
+|---|---|
+| `unknown_model_type` | no registered trainer owns the model type |
+| `trainer_not_allowlisted` | the trainer is not in `MODEL_FINETUNE_TRAINER_ALLOWLIST` |
+| `trainer_not_deployed` | the owning built-in is not composed on this worker (`MODEL_FINETUNE_BACKENDS`) |
+| `trainer_unavailable` | the trainer did not answer (e.g. its runtime is still starting) |
+| `trainer_unreachable` | an external trainer's service could not be found |
+| `trainer_ambiguous` | an external trainer matches services on different Ray clusters, or matches that do not report a head address |
+| `trainer_config_invalid` | `MODEL_FINETUNE_TRAINERS` / `..._ALLOWLIST` is malformed (fails the deployment) |
+| `feature_unsupported` | the trainer lacks the feature the call needs; the message also carries `[feature:<name>]` (`embedding`, `onnx_decoder`, `automatic_segmentation`, `pool_contribution`, `base_checkpoint_preflight`), so a page can tell which |
+| `fixed_tile_size` | the model type accepts only one `train_tile_size` |
+| `no_gpu` | the trainer's runtime has no GPU |
+| `insufficient_gpu_memory` | the GPU is smaller than the model type needs |
+| `store_unwritable` | the runtime cannot write its run store |
+| `base_checkpoint_unavailable` | this site cannot obtain the model type's base weights (micro-SAM preflight) |
+| `training_disabled` | the training switch is off (`MODEL_FINETUNE_TRAINING` / `training_enabled`) |
+| `trainer_lost_run` | an external trainer answered `UNKNOWN` for a running session (recorded on the run, which ends `FAILED`) |
+| `trainer_status_invalid` | an external trainer's `status` answer had no valid state word (recorded on the run) |
+| `trainer_no_checkpoint` | an external trainer answered `COMPLETED` without a `checkpoint` (recorded on the run) |
+| `annotation_only_regions` | a GeoJSON label holds only region features (`properties.kind == "region"`), so there is no object to train on |
+
+The last four are not raised by `start_training`. They appear in a run's
+`message` (`get_training_status`), where the same pattern finds them.
 
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 
