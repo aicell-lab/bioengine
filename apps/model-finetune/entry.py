@@ -57,11 +57,10 @@ def _parse_backends(raw: Optional[str]) -> set:
 
 _ENABLED_BACKENDS = _parse_backends(os.getenv("MODEL_FINETUNE_BACKENDS"))
 # External trainers (``MODEL_FINETUNE_TRAINERS``) and the trainer allow-list
-# (``MODEL_FINETUNE_TRAINER_ALLOWLIST``), parsed here only so a malformed value
-# fails the deployment at import. The registry re-reads both on every build;
+# (``MODEL_FINETUNE_TRAINER_ALLOWLIST``), checked here only so a malformed value,
+# or an allow-list naming an unregistered trainer, fails the deployment at import. The registry re-reads both on every build;
 # see ``trainers.py``.
-trainers.parse_external(os.getenv(trainers.ENV_TRAINERS))
-trainers.parse_allowlist(os.getenv(trainers.ENV_ALLOWLIST))
+trainers.validate_config(os.environ)
 # Whether the worker environment allows TRAINING (``MODEL_FINETUNE_TRAINING``).
 # A different layer from the backend allow-list above: a serve-only worker keeps
 # every composed runtime up and refuses only ``start_training``. Parsed at import
@@ -791,6 +790,9 @@ class EntryApp:
         # and the HTTP client this method builds. A restart re-runs _connect, so
         # the loop comes back with the replica.
         self._runs_sync_task = asyncio.create_task(self._runs_sync_loop())
+        # Runs an external trainer is still doing outlive the replica that
+        # started them; this one takes over recording their outcome.
+        self._reattach_task = asyncio.create_task(self._reattach_remote_runs())
         logger.info(f"Connected to Hypha server at {SERVER_URL}")
         self._log_gpu_placement()
 
@@ -1921,6 +1923,68 @@ class EntryApp:
         return await self._runtime_for(params.get("model_type")).prepare_data(
             session_id=session_id, train=train, val=val, params=params
         )
+
+    async def _reattach_remote_runs(self) -> List[str]:
+        """Resume watching every run an EXTERNAL trainer is still doing.
+
+        A built-in's subprocess writes its own outcome; an external trainer
+        cannot write this app's record, so the entry watches the job and
+        records it. The task doing that dies with the replica (it scales to
+        zero), so a fresh replica picks up every record still TRAINING on an
+        external trainer that no task here is watching. The stale sweep is a
+        read-time projection, so such a record is still TRAINING on disk.
+        Returns the session ids it re-attached to.
+        """
+        import training
+
+        registry = _trainer_registry(self)
+        tasks = getattr(self, "_training_tasks", None)
+        if tasks is None:
+            tasks = self._training_tasks = {}
+        root = training.sessions_root()
+        if not root.is_dir():
+            return []
+        resumed = []
+        for d in sorted(root.iterdir()):
+            sid = d.name
+            if sid in tasks:
+                continue
+            try:
+                st = training.read_status(sid)
+            except Exception:
+                continue
+            trainer = registry.get(st.get("backend") or "")
+            if (
+                st.get("status") != "TRAINING"
+                or trainer is None
+                or trainer.spec.builtin
+            ):
+                continue
+            tasks[sid] = asyncio.create_task(self._watch_remote_run(sid, trainer))
+            resumed.append(sid)
+        if resumed:
+            logger.info(f"re-attached to {len(resumed)} external-trainer run(s)")
+        return resumed
+
+    async def _watch_remote_run(self, session_id: str, trainer) -> None:
+        """`trainers.RemoteTrainer.watch`, with the outcome recorded if the
+        watching itself fails."""
+        import training
+
+        try:
+            await trainer.watch(session_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            safe = ngff_region.redact_store_credential(exc)
+            training.write_status(
+                session_id,
+                status="FAILED",
+                message=safe[:_STATUS_MESSAGE_LIMIT],
+                terminated_by="entry",
+            )
+        finally:
+            self._training_tasks.pop(session_id, None)
 
     async def _preparing_heartbeat(
         self, session_id: str, interval: float = 60.0
@@ -4200,6 +4264,15 @@ class EntryApp:
         task = self._training_tasks.get(session_id)
         if task is not None and not task.done():
             task.cancel()
+        # An external trainer runs the job itself, so the stop is forwarded to
+        # it; a built-in's subprocess reads the stop file above. Best-effort:
+        # the record below is the user's answer either way.
+        try:
+            trainer = _trainer_registry(self).get(training.session_backend(session_id))
+            if trainer is not None:
+                await trainer.stop(session_id)
+        except Exception as exc:
+            logger.warning(f"could not forward the stop for {session_id}: {exc}")
         training.write_status(
             session_id,
             status="STOPPED",

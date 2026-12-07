@@ -506,6 +506,11 @@ class Trainer:
     async def store_status(self, *args, **kwargs) -> Dict[str, Any]:
         return {}
 
+    async def stop(self, session_id: str) -> None:
+        """Forward a user stop. A built-in's training subprocess watches the
+        run's stop file itself, so the base does nothing."""
+        return None
+
     async def gpu_memory_info(self) -> Dict[str, Any]:
         return {}
 
@@ -606,10 +611,31 @@ class RemoteTrainer(Trainer):
     """An external trainer app, reached over Hypha RPC.
 
     The service it calls must expose ``describe``, ``prepare_data``, ``train``,
-    ``evaluate`` and ``export`` (see the README, "Adding a trainer"). The
-    service is resolved on EVERY call -- never cached -- so a replaced pod is
-    found again instead of answering from a stale id.
+    ``status``, ``evaluate`` and ``export``, and may expose ``stop`` (see the
+    README). The service is resolved on EVERY call -- never cached -- so a
+    replaced pod is found again instead of answering from a stale id.
+
+    TRAINING IS START-THEN-POLL, NOT ONE HELD CALL. ``train`` returns once the
+    job has started, and `watch` polls ``status`` until a terminal answer. Three
+    reasons, all of which a single held RPC got wrong:
+
+    * The record. This app's ``status.json`` is swept to STOPPED after
+      ``training.STATUS_STALE_SECONDS`` without an update, and an external
+      trainer cannot write it, so each answered poll refreshes it. A trainer
+      that stops answering lets the record go quiet, which is the truth.
+    * The owner of the outcome. The entry replica scales to zero and its run
+      task dies with it. A run is a job on the trainer, not a call, so a fresh
+      replica re-attaches to it (`EntryApp._reattach_remote_runs`) and records
+      the outcome; a held call would have been lost with the replica.
+    * No RPC is held open across Hypha for the length of a fine-tune.
     """
+
+    #: Seconds between polls of an external trainer's ``status``. Well inside
+    #: the stale window, so a live run never reads stale. Class attribute so a
+    #: test can shorten it.
+    POLL_S = 30.0
+
+    TERMINAL = ("COMPLETED", "FAILED", "STOPPED")
 
     def __init__(
         self, spec: TrainerSpec, server: Callable[[], Any], *, http=None
@@ -664,20 +690,78 @@ class RemoteTrainer(Trainer):
             n_epochs=params.get("n_epochs"),
             device=f"remote:{self.name}",
         )
-        res = await svc.train(
+        await svc.train(
             session_id=session_id,
             model_type=model_type,
             params=_json_safe(training.read_training_params(session_id) or params),
         )
-        res = dict(res or {})
-        training.write_status(
-            session_id,
-            status="COMPLETED",
-            message=str(res.get("message") or "completed"),
-            end_time=time.time(),
-            checkpoint_ref=str(res.get("checkpoint") or session_id),
-        )
-        return res
+        return await self.watch(session_id)
+
+    async def watch(self, session_id: str) -> Dict[str, Any]:
+        """Poll the trainer until the run is terminal, keeping the record live,
+        and write the outcome. Also the re-attach path after a replica restart.
+
+        A poll that fails does not refresh the record, so a trainer that stays
+        unreachable lets the run read STOPPED after the stale window, exactly as
+        a dead built-in run does. After that long without an answer the run is
+        recorded FAILED rather than polled for ever.
+        """
+        import training
+
+        last_answer = time.time()
+        while True:
+            try:
+                st = dict(await (await self._svc()).status(session_id=session_id) or {})
+                last_answer = time.time()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if time.time() - last_answer > training.STATUS_STALE_SECONDS:
+                    raise TrainerUnavailable(
+                        f"trainer {self.name!r} did not answer for "
+                        f"{training.STATUS_STALE_SECONDS}s while running session "
+                        f"{session_id}: {type(exc).__name__}: {str(exc)[:200]}",
+                        code=RefusalCode.TRAINER_UNREACHABLE,
+                    ) from exc
+                await asyncio.sleep(self.POLL_S)
+                continue
+            state = str(st.get("status") or "TRAINING").upper()
+            progress = {
+                k: st[k]
+                for k in ("n_epochs_completed", "message", "metrics")
+                if st.get(k) is not None
+            }
+            if state == "COMPLETED":
+                training.write_status(
+                    session_id,
+                    status="COMPLETED",
+                    end_time=time.time(),
+                    checkpoint_ref=str(st.get("checkpoint") or session_id),
+                    **{"message": "completed", **progress},
+                )
+                return st
+            if state in ("FAILED", "STOPPED"):
+                training.write_status(
+                    session_id,
+                    status=state,
+                    end_time=time.time(),
+                    terminated_by="trainer",
+                    **{"message": f"trainer reported {state}", **progress},
+                )
+                return st
+            # Still running, and the trainer said so: that is the heartbeat.
+            training.write_status_best_effort(session_id, **progress)
+            await asyncio.sleep(self.POLL_S)
+
+    async def stop(self, session_id: str) -> None:
+        """Forward a user stop to the trainer, if it offers one. Best-effort."""
+        try:
+            svc = await self._svc()
+            stop = getattr(svc, "stop", None)
+            if stop is not None:
+                await asyncio.wait_for(stop(session_id=session_id), timeout=10.0)
+        except Exception:
+            pass
 
     async def evaluate(
         self, *, images, model_type, checkpoint=None, generate_kwargs=None
@@ -760,6 +844,8 @@ class TrainerRegistry:
         self,
         trainers: Iterable[Trainer],
         allowlist: Optional[FrozenSet[str]] = frozenset(BUILTIN_NAMES),
+        *,
+        allowlist_raw: Optional[str] = None,
     ) -> None:
         self._trainers: Dict[str, Trainer] = {}
         self._by_model_type: Dict[str, str] = {}
@@ -774,7 +860,19 @@ class TrainerRegistry:
                     )
                 self._by_model_type[m] = t.name
             self._trainers[t.name] = t
+        unknown = sorted(set(allowlist or ()) - set(self._trainers))
+        if unknown:
+            # A typo here would otherwise leave the intended trainer refused
+            # with nothing saying why, so it fails as loudly as a bad
+            # MODEL_FINETUNE_TRAINERS does.
+            raise TrainerConfigError(
+                f"{ENV_ALLOWLIST} names {unknown}, which no registered trainer "
+                f"is called (registered: {', '.join(self._trainers)})"
+            )
         self._allowlist = allowlist
+        # What the allow-list was built from, so a refusal quotes the setting
+        # that actually decided it.
+        self._allowlist_raw = allowlist_raw
 
     def trainers(self) -> List[Trainer]:
         return list(self._trainers.values())
@@ -814,7 +912,7 @@ class TrainerRegistry:
     def refusal(self, name: str) -> Optional[str]:
         if self.is_allowed(name):
             return None
-        listed = os.getenv(ENV_ALLOWLIST)
+        listed = self._allowlist_raw
         shown = (
             repr(listed)
             if listed is not None
@@ -855,4 +953,12 @@ def build_registry(
     trainers += [
         RemoteTrainer(spec, server) for spec in parse_external(env.get(ENV_TRAINERS))
     ]
-    return TrainerRegistry(trainers, parse_allowlist(env.get(ENV_ALLOWLIST)))
+    raw = env.get(ENV_ALLOWLIST)
+    return TrainerRegistry(trainers, parse_allowlist(raw), allowlist_raw=raw)
+
+
+def validate_config(environ: Mapping[str, str]) -> None:
+    """Fail on a malformed MODEL_FINETUNE_TRAINERS or an allow-list naming a
+    trainer that is not registered. Called at import, so the deployment fails
+    rather than offering the wrong set."""
+    build_registry(handles={}, enabled=(), environ=environ)

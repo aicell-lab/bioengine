@@ -288,10 +288,16 @@ class ToyTrainer:
     stranger's trainer app would be -- named in MODEL_FINETUNE_TRAINERS and
     found on Hypha."""
 
-    def __init__(self, head="ray://head-a:10001"):
+    def __init__(self, head="ray://head-a:10001", finish_at_once=True):
         self.head = head
         self.calls = []
         self.data = {}
+        # session_id -> status answer. A job "finishes" when the test says so,
+        # which is what lets a test hold a run open past the stale window.
+        self.jobs = {}
+        self.finish_at_once = finish_at_once
+        self.reachable = True
+        self.stopped = []
 
     async def describe(self):
         return {"head_address": self.head, "name": "toy"}
@@ -302,9 +308,28 @@ class ToyTrainer:
         return {"train_images": [f"toy://{session_id}/0"], "train_labels": ["l0"]}
 
     async def train(self, session_id, model_type, params):
+        """Starts the job and returns; the outcome comes from `status`."""
         self.calls.append("train")
         assert params["train_images"] == [f"toy://{session_id}/0"]
-        return {"checkpoint": f"toy-ckpt:{session_id}"}
+        self.jobs[session_id] = {"status": "TRAINING", "n_epochs_completed": 0}
+        if self.finish_at_once:
+            self.finish(session_id)
+        return {"started": True}
+
+    def finish(self, session_id):
+        self.jobs[session_id] = {
+            "status": "COMPLETED",
+            "checkpoint": f"toy-ckpt:{session_id}",
+        }
+
+    async def status(self, session_id):
+        if not self.reachable:
+            raise ConnectionError("trainer unreachable")
+        return self.jobs.get(session_id, {"status": "TRAINING"})
+
+    async def stop(self, session_id):
+        self.stopped.append(session_id)
+        self.jobs[session_id] = {"status": "STOPPED"}
 
     async def evaluate(self, images, model_type, checkpoint, generate_kwargs):
         self.calls.append("evaluate")
@@ -381,6 +406,7 @@ START_KWARGS = dict(
 
 
 def _toy_app(monkeypatch, allow="microsam,cellpose,toy", toy=None):
+    monkeypatch.setattr(trainers.RemoteTrainer, "POLL_S", 0.01)
     monkeypatch.setenv(trainers.ENV_TRAINERS, TOY_CONFIG)
     if allow is not None:
         monkeypatch.setenv(trainers.ENV_ALLOWLIST, allow)
@@ -742,3 +768,123 @@ def test_a_message_WITHOUT_a_code_reads_as_none():
     bracketed word that is not a listed code is not mistaken for one."""
     assert trainers.refusal_code_of("ValueError: something went wrong") is None
     assert trainers.refusal_code_of("[refusal:made_up] x") is None
+
+
+# ── 7. a remote run is a JOB: kept live while it runs, and outlives a replica ─
+
+
+async def _start_toy(cls, inst):
+    st = await cls.start_training(
+        inst,
+        train_images=[np.zeros((16, 16), np.uint8)],
+        train_labels=[np.ones((16, 16), np.uint16)],
+        model_type="toy-unet",
+        **START_KWARGS,
+    )
+    sid = st["session_id"]
+    for _ in range(300):
+        if training.read_status(sid).get("status") == "TRAINING":
+            return sid
+        await asyncio.sleep(0.01)
+    raise AssertionError(training.read_status(sid))
+
+
+def _age_the_record(sid, seconds):
+    """Make the on-disk record look `seconds` old, as a long run would."""
+    path = training.session_dir(sid) / "status.json"
+    rec = json.loads(path.read_text())
+    rec["updated_at"] = rec["updated_at"] - seconds
+    path.write_text(json.dumps(rec))
+
+
+@pytest.mark.asyncio
+async def test_a_LONG_remote_run_stays_TRAINING_past_the_stale_window(monkeypatch):
+    """The review's probe, as a test: a remote fine-tune outlasting
+    STATUS_STALE_SECONDS used to read STOPPED while it was healthy."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    _age_the_record(sid, training.STATUS_STALE_SECONDS + 60)
+    await asyncio.sleep(0.1)  # a few polls
+    assert training.get_status(sid)["status"] == "TRAINING", training.get_status(sid)
+    toy.finish(sid)
+    await inst._training_tasks[sid]
+    assert training.get_status(sid)["status"] == "COMPLETED"
+
+
+@pytest.mark.asyncio
+async def test_an_UNREACHABLE_trainer_lets_the_run_go_stale(monkeypatch):
+    """The control for the test above: when nothing can confirm the run, the
+    record is NOT refreshed, so the same aging reads STOPPED."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    toy.reachable = False
+    await asyncio.sleep(0.05)
+    _age_the_record(sid, training.STATUS_STALE_SECONDS + 60)
+    await asyncio.sleep(0.1)
+    assert training.get_status(sid)["status"] == "STOPPED"
+    inst._training_tasks[sid].cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_FRESH_REPLICA_re_attaches_and_records_the_outcome(monkeypatch):
+    """The entry task dies with its replica; the run must still get its
+    COMPLETED from whichever replica comes next."""
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    task = inst._training_tasks[sid]
+    task.cancel()  # the replica going away
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert training.read_status(sid)["status"] == "TRAINING"  # nobody wrote it
+
+    toy.finish(sid)
+    fresh = cls.__new__(cls)
+    fresh._enabled_backends = {"microsam", "cellpose"}
+    fresh._hypha = inst._hypha
+    fresh._training_tasks = {}
+    assert await cls._reattach_remote_runs(fresh) == [sid]
+    await fresh._training_tasks[sid]
+    status = training.get_status(sid)
+    assert status["status"] == "COMPLETED", status
+    assert training.read_status(sid)["checkpoint_ref"] == f"toy-ckpt:{sid}"
+    # A run that is not TRAINING, or belongs to a built-in, is left alone.
+    assert await cls._reattach_remote_runs(fresh) == []
+
+
+@pytest.mark.asyncio
+async def test_stop_training_REACHES_the_external_trainer(monkeypatch):
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    monkeypatch.setattr(training, "require_caller_may_mutate", lambda s, c: None)
+    out = await cls.stop_training(inst, session_id=sid, context=None)
+    assert toy.stopped == [sid]
+    assert out["status"] == "STOPPED"
+
+
+@pytest.mark.asyncio
+async def test_a_trainer_that_FAILS_is_recorded_FAILED(monkeypatch):
+    cls, inst, toy = _toy_app(monkeypatch, toy=ToyTrainer(finish_at_once=False))
+    sid = await _start_toy(cls, inst)
+    toy.jobs[sid] = {"status": "FAILED", "message": "out of memory"}
+    await inst._training_tasks[sid]
+    rec = training.read_status(sid)
+    assert rec["status"] == "FAILED" and rec["message"] == "out of memory", rec
+
+
+def test_an_allow_list_TYPO_fails_instead_of_silently_refusing():
+    env = {trainers.ENV_TRAINERS: TOY_CONFIG, trainers.ENV_ALLOWLIST: "microsam,toyy"}
+    with pytest.raises(trainers.TrainerConfigError, match="toyy") as exc:
+        trainers.validate_config(env)
+    assert exc.value.code == "trainer_config_invalid"
+    trainers.validate_config({**env, trainers.ENV_ALLOWLIST: "microsam,toy"})
+
+
+def test_the_refusal_quotes_the_allow_list_that_DECIDED_it(monkeypatch):
+    monkeypatch.setenv(trainers.ENV_ALLOWLIST, "something,else,entirely")
+    reg = trainers.build_registry(
+        handles={},
+        enabled=(),
+        environ={trainers.ENV_TRAINERS: TOY_CONFIG, trainers.ENV_ALLOWLIST: "microsam"},
+    )
+    msg = reg.refusal("toy")
+    assert "'microsam'" in msg and "something" not in msg, msg

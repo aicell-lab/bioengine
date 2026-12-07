@@ -503,17 +503,31 @@ app's source. The trainer app registers a service exposing:
 
 | method | returns |
 |---|---|
-| `describe()` | `{head_address, gpu?: {available, total_mb, device_name}}` (`head_address` is the trainer's Ray head address) |
+| `describe()` | `{head_address, gpu?: {available, total_mb, device_name}}` |
 | `prepare_data(session_id, train, val, params)` | a dict that may carry references in `train_images` / `train_labels` / `val_images` / `val_labels` |
-| `train(session_id, model_type, params)` | `{checkpoint: <reference>}` once training has finished; raise to fail the run |
+| `train(session_id, model_type, params)` | returns as soon as the job has STARTED (anything); raise to refuse it |
+| `status(session_id)` | `{status: "TRAINING" \| "COMPLETED" \| "FAILED" \| "STOPPED", checkpoint?, message?, n_epochs_completed?, metrics?}` |
+| `stop(session_id)` *(optional)* | stops the job |
 | `evaluate(images, model_type, checkpoint, generate_kwargs)` | masks |
 | `export(session_id, request, checkpoint)` | `{zip_bytes}` or `{download_url}` of a BioImage.IO package zip |
 
 `prepare_data` receives `[image, label]` array pairs this app has already
 resolved; `train` receives the run record (`training_params.json`, including
-what `prepare_data` returned). The app
-writes `TRAINING` before `train` and `COMPLETED` (with the returned
-`checkpoint_ref`) after it. `stop_training` does not reach an external trainer.
+what `prepare_data` returned). Training is **start, then poll**: the app
+writes `TRAINING`, calls `train`, then calls `status` every 30 s until it
+answers a terminal state, recording `COMPLETED` (with `checkpoint` as the run's
+`checkpoint_ref`), `FAILED` or `STOPPED`. Each answered poll keeps the run
+record live; a trainer that does not answer for 10 minutes lets the run read
+`STOPPED` and is then recorded `FAILED`. The job belongs to the trainer, not
+to a call, so when this app's replica restarts it re-attaches to every run
+still `TRAINING` on an external trainer. `stop_training` calls `stop` if the
+trainer offers it.
+
+`head_address` identifies the Ray cluster the trainer runs on. It is only
+compared between matching services, so any value that is the same for every
+replica on one cluster and differs between clusters works. From inside a
+BioEngine app, `ray.get_runtime_context().gcs_address` is that value. With a
+single matching service it is not consulted.
 
 Register it, and allow it to train, with two variables (on the worker or per
 deployment via `application_env_vars`):
@@ -540,7 +554,9 @@ application_env_vars={"*": {
   that do not all report a head address, are refused rather than risk splitting
   a run. A value containing `:` fails the deployment.
 - **The allow-list decides which registered trainers may train**, and so which
-  the training page may offer. Unset or empty means the built-ins only, so
+  the training page may offer. A name that is not a registered trainer fails the
+  deployment (so a typo cannot silently refuse the intended trainer). Unset or
+  empty means the built-ins only, so
   registering a trainer does not by itself make it trainable; `*` allows every
   registered trainer. `start_training` on a trainer that is not listed raises
   `TrainerNotAllowed` naming the trainer, and its models read
