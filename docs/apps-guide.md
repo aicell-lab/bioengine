@@ -1277,7 +1277,7 @@ The `get_app_status()` method provides comprehensive information about your depl
 
 **Parameters:**
 - **`application_ids`** *(optional)*: List of application IDs to check. If `None`, returns all deployed applications. If a single-item list, returns status directly (not wrapped in a dictionary).
-- **`logs_tail`** *(optional, default: 30)*: Number of recent log lines to retrieve per replica. Set to `-1` for all logs.
+- **`logs_tail`** *(optional, default: 30)*: Number of recent log lines to retrieve per replica. Set to `-1` for all logs, or to `0` for none at all — `0` is the value to use to shrink a reply, and the replicas are still listed with their timestamps and any death cause. (`0` meant *one thousand* lines on workers older than this, because the value was handed to Ray's log API, which reads a falsy line count as its own default of 1000. If you are talking to an older worker, use `1` rather than `0`.)
 - **`n_previous_replica`** *(optional, default: 0)*: Number of previous (stopped/failed) replicas to include logs from.
 
 **Returned Information:**

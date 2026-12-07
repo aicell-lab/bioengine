@@ -91,8 +91,12 @@ def recorder(monkeypatch):
 def test_zero_returns_no_log_lines(recorder):
     """``tail=0`` yields empty streams. This is the clause-1 behaviour."""
     logs = _actor().get_actor_logs(actor_id="actor-1", tail=0)
-    assert logs["stdout"] == [], f"expected no stdout, got {len(logs['stdout'])} line(s)"
-    assert logs["stderr"] == [], f"expected no stderr, got {len(logs['stderr'])} line(s)"
+    assert (
+        logs["stdout"] == []
+    ), f"expected no stdout, got {len(logs['stdout'])} line(s)"
+    assert (
+        logs["stderr"] == []
+    ), f"expected no stderr, got {len(logs['stderr'])} line(s)"
 
 
 def test_zero_never_asks_ray_for_logs(recorder):
@@ -135,7 +139,9 @@ def test_zero_keeps_the_replica_metadata(recorder):
     its own the thing being asked for.
     """
     logs = _actor().get_actor_logs(
-        actor_id="actor-1", tail=0, timezone="Europe/Stockholm",
+        actor_id="actor-1",
+        tail=0,
+        timezone="Europe/Stockholm",
         creation_timestamp=1796463189.36,
     )
     assert logs["timezone"] == "Europe/Stockholm"
@@ -181,14 +187,23 @@ def test_deployment_logs_with_zero_tail_suppresses_every_replica(recorder, monke
     """
     actor = _actor()
     monkeypatch.setattr(
-        type(actor), "get_deployment_replicas",
-        lambda self, application_id, deployment_name: {"r1": "actor-1", "r2": "actor-2"},
+        type(actor),
+        "get_deployment_replicas",
+        lambda self, application_id, deployment_name: {
+            "r1": "actor-1",
+            "r2": "actor-2",
+        },
         raising=True,
     )
     logs = actor.get_deployment_logs(
-        application_id="app", deployment_name="ProxyDeployment", tail=0,
+        application_id="app",
+        deployment_name="ProxyDeployment",
+        tail=0,
     )
-    assert set(logs) == {"r1", "r2"}, f"replicas should still be listed; got {set(logs)}"
+    assert set(logs) == {
+        "r1",
+        "r2",
+    }, f"replicas should still be listed; got {set(logs)}"
     for replica_id, entry in logs.items():
         assert entry["stdout"] == [], f"{replica_id} stdout not suppressed"
         assert entry["stderr"] == [], f"{replica_id} stderr not suppressed"
