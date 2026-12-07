@@ -37,6 +37,7 @@ import pytest
 from bioengine.worker import worker as worker_module
 from bioengine.worker.worker import (
     BioEngineWorker,
+    _EXCEPTION_DETAIL_MAX_CHARS,
     _PROBE_NOT_SERVED,
     _PROBE_UNDETERMINED,
     _PROBE_UNREACHABLE,
@@ -242,8 +243,55 @@ def test_a_remote_traceback_is_folded_onto_one_line_and_capped():
     detail = describe_exception(remote)
 
     assert "\n" not in detail, "a log line must not span lines"
-    assert len(detail) <= 300 + len("Exception: ") + 3
-    assert detail.endswith("..."), "a truncated reason must be marked as truncated"
+    assert len(detail) <= 300 + len("Exception: ") + 8
+    # CHANGED DELIBERATELY: this used to assert `detail.endswith("...")`, which
+    # only holds for a cap that keeps the HEAD -- and a head-only cap always
+    # discards the exception, because a traceback ends with it. So that
+    # assertion pinned the defect rather than the requirement. The requirement
+    # it was reaching for is that a shortened reason SAYS it was shortened, and
+    # that still holds, with the marker in the middle instead.
+    assert " ... " in detail, "a truncated reason must be marked as truncated"
+    assert "Service not found" in detail, "the cause must survive the cap"
+
+
+#: A Hypha server-side failure as it actually arrives: a remote traceback whose
+#: LAST line carries the only fact worth printing. Long enough that the cap
+#: applies, so the question "which end survives?" is forced.
+REMOTE_TRACEBACK = Exception(
+    "RemoteError:Traceback (most recent call last):\n"
+    + "\n".join(
+        f'  File "/home/hypha/core/workspace.py", line {i}, in wrapper'
+        for i in range(40)
+    )
+    + f"\nKeyError: 'Service not found: {SERVICE_ID}@*'"
+)
+
+
+def test_the_cause_on_the_last_line_survives_the_cap():
+    """A head-only cap keeps the file paths and throws away the reason.
+
+    Hypha puts the exception itself on the LAST line of a remote traceback, so
+    capping from the front prints 40 lines of ``File "...", line N`` and drops
+    ``Service not found`` entirely. The line then names a service and gives a
+    reason that is pure noise -- the same defect as the empty parenthetical,
+    one shape along: a slot that looks filled and says nothing.
+    """
+    detail = describe_exception(REMOTE_TRACEBACK)
+
+    assert "Service not found" in detail, (
+        "the only useful fact was the part that got cut: " + detail
+    )
+    assert "\n" not in detail, "a log line must not span lines"
+    assert len(detail) <= _EXCEPTION_DETAIL_MAX_CHARS + len("Exception: ") + 8
+
+
+def test_the_full_probe_line_still_carries_the_reason_at_the_call_site():
+    """And it has to survive all the way into the line an operator reads, not
+    only out of the helper."""
+    message = probe_failure_message(SERVICE_ID, REMOTE_TRACEBACK)
+
+    assert "Service not found" in message, message
+    assert SERVICE_ID in message
 
 
 def test_a_short_reason_is_not_marked_as_truncated():

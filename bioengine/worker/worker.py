@@ -162,18 +162,40 @@ def describe_exception(error: BaseException) -> str:
     It is also kept to ONE LINE and bounded. Hypha surfaces a server-side error
     as a ``RemoteException`` whose ``str()`` is the remote traceback, several
     lines of it, and embedding that in a log line defeats the point of making
-    the line readable. Newlines are folded to ' | ' and the result is capped,
-    with the cap marked so a truncated reason cannot be mistaken for a short
-    one. The full exception is still available to anything that catches it --
-    this function only decides how it READS.
+    the line readable. Newlines are folded to ' | ' and the result is capped.
+    The full exception is still available to anything that catches it -- this
+    function only decides how it READS.
+
+    ⚠ THE CAP KEEPS THE END, NOT JUST THE BEGINNING, AND THAT IS THE WHOLE
+    POINT. A Python traceback puts the frames first and **the exception last**,
+    so a head-only cap is guaranteed to keep the least informative part. An
+    earlier version of this function did exactly that: against a real Hypha
+    failure it printed ``RemoteError:Traceback ... | File
+    "/home/hypha/core/workspace.py", line 12, in wrapper | ...`` and dropped
+    the closing ``KeyError: 'Service not found: <id>'`` — so the line named a
+    service, offered a reason, and the reason was forty frames of file path.
+    That is this change's own defect in another shape: a slot that looks filled
+    and says nothing. The elision is marked in the middle, so a reader can see
+    that something was removed and from where.
     """
-    text = " | ".join(part.strip() for part in str(error).splitlines() if part.strip())
+    lines = [part.strip() for part in str(error).splitlines() if part.strip()]
     name = type(error).__name__
-    if not text:
+    if not lines:
         return name
-    if len(text) > _EXCEPTION_DETAIL_MAX_CHARS:
-        text = text[: _EXCEPTION_DETAIL_MAX_CHARS - 3].rstrip() + "..."
-    return f"{name}: {text}"
+    text = " | ".join(lines)
+    if len(text) <= _EXCEPTION_DETAIL_MAX_CHARS:
+        return f"{name}: {text}"
+
+    # The last line is the exception itself, so it is the part that must
+    # survive; the head is kept only with whatever budget is left over. A tail
+    # longer than the whole budget is itself cut from the FRONT, for the same
+    # reason: its own end is where the message is.
+    tail = lines[-1]
+    if len(tail) >= _EXCEPTION_DETAIL_MAX_CHARS:
+        return f"{name}: ...{tail[-(_EXCEPTION_DETAIL_MAX_CHARS - 3):]}"
+    head_budget = _EXCEPTION_DETAIL_MAX_CHARS - len(tail) - len(" ... ")
+    head = text[:head_budget].rstrip()
+    return f"{name}: {head} ... {tail}" if head else f"{name}: ... {tail}"
 
 
 def classify_probe_failure(error: BaseException) -> str:
