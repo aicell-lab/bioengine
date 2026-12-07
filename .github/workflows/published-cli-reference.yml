@@ -1,0 +1,59 @@
+name: Published CLI reference matches the CLI
+
+# The page documenting this CLI is published from the website repository, and
+# has drifted from the CLI twice without anyone noticing. The only reader that
+# can tell is the CLI itself, which is why the check lives here: `bioengine`
+# is importable in this repository and is a new dependency anywhere else.
+#
+# WHY A SCHEDULE AND NOT A PULL-REQUEST GATE. The two repositories legitimately
+# disagree for a while after every CLI change. Measured over seven commits that
+# changed a flag declaration, the page was updated between 5 hours and 5 days
+# afterwards — and those are lower bounds, because the measurement counted the
+# NEXT edit to the page rather than the edit that reconciled that flag. A gate
+# on push would therefore be red as a matter of routine, and a check that is
+# normally red is a check people learn to ignore.
+#
+# On this schedule a red means "the published page is stale right now", which
+# is true whenever it fires and is worth a notification. A failure here is NOT
+# a reason to block a merge in this repository; the fix belongs in the website
+# repository.
+
+on:
+  schedule:
+    # 06:17 UTC daily. Off the hour because GitHub drops scheduled runs that
+    # land on a busy minute, and :00 is the busiest.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      page:
+        description: "Page URL or repository-relative path to check instead of the published one"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          # No package-manager cache on purpose: the cache step has previously
+          # failed before any real step ran and printed a red tick that meant
+          # "could not run" rather than "the check failed".
+
+      - name: Install the CLI
+        run: pip install --no-cache-dir -e ".[cli]"
+
+      - name: Compare the published page with this CLI
+        # Exit 2 means NOTHING was checked — the CLI would not import, the page
+        # could not be retrieved, or it yielded no command blocks. The step
+        # fails either way, and the log says which, because a retrieval failure
+        # reported as success is the one outcome this check must never produce.
+        run: |
+          python3 scripts/check_published_cli_reference.py \
+            ${{ inputs.page && format('--page {0}', inputs.page) || '' }}
