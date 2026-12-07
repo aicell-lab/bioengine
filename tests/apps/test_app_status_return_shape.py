@@ -155,6 +155,90 @@ def test_the_docstring_documents_the_LOGS_nesting_and_that_timezone_is_not_UTC()
     )
 
 
+def _own_returns(fn):
+    """Yield the nodes belonging to ``fn`` ITSELF, not to functions nested inside it.
+
+    ``ast.walk`` descends into nested ``def``s, so a helper defined inside the
+    method under test has its ``return`` statements attributed to the method.
+    That is wrong on its face -- a nested function's return goes to whoever calls
+    the nested function, not to the method's caller -- and it made this guard fire
+    on a correct change: a per-application wrapper defined inside
+    ``get_app_status`` returns one application's entry, which is of course neither
+    the keyed mapping nor an empty dict.
+
+    ⚠ THIS DOES NOT WEAKEN THE CHECK, and the reason is worth stating because
+    "exclude some nodes" is normally how a guard dies. The unwrap this guard
+    exists to catch has to leave the method, and the only way out is a ``return``
+    in the method's own body. Hiding it in a nested helper does not help: the
+    method would then have to ``return helper(output)``, which is an ``ast.Call``
+    and refused exactly as before. `test_the_guard_refuses_an_unwrap` is the
+    control that keeps that honest.
+    """
+    stack = list(ast.iter_child_nodes(fn))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+        ):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _is_the_keyed_mapping(value: ast.expr) -> bool:
+    """The allow-list: a returned expression that CANNOT be an unwrap.
+
+    THE ONE COPY. Both the real guard and its negative control call this, which
+    is the point -- an earlier revision had the control carrying its own copy of
+    the same two clauses, so widening the real guard's allow-list left the
+    control green and the check went quiet exactly as the control was written to
+    prevent. Review caught that. Keep it one function.
+
+    A bare `Name` is the mapping itself; an empty `Dict` literal is the
+    nothing-deployed case. Every other expression is an unwrap or a transform,
+    and either way the documented return shape changed.
+    """
+    return isinstance(value, ast.Name) or (
+        isinstance(value, ast.Dict) and not value.keys
+    )
+
+
+def test_the_guard_refuses_an_unwrap():
+    """The negative control for the guard below, so its silence means something.
+
+    `_own_returns` excludes nested functions, and an exclusion is how a check
+    quietly stops checking. This drives `_is_the_keyed_mapping` -- the SAME
+    function the real guard calls, not a copy of its logic -- over three
+    spellings of the unwrap, including the two that beat earlier versions of this
+    guard, and requires every one refused and both legitimate shapes accepted.
+    Because the predicate is shared, widening it fails here first.
+    """
+    must_refuse = [
+        "output[ids[0]]",
+        "list(output.values())[0]",
+        "next(iter(output.values()))",
+    ]
+    must_accept = ["output", "{}"]
+
+    def accepted(expr: str) -> bool:
+        v = ast.parse(f"return {expr}", mode="exec").body[0].value
+        return _is_the_keyed_mapping(v)
+
+    for expr in must_refuse:
+        assert not accepted(expr), f"the guard would ACCEPT the unwrap {expr!r}"
+    for expr in must_accept:
+        assert accepted(expr), f"the guard would REFUSE the legitimate shape {expr!r}"
+
+    # And the exclusion really excludes: a nested function's return is not
+    # reported, while the outer one's is. Built here rather than read from the
+    # module, so this control holds whatever manager.py currently looks like.
+    src = "async def f():\n    def g():\n        return g_val[0]\n    return outer\n"
+    fn = ast.parse(src).body[0]
+    own = [n for n in _own_returns(fn) if isinstance(n, ast.Return)]
+    assert len(own) == 1, f"expected only the outer return, got {len(own)}"
+    assert isinstance(own[0].value, ast.Name) and own[0].value.id == "outer"
+
+
 def test_the_method_really_has_no_single_id_branch():
     """Pins the behaviour at its source, so the docstring and the code cannot drift apart again
     in the other direction: if someone later IMPLEMENTS the unwrap, this fails and the docs have
@@ -170,16 +254,17 @@ def test_the_method_really_has_no_single_id_branch():
         None,
     )
     assert fn is not None, "manager.py has no get_app_status"
-    returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
+    returns = [n for n in _own_returns(fn) if isinstance(n, ast.Return)]
     assert returns, "get_app_status returns nothing -- the anchor moved"
     # Every return is either the keyed mapping or an empty dict; none indexes a single element.
     # The unwrap can be spelled many ways -- output[ids[0]], list(output.values())[0],
     # next(iter(output.values())). Review beat a "[0] not in source" check with the third.
-    # So allow-list the RETURNED EXPRESSION instead: it must be a bare Name or an empty dict
-    # literal, which no unwrap can be.
+    # So allow-list the RETURNED EXPRESSION instead, via `_is_the_keyed_mapping` --
+    # the same function `test_the_guard_refuses_an_unwrap` drives, so that control
+    # cannot stay green while this allow-list is widened.
     for r in returns:
         v = r.value
-        ok = isinstance(v, ast.Name) or (isinstance(v, ast.Dict) and not v.keys)
+        ok = _is_the_keyed_mapping(v)
         seg = (ast.get_source_segment(src, r) or "").strip()
         assert ok, (
             f"get_app_status returns {type(v).__name__} ({seg!r}) rather than the keyed mapping "
