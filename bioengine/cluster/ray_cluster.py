@@ -284,6 +284,10 @@ class RayCluster:
         self.start_time = None
         self.lock_file = None
         self._owns_lock = False
+        # Set by `_set_cluster_ports`. False means `ports` still holds the
+        # configured defaults, which every worker on a node shares, so the GCS
+        # address built from them identifies nobody.
+        self._ports_resolved = False
         self.slurm_workers = None
         self._last_slurm_jobs: Optional[Dict[str, List[Dict[str, Any]]]] = None
 
@@ -787,6 +791,10 @@ class RayCluster:
         self.ray_cluster_config["ports"]["max_worker"] = (
             self.ray_cluster_config["ports"]["client_server"] + 9998
         )
+        # Until this runs, ``ports`` holds the CONFIGURED values, which are
+        # defaults every worker on the node shares. ``_find_cluster_processes``
+        # reads this before attributing a process by GCS address.
+        self._ports_resolved = True
 
     def _update_symlink(self, ray_temp_dir: Path) -> None:
         """
@@ -1291,6 +1299,41 @@ class RayCluster:
             self.logger.error(f"Failed to connect to existing Ray cluster: {e}")
             raise e
 
+    def _own_ray_session_dirs(self) -> List[str]:
+        """Names of the Ray session directories that exist under THIS worker's temp dir.
+
+        This is the discriminator the process attribution actually needs, and
+        the reason it is read off the filesystem instead of built from the
+        configured path. The container launcher binds each worker's own host
+        workspace directory to the *same* in-container path and rewrites
+        ``--workspace-dir`` to match, so two workers on one node present an
+        identical temp dir *string* while pointing at different directories.
+        Listing the directory therefore sees this worker's sessions and not a
+        co-tenant's, because the bind mount is what makes them different.
+
+        ``bioengine.lock`` already relies on exactly this: it is keyed on the
+        directory rather than on the path string, which is why two workers
+        whose temp dir strings collide both acquire their lock and start
+        instead of one refusing. Attribution now uses the same notion of
+        identity the lock does.
+
+        Returns an empty list when the directory cannot be read, which makes
+        the caller claim nothing. That is deliberate: a worker that cannot
+        read its own temp dir does not know what it owns, and the failure this
+        guards against is terminating a process that belongs to someone else.
+        """
+        try:
+            entries = os.listdir(str(self.ray_cluster_config["ray_temp_dir"]))
+        except OSError:
+            return []
+        # 'session_latest' is Ray's symlink to the newest session, not a
+        # session of its own; no Ray process names it on its command line.
+        return [
+            entry
+            for entry in entries
+            if entry.startswith("session_") and entry != "session_latest"
+        ]
+
     def _find_cluster_processes(self) -> List[List["psutil.Process"]]:
         """Ray processes belonging to THIS cluster, in Ray's own kill order.
 
@@ -1300,10 +1343,23 @@ class RayCluster:
 
         A process is claimed only if it both matches one of Ray's own
         ``RAY_PROCESSES`` keywords and is attributable to this cluster. Ray's
-        processes name this cluster's temp dir on their command line; the
-        Ray client server names the GCS address instead; task and actor
-        workers are renamed ``ray::...`` and name neither, so they are claimed
-        through their parent raylet.
+        processes name this cluster's temp dir on their command line *and* the
+        session directory under it, and both are required — see
+        ``_own_ray_session_dirs`` for why the temp dir alone is not a cluster
+        identity under the shipped container launcher. Task and actor workers
+        are renamed ``ray::...`` and name neither, so they are claimed through
+        their parent raylet.
+
+        The Ray client server is the exception, and it is a weak one: it
+        carries ``--address`` and no temp dir or session at all, so the GCS
+        address is the only thing that can speak for it. **That address is not
+        an identity by itself.** Both halves of it are shared — the configured
+        port defaults to the same number for every worker, and under Apptainer
+        the host network namespace is too — so it only distinguishes this
+        worker once ``_set_cluster_ports`` has picked a free port AND this
+        worker owns a session. Until then a process matching it is left alone
+        and logged, because a starting worker that trusted the address claimed
+        the co-tenant's client server.
         """
         # Trailing separator on purpose: a bare prefix match would claim a
         # sibling cluster at '<temp_dir>-other', and the second worker on a
@@ -1313,6 +1369,24 @@ class RayCluster:
             f"--address={self.ray_cluster_config['head_node_address']}:"
             f"{self.ray_cluster_config['ports']['head_node']}"
         )
+        own_sessions = self._own_ray_session_dirs()
+        # Anchored on a non-digit so that one session name cannot be a prefix
+        # of another. Ray names them `session_<ts>_<usec>_<pid>`, so the only
+        # way one is a prefix of a second is a trailing-digit difference --
+        # owning `..._5` must not claim a co-tenant's `..._50`. It needs the
+        # same microsecond to arise at all, so this guards the name format
+        # rather than a live hazard.
+        #
+        # Anchoring on a trailing '/' would work equally well *today*, because
+        # the temp-dir gate below already requires `<temp_dir>/`, so every
+        # claimable process carries a slash-terminated session path. The digit
+        # anchor is used because it does not depend on that coupling: it stays
+        # correct if the gate is ever loosened, and it keeps matching the
+        # `--session-name=session_X` and `--session_dir=<temp>/session_X`
+        # forms, where the name ends the token.
+        own_session_patterns = [
+            re.compile(re.escape(session) + r"(?![0-9])") for session in own_sessions
+        ]
 
         candidates = []
         for process in psutil.process_iter(["name", "cmdline", "ppid"]):
@@ -1327,14 +1401,78 @@ class RayCluster:
                     candidates.append((process, index, cmdline, argv))
                     break
 
-        claimed = {
-            process.pid
-            for process, _, cmdline, argv in candidates
+        # The GCS address is only an identity once this worker has resolved its
+        # own ports AND owns a session. Before `_set_cluster_ports` runs,
+        # `ports` holds the configured defaults -- 6379 for every worker -- and
+        # under Apptainer the host network namespace is shared, so
+        # `get_internal_ip()` agrees too. The address a starting worker builds
+        # is then character-for-character the address the worker that already
+        # owns 6379 is running on. The Ray client server carries `--address`
+        # and NO temp dir or session (see Ray's `start_ray_client_server`), so
+        # the session check below cannot exclude it, and a starting worker's
+        # forced cleanup -- which runs BEFORE `_set_cluster_ports` -- would
+        # terminate the co-tenant's client server and then report "All Ray
+        # processes stopped successfully" having owned nothing.
+        address_identifies_us = bool(own_sessions) and getattr(
+            self, "_ports_resolved", False
+        )
+
+        claimed = set()
+        disowned = []
+        unattributable = []
+        for process, _, cmdline, argv in candidates:
             # Compared whole, not as a substring: ':6379' is a prefix of
             # ':63790', and the Ray client server is the only process that
             # identifies its cluster by address rather than by temp dir.
-            if temp_dir in cmdline or gcs_argument in argv
-        }
+            if gcs_argument in argv:
+                if address_identifies_us:
+                    claimed.add(process.pid)
+                else:
+                    unattributable.append(process.pid)
+                continue
+            if temp_dir not in cmdline:
+                continue
+            if any(pattern.search(cmdline) for pattern in own_session_patterns):
+                claimed.add(process.pid)
+            else:
+                disowned.append(process.pid)
+
+        if unattributable:
+            # Deliberately not claimed, and deliberately loud. One of these is
+            # a co-tenant's client server, which must not be touched. Another
+            # is this worker's OWN client server orphaned by a previous run,
+            # which is then leaked: it names no session, so nothing here can
+            # tell the two apart. Leaking a port is recoverable --
+            # `acquire_free_port` simply picks another -- and killing another
+            # worker's client server is not, so the tie is broken that way.
+            self.logger.warning(
+                f"Left {len(unattributable)} Ray process(es) alone that match "
+                f"this cluster's GCS address '{gcs_argument}': pids "
+                f"{sorted(unattributable)}. The address is not yet this "
+                "worker's own identity (ports resolved: "
+                f"{getattr(self, '_ports_resolved', False)}, own Ray sessions: "
+                f"{len(own_sessions)}), so it cannot be told from a co-tenant's. "
+                "If one of these is an orphaned client server of this worker's, "
+                "it is leaking a port and can be stopped by hand."
+            )
+
+        if disowned:
+            # Not an error. On a node where another worker's container binds a
+            # different host directory to the same in-container path, these
+            # are that worker's processes and leaving them alone is the whole
+            # point. It is logged because it is also what a worker would
+            # report if its own session directory had been removed from under
+            # a running cluster, and the two are worth telling apart by hand.
+            self.logger.info(
+                f"Left {len(disowned)} Ray process(es) alone: pids "
+                f"{sorted(disowned)} name this worker's Ray temp dir "
+                f"'{temp_dir}' but none of its own Ray sessions "
+                f"{sorted(own_sessions)}. Most likely another worker that binds "
+                "a different host directory to the same in-container path; the "
+                "other way to reach this state is one of this worker's own "
+                "session directories having been removed while its cluster ran."
+            )
+
         # Workers are renamed, so they identify no cluster themselves; the
         # raylet that owns them does. Repeat until nothing new is claimed, so
         # a worker that respawned a child is not left behind.
@@ -1364,6 +1502,23 @@ class RayCluster:
         not used: it takes no cluster selector and kills every Ray process the
         user owns on the node, which on a shared login node means stopping one
         worker silently kills every other worker of the same account.
+
+        What makes that true is ``_find_cluster_processes`` attributing by the
+        Ray session directories that exist under this worker's own temp dir,
+        not by the temp dir path alone, and declining to attribute by GCS
+        address until that address is this worker's own. Read that docstring
+        before weakening either rule: under the shipped container launcher
+        every worker on a node presents the identical temp dir string, and
+        before ``_set_cluster_ports`` runs they present the identical GCS
+        address too. A selector that trusted the string claimed a co-tenant's
+        Ray processes, and one that trusted the address claimed its client
+        server — both terminated here, and both the precise failure the
+        paragraph above promises is designed out.
+
+        One gap is accepted rather than closed: a client server orphaned by a
+        previous run of THIS worker names no session, so a startup cleanup
+        cannot recognise it either and leaves it running. That leaks a port,
+        which ``acquire_free_port`` routes around, and it is logged.
 
         Args:
             grace_period: Grace period in seconds for graceful shutdown.
