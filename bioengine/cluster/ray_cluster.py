@@ -171,6 +171,7 @@ class RayCluster:
         scale_up_cooldown_seconds: int = 60,
         scale_down_check_interval_seconds: int = 60,
         scale_down_threshold_seconds: int = 300,
+        enable_gpu_churn_brake: bool = False,
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -239,6 +240,10 @@ class RayCluster:
             scale_up_cooldown_seconds: Cooldown between scale-up operations. Default 60.
             scale_down_check_interval_seconds: Interval between scale-down checks. Default 60.
             scale_down_threshold_seconds: Idle time before scaling down. Default 300.
+            enable_gpu_churn_brake: Arm the SLURM GPU-churn brake. Default False
+                and expected to stay off; see ``SlurmWorkers.__init__`` for why.
+                ``slurm`` mode only -- the other two modes do not provision
+                worker nodes themselves, so there is nothing to brake.
             log_file: File path for logging output. Uses console if None.
             debug: Enable debug-level logging. Default False.
 
@@ -459,6 +464,7 @@ class RayCluster:
                         "scale_down_threshold_seconds": int(
                             scale_down_threshold_seconds
                         ),
+                        "enable_gpu_churn_brake": bool(enable_gpu_churn_brake),
                         "log_file": log_file,
                         "debug": bool(debug),
                     }

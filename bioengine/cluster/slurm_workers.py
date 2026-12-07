@@ -30,6 +30,16 @@ SLURM_JOB_NAME_FILE = ".bioengine_slurm_job_name"
 # answer within this is reported as unmeasurable, never as idle.
 GPU_PROBE_TIMEOUT_SECONDS = 30
 
+# Longest the GPU-churn brake will hold a scale-up back. The brake exists because
+# a request that has already been satisfied and then released as never-used says
+# nothing about whether satisfying it again will help, so asking SLURM at full
+# speed spends allocation on nothing. It is deliberately a delay and not a
+# refusal: a deployment nobody has called YET is indistinguishable from one
+# nobody will ever call, so the first caller to arrive -- even hours later --
+# must still get a GPU. One hour bounds the wait for that caller while cutting
+# an unbounded loop to a handful of submissions.
+GPU_CHURN_BACKOFF_MAX_SECONDS = 3600
+
 
 class SlurmWorkers:
     """
@@ -76,6 +86,7 @@ class SlurmWorkers:
         scale_down_check_interval_seconds: int = 60,  # Check for idle workers every 60 seconds
         scale_down_threshold_seconds: int = 300,  # 5 minutes of idleness before scale down
         grace_period: int = 60,  # Grace period for job cancellation
+        enable_gpu_churn_brake: bool = False,  # OFF: see _note_gpu_release
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -113,6 +124,21 @@ class SlurmWorkers:
             scale_down_check_interval_seconds: Interval in seconds between scaling checks
             scale_down_threshold_seconds: Idle time in seconds before scaling down
             grace_period: Grace period in seconds for job cancellation
+            enable_gpu_churn_brake: Arm the GPU-churn brake. **Defaults to False
+                and is expected to stay off.** The brake stops the autoscaler
+                re-provisioning a GPU for a replica that was given one and never
+                used it, which saves real allocation on a parked deployment. The
+                reason it is off is that the "was it used" evidence is a single
+                instantaneous GPU-power sample per monitoring turn, so a call
+                that starts and finishes between two samples is never seen. For
+                an interactive app that is the normal case, and with the brake
+                armed such an app waits at least twice the scale-down threshold
+                for its next GPU instead of about one turn. Arming it needs a
+                busy signal a short call cannot slip between -- Ray Serve
+                request counts mapped to the node -- which does not exist yet.
+                With this off the scaler's submit decisions are the ones it made
+                before the brake existed; ``test_the_disarmed_brake_changes_no_submit_decision``
+                is what holds that true.
             log_file: Optional log file to write logs to
             debug: Enable debug logging
 
@@ -187,6 +213,7 @@ class SlurmWorkers:
         self.scale_down_check_interval = scale_down_check_interval_seconds
         self.scale_down_threshold = scale_down_threshold_seconds
         self.grace_period = grace_period
+        self.enable_gpu_churn_brake = bool(enable_gpu_churn_brake)
 
         # Initialize state variables
         self.last_scale_up_time = 0
@@ -195,6 +222,24 @@ class SlurmWorkers:
         self.gpu_idle_since = {}
         self.worker_creation_task = None
         self.worker_deletion_tasks = {}
+
+        # GPU-churn brake. A replica that is deployed and never called keeps a
+        # GPU requested, so the request is pending the instant the GPU-idle
+        # release takes its node away, and the scale-up satisfies it again --
+        # for ever, at two allocation hours per GPU hour. These three fields
+        # make the loop give up progressively instead of settling at full
+        # speed. See ``_note_unused_gpu_release``.
+        self.gpu_observed_busy = set()
+        #: slurm job id -> the resource shape that job was submitted with.
+        #: Recorded at submission, which is the only place the pairing is
+        #: known, and consumed when that job's node is released.
+        self.submitted_shapes = {}
+        #: shape -> consecutive releases of that shape that never used a GPU.
+        self.shape_unused_releases = {}
+        #: shape -> wall-clock time before which that shape is not provisioned.
+        self.shape_backoff_until = {}
+        #: shape -> whether this brake has already been announced at INFO.
+        self.shape_backoff_logged = {}
 
     @staticmethod
     def _derive_job_name(worker_workspace_dir: Union[str, Path]) -> str:
@@ -753,6 +798,14 @@ class SlurmWorkers:
 
             # Submit the job
             submitted_job_id = await self._submit_job(sbatch_script, delete_script=True)
+            # Remember what this job was asked for. This is the only point
+            # where the job id and the shape are both known, and
+            # ``_note_gpu_release`` needs the pairing to aim a GPU-churn brake
+            # at the shape of the node being released rather than at whatever
+            # happened to be submitted last.
+            self.submitted_shapes[submitted_job_id] = self._worker_shape(
+                num_gpus, num_cpus, mem_in_gb_per_cpu
+            )
             self.logger.info(
                 f"Worker job submitted successfully. Worker & Job ID: {submitted_job_id}, Resources: {num_gpus} GPU(s), "
                 f"{num_cpus} CPU(s), {mem_in_gb_per_cpu}G mem/CPU, {time_limit} time limit"
@@ -769,6 +822,22 @@ class SlurmWorkers:
                     raise RuntimeError(
                         f"Job {submitted_job_id} is no longer running. Worker may not have started successfully."
                     )
+
+                # Drop pairings for jobs SLURM no longer lists. Only a GPU-idle
+                # release consumes an entry, so a job that ended any other way
+                # -- ordinary scale-down, a SLURM time limit, a failed start --
+                # would otherwise sit in the dict until the cluster went fully
+                # quiet, and on a cluster that never does that is unbounded
+                # growth. This list covers pending and configuring jobs too, so
+                # a worker that has not joined Ray yet keeps its pairing; and it
+                # is the read the loop above already makes, so pruning here
+                # costs no extra query.
+                live_jobs = set(job_ids)
+                self.submitted_shapes = {
+                    job: shape
+                    for job, shape in self.submitted_shapes.items()
+                    if job in live_jobs
+                }
 
                 # Check if the worker node has already been added to the Ray cluster
                 # Bounded, like every other read of this call: an unbounded await here
@@ -904,9 +973,24 @@ class SlurmWorkers:
         if not can_scale_up:
             return
 
-        # Get the required resources (some pending items — e.g. jobs — do not
-        # carry a `required_resources` field, so probe each candidate).
-        required_resources = None
+        # The GPU-churn brake is applied further down, once the shape of this
+        # request is known: it only holds back a request that asks for the same
+        # shape as the one that churned, so unrelated pending work -- CPU-only
+        # work above all -- is never held up by it.
+
+        # Get the required resources of EVERY pending item that carries them
+        # (some pending items — e.g. jobs — do not carry a
+        # `required_resources` field, so probe each candidate).
+        #
+        # All of them, not just the first: a brake only holds back its own
+        # shape, so the walk has to be able to step PAST a braked candidate and
+        # provision the next one. Reading one candidate and returning if it was
+        # braked made one parked GPU replica stall every other pending shape for
+        # the whole brake, because the function's single pick happened to be the
+        # braked one. The order is the order that was preferred before -- the
+        # last item of `actors`, then `tasks`, then `jobs` -- so when nothing is
+        # braked the choice is exactly what it was.
+        candidates = []
         for resource_type in ("actors", "tasks", "jobs"):
             pending_items = self.ray_cluster.status["cluster"]["pending_resources"].get(
                 resource_type, []
@@ -914,39 +998,70 @@ class SlurmWorkers:
             for item in reversed(pending_items):
                 candidate = item.get("required_resources") if item else None
                 if candidate:
-                    required_resources = candidate
-                    break
-            if required_resources:
-                break
-        if not required_resources:
+                    candidates.append(candidate)
+        if not candidates:
             self.logger.info(
                 "No pending resources with explicit requirements found; "
                 "scaling up with defaults."
             )
-            required_resources = {}
-
-        num_cpus = required_resources.get("CPU", 1) or 1
-        num_gpus = required_resources.get("GPU", 0)
-        # VRAM-packed replicas carry their GPU demand as a custom resource and
-        # only a sub-1 num_gpus to bind a device, so a VRAM request alone must
-        # still provision a GPU worker.
-        if required_resources.get("VRAM_MB", 0) and num_gpus < 1:
-            num_gpus = 1
-        memory = required_resources.get("memory", 0) / 1024**3  # Convert bytes to GB
-        mem_in_gb_per_cpu = math.ceil(
-            memory / num_cpus
-        )  # Calculate memory in GB per CPU
-
-        if num_cpus < self.default_num_cpus:
-            num_cpus = self.default_num_cpus
-        if num_gpus < self.default_num_gpus:
-            num_gpus = self.default_num_gpus
-        if mem_in_gb_per_cpu < self.default_mem_in_gb_per_cpu:
-            mem_in_gb_per_cpu = self.default_mem_in_gb_per_cpu
+            candidates = [{}]
 
         # TODO: Check how to pass time limit and further SLURM args
         time_limit = self.default_time_limit
         further_slurm_args = self.further_slurm_args
+
+        # The GPU-churn brake. There is ONE BRAKE PER SHAPE, and the shape a
+        # brake belongs to is the one the RELEASED NODE was submitted with --
+        # looked up from that node's own job id, not from whatever was
+        # submitted most recently. Aiming it at the latest submission instead
+        # let an unrelated request that happened to come after the churning one
+        # inherit the brake, while the churning request went free.
+        chosen = None
+        braked = {}
+        for required_resources in candidates:
+            requested = self._requested_resources(required_resources)
+            shape = self._worker_shape(*requested)
+            until = self.shape_backoff_until.get(shape, 0)
+            if current_time < until:
+                # Keep the longest-held one for the log, so a message about
+                # holding off never understates how long the hold is.
+                braked[shape] = max(braked.get(shape, 0), until)
+                continue
+            chosen = requested
+            break
+
+        if chosen is None:
+            # Every pending shape is braked, so there is nothing to provision
+            # this turn. Report the one with the longest remaining hold.
+            shape, until = max(braked.items(), key=lambda kv: kv[1])
+            releases = self.shape_unused_releases.get(shape, 0)
+            log = (
+                self.logger.info
+                if not self.shape_backoff_logged.get(shape)
+                else self.logger.debug
+            )
+            self.shape_backoff_logged[shape] = True
+            others = (
+                ""
+                if len(braked) == 1
+                else f" {len(braked)} pending resource shapes are held; this is "
+                "the longest."
+            )
+            log(
+                f"Holding off scaling up for another {until - current_time:.0f}s: "
+                f"the last {releases} GPU worker(s) provisioned for this same "
+                "resource shape were released again without the GPU ever being "
+                "seen in use. Deploying an application reserves a GPU replica "
+                "even before anything calls it, so an application that is "
+                "deployed and then never called looks exactly like this. "
+                "Stopping it clears the brake once the cluster goes quiet; so "
+                "does the next worker of this shape that is seen using its GPU. "
+                "Pending work asking for any other resource shape is "
+                f"unaffected.{others}"
+            )
+            return
+
+        num_gpus, num_cpus, mem_in_gb_per_cpu = chosen
 
         # Update last scale up time
         self.last_scale_up_time = current_time
@@ -1114,7 +1229,14 @@ class SlurmWorkers:
                 continue
 
             job_id = node_resources["slurm_job_id"]
-            if await self._sample_gpu_is_busy(job_id) is not False:
+            is_busy = await self._sample_gpu_is_busy(job_id)
+            if is_busy is True:
+                # Real work reached this node, so the request it was provisioned
+                # for was worth satisfying. Only a genuine busy reading counts:
+                # an unmeasurable node reads ``None``, which is not evidence of
+                # work and must not clear the churn brake.
+                self.gpu_observed_busy.add(node_id)
+            if is_busy is not False:
                 self.gpu_idle_since.pop(node_id, None)
                 continue
 
@@ -1127,11 +1249,161 @@ class SlurmWorkers:
                     f"using them for {idle_time:.1f}s"
                 )
                 gpu_idle_nodes.add(node_id)
+                self._note_gpu_release(node_id, job_id, current_time)
 
         for node_id in set(self.gpu_idle_since) - set(worker_nodes):
             self.gpu_idle_since.pop(node_id)
+        self.gpu_observed_busy &= set(worker_nodes)
 
         return gpu_idle_nodes
+
+    def _requested_resources(self, required_resources: Dict) -> tuple:
+        """Turn one pending item's requirements into the worker to submit.
+
+        Extracted so that ``_check_scale_up`` can cost out EVERY pending
+        candidate against the GPU-churn brakes before it commits to one. It was
+        inline when the function only ever looked at a single candidate; a
+        braked candidate then ended the turn, and other pending shapes waited
+        out a brake that was never about them.
+
+        Returns:
+            ``(num_gpus, num_cpus, mem_in_gb_per_cpu)``, already floored to this
+            worker's configured defaults -- so two different requests that floor
+            to the same worker share one brake, which is what makes the brake a
+            statement about the hardware rather than about the request.
+        """
+        num_cpus = required_resources.get("CPU", 1) or 1
+        num_gpus = required_resources.get("GPU", 0)
+        # VRAM-packed replicas carry their GPU demand as a custom resource and
+        # only a sub-1 num_gpus to bind a device, so a VRAM request alone must
+        # still provision a GPU worker.
+        if required_resources.get("VRAM_MB", 0) and num_gpus < 1:
+            num_gpus = 1
+        memory = required_resources.get("memory", 0) / 1024**3  # Convert bytes to GB
+        mem_in_gb_per_cpu = math.ceil(
+            memory / num_cpus
+        )  # Calculate memory in GB per CPU
+
+        if num_cpus < self.default_num_cpus:
+            num_cpus = self.default_num_cpus
+        if num_gpus < self.default_num_gpus:
+            num_gpus = self.default_num_gpus
+        if mem_in_gb_per_cpu < self.default_mem_in_gb_per_cpu:
+            mem_in_gb_per_cpu = self.default_mem_in_gb_per_cpu
+
+        return num_gpus, num_cpus, mem_in_gb_per_cpu
+
+    @staticmethod
+    def _worker_shape(num_gpus, num_cpus, mem_in_gb_per_cpu) -> tuple:
+        """The key a GPU-churn brake is filed under: one submitted worker shape.
+
+        Exists so the two sides cannot disagree. Ray reports resources as
+        floats, so the figures ``_check_scale_up`` derives from
+        ``pending_resources`` can be ``1.0`` where the ones ``_add_worker``
+        coerces are ``1`` -- and ``(1.0, 1, 1) != (1, 1, 1)``, so a brake filed
+        by one side would never be found by the other. That failure is silent
+        and reads as "the brake simply never fires", which is the pre-brake
+        behaviour, so nothing would have gone red.
+        """
+        return (int(num_gpus), int(num_cpus), int(mem_in_gb_per_cpu))
+
+    def _note_gpu_release(self, node_id: str, job_id: str, current_time: float) -> None:
+        """Record a GPU-idle release and brake the next scale-up if it churned.
+
+        The discriminator is whether this node's GPU was ever *observed busy*,
+        not which application or request it was provisioned for. That matters
+        for two opposite reasons:
+
+        * A node that did real work and then went quiet is an ordinary
+          scale-down. Its request deserves to be satisfied again the moment it
+          comes back, so a release like that clears the brake outright --
+          otherwise an application in genuine use would be denied the GPU it
+          just earned.
+        * A node that never drew power was provisioned for a request that
+          satisfying did not help. Doing it again at full speed is the loop
+          this brake exists to bound.
+
+        What the brake is then *aimed* at is the shape THIS node was submitted
+        with, read from ``submitted_shapes`` under this node's own job id, and
+        there is one brake per shape. Aiming it at the most recent submission
+        instead was wrong in both directions at once: an unrelated request
+        submitted after the churning one inherited the brake, and the churning
+        request, no longer the latest, went free.
+
+        Two apps that happen to request the identical shape do still share one
+        brake: nothing at this layer can tell their pending requests apart,
+        because ``pending_resources`` carries resource demands and no
+        application identity (see ``RayCluster``'s status payload). That is a
+        known limitation of braking here, not an oversight.
+
+        A node whose shape was never recorded -- one the worker adopted rather
+        than submitted -- brakes nothing. There is no shape to file the brake
+        under, and guessing one would aim it at an unrelated request.
+        """
+        shape = self.submitted_shapes.pop(job_id, None)
+
+        # DISARMED unless a site opted in. The pop above still runs, so the
+        # pairing is cleaned up either way and the dict cannot grow just because
+        # the brake is off; what is skipped is FILING a brake. Returning here
+        # rather than checking the flag at the consult site is deliberate: no
+        # brake is ever recorded, so there is no state for a later code path to
+        # read by mistake, and ``shape_backoff_until`` stays empty on a disarmed
+        # worker -- which is the invariant the equivalence test asserts.
+        if not self.enable_gpu_churn_brake:
+            return
+
+        if node_id in self.gpu_observed_busy:
+            if shape is not None:
+                self.shape_unused_releases.pop(shape, None)
+                self.shape_backoff_until.pop(shape, None)
+                self.shape_backoff_logged.pop(shape, None)
+            return
+
+        if shape is None:
+            self.logger.debug(
+                f"Worker '{node_id}' (job_id='{job_id}') was released without "
+                "having used its GPU, but this worker has no record of the "
+                "resources it was submitted with, so no scale-up is held back."
+            )
+            return
+
+        releases = self.shape_unused_releases.get(shape, 0) + 1
+        self.shape_unused_releases[shape] = releases
+        # Double each time, starting at twice the release threshold, so the
+        # brake is always longer than the idle interval that earned it.
+        backoff = min(
+            self.scale_down_threshold * 2**releases,
+            GPU_CHURN_BACKOFF_MAX_SECONDS,
+        )
+        self.shape_backoff_until[shape] = current_time + backoff
+        self.shape_backoff_logged[shape] = False
+        self.logger.info(
+            f"Worker '{node_id}' never used the GPU it was given. Waiting "
+            f"{backoff}s before provisioning another {shape[0]} GPU(s) / "
+            f"{shape[1]} CPU(s) / {shape[2]}G-per-CPU worker (unused releases "
+            f"of that shape in a row: {releases}). Other shapes are unaffected."
+        )
+
+    def _reset_gpu_churn_state(self) -> None:
+        """Forget the churn history once the cluster has gone quiet.
+
+        Called when nothing is pending and no worker job is left, which means
+        whatever was churning is gone -- the application was stopped, or it
+        finally got called and finished. The next application to ask for a GPU
+        is a different question and must not inherit a brake it did not earn.
+        """
+        if self.shape_unused_releases or self.shape_backoff_until:
+            self.logger.debug(
+                "Cluster is quiet with no pending work; clearing the GPU-churn "
+                f"backoff for {len(self.shape_backoff_until)} shape(s) "
+                f"({sum(self.shape_unused_releases.values())} unused "
+                "release(s) in total)."
+            )
+        self.gpu_observed_busy.clear()
+        self.submitted_shapes.clear()
+        self.shape_unused_releases.clear()
+        self.shape_backoff_until.clear()
+        self.shape_backoff_logged.clear()
 
     async def _check_scale_down(self, probe_gpus: bool = True) -> None:
         """
@@ -1152,6 +1424,12 @@ class SlurmWorkers:
         # SCALE DOWN LOGIC
         current_time = time.time()
         n_worker_jobs = await self.get_num_worker_jobs()
+
+        # Nothing pending (`probe_gpus` is the caller's `not pending`) and no
+        # worker job left: whatever was churning is over, so a GPU-churn brake
+        # earned by it must not be charged to the next application to ask.
+        if probe_gpus and n_worker_jobs == 0:
+            self._reset_gpu_churn_state()
 
         # Check if we can scale down based on cooldown and worker limits
         can_scale_down = (
