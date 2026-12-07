@@ -52,22 +52,48 @@ _STDERR = "\n".join(f"err line {i}" for i in range(1, 51))
 class _Recorder:
     """Stands in for ``ray.util.state.get_log`` and records every call.
 
-    Returns a generator, because the production code wraps it in ``next(...)``.
-    It honours ``tail`` the way a correct log API would -- the LAST n lines --
-    which is what lets a non-zero case assert a real slice rather than a
-    constant.
+    Returns a generator, because that is what the real one returns. It honours
+    ``tail`` the way a correct log API would -- the LAST n lines -- which is what
+    lets a non-zero case assert a real slice rather than a constant.
+
+    ``encoding`` and ``errors`` are modelled on the real signature
+    (``ray/util/state/api.py``, ray 2.55.1): with ``encoding=None`` the real
+    generator yields raw ``bytes`` and leaves decoding to the caller, and the
+    production code now asks for exactly that so it can join the chunks before
+    decoding them. A double that only accepted the older keyword set would make
+    this file pass against code that can no longer call Ray at all.
     """
 
     def __init__(self):
         self.calls = []
 
-    def __call__(self, *, address, actor_id, tail, timeout, suffix):
-        self.calls.append({"actor_id": actor_id, "tail": tail, "suffix": suffix})
+    def __call__(
+        self,
+        *,
+        address,
+        actor_id,
+        tail,
+        timeout,
+        suffix,
+        encoding="utf-8",
+        errors="strict",
+    ):
+        self.calls.append(
+            {
+                "actor_id": actor_id,
+                "tail": tail,
+                "suffix": suffix,
+                "encoding": encoding,
+            }
+        )
         text = _STDOUT if suffix == "out" else _STDERR
         lines = text.split("\n")
         if tail is not None and tail >= 0:
             lines = lines[len(lines) - tail :] if tail else lines
-        return iter(["\n".join(lines)])
+        payload = "\n".join(lines)
+        if encoding is None:
+            return iter([payload.encode("utf-8")])
+        return iter([payload.encode("utf-8").decode(encoding, errors)])
 
 
 def _actor():
