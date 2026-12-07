@@ -836,6 +836,75 @@ def _declared_weight_formats(rdf_path: str) -> Optional[str]:
         return None
 
 
+def rdf_declares_own_environment(rdf: Optional[dict]) -> bool:
+    """True iff any weight-format entry declares an authored dependency file,
+    in either spec dialect.
+
+    **This is the one definition of "the model declares its own environment",
+    and it is a question about the MODEL, not about the caller.** Both
+    deployments read it: ``RuntimeDeployment`` stamps the answer onto every
+    test report, and ``EntryDeployment`` uses it to decide whether a
+    ``custom_environment=True`` test can mean anything and whether an
+    ``infer`` refusal is entitled to say the model declares an environment of
+    its own. Deciding it from the caller's ``custom_environment`` flag instead
+    made the report assert a false claim about any model tested with the flag
+    set that declares no dependency file.
+
+    The RDF is read as raw YAML rather than through ``bioimageio.spec``, so
+    both dialects appear verbatim and BOTH must be handled:
+
+    * v0.5 — ``dependencies: {source: environment.yaml, ...}``
+    * v0.4 — ``dependencies: "conda:environment.yaml"``, a
+      ``"<manager>:<path>"`` string
+
+    Matching only the v0.5 mapping silently denied every v0.4 model its
+    declared environment: 9 of the zoo's models use the string form
+    (7 ``conda:environment.yaml``, 1 ``conda:dependencies.yaml``, 1
+    ``pip:./requirements.txt``). ``stupendous-sheep`` is one, which is why a
+    ``custom_environment=True`` test on it came back stamped
+    ``test_environment=standard`` in ~90s, too fast to have solved an env.
+
+    When False, ``bioimageio.spec.get_conda_env`` builds a framework-default
+    env from the framework name alone. Those defaults are frequently
+    unsolvable in practice — the classic example is ``pytorch_state_dict``
+    without deps, where ``mkl==2024.*`` is pinned against ``pytorch<1.14``
+    which requires ``mkl<2023``. ``_execute_test`` uses this to force
+    ``custom_environment=False`` silently rather than surfacing a confusing
+    mamba-solve failure to the caller.
+    """
+    weights = (rdf or {}).get("weights") or {}
+    if not isinstance(weights, dict):
+        return False
+    for wf in weights.values():
+        if not isinstance(wf, dict):
+            continue
+        deps = wf.get("dependencies")
+        if isinstance(deps, dict) and deps.get("source"):
+            return True
+        # v0.4: "<manager>:<path>". Require a non-empty path so a bare
+        # "conda:" does not read as a declaration.
+        if isinstance(deps, str) and deps.partition(":")[2].strip():
+            return True
+    return False
+
+
+def model_declares_own_environment(rdf_path: str) -> bool:
+    """:func:`rdf_declares_own_environment` for an RDF still on disk.
+
+    Unreadable or unparseable answers False — the same direction every other
+    RDF-derived guard in this bundle fails: a model whose RDF cannot be read
+    is not accused of declaring anything.
+    """
+    try:
+        import yaml
+
+        with open(rdf_path, "r") as f:
+            rdf = yaml.safe_load(f)
+    except Exception:
+        return False
+    return rdf_declares_own_environment(rdf if isinstance(rdf, dict) else None)
+
+
 class _PeakGpuMemorySampler:
     """GPU memory a model test used, as a delta over the REPLICA'S OWN reader.
 
@@ -1645,35 +1714,52 @@ class RuntimeDeployment:
                 # to confirm it actually runs where infer() will serve it.
                 # Fully guarded — any failure is recorded as a report field,
                 # never propagated, so it cannot fail the test itself.
-                # A model that declares its own environment does so because the
-                # runner venv lacks its dependencies, so this check would fail on an
-                # import every time and report nothing about the model (#0079).
-                if custom_environment:
-                    # ``error`` rather than a new key because that is the field the
-                    # website renders in its failure dialog; leaving it null blanks
-                    # the message the user sees.
+                #
+                # IT RUNS FOR EVERY MODEL, including one that declares its own
+                # conda environment. It used to be SKIPPED for those, on the
+                # reasoning that "a model that declares its own environment
+                # does so because the runner venv lacks its dependencies, so
+                # this check would fail on an import every time and report
+                # nothing about the model". That reasoning is refuted
+                # by measurement: of the 12 published zoo models
+                # that declare an environment and carried the skip, 10 run in
+                # the default environment anyway — four measured directly
+                # (famous-fish, happy-elephant, merry-gorilla,
+                # thoughtful-chipmunk, all completed) and six covered by
+                # standard-environment test reports from 2026-09-01 that
+                # passed. Only stupendous-sheep (empanada) and naked-rabbit
+                # (sam3) actually fail. So the declaration predicts nothing
+                # about the default environment, and skipping the one check
+                # that would have told them apart is what let the runner
+                # offer a model it cannot serve and then crash 14-38 s into
+                # the call.
+                #
+                # The field answers "can model-runner serve this model", which
+                # is a question about the pair (model, this runtime) and is
+                # DISTINCT from "is this model sound", the question a check in
+                # the model's declared environment answers. They are
+                # two fields, not one; this one is always the DEFAULT
+                # environment, whatever ``custom_environment`` was.
+                try:
+                    inference_check = await asyncio.to_thread(
+                        self._run_inference_smoke_test, rdf_path
+                    )
+                except Exception as e:  # pragma: no cover - defensive backstop
                     inference_check = {
-                        "status": "skipped",
-                        "error": (
-                            "model declares its own environment; the "
-                            "default-environment check does not apply"
-                        ),
+                        "status": "failed",
+                        "error": f"inference smoke-test harness error: {e}",
                     }
-                else:
-                    try:
-                        inference_check = await asyncio.to_thread(
-                            self._run_inference_smoke_test, rdf_path
-                        )
-                    except Exception as e:  # pragma: no cover - defensive backstop
-                        inference_check = {
-                            "status": "failed",
-                            "error": f"inference smoke-test harness error: {e}",
-                        }
             finally:
                 gpu_sampler.stop()
 
             if isinstance(test_report, dict):
                 test_report["inference_check"] = inference_check
+                # Read off the RDF, never off ``custom_environment``: the flag
+                # is what the caller asked for, this field is a claim about the
+                # model, and a refusal message downstream quotes it.
+                test_report["declares_own_environment"] = (
+                    model_declares_own_environment(rdf_path)
+                )
                 test_report["replica_accelerator"] = self._get_accelerator_name()
                 # Absent when it could not be measured — never 0, which would
                 # read as "needs no GPU memory", and never "cpu", which would
