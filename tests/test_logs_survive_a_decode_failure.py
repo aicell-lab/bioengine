@@ -9,10 +9,19 @@ Ray's state-API log client decodes each HTTP chunk on its own
 
 ``errors`` defaults to ``"strict"``, so a multi-byte character that happens to
 straddle a chunk boundary raises ``UnicodeDecodeError: unexpected end of data``.
-``tail=-1`` is the only value that reads a log from offset 0 — every other value
-is capped to a window near the end of the file — so it is the only value that
-can reach such a boundary, which is why the same replica answers fine at every
-smaller tail.
+
+What decides whether a read can hit that is whether it spans more than one
+chunk. Measured on a live Ray cluster, one actor, a 524 KB log over 4000 lines:
+``tail=30`` was served as 1 chunk of 3,818 bytes and ``tail=100`` as 1 chunk of
+12,988 bytes, neither failing a decode, while ``tail=-1`` arrived as 9 chunks of
+524,050 bytes total with **8 of the 9** failing a strict decode. A finite tail is
+a window near the end of the file and normally fits in one chunk; ``-1`` always
+reads from offset 0 and so is served as many chunks on any log over 64 KiB.
+
+That is why the same replica answers fine at every smaller tail — but it is NOT
+that ``-1`` is the only value that can fail. A finite tail whose window is itself
+larger than one chunk reads several chunks too: measured on a 256 KB log held in
+a single line, ``tail=30`` behaved exactly like ``-1``.
 
 Two separable defects follow, and the fixtures here pin both:
 
@@ -23,7 +32,10 @@ Two separable defects follow, and the fixtures here pin both:
    ``creation_timestamp`` and ``timezone``.
 2. ``tail=-1`` is documented as "the entire log", but the call took only the
    FIRST chunk off the generator, so any log longer than one chunk was silently
-   truncated.
+   truncated. Measured live on the 256 KB log above: the previous code returned
+   21,832 of the 87,381 characters written and none of the end-of-file marker,
+   without raising — so this leg fails SILENTLY whenever the first chunk happens
+   to end on a character boundary, and raises only when it does not.
 
 THE FIXTURES CARRY THE BYTES, NOT THE MESSAGE. Each decode failure here is
 produced by actually splitting a real multi-byte character across a chunk

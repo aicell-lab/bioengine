@@ -1516,16 +1516,32 @@ class BioEngineProxyActor:
         #            chunk = chunk.decode(encoding=encoding, errors=errors)
         #
         #    so a multi-byte character straddling a chunk boundary raises
-        #    `UnicodeDecodeError: unexpected end of data`. `tail=-1` is the only
-        #    value that reads from offset 0 -- every other value is capped to a
-        #    window near the end of the file -- so it is the only value that can
-        #    reach such a boundary, which is why the same replica answered fine
-        #    at every smaller tail. Measured on an external-cluster worker, one
-        #    replica: tail=0 gave 2 stdout + 422 stderr lines, tail=30 gave
-        #    2 + 30, and tail=-1 gave 0 + 1, the one line being
-        #    "Error retrieving logs: 'utf-8' codec can't decode bytes in
-        #    position 65534-65535: unexpected end of data" -- the last two bytes
-        #    of a 64 KiB block.
+        #    `UnicodeDecodeError: unexpected end of data`.
+        #
+        #    WHAT DECIDES WHETHER A READ CAN HIT THAT, measured on a live Ray
+        #    cluster against one actor whose log is 524 KB over 4000 lines:
+        #
+        #        tail=30   1 chunk,  3,818 B,   30 lines, 0 chunks fail a decode
+        #        tail=100  1 chunk, 12,988 B,  100 lines, 0 chunks fail a decode
+        #        tail=-1   9 chunks, 524,050 B, 4003 lines, 8 OF 9 FAIL
+        #
+        #    A finite tail is served as a window of that many lines near the end
+        #    of the file, which normally fits in one chunk and so can never
+        #    straddle a boundary. `-1` always reads from offset 0, so on any log
+        #    over 64 KiB it is served as many chunks and is near-certain to
+        #    straddle one. That is why the same replica answers fine at every
+        #    smaller tail. It is NOT that -1 is the only value that can fail: a
+        #    finite tail whose window is itself bigger than one chunk reads
+        #    multiple chunks too, measured on a 256 KB single-line log where
+        #    tail=30 behaved exactly like -1. The condition is "the read spans
+        #    more than one chunk", which -1 always does and a finite tail
+        #    usually does not.
+        #
+        #    In production, one external-cluster replica: tail=0 gave 2 stdout +
+        #    422 stderr lines, tail=30 gave 2 + 30, and tail=-1 gave 0 + 1, the
+        #    one line being "Error retrieving logs: 'utf-8' codec can't decode
+        #    bytes in position 65534-65535: unexpected end of data" -- the last
+        #    two bytes of a 64 KiB block.
         #
         # 2. The whole generator, not `next()`. Taking the first chunk made
         #    `tail=-1` -- documented as the entire log -- silently truncate any
