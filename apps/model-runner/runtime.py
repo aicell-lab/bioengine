@@ -165,6 +165,20 @@ def _block_size_ns(descr, sample):
     # and core's default of n=10 would tile it at 144 px — well under the 384
     # the backbone expects. Capped at the sample's own extent, because core
     # rejects a block larger than the image. Empty for fixed-size Cellpose-SAM.
+    #
+    # Guarded for the same reason as the three siblings: the loop below
+    # dereferences ``ipt.id`` on its own first line, and a spec-0.4 input
+    # carries ``name`` instead, so a 0.4 descriptor would raise AttributeError
+    # here rather than being declined. No valid 0.4 model can reach this call
+    # today — ``_is_cellpose`` needs a cellpose POSTPROCESSING op and spec 0.4
+    # admits a closed set of seven that does not include one (and has no
+    # ``custom`` escape hatch), so the ``elif cellpose:`` site that calls this
+    # is unreachable with a 0.4 descriptor. This is hardening against a later
+    # caller, not a live crash. Empty is the right answer either way: there is
+    # no parameterized-size axis to compute an ``n`` for on a descriptor whose
+    # axes this code cannot read.
+    if not _axes_are_objects(descr):
+        return {}
     ns = {}
     for ipt in descr.inputs:
         member = sample.members.get(ipt.id)
