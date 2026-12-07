@@ -403,3 +403,36 @@ def test_the_main_block_does_NOT_refuse_the_documented_invocation(tmp_path):
     assert "packer: bioengine" in out, out
     # ...and the packer it named is THIS checkout's, not merely some bioengine.
     assert str(REPO_ROOT) in out, out
+
+
+def test_the_packer_line_names_the_IMPORTED_copys_version_not_the_installed_one():
+    """Clause 2's version must belong to the module that will pack, not to a dist.
+
+    `importlib.metadata.version("bioengine")` answers for whichever `bioengine`
+    DISTRIBUTION is installed, which is not necessarily the module that got
+    imported. MEASURED on a sibling implementation of this fix: with the
+    checkout first on `PYTHONPATH`, `bioengine.__version__` was `0.16.171` while
+    the line printed `(version 0.16.133)` -- the root checkout's editable
+    install. The log then pairs one copy's PATH with another copy's VERSION,
+    which is precisely the confusion clause 2 exists to remove, and it is worse
+    than printing nothing because it looks like corroboration.
+
+    `bioengine/_version.py` exists for this reason: Ray Serve ships module
+    source without `.dist-info`, so dist metadata is not a reliable answer to
+    "what is this module". So this asserts IDENTITY with the module attribute,
+    not merely that some version string is present -- a non-empty check is what
+    let the wrong number through.
+    """
+    mod = _load_upload_script()
+    line = mod.describe_packer()
+    expected = getattr(mod.bioengine, "__version__", None)
+    assert expected, "bioengine has no __version__ to compare against"
+    assert f"bioengine {expected}" in line, (
+        "the packer line does not name the IMPORTED module's own __version__ "
+        f"({expected!r}); it says {line!r}"
+    )
+    # ...and the path it names belongs to that same module, so the pair is
+    # self-consistent rather than two facts about two different copies.
+    assert str(Path(mod.bioengine.__file__).resolve()) in line or str(
+        mod.bioengine.__file__
+    ) in line, line
