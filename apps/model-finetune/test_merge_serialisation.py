@@ -94,8 +94,11 @@ def _a_coordinator_is_configured(monkeypatch):
     ``test_pool_coordinator_authority.py``.
     """
     import entry
+    import pool_authority
 
-    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    monkeypatch.setattr(
+        entry, "_POOL_COORDINATORS", pool_authority.parse_env(COORDINATOR)
+    )
 
 
 async def _merge(instance, pool_artifact_id: str) -> None:

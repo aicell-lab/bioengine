@@ -5135,8 +5135,13 @@ class EntryApp:
         # A check that ran later would still refuse, but only after an
         # unauthorised caller had already made this worker read the pool and
         # take a GPU — and after a partially written journal existed.
+        # The pool is named in the check because coordinating one pool is not
+        # coordinating another: a worker can serve two campaigns, and the person
+        # trusted to publish one is very likely a CONTRIBUTOR to the other.
         pool_authority.check(
-            training.caller_identity(context).get("owner"), _POOL_COORDINATORS
+            training.caller_identity(context).get("owner"),
+            _POOL_COORDINATORS,
+            pool_artifact_id=pool_artifact_id,
         )
 
         model_type = "cpsam"

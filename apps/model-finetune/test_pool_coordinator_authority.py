@@ -32,6 +32,12 @@ import pool_authority
 COORDINATOR = "github|49943582"
 CONTRIBUTOR = "github|11112222"
 
+# Two campaigns on ONE worker. That is the configuration the per-pool scoping
+# exists for: a person trusted to publish POOL is very often a CONTRIBUTOR to
+# OTHER_POOL, which is precisely the relationship this module breaks.
+POOL = "wsA/community-pool-a"
+OTHER_POOL = "wsB/community-pool-b"
+
 
 # --- the allow-list itself -------------------------------------------------
 
@@ -45,9 +51,11 @@ def test_an_unset_allow_list_refuses_everybody_rather_than_anybody():
     and is undone by one environment variable.
     """
     for raw in (None, "", "   ", ",", " , "):
-        assert pool_authority.parse_env(raw) == frozenset(), raw
+        assert not pool_authority.parse_env(raw).configured(), raw
 
-    code = pool_authority.refusal_code(COORDINATOR, pool_authority.parse_env(None))
+    code = pool_authority.refusal_code(
+        COORDINATOR, pool_authority.parse_env(None), pool_artifact_id=POOL
+    )
     assert code == pool_authority.REFUSED_NO_COORDINATORS_CONFIGURED, (
         f"an unconfigured deployment answered {code!r} for a merge. Anything "
         "other than a refusal here means the pre-fix behaviour is still live "
@@ -62,7 +70,16 @@ def test_a_wildcard_is_refused_loudly_instead_of_honoured():
     exists to prevent, so it fails the deployment instead. Checked in company,
     too: a wildcard hidden among real ids must not slip through.
     """
-    for raw in ("*", " * ", f"{COORDINATOR},*", f"*,{CONTRIBUTOR}"):
+    for raw in (
+        "*",
+        " * ",
+        f"{COORDINATOR},*",
+        f"*,{CONTRIBUTOR}",
+        # In EITHER position of a scoped entry: "every pool for this person" and
+        # "this pool for everybody" are both the hole, spelled differently.
+        f"*={COORDINATOR}",
+        f"{POOL}=*",
+    ):
         with pytest.raises(ValueError) as e:
             pool_authority.parse_env(raw)
         assert pool_authority.ENV_VAR in str(e.value), (
@@ -75,15 +92,109 @@ def test_a_configured_coordinator_may_merge_and_a_contributor_may_not():
     """The discrimination arm. Without it every other arm is satisfied by a
     check that refuses everybody."""
     allowed = pool_authority.parse_env(f"  {COORDINATOR} , other|1 ")
-    assert COORDINATOR in allowed and "other|1" in allowed, allowed
+    assert allowed.anywhere == frozenset({COORDINATOR, "other|1"}), allowed
 
-    assert pool_authority.refusal_code(COORDINATOR, allowed) is None, (
-        "a configured coordinator was refused, so the merge is simply broken"
-    )
     assert (
-        pool_authority.refusal_code(CONTRIBUTOR, allowed)
+        pool_authority.refusal_code(COORDINATOR, allowed, pool_artifact_id=POOL) is None
+    ), "a configured coordinator was refused, so the merge is simply broken"
+    assert (
+        pool_authority.refusal_code(CONTRIBUTOR, allowed, pool_artifact_id=POOL)
         == pool_authority.REFUSED_NOT_A_COORDINATOR
     )
+
+
+# --- scoping: a coordinator SOMEWHERE is not a coordinator HERE -------------
+
+
+def test_a_coordinator_of_one_pool_cannot_publish_another():
+    """THE arm this scoping exists for, and the one the per-worker list failed.
+
+    A worker can serve two campaigns. Under a single worker-wide list, the
+    person trusted to publish pool A could publish pool B — choosing the
+    validation data that justified it — and that person is very likely a
+    CONTRIBUTOR to B, which is the exact relationship the row is about. The
+    refusal is deliberately the ordinary ``pool_not_a_coordinator``: telling a
+    caller "you coordinate a different pool" would confirm to whoever asked
+    which other pools that identity can publish.
+    """
+    rules = pool_authority.parse_env(f"{POOL}={COORDINATOR},{OTHER_POOL}={CONTRIBUTOR}")
+
+    assert (
+        pool_authority.refusal_code(COORDINATOR, rules, pool_artifact_id=OTHER_POOL)
+        == pool_authority.REFUSED_NOT_A_COORDINATOR
+    ), "a coordinator of one pool was allowed to publish another"
+
+    # CONTROL, without which the assertion above is satisfied by a scoped list
+    # that admits nobody at all.
+    assert (
+        pool_authority.refusal_code(COORDINATOR, rules, pool_artifact_id=POOL) is None
+    ), "the coordinator was refused on their OWN pool"
+    assert (
+        pool_authority.refusal_code(CONTRIBUTOR, rules, pool_artifact_id=OTHER_POOL)
+        is None
+    )
+
+
+def test_the_same_pool_can_have_several_coordinators_and_one_person_several_pools():
+    """The two shapes an operator will actually write, neither of which may
+    collapse into the other: naming a pool twice adds a second coordinator, and
+    naming a person twice against different pools does not widen either entry.
+    """
+    rules = pool_authority.parse_env(
+        f"{POOL}={COORDINATOR},{POOL}={CONTRIBUTOR},{OTHER_POOL}={COORDINATOR}"
+    )
+    assert rules.by_pool[POOL] == frozenset({COORDINATOR, CONTRIBUTOR})
+    assert rules.by_pool[OTHER_POOL] == frozenset({COORDINATOR})
+    assert (
+        rules.anywhere == frozenset()
+    ), f"a scoped entry leaked into the worker-wide set: {rules.anywhere}"
+    assert (
+        pool_authority.refusal_code(CONTRIBUTOR, rules, pool_artifact_id=OTHER_POOL)
+        == pool_authority.REFUSED_NOT_A_COORDINATOR
+    ), "listing CONTRIBUTOR for one pool made them a coordinator of another"
+
+
+def test_a_bare_id_coordinates_every_pool_and_a_scoped_one_does_not():
+    """The two forms are distinguished by the `=`, and the broad one has to stay
+    available: a single-tenant worker whose operator runs every campaign is a
+    real configuration. What must not happen is the two being confused — a
+    scoped entry silently coordinating everything would reinstate the hole.
+    """
+    broad = pool_authority.parse_env(COORDINATOR)
+    for pool in (POOL, OTHER_POOL, "ws/never-heard-of-it"):
+        assert (
+            pool_authority.refusal_code(COORDINATOR, broad, pool_artifact_id=pool)
+            is None
+        ), pool
+
+    scoped = pool_authority.parse_env(f"{POOL}={COORDINATOR}")
+    assert (
+        pool_authority.refusal_code(COORDINATOR, scoped, pool_artifact_id=POOL) is None
+    )
+    for pool in (OTHER_POOL, "ws/never-heard-of-it", None, 7):
+        assert (
+            pool_authority.refusal_code(COORDINATOR, scoped, pool_artifact_id=pool)
+            == pool_authority.REFUSED_NOT_A_COORDINATOR
+        ), f"a pool-scoped entry admitted {pool!r}"
+
+
+def test_a_half_written_scoped_entry_fails_the_deployment():
+    """`=github|1` names no pool and `wsA/p=` names no coordinator.
+
+    Both are far likelier to be a typo in a deployment string than an
+    intention, and silently discarding either leaves an operator staring at a
+    refusal for a coordinator they believe they configured. The entry itself is
+    quoted back so they can see which one.
+    """
+    for raw in (f"={COORDINATOR}", f"{POOL}=", f"{POOL}=  ", f" = "):
+        with pytest.raises(ValueError) as e:
+            pool_authority.parse_env(raw)
+        assert pool_authority.ENV_VAR in str(e.value), str(e.value)
+
+    # CONTROL: a well-formed entry alongside a broken one still raises, rather
+    # than the parser quietly keeping the good half.
+    with pytest.raises(ValueError):
+        pool_authority.parse_env(f"{POOL}={COORDINATOR},{OTHER_POOL}=")
 
 
 def test_an_unidentified_caller_is_refused_under_its_own_code():
@@ -93,7 +204,7 @@ def test_an_unidentified_caller_is_refused_under_its_own_code():
     allowed = pool_authority.parse_env(COORDINATOR)
     for caller in (None, "", 0, False, {"id": COORDINATOR}, [COORDINATOR]):
         assert (
-            pool_authority.refusal_code(caller, allowed)
+            pool_authority.refusal_code(caller, allowed, pool_artifact_id=POOL)
             == pool_authority.REFUSED_CALLER_NOT_IDENTIFIED
         ), f"an unusable caller id {caller!r} was not refused as unidentified"
 
@@ -106,7 +217,9 @@ def test_an_unconfigured_deployment_says_so_even_to_an_unidentified_caller():
     token when the thing to fix is that no coordinator exists anywhere.
     """
     assert (
-        pool_authority.refusal_code(None, frozenset())
+        pool_authority.refusal_code(
+            None, pool_authority.EMPTY_RULES, pool_artifact_id=POOL
+        )
         == pool_authority.REFUSED_NO_COORDINATORS_CONFIGURED
     )
 
@@ -123,12 +236,12 @@ def test_the_three_codes_are_distinct_and_none_of_them_names_a_coordinator():
 
     allowed = pool_authority.parse_env(COORDINATOR)
     with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
-        pool_authority.check(CONTRIBUTOR, allowed)
+        pool_authority.check(CONTRIBUTOR, allowed, pool_artifact_id=POOL)
     text = str(e.value)
     assert pool_authority.REFUSED_NOT_A_COORDINATOR in text, text
-    assert COORDINATOR not in text, (
-        f"the refusal names a configured coordinator: {text}"
-    )
+    assert (
+        COORDINATOR not in text
+    ), f"the refusal names a configured coordinator: {text}"
     # And it says that depositing is unaffected, so a refused contributor does
     # not read this as "the pool has stopped accepting my work".
     assert "deposit" in text.lower(), text
@@ -138,22 +251,26 @@ def test_the_refusal_is_a_permission_error_carrying_its_code():
     """So a caller already handling this app's other authorisation refusals
     handles this one, and can branch on the code without parsing a sentence."""
     with pytest.raises(PermissionError) as e:
-        pool_authority.check(CONTRIBUTOR, pool_authority.parse_env(COORDINATOR))
+        pool_authority.check(
+            CONTRIBUTOR, pool_authority.parse_env(COORDINATOR), pool_artifact_id=POOL
+        )
     assert isinstance(e.value, pool_authority.NotAPoolCoordinator)
     assert e.value.code == pool_authority.REFUSED_NOT_A_COORDINATOR
 
     # CONTROL: `check` is not raising unconditionally.
-    pool_authority.check(COORDINATOR, pool_authority.parse_env(COORDINATOR))
+    pool_authority.check(
+        COORDINATOR, pool_authority.parse_env(COORDINATOR), pool_artifact_id=POOL
+    )
 
 
 def test_the_allow_list_is_read_from_the_environment(monkeypatch):
     """Operator-controlled means it comes from the environment, not the call."""
-    monkeypatch.setenv(pool_authority.ENV_VAR, f"{COORDINATOR},{CONTRIBUTOR}")
-    assert pool_authority.configured_coordinators() == frozenset(
-        {COORDINATOR, CONTRIBUTOR}
-    )
+    monkeypatch.setenv(pool_authority.ENV_VAR, f"{COORDINATOR},{POOL}={CONTRIBUTOR}")
+    rules = pool_authority.configured_coordinators()
+    assert rules.anywhere == frozenset({COORDINATOR})
+    assert rules.by_pool == {POOL: frozenset({CONTRIBUTOR})}
     monkeypatch.delenv(pool_authority.ENV_VAR, raising=False)
-    assert pool_authority.configured_coordinators() == frozenset()
+    assert not pool_authority.configured_coordinators().configured()
 
 
 # --- the merge call itself -------------------------------------------------
@@ -231,7 +348,9 @@ async def test_a_contributor_cannot_publish_the_next_checkpoint(monkeypatch):
     """
     import entry
 
-    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    monkeypatch.setattr(
+        entry, "_POOL_COORDINATORS", pool_authority.parse_env(COORDINATOR)
+    )
     r = _Replica()
 
     with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
@@ -245,6 +364,40 @@ async def test_a_contributor_cannot_publish_the_next_checkpoint(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_coordinator_of_another_pool_cannot_publish_this_one(monkeypatch):
+    """The scoping, driven through the real method rather than the parser.
+
+    Two campaigns on one worker. The caller IS a configured coordinator — just
+    not of the pool being merged — so this is the one refusal a worker-wide
+    allow-list could not produce, and it is the reason the merge check now
+    names the pool. The ``reached`` assertion makes it about authorisation: an
+    unauthorised publisher must not get as far as opening the pool.
+    """
+    import entry
+
+    monkeypatch.setattr(
+        entry,
+        "_POOL_COORDINATORS",
+        pool_authority.parse_env(f"{OTHER_POOL}={COORDINATOR}"),
+    )
+    r = _Replica()
+
+    with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
+        await _aggregate(r, _ctx(COORDINATOR), pool_artifact_id=POOL)
+
+    assert e.value.code == pool_authority.REFUSED_NOT_A_COORDINATOR, e.value
+    assert r.reached == [], r.reached
+
+    # CONTROL: the SAME caller and the SAME configuration, on the pool they do
+    # coordinate. Without it this arm is satisfied by a scoped list that admits
+    # nobody, which would read as a fix and be a broken merge.
+    ok = _Replica()
+    with pytest.raises(_Sentinel):
+        await _aggregate(ok, _ctx(COORDINATOR), pool_artifact_id=OTHER_POOL)
+    assert ok.reached, "the coordinator was refused on their own pool too"
+
+
+@pytest.mark.asyncio
 async def test_an_unconfigured_worker_publishes_nothing(monkeypatch):
     """The default state of every deployment that has not been configured yet.
 
@@ -252,7 +405,7 @@ async def test_an_unconfigured_worker_publishes_nothing(monkeypatch):
     """
     import entry
 
-    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset())
+    monkeypatch.setattr(entry, "_POOL_COORDINATORS", pool_authority.EMPTY_RULES)
     r = _Replica()
 
     with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
@@ -268,14 +421,16 @@ async def test_an_anonymous_caller_cannot_publish(monkeypatch):
     one. Both the no-context and the explicitly-anonymous shapes."""
     import entry
 
-    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    monkeypatch.setattr(
+        entry, "_POOL_COORDINATORS", pool_authority.parse_env(COORDINATOR)
+    )
     for context in (None, {}, {"user": {}}, {"user": {"id": ""}}):
         r = _Replica()
         with pytest.raises(pool_authority.NotAPoolCoordinator) as e:
             await _aggregate(r, context)
-        assert e.value.code == pool_authority.REFUSED_CALLER_NOT_IDENTIFIED, (
-            f"context {context!r} was not refused as unidentified: {e.value}"
-        )
+        assert (
+            e.value.code == pool_authority.REFUSED_CALLER_NOT_IDENTIFIED
+        ), f"context {context!r} was not refused as unidentified: {e.value}"
         assert r.reached == [], (context, r.reached)
 
 
@@ -290,7 +445,9 @@ async def test_a_configured_coordinator_gets_past_the_check(monkeypatch):
     """
     import entry
 
-    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    monkeypatch.setattr(
+        entry, "_POOL_COORDINATORS", pool_authority.parse_env(COORDINATOR)
+    )
     r = _Replica()
 
     with pytest.raises(_Sentinel):
@@ -315,9 +472,9 @@ def test_the_merge_is_declared_as_wanting_the_injected_context():
     props = (schema.get("parameters") or {}).get("properties") or {}
     assert props, f"the schema exposes no properties at all: {schema!r}"
     # CONTROL: this is aggregate's schema and not some other method's.
-    assert "pool_artifact_id" in props, (
-        f"reading the wrong schema -- no pool_artifact_id: {sorted(props)[:8]}"
-    )
+    assert (
+        "pool_artifact_id" in props
+    ), f"reading the wrong schema -- no pool_artifact_id: {sorted(props)[:8]}"
     assert "context" not in props, (
         "`context` is a PUBLISHED parameter of aggregate, which means it was "
         "not declared @bioengine.method(context=True). A caller could then "
@@ -353,7 +510,9 @@ async def test_the_same_caller_cannot_merge_but_can_still_deposit(monkeypatch):
     import entry
     import training
 
-    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    monkeypatch.setattr(
+        entry, "_POOL_COORDINATORS", pool_authority.parse_env(COORDINATOR)
+    )
     context = _ctx(CONTRIBUTOR)
 
     # Half one: this caller may not merge.

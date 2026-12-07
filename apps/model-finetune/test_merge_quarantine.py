@@ -258,8 +258,11 @@ def _a_coordinator_is_configured(monkeypatch):
     so, rather than leaving a later reader to wonder why these merges work.
     """
     import entry
+    import pool_authority
 
-    monkeypatch.setattr(entry, "_POOL_COORDINATORS", frozenset({COORDINATOR}))
+    monkeypatch.setattr(
+        entry, "_POOL_COORDINATORS", pool_authority.parse_env(COORDINATOR)
+    )
 
 
 async def _merge(stub, **kw):

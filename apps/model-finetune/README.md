@@ -474,6 +474,47 @@ await worker.deploy_app(
 )
 ```
 
+### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
+
+> ⚠ **Set this, or `aggregate` refuses every caller.** Unset means *nobody*, not everybody. A worker upgraded past this change with no value configured keeps accepting deposits and stops publishing merges, with a refusal that names this variable. That is deliberate — see below — but it will surprise an operator who has not read this section.
+
+Depositing into a community pool and merging it are different acts. A deposit adds one fine-tune for somebody else to judge; the merge picks which deposits survive, scores them against held-out images **the caller supplies**, and publishes the checkpoint every later contributor builds on. Both used to need only the ability to write the pool artifact — and depositing writes the pool index, so every contributor already had exactly that. Any contributor could therefore publish the next community head and choose the data that justified it.
+
+`aggregate` now refuses a caller the worker cannot establish as a coordinator **of the pool being merged**, before it opens the pool or claims a GPU. The caller's identity comes from Hypha's injected context, so it cannot be supplied by the caller. `contribute` is untouched: depositing needs no entry here.
+
+The value is a comma-separated list of entries:
+
+| entry | meaning |
+|---|---|
+| `<pool_artifact_id>=<hypha_user_id>` | that user may merge **that pool only**. Repeat the pool to add a second coordinator. |
+| `<hypha_user_id>` (no `=`) | that user may merge **every pool this worker serves**. |
+
+```python
+await worker.deploy_app(
+    artifact_id="bioimage-io/model-finetune",
+    version="<version>",
+    application_id="model-finetune",
+    hypha_token=HYPHA_TOKEN,
+    application_env_vars={
+        "*": {
+            "MODEL_FINETUNE_POOL_COORDINATORS": (
+                "my-workspace/cell-pool=github|49943582,"
+                "my-workspace/cell-pool=github|11112222,"
+                "my-workspace/tissue-pool=github|70001234"
+            )
+        }
+    },
+)
+```
+
+**Scope entries per pool unless you mean otherwise.** A bare id is a real configuration for a single-tenant worker whose operator runs every campaign on it. But on a worker serving two campaigns it lets the person trusted to publish campaign A publish campaign B as well — and that person is very likely a *contributor* to B, which is the relationship this setting exists to break. A cross-pool call is refused exactly like any other non-coordinator; the refusal does not say that the caller coordinates something else.
+
+The value is parsed when the replica imports the app, so a malformed entry (a `*` wildcard in either position, or a half-written `pool=` / `=user`) fails the deployment rather than surfacing at the first merge, hours later.
+
+**Why unset means nobody.** The permissive reading — "unconfigured means unrestricted" — leaves precisely the hole above on every deployment that has not yet been told about the setting, and leaves it silently. A refusal is visible, names the variable, and is undone by one environment variable. A workspace administrator is *not* implicitly a coordinator either: a minted workspace token carries the whole workspace's reach, and the contributors this excludes may well be inside it. An administrator who should merge is listed like anyone else.
+
+**What this does not close.** It governs the path through `aggregate` and nothing else. A contributor's pool token still carries Hypha write permission on the pool artifact — that is what makes depositing possible — so a determined contributor can still write `pool_index.json` and the community prefix directly. Closing that needs a permission boundary in Hypha, which token scope narrowing cannot currently express. What this removes is the supported path.
+
 ### A replica whose `runtime_env` did not install now names the missing modules in its logs
 
 Each GPU runtime declares a `@bioengine.smoke_test` that imports its own ML stack
