@@ -431,6 +431,49 @@ Notes:
 - micro-sam is pip-installable (no conda/mamba) — `bioimage-cpp` supplies the
   C++ pieces `python-elf` used to need from conda-forge.
 
+### Serving only: turning training off (`MODEL_FINETUNE_TRAINING`)
+
+A site that should serve models but never train them can say so without losing
+any serving. This is a different layer from `MODEL_FINETUNE_BACKENDS`: leaving a
+backend out of that list removes its runtime, so it stops serving *and* training.
+The training switch keeps every composed runtime up — `infer`,
+`compute_embedding`, automatic segmentation and `get_onnx_model` all keep
+answering — and refuses only `start_training`.
+
+Two settings can turn it off, and **either one is enough** (off wins):
+
+| where | how | scope |
+|---|---|---|
+| environment variable | `MODEL_FINETUNE_TRAINING=disabled` in the worker image or container, or `application_env_vars={"*": {"MODEL_FINETUNE_TRAINING": "disabled"}}` on `deploy_app` | every deployment that sees the variable |
+| deploy argument | `application_kwargs={"EntryApp": {"training_enabled": False}}` on `deploy_app` | this application only |
+
+`MODEL_FINETUNE_TRAINING` accepts `enabled` (the default when unset or empty) or
+`disabled`, and also `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`. Any other
+value fails the deployment with an error naming the variable, rather than
+guessing — a typo on a serve-only site must not quietly allow training.
+`training_enabled=True` cannot re-enable training where the environment
+disables it.
+
+With training off:
+
+- `start_training` raises `TrainingDisabled` before it touches anything, with a
+  message that names the setting that turned it off;
+- `get_training_capabilities()` returns `training_enabled: false` and
+  `training_disabled_reason`, and reports every model `trainable: false` with
+  that reason, so a page can hide its training controls;
+- the GPU runtimes refuse `train` themselves when the environment variable
+  disables it, so a caller holding a runtime handle cannot bypass the entry.
+
+```python
+await worker.deploy_app(
+    artifact_id="bioimage-io/model-finetune",
+    version="<version>",
+    application_id="model-finetune",
+    hypha_token=HYPHA_TOKEN,
+    application_env_vars={"*": {"MODEL_FINETUNE_TRAINING": "disabled"}},
+)
+```
+
 ### A replica whose `runtime_env` did not install now names the missing modules in its logs
 
 Each GPU runtime declares a `@bioengine.smoke_test` that imports its own ML stack
