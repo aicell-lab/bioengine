@@ -152,6 +152,12 @@ class _Loop:
 
     _worker_shape = staticmethod(SlurmWorkers._worker_shape)
 
+    def _requested_resources(self, required_resources):
+        # The real method, for the same reason as below: the defaults floor
+        # decides which brake a request lands under, so a local copy here could
+        # disagree with production and the loop cases would not notice.
+        return SlurmWorkers._requested_resources(self, required_resources)
+
     def _note_gpu_release(self, node_id, job_id, current_time):
         # The real method. The whole point of this file is the loop production
         # code actually runs, so the brake must not be reimplemented here.
@@ -548,7 +554,14 @@ async def test_the_reset_runs_before_the_scale_down_cooldown_can_skip_it():
 
 
 class _ShapedView:
-    """Serves ``_Shaped.required`` fresh on every access."""
+    """Serves ``_Shaped.required`` fresh on every access.
+
+    ``required`` may be one requirement dict or a LIST of them, which is what
+    a cluster with two different pending shapes actually looks like. The list
+    form matters: a pending list that only ever holds one item cannot show
+    whether a braked item ends the walk or is stepped past, so a case written
+    against the single form is blind to the starvation path by construction.
+    """
 
     def __init__(self, worker):
         self._w = worker
@@ -556,11 +569,13 @@ class _ShapedView:
 
     @property
     def status(self):
+        required = self._w.required
+        items = required if isinstance(required, list) else [required]
         return {
             "cluster": {
                 "pending_resources": {
-                    "total": 1,
-                    "actors": [{"required_resources": self._w.required}],
+                    "total": len(items),
+                    "actors": [{"required_resources": r} for r in items],
                     "tasks": [],
                     "jobs": [],
                 }
@@ -604,6 +619,13 @@ class _Shaped:
         return 0
 
     _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+
+    def _requested_resources(self, required_resources):
+        # Delegated to production rather than reimplemented, so the defaults
+        # floor and the VRAM rule that decide which brake a request lands under
+        # are the real ones. A local copy here would let the two sides disagree
+        # and every aiming case would still pass.
+        return SlurmWorkers._requested_resources(self, required_resources)
 
     def _note_gpu_release(self, node_id, job_id, current_time):
         return SlurmWorkers._note_gpu_release(self, node_id, job_id, current_time)
@@ -799,3 +821,195 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
         "every brake aimed from a released node would have nothing to read: "
         f"{w.submitted_shapes!r}"
     )
+
+
+async def test_a_braked_shape_last_in_the_pending_list_does_not_starve_the_others(
+    clocked,
+):
+    """One parked GPU replica must not hold up every other pending shape.
+
+    The scale-up walk used to read a SINGLE pending item -- the last one
+    carrying explicit requirements -- derive its shape, and return if that
+    shape was braked. So whenever the churning request happened to be the last
+    pending item, nothing else was provisioned for the whole brake: up to an
+    hour at the top of the ladder, and again on every rung. The brake is meant
+    to hold back its own shape only, and this is the case that says so.
+
+    Written with the braked shape LAST on purpose. With it first the walk
+    reaches the CPU item on its very first step and passes even on the
+    unwalked code, which would make this a case that cannot fail.
+    """
+    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    clock = clocked
+
+    # Brake the GPU shape the way a real churn would: a GPU node released
+    # having never been seen busy.
+    _release(worker, "node-a", clock.time(), shape=GPU_SHAPE, job="900")
+    assert GPU_SHAPE in worker.shape_backoff_until, (
+        "the GPU shape was not braked, so this case would pass without "
+        "exercising anything"
+    )
+    gpu_until = worker.shape_backoff_until[GPU_SHAPE]
+
+    # Two pending shapes, the braked one last.
+    worker.required = [
+        {"CPU": 4},  # CPU-only work, unbraked -> CPU_SHAPE
+        {"CPU": 1, "GPU": 1},  # the braked GPU shape
+    ]
+
+    job = await _ask(worker)
+
+    assert job is not None, (
+        "nothing was provisioned while unbraked CPU-only work was pending: one "
+        "parked GPU replica is still starving every other shape"
+    )
+    assert worker.submitted_shapes[job] == CPU_SHAPE, (
+        "the walk provisioned something other than the unbraked CPU shape: "
+        f"{worker.submitted_shapes[job]!r}"
+    )
+    # And the brake it stepped past is untouched -- stepping past is not
+    # clearing.
+    assert worker.shape_backoff_until.get(GPU_SHAPE) == gpu_until, (
+        "walking past the braked shape altered its brake, so a starved "
+        "cluster would now also forget why it was braking"
+    )
+
+
+async def test_when_every_pending_shape_is_braked_nothing_is_provisioned(clocked):
+    """The brake still has to be a brake when it applies to everything.
+
+    The counterpart of the case above: stepping past a braked candidate must
+    not turn into provisioning something anyway once the list runs out. If it
+    did, the walk would have replaced a starvation bug with a brake that never
+    holds, and no other case in this file would notice.
+    """
+    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    clock = clocked
+
+    _release(worker, "node-a", clock.time(), shape=GPU_SHAPE, job="900")
+    _release(worker, "node-b", clock.time(), shape=CPU_SHAPE, job="901")
+    assert set(worker.shape_backoff_until) == {
+        GPU_SHAPE,
+        CPU_SHAPE,
+    }, f"both shapes were not braked: {worker.shape_backoff_until!r}"
+
+    worker.required = [{"CPU": 4}, {"CPU": 1, "GPU": 1}]
+
+    assert (
+        await _ask(worker) is None
+    ), "a worker was provisioned although every pending shape was braked"
+    assert worker.submitted == [], f"submitted anyway: {worker.submitted!r}"
+
+
+async def test_the_hold_off_message_reports_the_longest_of_several_brakes(
+    clocked, caplog
+):
+    """A hold-off message must not understate how long the hold is.
+
+    With more than one shape braked the function reports one of them. Reporting
+    the shortest would tell an operator to wait 600s when the cluster is held
+    for 2400s, which reads as the brake being broken when it is working.
+    """
+    worker = _Shaped(clocked, {"CPU": 1, "GPU": 1})
+    clock = clocked
+
+    # Three releases of the GPU shape, one of the CPU shape, so the GPU ladder
+    # is further along and its window is strictly the longer one.
+    for i in range(3):
+        _release(worker, "node-a", clock.time(), shape=GPU_SHAPE, job=f"90{i}")
+    _release(worker, "node-b", clock.time(), shape=CPU_SHAPE, job="910")
+    gpu_window = worker.shape_backoff_until[GPU_SHAPE] - clock.time()
+    cpu_window = worker.shape_backoff_until[CPU_SHAPE] - clock.time()
+    assert gpu_window > cpu_window, (
+        f"the GPU window is not the longer one ({gpu_window} vs {cpu_window}), "
+        "so this case cannot tell the longest from the shortest"
+    )
+
+    worker.required = [{"CPU": 4}, {"CPU": 1, "GPU": 1}]
+
+    with caplog.at_level(logging.INFO, logger="test"):
+        assert await _ask(worker) is None
+    held = [r.message for r in caplog.records if "Holding off" in r.message]
+    assert (
+        held
+    ), f"no hold-off message was logged: {[r.message for r in caplog.records]}"
+    reported = int(held[-1].split("another ")[1].split("s:")[0])
+    assert reported >= int(gpu_window) - 2, (
+        f"the message reported {reported}s while the cluster is held for "
+        f"{gpu_window:.0f}s -- the shortest brake was reported, not the longest"
+    )
+    assert "2 pending resource shapes are held" in held[-1], (
+        "the message does not say other shapes are also held, so an operator "
+        f"reading it would expect work to resume at once: {held[-1]!r}"
+    )
+
+
+async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
+    """``submitted_shapes`` must not grow without bound.
+
+    Only a GPU-idle release consumes an entry. A job that ends any other way --
+    ordinary scale-down, a SLURM time limit, a failed start -- leaves its entry
+    behind, and on a cluster that never goes fully quiet (the only thing that
+    clears the dict wholesale) that is unbounded growth. The prune uses the
+    live job list the join wait already reads, and that list includes pending
+    and configuring jobs, so a worker that has not joined Ray yet must KEEP its
+    pairing -- which is the half that would silently disarm the brake.
+    """
+
+    class _Submitter:
+        def __init__(self):
+            self.logger = logger
+            self.default_num_gpus = 0
+            self.default_num_cpus = 1
+            self.default_mem_in_gb_per_cpu = 1
+            self.default_time_limit = "01:00:00"
+            self.further_slurm_args = ""
+            self.worker_creation_task = None
+            # Two stale pairings and one that SLURM still lists.
+            self.submitted_shapes = {
+                "dead-1": GPU_SHAPE,
+                "dead-2": CPU_SHAPE,
+                "still-queued": GPU_SHAPE,
+            }
+
+        _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+
+        def _create_sbatch_script(self, **kwargs):
+            return "/tmp/does-not-matter.sh"
+
+        async def _submit_job(self, script, delete_script=True):
+            return "7654321"
+
+        async def _get_job_ids(self):
+            # The submitted job and one still queued; the two dead ones are
+            # gone from SLURM. Returning the submitted job keeps the loop past
+            # its "no longer running" check and into the prune.
+            return ["7654321", "still-queued"]
+
+        async def _cancel_jobs(self, job_ids):
+            self.cancelled = list(job_ids)
+
+        class _NoNodes:
+            async def _get_cluster_state_bounded(self):
+                # No node carries the job, so the loop goes round again -- the
+                # prune has already run by then, which is what is asserted.
+                raise RuntimeError("stop the join wait here")
+
+        ray_cluster = _NoNodes()
+
+    w = _Submitter()
+    try:
+        await SlurmWorkers._add_worker(w, num_gpus=1, num_cpus=1, mem_in_gb_per_cpu=1)
+    except Exception:
+        pass
+
+    assert getattr(w, "cancelled", None) == [
+        "7654321"
+    ], "the submit path was not reached, so nothing here was exercised"
+    assert set(w.submitted_shapes) == {"7654321", "still-queued"}, (
+        "the prune did not keep exactly the jobs SLURM still lists: "
+        f"{w.submitted_shapes!r}"
+    )
+    assert (
+        w.submitted_shapes["still-queued"] == GPU_SHAPE
+    ), "a queued job's pairing was rewritten rather than kept"

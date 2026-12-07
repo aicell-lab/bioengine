@@ -806,6 +806,22 @@ class SlurmWorkers:
                         f"Job {submitted_job_id} is no longer running. Worker may not have started successfully."
                     )
 
+                # Drop pairings for jobs SLURM no longer lists. Only a GPU-idle
+                # release consumes an entry, so a job that ended any other way
+                # -- ordinary scale-down, a SLURM time limit, a failed start --
+                # would otherwise sit in the dict until the cluster went fully
+                # quiet, and on a cluster that never does that is unbounded
+                # growth. This list covers pending and configuring jobs too, so
+                # a worker that has not joined Ray yet keeps its pairing; and it
+                # is the read the loop above already makes, so pruning here
+                # costs no extra query.
+                live_jobs = set(job_ids)
+                self.submitted_shapes = {
+                    job: shape
+                    for job, shape in self.submitted_shapes.items()
+                    if job in live_jobs
+                }
+
                 # Check if the worker node has already been added to the Ray cluster
                 # Bounded, like every other read of this call: an unbounded await here
                 # never returns and never raises, so the `finally` below never clears
@@ -945,9 +961,19 @@ class SlurmWorkers:
         # shape as the one that churned, so unrelated pending work -- CPU-only
         # work above all -- is never held up by it.
 
-        # Get the required resources (some pending items — e.g. jobs — do not
-        # carry a `required_resources` field, so probe each candidate).
-        required_resources = None
+        # Get the required resources of EVERY pending item that carries them
+        # (some pending items — e.g. jobs — do not carry a
+        # `required_resources` field, so probe each candidate).
+        #
+        # All of them, not just the first: a brake only holds back its own
+        # shape, so the walk has to be able to step PAST a braked candidate and
+        # provision the next one. Reading one candidate and returning if it was
+        # braked made one parked GPU replica stall every other pending shape for
+        # the whole brake, because the function's single pick happened to be the
+        # braked one. The order is the order that was preferred before -- the
+        # last item of `actors`, then `tasks`, then `jobs` -- so when nothing is
+        # braked the choice is exactly what it was.
+        candidates = []
         for resource_type in ("actors", "tasks", "jobs"):
             pending_items = self.ray_cluster.status["cluster"]["pending_resources"].get(
                 resource_type, []
@@ -955,35 +981,13 @@ class SlurmWorkers:
             for item in reversed(pending_items):
                 candidate = item.get("required_resources") if item else None
                 if candidate:
-                    required_resources = candidate
-                    break
-            if required_resources:
-                break
-        if not required_resources:
+                    candidates.append(candidate)
+        if not candidates:
             self.logger.info(
                 "No pending resources with explicit requirements found; "
                 "scaling up with defaults."
             )
-            required_resources = {}
-
-        num_cpus = required_resources.get("CPU", 1) or 1
-        num_gpus = required_resources.get("GPU", 0)
-        # VRAM-packed replicas carry their GPU demand as a custom resource and
-        # only a sub-1 num_gpus to bind a device, so a VRAM request alone must
-        # still provision a GPU worker.
-        if required_resources.get("VRAM_MB", 0) and num_gpus < 1:
-            num_gpus = 1
-        memory = required_resources.get("memory", 0) / 1024**3  # Convert bytes to GB
-        mem_in_gb_per_cpu = math.ceil(
-            memory / num_cpus
-        )  # Calculate memory in GB per CPU
-
-        if num_cpus < self.default_num_cpus:
-            num_cpus = self.default_num_cpus
-        if num_gpus < self.default_num_gpus:
-            num_gpus = self.default_num_gpus
-        if mem_in_gb_per_cpu < self.default_mem_in_gb_per_cpu:
-            mem_in_gb_per_cpu = self.default_mem_in_gb_per_cpu
+            candidates = [{}]
 
         # TODO: Check how to pass time limit and further SLURM args
         time_limit = self.default_time_limit
@@ -995,9 +999,24 @@ class SlurmWorkers:
         # submitted most recently. Aiming it at the latest submission instead
         # let an unrelated request that happened to come after the churning one
         # inherit the brake, while the churning request went free.
-        shape = self._worker_shape(num_gpus, num_cpus, mem_in_gb_per_cpu)
-        until = self.shape_backoff_until.get(shape, 0)
-        if current_time < until:
+        chosen = None
+        braked = {}
+        for required_resources in candidates:
+            requested = self._requested_resources(required_resources)
+            shape = self._worker_shape(*requested)
+            until = self.shape_backoff_until.get(shape, 0)
+            if current_time < until:
+                # Keep the longest-held one for the log, so a message about
+                # holding off never understates how long the hold is.
+                braked[shape] = max(braked.get(shape, 0), until)
+                continue
+            chosen = requested
+            break
+
+        if chosen is None:
+            # Every pending shape is braked, so there is nothing to provision
+            # this turn. Report the one with the longest remaining hold.
+            shape, until = max(braked.items(), key=lambda kv: kv[1])
             releases = self.shape_unused_releases.get(shape, 0)
             log = (
                 self.logger.info
@@ -1005,6 +1024,12 @@ class SlurmWorkers:
                 else self.logger.debug
             )
             self.shape_backoff_logged[shape] = True
+            others = (
+                ""
+                if len(braked) == 1
+                else f" {len(braked)} pending resource shapes are held; this is "
+                "the longest."
+            )
             log(
                 f"Holding off scaling up for another {until - current_time:.0f}s: "
                 f"the last {releases} GPU worker(s) provisioned for this same "
@@ -1014,9 +1039,12 @@ class SlurmWorkers:
                 "deployed and then never called looks exactly like this. "
                 "Stopping it clears the brake once the cluster goes quiet; so "
                 "does the next worker of this shape that is seen using its GPU. "
-                "Pending work asking for any other resource shape is unaffected."
+                "Pending work asking for any other resource shape is "
+                f"unaffected.{others}"
             )
             return
+
+        num_gpus, num_cpus, mem_in_gb_per_cpu = chosen
 
         # Update last scale up time
         self.last_scale_up_time = current_time
@@ -1211,6 +1239,42 @@ class SlurmWorkers:
         self.gpu_observed_busy &= set(worker_nodes)
 
         return gpu_idle_nodes
+
+    def _requested_resources(self, required_resources: Dict) -> tuple:
+        """Turn one pending item's requirements into the worker to submit.
+
+        Extracted so that ``_check_scale_up`` can cost out EVERY pending
+        candidate against the GPU-churn brakes before it commits to one. It was
+        inline when the function only ever looked at a single candidate; a
+        braked candidate then ended the turn, and other pending shapes waited
+        out a brake that was never about them.
+
+        Returns:
+            ``(num_gpus, num_cpus, mem_in_gb_per_cpu)``, already floored to this
+            worker's configured defaults -- so two different requests that floor
+            to the same worker share one brake, which is what makes the brake a
+            statement about the hardware rather than about the request.
+        """
+        num_cpus = required_resources.get("CPU", 1) or 1
+        num_gpus = required_resources.get("GPU", 0)
+        # VRAM-packed replicas carry their GPU demand as a custom resource and
+        # only a sub-1 num_gpus to bind a device, so a VRAM request alone must
+        # still provision a GPU worker.
+        if required_resources.get("VRAM_MB", 0) and num_gpus < 1:
+            num_gpus = 1
+        memory = required_resources.get("memory", 0) / 1024**3  # Convert bytes to GB
+        mem_in_gb_per_cpu = math.ceil(
+            memory / num_cpus
+        )  # Calculate memory in GB per CPU
+
+        if num_cpus < self.default_num_cpus:
+            num_cpus = self.default_num_cpus
+        if num_gpus < self.default_num_gpus:
+            num_gpus = self.default_num_gpus
+        if mem_in_gb_per_cpu < self.default_mem_in_gb_per_cpu:
+            mem_in_gb_per_cpu = self.default_mem_in_gb_per_cpu
+
+        return num_gpus, num_cpus, mem_in_gb_per_cpu
 
     @staticmethod
     def _worker_shape(num_gpus, num_cpus, mem_in_gb_per_cpu) -> tuple:
