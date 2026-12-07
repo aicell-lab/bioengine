@@ -151,10 +151,22 @@ class _Sampler:
         self.worker_deletion_tasks = {}
         self.samples = samples
         self.probed = []
+        # GPU-churn brake state. ``_find_gpu_idle_nodes`` records which nodes
+        # were observed busy and reports each release to ``_note_gpu_release``,
+        # so a stand-in without these is no longer a stand-in for it.
+        self.gpu_observed_busy = set()
+        self.unused_gpu_releases = 0
+        self.scale_up_backoff_until = 0
 
     async def _sample_gpu_is_busy(self, job_id):
         self.probed.append(job_id)
         return self.samples[job_id]
+
+    def _note_gpu_release(self, node_id, current_time):
+        # The real method, not a stub: these tests should keep exercising
+        # production code, and the brake's own behaviour is covered next door
+        # in test_slurm_gpu_churn_backoff.py.
+        return SlurmWorkers._note_gpu_release(self, node_id, current_time)
 
 
 async def _find(worker, nodes):

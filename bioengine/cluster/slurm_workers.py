@@ -30,6 +30,16 @@ SLURM_JOB_NAME_FILE = ".bioengine_slurm_job_name"
 # answer within this is reported as unmeasurable, never as idle.
 GPU_PROBE_TIMEOUT_SECONDS = 30
 
+# Longest the GPU-churn brake will hold a scale-up back. The brake exists because
+# a request that has already been satisfied and then released as never-used says
+# nothing about whether satisfying it again will help, so asking SLURM at full
+# speed spends allocation on nothing. It is deliberately a delay and not a
+# refusal: a deployment nobody has called YET is indistinguishable from one
+# nobody will ever call, so the first caller to arrive -- even hours later --
+# must still get a GPU. One hour bounds the wait for that caller while cutting
+# an unbounded loop to a handful of submissions.
+GPU_CHURN_BACKOFF_MAX_SECONDS = 3600
+
 
 class SlurmWorkers:
     """
@@ -195,6 +205,16 @@ class SlurmWorkers:
         self.gpu_idle_since = {}
         self.worker_creation_task = None
         self.worker_deletion_tasks = {}
+
+        # GPU-churn brake. A replica that is deployed and never called keeps a
+        # GPU requested, so the request is pending the instant the GPU-idle
+        # release takes its node away, and the scale-up satisfies it again --
+        # for ever, at two allocation hours per GPU hour. These three fields
+        # make the loop give up progressively instead of settling at full
+        # speed. See ``_note_unused_gpu_release``.
+        self.gpu_observed_busy = set()
+        self.unused_gpu_releases = 0
+        self.scale_up_backoff_until = 0
 
     @staticmethod
     def _derive_job_name(worker_workspace_dir: Union[str, Path]) -> str:
@@ -904,6 +924,22 @@ class SlurmWorkers:
         if not can_scale_up:
             return
 
+        # The GPU-churn brake. Separate from the cooldown above, which only
+        # spaces out submissions: this one answers a different question, namely
+        # whether the last GPU handed to this request was used at all.
+        if current_time < self.scale_up_backoff_until:
+            self.logger.info(
+                f"Holding off scaling up for another "
+                f"{self.scale_up_backoff_until - current_time:.0f}s: the last "
+                f"{self.unused_gpu_releases} GPU worker(s) provisioned for "
+                "pending work were released again without the work ever using "
+                "them. Deploying an application reserves a GPU replica even "
+                "before anything calls it, so an application that is deployed "
+                "and then never called looks exactly like this. Call it, or "
+                "stop it, and the next GPU is provisioned immediately."
+            )
+            return
+
         # Get the required resources (some pending items — e.g. jobs — do not
         # carry a `required_resources` field, so probe each candidate).
         required_resources = None
@@ -1114,7 +1150,14 @@ class SlurmWorkers:
                 continue
 
             job_id = node_resources["slurm_job_id"]
-            if await self._sample_gpu_is_busy(job_id) is not False:
+            is_busy = await self._sample_gpu_is_busy(job_id)
+            if is_busy is True:
+                # Real work reached this node, so the request it was provisioned
+                # for was worth satisfying. Only a genuine busy reading counts:
+                # an unmeasurable node reads ``None``, which is not evidence of
+                # work and must not clear the churn brake.
+                self.gpu_observed_busy.add(node_id)
+            if is_busy is not False:
                 self.gpu_idle_since.pop(node_id, None)
                 continue
 
@@ -1127,11 +1170,70 @@ class SlurmWorkers:
                     f"using them for {idle_time:.1f}s"
                 )
                 gpu_idle_nodes.add(node_id)
+                self._note_gpu_release(node_id, current_time)
 
         for node_id in set(self.gpu_idle_since) - set(worker_nodes):
             self.gpu_idle_since.pop(node_id)
+        self.gpu_observed_busy &= set(worker_nodes) | gpu_idle_nodes
 
         return gpu_idle_nodes
+
+    def _note_gpu_release(self, node_id: str, current_time: float) -> None:
+        """Record a GPU-idle release and brake the next scale-up if it churned.
+
+        The discriminator is whether this node's GPU was ever *observed busy*,
+        not which application or request it was provisioned for. That matters
+        for two opposite reasons:
+
+        * A node that did real work and then went quiet is an ordinary
+          scale-down. Its request deserves to be satisfied again the moment it
+          comes back, so a release like that clears the brake outright --
+          otherwise an application in genuine use would be denied the GPU it
+          just earned.
+        * A node that never drew power was provisioned for a request that
+          satisfying did not help. Doing it again at full speed is the loop
+          this brake exists to bound.
+
+        Keying on the node rather than on an application id or a resource shape
+        is also what keeps this general: nothing here can be aimed at a
+        particular app, and two apps that happen to request the same resources
+        cannot inherit each other's brake.
+        """
+        if node_id in self.gpu_observed_busy:
+            self.unused_gpu_releases = 0
+            self.scale_up_backoff_until = 0
+            return
+
+        self.unused_gpu_releases += 1
+        # Double each time, from one release threshold, so the brake is always
+        # at least as long as the interval that earned it.
+        backoff = min(
+            self.scale_down_threshold * 2**self.unused_gpu_releases,
+            GPU_CHURN_BACKOFF_MAX_SECONDS,
+        )
+        self.scale_up_backoff_until = current_time + backoff
+        self.logger.info(
+            f"Worker '{node_id}' never used the GPU it was given. Waiting "
+            f"{backoff}s before provisioning another one for the same pending "
+            f"work (unused releases in a row: {self.unused_gpu_releases})."
+        )
+
+    def _reset_gpu_churn_state(self) -> None:
+        """Forget the churn history once the cluster has gone quiet.
+
+        Called when nothing is pending and no worker job is left, which means
+        whatever was churning is gone -- the application was stopped, or it
+        finally got called and finished. The next application to ask for a GPU
+        is a different question and must not inherit a brake it did not earn.
+        """
+        if self.unused_gpu_releases or self.scale_up_backoff_until:
+            self.logger.debug(
+                "Cluster is quiet with no pending work; clearing the GPU-churn "
+                f"backoff (was {self.unused_gpu_releases} unused release(s))."
+            )
+        self.gpu_observed_busy.clear()
+        self.unused_gpu_releases = 0
+        self.scale_up_backoff_until = 0
 
     async def _check_scale_down(self, probe_gpus: bool = True) -> None:
         """
@@ -1152,6 +1254,12 @@ class SlurmWorkers:
         # SCALE DOWN LOGIC
         current_time = time.time()
         n_worker_jobs = await self.get_num_worker_jobs()
+
+        # Nothing pending (`probe_gpus` is the caller's `not pending`) and no
+        # worker job left: whatever was churning is over, so a GPU-churn brake
+        # earned by it must not be charged to the next application to ask.
+        if probe_gpus and n_worker_jobs == 0:
+            self._reset_gpu_churn_state()
 
         # Check if we can scale down based on cooldown and worker limits
         can_scale_down = (
