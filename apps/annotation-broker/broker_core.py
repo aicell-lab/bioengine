@@ -1450,7 +1450,9 @@ def normalise_file_list(files: Any) -> List[Dict[str, Any]]:
             raise NgffSourceError("Each file must be {url, channel}.")
         url = normalise_file_url(item.get("url"))
         channel = item.get("channel")
-        if channel is not None and (not isinstance(channel, str) or not channel.strip()):
+        if channel is not None and (
+            not isinstance(channel, str) or not channel.strip()
+        ):
             raise NgffSourceError(f"Channel name for {url} must be a non-empty string.")
         channel = channel.strip() if isinstance(channel, str) else None
         if len(files) > 1:
@@ -1708,9 +1710,9 @@ def files_content_hint(files: List[Dict[str, Any]], validators: List[str]) -> st
     """A short digest of the file list and each file's ETag or Last-Modified,
     so a later reader can tell whether the source changed since import."""
     doc = [[f["url"], f.get("channel"), v] for f, v in zip(files, validators)]
-    return hashlib.sha256(
-        json.dumps(doc, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(doc, sort_keys=True).encode("utf-8")).hexdigest()[
+        :16
+    ]
 
 
 def normalise_display(display: Any, files: List[Dict[str, Any]]) -> Optional[List[str]]:

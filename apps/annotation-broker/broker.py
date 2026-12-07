@@ -2331,6 +2331,7 @@ class AnnotationBroker:
         *origin*, so a file the browser may not read is refused here with the
         reason rather than failing on every open.
         """
+
         async def _get(start: int, length: int):
             try:
                 resp = await self._http.get(

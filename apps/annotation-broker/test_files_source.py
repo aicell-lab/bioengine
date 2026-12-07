@@ -27,9 +27,19 @@ CORS_OK = {"Access-Control-Allow-Origin": "*"}
 # ---------------------------------------------------------------------------
 
 
-def tiff_bytes(width=1080, height=1080, bits=16, compression=5, samples=1,
-               tiled=False, ifd_at=8, sample_format=1, big_endian=False,
-               bits_per_sample=None, values_at=None):
+def tiff_bytes(
+    width=1080,
+    height=1080,
+    bits=16,
+    compression=5,
+    samples=1,
+    tiled=False,
+    ifd_at=8,
+    sample_format=1,
+    big_endian=False,
+    bits_per_sample=None,
+    values_at=None,
+):
     """A minimal classic TIFF with its first IFD at *ifd_at*, laid out the way
     real encoders do it: BitsPerSample and SampleFormat carry ONE value per
     sample, so for three samples (six bytes) they do not fit the entry and are
@@ -63,7 +73,9 @@ def tiff_bytes(width=1080, height=1080, bits=16, compression=5, samples=1,
     head = (b"MM" if big_endian else b"II") + struct.pack(bo + "HI", 42, ifd_at)
     data = bytearray(max(ifd_at + ifd_len, out_at + len(blob)))
     data[: len(head)] = head
-    data[ifd_at : ifd_at + ifd_len] = struct.pack(bo + "H", n) + entries + struct.pack(bo + "I", 0)
+    data[ifd_at : ifd_at + ifd_len] = (
+        struct.pack(bo + "H", n) + entries + struct.pack(bo + "I", 0)
+    )
     data[out_at : out_at + len(blob)] = blob
     return bytes(data)
 
@@ -75,7 +87,9 @@ def png_bytes(width=512, height=256, depth=8, colour=0):
 
 def jpeg_bytes(width=640, height=480, samples=3):
     app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00" + b"\x00" * 9
-    sof = b"\xff\xc0" + struct.pack(">HBHHB", 8 + 3 * samples, 8, height, width, samples)
+    sof = b"\xff\xc0" + struct.pack(
+        ">HBHHB", 8 + 3 * samples, 8, height, width, samples
+    )
     sof += b"\x00" * (3 * samples)
     return b"\xff\xd8" + app0 + sof + b"\xff\xd9"
 
@@ -106,13 +120,15 @@ class RangeHttp:
         hdrs["ETag"] = '"%d"' % len(data)
         if rng and self.honour_range:
             a, b = rng.split("=", 1)[1].split("-")
-            return _Resp(206, data[int(a): int(b) + 1], hdrs)
+            return _Resp(206, data[int(a) : int(b) + 1], hdrs)
         return _Resp(200, data, hdrs)
 
 
 def jump_files(n=5, **kw):
     names = ["DNA", "ER", "RNA", "AGP", "Mito"][:n]
-    files = [{"url": f"{BASE}ch{i + 1}.tiff", "channel": c} for i, c in enumerate(names)]
+    files = [
+        {"url": f"{BASE}ch{i + 1}.tiff", "channel": c} for i, c in enumerate(names)
+    ]
     data = {f["url"]: tiff_bytes(**kw) for f in files}
     return files, data
 
@@ -126,8 +142,12 @@ class TestParseImageHeader:
     def test_tiff_little_endian(self):
         info = bc.parse_image_header(tiff_bytes())
         assert info == {
-            "format": "tiff", "width": 1080, "height": 1080, "dtype": "uint16",
-            "samples": 1, "compression": "lzw",
+            "format": "tiff",
+            "width": 1080,
+            "height": 1080,
+            "dtype": "uint16",
+            "samples": 1,
+            "compression": "lzw",
         }
 
     def test_tiff_big_endian_float(self):
@@ -147,8 +167,13 @@ class TestParseImageHeader:
 
     def test_png(self):
         info = bc.parse_image_header(png_bytes(depth=16, colour=0))
-        assert info == {"format": "png", "width": 512, "height": 256,
-                        "dtype": "uint16", "samples": 1}
+        assert info == {
+            "format": "png",
+            "width": 512,
+            "height": 256,
+            "dtype": "uint16",
+            "samples": 1,
+        }
 
     def test_rgb_png_has_three_samples(self):
         assert bc.parse_image_header(png_bytes(colour=2))["samples"] == 3
@@ -156,7 +181,11 @@ class TestParseImageHeader:
     def test_jpeg(self):
         info = bc.parse_image_header(jpeg_bytes())
         assert (info["format"], info["width"], info["height"], info["samples"]) == (
-            "jpeg", 640, 480, 3)
+            "jpeg",
+            640,
+            480,
+            3,
+        )
 
     def test_other_bytes_are_refused(self):
         with pytest.raises(bc.NgffSourceError, match="Not a PNG, JPEG or TIFF"):
@@ -180,10 +209,12 @@ class TestFileListRules:
         with pytest.raises(bc.NgffSourceError, match="needs a name"):
             bc.normalise_file_list([{"url": BASE + "a"}, {"url": BASE + "b"}])
         with pytest.raises(bc.NgffSourceError, match="twice"):
-            bc.normalise_file_list([
-                {"url": BASE + "a", "channel": "DNA"},
-                {"url": BASE + "b", "channel": "DNA"},
-            ])
+            bc.normalise_file_list(
+                [
+                    {"url": BASE + "a", "channel": "DNA"},
+                    {"url": BASE + "b", "channel": "DNA"},
+                ]
+            )
 
     def test_too_many_files(self):
         files = [{"url": f"{BASE}{i}", "channel": str(i)} for i in range(17)]
@@ -192,7 +223,11 @@ class TestFileListRules:
 
     def test_display_must_name_listed_channels(self):
         files = bc.normalise_file_list(jump_files()[0])
-        assert bc.normalise_display(["DNA", "AGP", "Mito"], files) == ["DNA", "AGP", "Mito"]
+        assert bc.normalise_display(["DNA", "AGP", "Mito"], files) == [
+            "DNA",
+            "AGP",
+            "Mito",
+        ]
         with pytest.raises(bc.NgffSourceError, match="not one of"):
             bc.normalise_display(["Brightfield"], files)
         with pytest.raises(bc.NgffSourceError, match="one to three"):
@@ -275,9 +310,14 @@ class TestImportFilesImage:
             await broker.import_files_image("ws/ds", files, "s", context=None)
 
     async def test_an_rgb_file_among_several_is_refused(self, files_importer):
-        files = [{"url": BASE + "a.png", "channel": "a"},
-                 {"url": BASE + "b.png", "channel": "b"}]
-        data = {BASE + "a.png": png_bytes(colour=2), BASE + "b.png": png_bytes(colour=2)}
+        files = [
+            {"url": BASE + "a.png", "channel": "a"},
+            {"url": BASE + "b.png", "channel": "b"},
+        ]
+        data = {
+            BASE + "a.png": png_bytes(colour=2),
+            BASE + "b.png": png_bytes(colour=2),
+        }
         broker = files_importer(data)
         with pytest.raises(bc.NgffSourceError, match="one channel"):
             await broker.import_files_image("ws/ds", files, "s", context=None)
@@ -286,7 +326,8 @@ class TestImportFilesImage:
         data = {BASE + "rgb.jpg": jpeg_bytes()}
         broker = files_importer(data)
         out = await broker.import_files_image(
-            "ws/ds", [{"url": BASE + "rgb.jpg"}], "rgb", context=None)
+            "ws/ds", [{"url": BASE + "rgb.jpg"}], "rgb", context=None
+        )
         assert out["source"]["samples_per_file"] == 3
         assert "channels" not in out
 
@@ -295,7 +336,9 @@ class TestImportFilesImage:
     ):
         url = BASE + "late.tif"
         broker = files_importer({url: tiff_bytes(ifd_at=300000)})
-        out = await broker.import_files_image("ws/ds", [{"url": url}], "late", context=None)
+        out = await broker.import_files_image(
+            "ws/ds", [{"url": url}], "late", context=None
+        )
         assert out["width"] == 1080
         assert len(broker._http.requests) == 2
 
@@ -322,14 +365,19 @@ class TestImportFilesImage:
         files, data = jump_files()
         broker = files_importer(data)
         out = await broker.import_files_image(
-            "ws/ds", files, "s", display=["DNA", "AGP", "Mito"], context=None)
+            "ws/ds", files, "s", display=["DNA", "AGP", "Mito"], context=None
+        )
         assert out["source"]["display"] == ["DNA", "AGP", "Mito"]
 
     async def test_content_hint_follows_the_files(self, files_importer):
         files, data = jump_files()
-        a = await files_importer(data).import_files_image("ws/ds", files, "a", context=None)
+        a = await files_importer(data).import_files_image(
+            "ws/ds", files, "a", context=None
+        )
         data[files[0]["url"]] = tiff_bytes() + b"\x00"  # a different ETag
-        b = await files_importer(data).import_files_image("ws/ds", files, "b", context=None)
+        b = await files_importer(data).import_files_image(
+            "ws/ds", files, "b", context=None
+        )
         assert a["source"]["content_hint"] != b["source"]["content_hint"]
 
 
@@ -344,7 +392,9 @@ class TestServingAFilesImage:
         info = bc.parse_image_header(tiff_bytes())
         return bc.files_image_entry(files, info, content_hint="h", **kw)
 
-    async def test_get_image_url_returns_the_exact_shape(self, importer, monkeypatch):  # noqa: F811
+    async def test_get_image_url_returns_the_exact_shape(
+        self, importer, monkeypatch
+    ):  # noqa: F811
         entry = self._entry()
 
         async def _image_entry(_artifact_id, _stem):
@@ -356,8 +406,10 @@ class TestServingAFilesImage:
             "stem": "A01",
             "kind": "files",
             "format": "tiff",
-            "files": [{"url": f"{BASE}ch{i + 1}.tiff", "channel": c}
-                      for i, c in enumerate(["DNA", "ER", "RNA", "AGP", "Mito"])],
+            "files": [
+                {"url": f"{BASE}ch{i + 1}.tiff", "channel": c}
+                for i, c in enumerate(["DNA", "ER", "RNA", "AGP", "Mito"])
+            ],
             "width": 1080,
             "height": 1080,
             "dtype": "uint16",
@@ -380,9 +432,17 @@ class TestServingAFilesImage:
         no_layout = bc.remote_image_entry("https://x/zarr/", None, 10, 10)
         assert bc.training_unsupported_reason(no_layout) == "ngff_no_layout"
         with_layout = bc.remote_image_entry(
-            "https://x/zarr/", None, 10, 10,
-            layout={"dataset_paths": ["0"], "axis_roles": {"y": 0, "x": 1, "c": None},
-                    "level0_shape": [10, 10], "axes": ["y", "x"]})
+            "https://x/zarr/",
+            None,
+            10,
+            10,
+            layout={
+                "dataset_paths": ["0"],
+                "axis_roles": {"y": 0, "x": 1, "c": None},
+                "level0_shape": [10, 10],
+                "axes": ["y", "x"],
+            },
+        )
         assert bc.training_unsupported_reason(with_layout) is None
 
     def test_the_training_listing_and_the_flag_agree(self):
@@ -425,11 +485,17 @@ class TestRgbTiff:
         assert (info["width"], info["height"]) == (80, 64)
         assert (info["dtype"], info["samples"]) == expected
 
-    async def test_one_rgb_tiff_imports_with_its_samples_as_channels(self, files_importer):
+    async def test_one_rgb_tiff_imports_with_its_samples_as_channels(
+        self, files_importer
+    ):
         # Directory at the end AND the per-sample values elsewhere: three reads.
         url = BASE + "rgb.tif"
-        data = tiff_bytes(bits=8, samples=3, compression=1, ifd_at=300000, values_at=150000)
+        data = tiff_bytes(
+            bits=8, samples=3, compression=1, ifd_at=300000, values_at=150000
+        )
         broker = files_importer({url: data})
-        out = await broker.import_files_image("ws/ds", [{"url": url}], "rgb", context=None)
+        out = await broker.import_files_image(
+            "ws/ds", [{"url": url}], "rgb", context=None
+        )
         assert (out["dtype"], out["source"]["samples_per_file"]) == ("uint8", 3)
         assert len(broker._http.requests) == 3
