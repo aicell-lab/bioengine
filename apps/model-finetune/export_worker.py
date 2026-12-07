@@ -13,7 +13,8 @@ trained no decoder, and ``export_sam_model`` reads that off the checkpoint
 itself: it then builds the SAM-only package exposing the prompt inputs. micro-sam 1.8.11 (PR #1348) emits the
 image-only AIS RDF natively — image-derived y/x minima, the embeddings
 ``reproducibility_tolerance``, and an eval/CPU-deterministic self-test — so we
-just unzip, optionally bake provenance into ``rdf.yaml``'s ``config``, gate the
+just unzip, optionally bake provenance into the packaged description's
+``config`` (``bioimageio.yaml``, or ``rdf.yaml`` in an older package), gate the
 result on ``bioimageio.core.test_model``, and re-zip; no package rewrite.
 
 ``license`` in the request is not honoured — ``export_sam_model`` hard-codes
@@ -67,10 +68,42 @@ def _authors(raw):
     return out
 
 
+# The packaged description's filename, WHICH DEPENDS ON THE BIOIMAGEIO STACK.
+# Measured both ways on completed CPU exports of this app's own export path:
+# under the capped stack this app installs (core 0.11.0 / spec 0.5.12.0) both
+# micro-sam paths wrote ``rdf.yaml`` and no ``bioimageio.yaml``; under the
+# uncapped core 0.12.0 stack the same export wrote ``bioimageio.yaml`` and no
+# ``rdf.yaml``.
+#
+# So the reason BOTH are accepted is not that micro-sam writes one particular
+# name -- that statement has already been true in both directions within one
+# week. It is that the name moves with the version, while this file is read by
+# code that outlives any one resolve. Assuming a name is how an export that had
+# already SUCCEEDED, with the package on disk, got reported as a failure.
+#
+# Under the shipped caps the two readers that hardcoded ``rdf.yaml`` would in
+# fact work. Keep this anyway: the caps are meant to be lifted (see
+# requirements-runtime.txt), and lifting them moves the name back.
+_RDF_NAMES = ("bioimageio.yaml", "rdf.yaml")
+
+
+def _rdf_path(pkg_dir: Path) -> Path:
+    """The packaged description, under whichever of its two names is there."""
+    for name in _RDF_NAMES:
+        candidate = pkg_dir / name
+        if candidate.exists():
+            return candidate
+    raise FileNotFoundError(
+        f"export_package_has_no_description: none of {list(_RDF_NAMES)} is in "
+        f"{pkg_dir}, which holds {sorted(p.name for p in pkg_dir.iterdir())}. "
+        "micro-sam built a package this worker cannot read."
+    )
+
+
 def _bake_provenance(pkg_dir: Path, provenance) -> None:
     """Add ``config.microsam_provenance`` to the packaged RDF and re-zip so the
     download zip and the streamed package files stay identical."""
-    rdf_path = pkg_dir / "rdf.yaml"
+    rdf_path = _rdf_path(pkg_dir)
     rdf = yaml.safe_load(rdf_path.read_text())
     rdf.setdefault("config", {})["microsam_provenance"] = provenance
     rdf_path.write_text(yaml.safe_dump(rdf, sort_keys=False))
@@ -93,7 +126,7 @@ def _slug(name: str) -> str:
 def _test_model_gate(pkg_dir: Path) -> None:
     from bioimageio.core import test_model
 
-    summary = test_model(pkg_dir / "rdf.yaml")
+    summary = test_model(_rdf_path(pkg_dir))
     if summary.status != "passed":
         raise RuntimeError("AIS export self-test failed:\n" + summary.format())
 
@@ -173,12 +206,16 @@ def _resume_checkpoint_file(pkg_dir):
     ``{model_state, decoder_state}`` checkpoint that ``start_training`` can
     resume from via ``init_checkpoint``. Returned to the caller so it can offer
     'fine-tune from this export' without hardcoding a filename."""
-    for rdf_name in ("bioimageio.yaml", "rdf.yaml"):
-        rdf_path = pkg_dir / rdf_name
-        if rdf_path.exists():
-            rdf = yaml.safe_load(rdf_path.read_text())
-            return rdf["weights"]["pytorch_state_dict"]["source"]
-    return None
+    try:
+        rdf_path = _rdf_path(pkg_dir)
+    except FileNotFoundError:
+        # Unchanged behaviour: this is a convenience field, so a package without
+        # a description we can read yields no resume filename rather than
+        # failing an export that otherwise succeeded. The gate above is where a
+        # missing description is refused.
+        return None
+    rdf = yaml.safe_load(rdf_path.read_text())
+    return rdf["weights"]["pytorch_state_dict"]["source"]
 
 
 if __name__ == "__main__":

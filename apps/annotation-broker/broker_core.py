@@ -126,6 +126,49 @@ def resolve_role(
     return "none"
 
 
+def member_count(metadata: Optional[Dict[str, Any]]) -> int:
+    """How many distinct principals hold a role on this dataset.
+
+    Owner plus managers plus annotators, DEDUPLICATED, because the same person
+    can be listed twice: `set_user_role` keeps a user out of both role lists at
+    once but says nothing about the owner, so an owner who was also added as a
+    manager is one principal in two places. Counting the lists' lengths would
+    report two, and the number the page shows would then disagree with the
+    number of people who can actually open the dataset.
+
+    Deduplication uses the SAME identity notion as `resolve_role`: a record is
+    matched on its id OR its email, lowercased, because that is what
+    `_user_matches` does and what Hypha's own permission check does. A record
+    carrying both contributes both keys, so `{"id": "a"}` and
+    `{"id": "a", "email": "A@x"}` collapse to one; a record carrying neither is
+    not a principal at all and is skipped rather than counted as an anonymous
+    extra. `public: true` is deliberately NOT counted: it is a property of the
+    dataset, not a set of people, and nothing can enumerate who used it.
+    """
+    if not metadata:
+        return 0
+    entries: List[Dict[str, Any]] = [metadata.get("owner") or {}]
+    for key in ("managers", "annotators"):
+        entries.extend(e for e in (metadata.get(key) or []) if isinstance(e, dict))
+    # Count PEOPLE, not keys: a record naming both an id and an email
+    # contributes two keys and must still be one principal.
+    people = 0
+    counted: set = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        keys = set()
+        if entry.get("id"):
+            keys.add(("id", str(entry["id"])))
+        if entry.get("email"):
+            keys.add(("email", str(entry["email"]).lower()))
+        if not keys or (keys & counted):
+            continue
+        counted |= keys
+        people += 1
+    return people
+
+
 def set_user_role(
     metadata: Dict[str, Any], user: Dict[str, Any], role: str
 ) -> Dict[str, Any]:
@@ -2750,6 +2793,27 @@ SPLIT_NAME_RE = LABEL_NAME_RE  # same charset rules as label names
 
 def is_valid_split_name(name: str) -> bool:
     return bool(name) and bool(SPLIT_NAME_RE.match(name))
+
+
+# Cached answer to "has anything here ever been fine-tuned", kept in the
+# dataset's broker metadata so `list_my_datasets` can report it without
+# walking the artifact. ABSENT means NOT KNOWN YET, which is a third state and
+# not the same as False: the key did not exist before this field did, so a
+# dataset trained last week has no flag and reporting False for it would be
+# wrong rather than merely incomplete. Readers must therefore treat absence as
+# "compute it", never as "no".
+TRAINED_FLAG = "has_trained_model"
+
+
+def split_doc_is_trained(doc: Any) -> bool:
+    """Whether a split document records a fine-tuning checkpoint.
+
+    One definition, used by both the maintained flag and the walk that
+    backfills it, so the two cannot drift into disagreeing about what
+    "trained" means. It matches `delete_split`'s guard, which is the behaviour
+    users already rely on: a split with a checkpoint is permanent.
+    """
+    return bool(isinstance(doc, dict) and doc.get("checkpoint"))
 
 
 def splits_dir_path(label: str) -> str:
