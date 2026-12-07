@@ -1470,12 +1470,19 @@ class BioEngineProxyActor:
 
         Retrieves both stdout and stderr logs from the specified actor.
         This is useful for debugging actor issues and monitoring behavior.
-        Error messages are returned in place of logs if retrieval fails.
+
+        The two streams are fetched independently and a failure is reported
+        inside the key it belongs to, so a stream that could not be read never
+        discards the one that could, nor the metadata below.
 
         Args:
             actor_id: Ray actor ID to retrieve logs from.
             tail: Number of lines to retrieve from the end of each log.
-                  Use -1 to get the entire log. Default is 100.
+                  Use -1 to get the entire log, which streams the whole file
+                  from offset 0 and so can be large. Default is 100.
+                  Undecodable bytes are replaced rather than failing the read,
+                  so a log that is not valid UTF-8 still comes back, with the
+                  offending characters shown as U+FFFD.
             timezone: Optional timezone string for the replica.
             creation_timestamp: Optional Unix timestamp when the replica was created.
 
@@ -1499,33 +1506,78 @@ class BioEngineProxyActor:
         if timezone is not None:
             logs["timezone"] = timezone
 
+        # ⚠ THREE THINGS HERE ARE DELIBERATE AND EACH FIXES A MEASURED DEFECT.
+        #
+        # 1. `errors="replace"`, not Ray's default `"strict"`. Ray's state-API
+        #    log client decodes EVERY HTTP CHUNK ON ITS OWN
+        #    (ray/util/state/api.py:1303, ray 2.55.1):
+        #
+        #        for chunk in r.iter_content(chunk_size=None):
+        #            chunk = chunk.decode(encoding=encoding, errors=errors)
+        #
+        #    so a multi-byte character straddling a chunk boundary raises
+        #    `UnicodeDecodeError: unexpected end of data`. `tail=-1` is the only
+        #    value that reads from offset 0 -- every other value is capped to a
+        #    window near the end of the file -- so it is the only value that can
+        #    reach such a boundary, which is why the same replica answered fine
+        #    at every smaller tail. Measured on an external-cluster worker, one
+        #    replica: tail=0 gave 2 stdout + 422 stderr lines, tail=30 gave
+        #    2 + 30, and tail=-1 gave 0 + 1, the one line being
+        #    "Error retrieving logs: 'utf-8' codec can't decode bytes in
+        #    position 65534-65535: unexpected end of data" -- the last two bytes
+        #    of a 64 KiB block.
+        #
+        # 2. The whole generator, not `next()`. Taking the first chunk made
+        #    `tail=-1` -- documented as the entire log -- silently truncate any
+        #    log longer than one chunk, and quietly drop the tail of a finite
+        #    read that happened to span two.
+        #
+        # 3. `except Exception`, per stream, not `except RayStateApiException`.
+        #    A `UnicodeDecodeError` is not a `RayStateApiException`, so it
+        #    escaped this method entirely and the broad handler at each call
+        #    site replaced the replica's WHOLE entry with one error string --
+        #    discarding the stream that had already been fetched successfully,
+        #    together with `creation_timestamp` and `timezone`. A reader then
+        #    cannot tell "this replica has no stdout" from "we had its stdout
+        #    and threw it away", and loses the timestamp needed to place any
+        #    line in time. Catching per stream keeps each failure inside the key
+        #    it belongs to.
+        #
+        # Widening the handler alone would NOT have been a fix: it keeps the
+        # data loss and only changes which handler discards it.
         try:
-            stdout = next(
+            stdout = "".join(
                 get_log(
                     address=self.gcs_address,
                     actor_id=actor_id,
                     tail=tail,
                     timeout=DEFAULT_RPC_TIMEOUT,
                     suffix="out",
+                    errors="replace",
                 )
             )
             logs["stdout"] = stdout.splitlines()
-        except RayStateApiException as e:
-            logs["stdout"] = [f"Error retrieving stdout logs: {str(e)}"]
+        except Exception as e:
+            logs["stdout"] = [
+                f"Error retrieving stdout logs: {type(e).__name__}: {str(e)}"
+            ]
 
         try:
-            stderr = next(
+            stderr = "".join(
                 get_log(
                     address=self.gcs_address,
                     actor_id=actor_id,
                     tail=tail,
                     timeout=DEFAULT_RPC_TIMEOUT,
                     suffix="err",
+                    errors="replace",
                 )
             )
             logs["stderr"] = stderr.splitlines()
-        except RayStateApiException as e:
-            logs["stderr"] = [f"Error retrieving stderr logs: {str(e)}"]
+        except Exception as e:
+            logs["stderr"] = [
+                f"Error retrieving stderr logs: {type(e).__name__}: {str(e)}"
+            ]
 
         return logs
 
@@ -1557,7 +1609,9 @@ class BioEngineProxyActor:
                                Set to -1 to get logs from all dead replicas.
                                Default is 0.
             tail: Number of lines to retrieve from the end of each log.
-                  Use -1 to get the entire log. Default is 30.
+                  Use -1 to get the entire log, which streams the whole file
+                  from offset 0 and so can be large. Default is 30.
+                  Undecodable bytes are replaced rather than failing the read.
             death_causes: A pre-fetched actor-id -> cause map, or None to fetch one.
                   The underlying query is CLUSTER-WIDE -- it lists every dead actor
                   whatever deployment it belonged to -- so running it once per
@@ -1610,19 +1664,24 @@ class BioEngineProxyActor:
 
         # Logs of active replicas
         for replica_id, actor_id in active_replicas.items():
-            try:
-                # Get replica metadata for timezone and creation timestamp
-                replica_info = (
-                    self.application_replicas.get(application_id, {})
-                    .get(deployment_name, {})
-                    .get(replica_id)
-                )
-                replica_tz = None
-                replica_creation = None
-                if replica_info:
-                    # Unpack: (actor_id, timestamp, timezone)
-                    _, replica_creation, replica_tz = replica_info
+            # ⚠ THE METADATA LOOKUP IS OUTSIDE THE try ON PURPOSE. It used to be
+            # inside it, which made `replica_tz` and `replica_creation` unbound
+            # on the failure path -- so the handler below could not have
+            # preserved them even if it had tried, and every failure returned a
+            # replica with no timestamp and no timezone. Reading it first costs
+            # nothing: it is a dict lookup on local state, not a Ray call.
+            replica_info = (
+                self.application_replicas.get(application_id, {})
+                .get(deployment_name, {})
+                .get(replica_id)
+            )
+            replica_tz = None
+            replica_creation = None
+            if replica_info:
+                # Unpack: (actor_id, timestamp, timezone)
+                _, replica_creation, replica_tz = replica_info
 
+            try:
                 actor_logs = self.get_actor_logs(
                     actor_id=actor_id,
                     tail=tail,
@@ -1631,10 +1690,20 @@ class BioEngineProxyActor:
                 )
                 logs[replica_id] = actor_logs
             except Exception as e:
-                logs[replica_id] = {
+                # A last resort: get_actor_logs now handles each stream's own
+                # failure, so reaching here means something else went wrong.
+                # Keep whatever is known about the replica anyway -- a caller
+                # that loses the timestamp cannot place a single log line in
+                # time, and that loss is what made this path harmful.
+                entry = {
                     "stdout": [],
-                    "stderr": [f"Error retrieving logs: {str(e)}"],
+                    "stderr": [f"Error retrieving logs: {type(e).__name__}: {str(e)}"],
                 }
+                if replica_creation is not None:
+                    entry["creation_timestamp"] = replica_creation
+                if replica_tz is not None:
+                    entry["timezone"] = replica_tz
+                logs[replica_id] = entry
 
         # Logs of previously registered replicas
         registered_replicas = self.application_replicas.get(application_id, {}).get(
@@ -1734,10 +1803,18 @@ class BioEngineProxyActor:
                 )
                 logs[replica_id] = actor_logs
             except Exception as e:
-                logs[replica_id] = {
+                # Same last resort as the active-replica loop above, and the
+                # metadata is kept for the same reason. Here it is already
+                # unpacked from registered_replicas, so it cannot be unbound.
+                entry = {
                     "stdout": [],
-                    "stderr": [f"Error retrieving logs: {str(e)}"],
+                    "stderr": [f"Error retrieving logs: {type(e).__name__}: {str(e)}"],
                 }
+                if replica_creation is not None:
+                    entry["creation_timestamp"] = replica_creation
+                if replica_tz is not None:
+                    entry["timezone"] = replica_tz
+                logs[replica_id] = entry
             # A replica killed mid-request writes no traceback, so its own logs
             # just stop. The cause lives in the GCS instead.
             logs[replica_id]["death_cause"] = self._get_actor_death_cause(actor_id)

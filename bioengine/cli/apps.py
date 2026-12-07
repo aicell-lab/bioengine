@@ -607,7 +607,7 @@ def _print_single_status(app_id: str, info: dict) -> None:
     default=100,
     show_default=True,
     metavar="N",
-    help="Number of log lines to retrieve. Use -1 for all available logs.",
+    help="Number of log lines to retrieve. Use -1 for every line, which can be a lot.",
 )
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
 @add_worker_options

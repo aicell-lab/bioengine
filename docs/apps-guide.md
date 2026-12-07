@@ -519,7 +519,9 @@ for deployment_name, deployment_info in status["deployments"].items():
 
 **Log Parameters:**
 - **`logs_tail`**: Number of most recent log lines to retrieve per replica (default: 30)
-  - Set to `-1` to retrieve all available logs
+  - Set to `-1` to retrieve all available logs. This reads each replica's whole
+    log file from the start, rather than a window at the end, so the reply can be
+    large on a long-lived replica
   - Higher values may slow down status requests
 - **`n_previous_replica`**: Number of previous (stopped) replicas to include logs from (default: 0)
   - Useful for debugging deployments that failed and restarted
@@ -1277,7 +1279,7 @@ The `get_app_status()` method provides comprehensive information about your depl
 
 **Parameters:**
 - **`application_ids`** *(optional)*: List of application IDs to check. If `None`, returns all deployed applications. If a single-item list, returns status directly (not wrapped in a dictionary).
-- **`logs_tail`** *(optional, default: 30)*: Number of recent log lines to retrieve per replica. Set to `-1` for all logs.
+- **`logs_tail`** *(optional, default: 30)*: Number of recent log lines to retrieve per replica. Set to `-1` for all logs — every line of each replica's log file, read from the start, which can be a large reply.
 - **`n_previous_replica`** *(optional, default: 0)*: Number of previous (stopped/failed) replicas to include logs from.
 
 **Returned Information:**
