@@ -3921,10 +3921,11 @@ class EntryDeployment:
             return None
 
     def _compute_report_score(self, test_report: dict) -> float:
-        """Additive ranking score for a published model's test report.
+        """Nested ranking score for a published model's test report.
 
-        0 unless the format is valid; then +1 (valid format) +2 (default-env
-        inference passed) +4 (reproducibility passed) + metadata completeness
+        0 unless the format is valid; then +1 (valid format), +2 on top of
+        that when the default-environment inference check passed, +4 on top
+        of THAT when reproducibility passed, plus metadata completeness
         (0..1). Tier gaps exceed the max metadata bonus, so a higher tier
         always outranks a lower one.
 

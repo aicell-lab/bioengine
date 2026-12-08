@@ -113,16 +113,30 @@ def test_the_valid_format_tiers_are_unchanged(bonus):
     assert _score(_report("failed", "passed", bonus)) == 0.0
 
 
-def test_the_docstring_states_the_rule_the_code_enforces():
+# The two rule sentences, as the docstring must state them. Compared after
+# whitespace and backtick normalisation, so reflowing the docstring is free but
+# changing what it SAYS is not. Review round 1 showed that checking loose tokens
+# ('+4', 'only', '+2', 'skipped') let a docstring stating the OPPOSITE rule pass.
+_NESTING_RULE = "+4 is granted only together with +2."
+_ENFORCED_CLAUSE = "Each tier presupposes the one below it, and the code enforces that:"
+_SKIPPED_RULE = "skipped is worth exactly what failed is:"
+# Words that would turn either sentence into its negation if added nearby.
+_NEGATIONS = ("independently", "regardless", "does not enforce", "not enforced")
+
+
+def _normalised_doc() -> str:
     doc = inspect.getdoc(_CLS._compute_report_score) or ""
-    flat = " ".join(doc.split())
-    assert (
-        "+4" in flat and "only" in flat and "+2" in flat
-    ), "the docstring no longer says +4 is granted only together with +2"
-    assert (
-        "skipped" in flat
-    ), "the docstring no longer says what a skipped inference_check is worth"
-    # The behaviour the sentence describes, checked here too, so changing the
+    return " ".join(doc.replace("``", "").split())
+
+
+def test_the_docstring_states_the_rule_the_code_enforces():
+    flat = _normalised_doc()
+    for sentence in (_ENFORCED_CLAUSE + " " + _NESTING_RULE, _SKIPPED_RULE):
+        assert sentence in flat, f"the docstring no longer states: {sentence!r}"
+    for word in _NEGATIONS:
+        assert word not in flat, f"the docstring now says {word!r} about the rule"
+    # The behaviour the sentences describe, checked here too, so changing the
     # code without the docstring (or the reverse) reddens THIS test as well.
     assert _score(_report("passed", "skipped", 0.5)) == 1.5
+    assert _score(_report("passed", "failed", 0.5)) == 1.5
     assert _score(_report("passed", "passed", 0.5)) == 7.5
