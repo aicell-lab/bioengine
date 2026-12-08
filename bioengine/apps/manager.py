@@ -439,6 +439,21 @@ _CONTROLLER_LOOKUP_TIMEOUT_SECONDS = 10.0
 #
 _PER_APP_STATUS_TIMEOUT_SECONDS = 30.0
 
+# The bound on the two CLUSTER-WIDE reads `get_app_status` makes BEFORE it fans
+# out per application: `get_serve_instance_details` and `get_all_death_causes`.
+#
+# These sit outside the per-application bound above by construction -- they are
+# one call for the whole reply, not one per application -- so until this existed
+# they were unbounded, and a single slow one hung the whole status read with no
+# deadline at all.
+#
+# Deliberately the SAME value as the per-application bound. They are reads of
+# the same actor over the same transport, so there is no basis for a different
+# number, and a second distinct timeout would be one more thing to keep in step
+# for no gain. The worst case for a whole `get_app_status` is therefore this
+# bound plus the per-application bound, not a multiple of either.
+_PRE_FAN_OUT_STATUS_TIMEOUT_SECONDS = 30.0
+
 # The status value a per-application read reports when it could not be read.
 #
 # ⚠ THIS STRING IS PART OF AN AGREED CONTRACT WITH THE WEB DASHBOARD AND MUST
@@ -567,12 +582,16 @@ def _status_unavailable(application_id: str, reason: str) -> Dict[str, Any]:
     ⚠ TWO SENTENCES THIS MESSAGE USED TO CARRY WERE REMOVED BECAUSE THEY WERE
     NOT TRUE, both found in review.
 
-    * "The other applications in this reply are unaffected" is false exactly
-      when it matters most. A stall inside the shared proxy actor serialises
-      every application's read behind it (see ``bounded_status``), so the
-      realistic stall makes EVERY entry unavailable -- and each one would then
-      have printed that the others were fine. It is also vacuous in a
-      single-application reply, where there are no others.
+    * "The other applications in this reply are unaffected" was false exactly
+      when it mattered most: a stall inside the shared proxy actor serialised
+      every application's read behind it, so the realistic stall made EVERY
+      entry unavailable -- and each one would then have printed that the others
+      were fine. The actor now widens its reads (see ``bounded_status``), so
+      that particular cause is gone; the sentence stays out regardless, because
+      it is still false whenever the worker or the cluster is the problem, and
+      vacuous in a single-application reply where there are no others. A
+      per-entry message is the wrong place to make a claim about other
+      entries.
     * "Re-read this application on its own to see the error directly" is false
       because a single-application call goes through this same bounded path and
       returns this same entry again. The underlying exception reaches the
@@ -5508,20 +5527,33 @@ class AppsManager:
         its own does NOT surface it, because a single-application call takes this
         same bounded path.
 
-        ⚠ THE BOUND DOES NOT GUARANTEE THAT THE OTHER APPLICATIONS SURVIVE, and
-        the case where it does not is the likely one. It bounds the
+        ⚠ THE BOUND STILL DOES NOT GUARANTEE THAT THE OTHER APPLICATIONS
+        SURVIVE, though the main reason it did not has been fixed. It bounds the
         per-application read's own await, so it covers a stall in this process
-        and anything the proxy actor has already returned from. It cannot cancel
-        work running inside that actor, which is single-threaded — so a read that
-        stalls THERE holds the one thread, every other application's read queues
-        behind it, and they can be reported unavailable too. Reads this method
-        makes before the per-application fan-out are outside any bound at all.
-        And ``asyncio.wait_for`` waits for the cancelled inner task to finish
-        unwinding, so a read that absorbs its cancellation and keeps working
-        delays this call past the bound rather than at it.
-        A reply in which every application is ``STATUS_UNAVAILABLE`` is therefore
-        a real and expected outcome, and it points at the worker or the cluster
-        rather than at the applications.
+        and anything the proxy actor has already returned from; it cannot cancel
+        work running inside that actor.
+
+        What that used to cost: the actor ran every method on one worker thread,
+        so a read stalling THERE held the thread and every other application's
+        read queued behind it. The actor now gives its read-only methods their
+        own concurrency group (``proxy_actor.py``), so one stalled read no
+        longer blocks the others, and the two cluster-wide reads this method
+        makes before the per-application fan-out are now bounded too.
+
+        What is left, and why a reply of all ``STATUS_UNAVAILABLE`` is still a
+        real outcome rather than a contradiction:
+
+        * The group has a fixed width. Enough simultaneous stalls fill it and
+          the queueing returns.
+        * ``asyncio.wait_for`` waits for the cancelled inner task to finish
+          unwinding, so a read that absorbs its cancellation and keeps working
+          delays this call past the bound rather than at it.
+        * Anything that affects the worker or the cluster as a whole — the proxy
+          actor being unreachable, the Ray connection being down — fails every
+          application's read for the same reason.
+
+        So such a reply points at the worker or the cluster rather than at the
+        applications, exactly as before.
 
         Consistency Validation:
         The method validates deployment state by comparing internal tracking with
@@ -5741,11 +5773,35 @@ class AppsManager:
                 raise ValueError("application_ids list cannot be empty")
             apps_to_check = application_ids
 
-        # Get Ray Serve status
+        # Get Ray Serve status.
+        #
+        # BOUNDED, and it has to be separately from the per-application bound
+        # below: this is one call for the whole reply, so it is not inside any
+        # application's wrapper. Unbounded, a slow actor here hung the entire
+        # status read with no deadline, before the per-application bound was
+        # ever reached.
+        #
+        # A TIMEOUT RAISES rather than degrading, unlike the death-cause query
+        # below. `instance_details` is what every application's status is
+        # derived from, so there is no partial answer to give: continuing with
+        # an empty mapping would report every application as absent, which
+        # reads like "the apps are gone" rather than "the status could not be
+        # read" -- the exact confusion the STATUS_UNAVAILABLE contract exists
+        # to avoid.
         await self.ray_cluster.check_connection()
-        instance_details = (
-            await self.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote()
-        )
+        try:
+            instance_details = await asyncio.wait_for(
+                self.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote(),
+                timeout=_PRE_FAN_OUT_STATUS_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError as e:
+            raise RuntimeError(
+                "Reading the Ray Serve instance details from the proxy actor "
+                f"did not complete within {_PRE_FAN_OUT_STATUS_TIMEOUT_SECONDS:g}s. "
+                "No application status could be derived, so this is reported "
+                "rather than returning a reply that would show every "
+                "application as absent."
+            ) from e
 
         # ONE cluster-wide dead-actor query for the whole call. The query takes no
         # deployment filter -- it lists every DEAD actor regardless -- so running it
@@ -5761,11 +5817,27 @@ class AppsManager:
         # the deployments are told, because `None` alone cannot say "the query failed" --
         # it already means "no map supplied", and conflating them made a failed hoist re-query
         # once per deployment.
+        #
+        # BOUNDED on the same reasoning as the instance-details read above, but
+        # a timeout DEGRADES here instead of raising: this query only enriches
+        # the reply with why a replica died, and the existing failure path
+        # already reports "the query failed" distinctly from "nothing died".
+        # A timeout is one more way for it to fail, so it joins that path.
         death_causes = None
         death_cause_query_failed = False
         try:
-            death_causes = (
-                await self.ray_cluster.proxy_actor_handle.get_all_death_causes.remote()
+            death_causes = await asyncio.wait_for(
+                self.ray_cluster.proxy_actor_handle.get_all_death_causes.remote(),
+                timeout=_PRE_FAN_OUT_STATUS_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            # Named separately from the generic failure below so an operator can
+            # tell a slow actor from a broken query.
+            self.logger.error(
+                "Fetching actor death causes did not complete within "
+                f"{_PRE_FAN_OUT_STATUS_TIMEOUT_SECONDS:g}s; continuing without "
+                "them. Death causes will be reported as unavailable rather "
+                "than as 'nothing died'."
             )
         except Exception as e:
             self.logger.error(f"Failed to fetch actor death causes: {e}")
@@ -5793,34 +5865,41 @@ class AppsManager:
         # `asyncio.wait_for` CANCELS the inner coroutine on expiry, so a wedged
         # application does not keep running behind the reply.
         #
-        # ⚠ WHAT THIS BOUND DOES **NOT** COVER, and the limitation is the common
-        # case rather than an exotic one, so do not read the paragraph above as
-        # "one stuck application can never cost the others their status".
+        # ⚠ WHAT THIS BOUND DOES **NOT** COVER. The gap is narrower than it was,
+        # but it is not empty, so do not read the paragraph above as "one stuck
+        # application can never cost the others their status" without the two
+        # qualifications below.
         #
         # `wait_for` cancels the local await. It cannot cancel work already
-        # running inside a Ray actor. `BioEngineProxyActor` is created with no
-        # `max_concurrency` (see `ray_cluster.py`) and every one of its methods
-        # is a plain `def`, so Ray serialises it onto ONE worker thread. A
-        # per-application read reaches it three times -- `get_deployment_logs`,
-        # `get_app_self_registration` and `get_reported_token_issued_at` -- so an
-        # application whose read stalls INSIDE that actor holds the single thread,
-        # every other application's actor call queues behind it, and they time
-        # out too. Measured in review: with the stall inside the shared actor,
-        # all three applications came back unavailable, survivors included.
+        # running inside a Ray actor. That used to mean a single stalled read
+        # held `BioEngineProxyActor`'s only worker thread and took every other
+        # application's status with it -- measured: all three applications came
+        # back unavailable, survivors included.
         #
-        # Worse, the two reads this method makes BEFORE the gather --
-        # `get_serve_instance_details` and `get_all_death_causes` -- are outside
-        # any bound at all, so the NEXT call queues behind the same stall before
-        # it reaches this wrapper.
+        # THAT IS FIXED. The actor now declares a `reads` concurrency group
+        # (`proxy_actor.py`), so its read-only methods -- including the three a
+        # per-application read makes, `get_deployment_logs`,
+        # `get_app_self_registration` and `get_reported_token_issued_at` -- run
+        # on their own threads and a stall in one no longer blocks the rest. The
+        # two cluster-wide reads above are now bounded as well.
         #
-        # So what is fixed here is precisely: a stall or an exception in the
-        # per-application read's own await, which includes anything in this
-        # process and anything the proxy actor has already returned from. What
-        # remains is a stall inside the proxy actor itself, which needs a bound
-        # on the actor side (or an actor that is not single-threaded) and is
-        # tracked separately. `test_a_stall_inside_the_shared_actor_is_not_fixed`
-        # PINS the unfixed behaviour, so whoever fixes it finds a red arm telling
-        # them what changed rather than a silent improvement.
+        # WHAT REMAINS, precisely:
+        #
+        #   * The group is a BOUND, not an absence of one. Its width is
+        #     `_READ_CONCURRENCY` in `proxy_actor.py`; concurrent stalls beyond
+        #     that many queue again, and then neighbours do pay.
+        #   * MUTATING actor methods are deliberately still serialised in Ray's
+        #     default group, because `claim_service_registration` depends on
+        #     that. A stall inside a mutator still blocks other mutators. No
+        #     mutator is on this status path, so it does not affect the reply
+        #     here, but it is the reason this is not simply "the actor is
+        #     concurrent now".
+        #
+        # `test_a_stall_inside_the_shared_actor_no_longer_costs_the_survivors`
+        # asserts the fixed outcome and
+        # `test_the_proxy_actor_widens_reads_but_not_mutators` pins both halves,
+        # so narrowing the group or moving a mutator into it turns an arm red
+        # rather than silently restoring the defect.
         async def bounded_status(application_id: str) -> Dict[str, Any]:
             try:
                 return await asyncio.wait_for(
