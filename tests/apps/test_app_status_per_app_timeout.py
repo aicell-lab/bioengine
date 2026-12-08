@@ -645,6 +645,23 @@ def _proxy_actor_options_call_kwargs() -> List[str]:
     list would make the assertions below vacuously true, which is the exact
     failure mode these arms exist to prevent: a check that could not run is not
     a pass.
+
+    A `**` SPLAT IS RESOLVED OR REFUSED, NEVER DROPPED. An earlier version read
+    `[kw.arg for kw in node.keywords if kw.arg is not None]`, and in `ast` a
+    keyword with `arg is None` is exactly a `**` splat -- so that comprehension
+    SILENTLY DISCARDED it. Measured on the shipped probe: writing the width as
+    `**{"max_concurrency": 8}` at the construction site left all three arms
+    GREEN, while the identical `max_concurrency=8` was caught. This is widening
+    shape 2, which never reaches `_default_options`, so the derived-width route
+    cannot see it either -- it was the one shape with no coverage from either
+    direction.
+
+    A splat whose value is a literal dict of string keys is resolved to those
+    names. Anything else -- `**opts`, a call, a comprehension, a non-string key
+    -- cannot be read statically, so it RAISES with a CANTRUN message rather
+    than returning a list that silently omits it. Reporting "no widening
+    keywords found" for a call the probe could not read is the same mistake in
+    a new place.
     """
     import ast
     from pathlib import Path
@@ -664,13 +681,109 @@ def _proxy_actor_options_call_kwargs() -> List[str]:
             and isinstance(func.value, ast.Name)
             and func.value.id == "BioEngineProxyActor"
         ):
-            return [kw.arg for kw in node.keywords if kw.arg is not None]
+            names: List[str] = []
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    names.append(kw.arg)
+                    continue
+                # `kw.arg is None` is a `**` splat. Resolve it when it is a
+                # literal mapping with string keys; refuse otherwise.
+                value = kw.value
+                keys = (
+                    value.keys
+                    if isinstance(value, ast.Dict)
+                    else [None]  # forces the refusal below
+                )
+                if not all(
+                    isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    for k in keys
+                ):
+                    raise AssertionError(
+                        "`BioEngineProxyActor.options(...)` passes a `**` splat "
+                        f"this probe cannot read statically ({ast.dump(value)[:120]}), "
+                        "so the construction-site half of this check did NOT "
+                        "run. Treat this as CANTRUN, not as a pass: resolve the "
+                        "splat here, or assert the width some other way, before "
+                        "reading the pair below. A splat is how shape 2 can be "
+                        "written without any named keyword appearing at all."
+                    )
+                names.extend(k.value for k in keys)
+            return names
     raise AssertionError(
         "could not find a `BioEngineProxyActor.options(...)` call in "
         f"{source_path.name}, so the construction-site half of this check did "
         "NOT run. Treat this as CANTRUN, not as a pass: if that call was "
         "renamed or removed, re-point this probe before reading the pair below."
     )
+
+
+def _probe_against_source(monkeypatch, tmp_path, source: str) -> List[str]:
+    """Run `_proxy_actor_options_call_kwargs` over `source` instead of the product.
+
+    The probe reads `bioengine.cluster.ray_cluster.__file__`, so pointing that
+    at a temporary file is enough to drive it over crafted input. This is how
+    the two arms below cover the splat branches WITHOUT mutating the product:
+    a product mutation can only be run by hand, while these run on every CI job.
+    """
+    import bioengine.cluster.ray_cluster as ray_cluster_module
+
+    path = tmp_path / "ray_cluster_stand_in.py"
+    path.write_text(source)
+    monkeypatch.setattr(ray_cluster_module, "__file__", str(path))
+    return _proxy_actor_options_call_kwargs()
+
+
+def test_a_literal_splat_at_the_construction_site_is_seen(monkeypatch, tmp_path):
+    """A `**{...}` literal is RESOLVED, not dropped.
+
+    Measured on the shipped probe before this change: `**{"max_concurrency": 8}`
+    at the construction site left all three arms GREEN, while the identical
+    `max_concurrency=8` was caught. In `ast` a keyword whose `arg` is `None` is
+    exactly a splat, and the old comprehension filtered those out, so the one
+    way of writing widening shape 2 that names no keyword was invisible --
+    and shape 2 never reaches `_default_options`, so the derived-width route
+    could not see it either.
+    """
+    names = _probe_against_source(
+        monkeypatch,
+        tmp_path,
+        'BioEngineProxyActor.options(name="x", **{"max_concurrency": 8})\n',
+    )
+    assert names == ["name", "max_concurrency"], names
+    # The consequence, stated as the thing that matters: a splat-written width
+    # is now in the set the product-fact arm screens against.
+    assert [k for k in names if k in _WIDENING_OPTIONS] == ["max_concurrency"]
+    # Control: with no splat the probe is unchanged, so the line above is not
+    # passing because the probe now reports extra names for every call.
+    assert _probe_against_source(
+        monkeypatch, tmp_path, 'BioEngineProxyActor.options(name="x")\n'
+    ) == ["name"]
+
+
+def test_an_unreadable_splat_is_a_REFUSAL_not_an_empty_answer(monkeypatch, tmp_path):
+    """`**opts` cannot be read statically, so the probe REFUSES.
+
+    Returning the named keywords and quietly omitting what the splat might hold
+    is the same defect as dropping it: the product-fact arm would then screen a
+    set it knows is incomplete and report that as a pass. A check that could not
+    run is not a pass, so this raises and says CANTRUN.
+    """
+    with pytest.raises(AssertionError, match="CANTRUN"):
+        _probe_against_source(
+            monkeypatch,
+            tmp_path,
+            'BioEngineProxyActor.options(name="x", **opts)\n',
+        )
+    # A non-string key is equally unreadable as a kwarg name, and must refuse
+    # for the same reason rather than crashing somewhere later.
+    with pytest.raises(AssertionError, match="CANTRUN"):
+        _probe_against_source(
+            monkeypatch, tmp_path, "BioEngineProxyActor.options(**{1: 2})\n"
+        )
+    # And the refusal is specific to a splat it cannot read: a call with no
+    # `options(...)` at all still raises its own, different message.
+    with pytest.raises(AssertionError, match="could not find"):
+        _probe_against_source(monkeypatch, tmp_path, "x = 1\n")
 
 
 def test_the_proxy_actor_is_still_serialised():
@@ -684,19 +797,85 @@ def test_the_proxy_actor_is_still_serialised():
     2. `max_concurrency` or `concurrency_groups` passed to
        `BioEngineProxyActor.options(...)` at the construction site -> never
        reaches `_default_options` at all.
-    3. Public methods becoming `async def` -> not serialised onto one thread
-       even at `max_concurrency=1`.
+    3. The class becoming one Ray reads as asyncio -> Ray runs it on an event
+       loop and `max_concurrency=1` no longer serialises it. Note what this is
+       NOT: "a method is written `async def`". Ray decides by running
+       `has_async_methods` over the class members AS THEY ARE, so an `async
+       def` behind a sync decorator does not widen anything, and an async
+       GENERATOR does. The table below has both, measured.
 
-    Measured: with shapes 2 and 3 applied to the real actor, all three arms in
-    this file stayed GREEN. A fix taking either route would land against a suite
-    still asserting the limitation it removed, and this row's whole point is
-    that such a fix must not be invisible. So this arm asserts all three
-    directly, and failing it is the signal to re-read the pair rather than to
-    trust it.
+    WHY THIS ARM EXISTS. Before it, shapes 2 and 3 applied to the real actor
+    left every arm in this file GREEN: a fix taking either route would have
+    landed against a suite still asserting the limitation it removed. So this
+    arm asserts all three shapes directly -- shape 3 by asking Ray's own
+    predicate rather than by re-deriving it -- and failing it is the signal to
+    re-read the pair rather than to trust it.
 
-    Measured at the time of writing: no `max_concurrency` and no
-    `concurrency_groups` in the decorator's options, neither of them at the
-    construction site, and 24 public methods of which 0 are coroutines.
+    WHICH ARM EACH SHAPE REDDENS, measured rather than assumed -- and it is
+    **this** arm, not the limitation arm, for two of the three:
+
+    | shape applied to the real actor | limitation arm | THIS arm |
+    |---|---|---|
+    | 1, `max_concurrency` in the decorator | RED | RED |
+    | 2, `max_concurrency` at `.options(...)` | green | **RED** |
+    | 2, `concurrency_groups` at `.options(...)` | green | **RED** |
+    | 3, an async-aware `_touch_on_call` + an `async def` method | green | **RED** |
+    | 3, an async GENERATOR method (`isasyncgenfunction`) | green | **RED** |
+    | an `async def` method behind the unchanged SYNC wrapper | green | green |
+
+    THE LAST ROW IS DELIBERATE AND IS NOT A GAP. Ray judges the class without
+    unwrapping, so an `async def` hidden behind `_touch_on_call`'s sync wrapper
+    leaves `has_async_methods` FALSE: the actor stays serialised at
+    `max_concurrency=1` and is merely BROKEN -- it hands back an un-awaited
+    coroutine. It is a defect, but not a widening, and this arm is about
+    widening. An earlier version of this arm unwrapped `__wrapped__` before
+    asking and went RED there while announcing "the actor is no longer
+    serialised", which is the opposite of what Ray does with that code.
+
+    So THIS arm is the oracle for shapes 2 and 3, and the limitation arm is not.
+    Anyone citing "the limitation arm goes red" as the evidence for a fix taking
+    route 2 or 3 will wait for a red that never arrives. The earlier wording
+    here said all three arms stay green under shapes 2 and 3, which was true of
+    the file BEFORE this arm was added and reads as a current measurement; the
+    table above is the current one.
+
+    THE SHAPE-3 HALF ASKS RAY RATHER THAN RE-DERIVING ITS RULE, and it took
+    three attempts to get there, each of which looked finished:
+
+    1. `iscoroutinefunction(getattr(cls, name))` -- SOUND for coroutines,
+       blind to async generators. It is worth being exact about this, because
+       the first version of this list called it decoration and that is false:
+       measured, attempt 1 goes RED on the async-aware-wrapper mutant, the one
+       where Ray's predicate is True. It saw every coroutine widening Ray
+       recognises. What it missed was the async generator below -- and it also
+       stayed green on an `async def` behind the sync wrapper, which is correct
+       rather than a miss, since Ray does not widen there either.
+    2. the same, with `inspect.unwrap` first -- RED on the wrong thing. It
+       reddens where Ray still serialises (see the table's last row), and said
+       so in words that claimed the opposite.
+    3. `any public method exposes __wrapped__`, written to protect 2 -- also
+       decoration. Measured: 24 of 24 public methods carry `__wrapped__` with
+       `functools.wraps` in `_touch_on_call` and 24 of 24 carry it WITHOUT,
+       because Ray's `modified_class` adds a `functools.wraps`-based wrapper of
+       its own. It stayed GREEN under exactly the mutant it was written to
+       catch.
+
+    What replaced all three is `ray._private.async_compat.has_async_methods` --
+    the predicate Ray itself uses to decide whether an actor class is asyncio
+    -- asserted with a mirrored `inspect` enumeration beside it, kept only to
+    name the offending members and to fail if the two ever disagree. The import
+    is wrapped so that a Ray reshuffle REFUSES rather than passes.
+
+    That is also what closed the hole none of 1-3 could see: an async
+    GENERATOR. Ray counts `isasyncgenfunction` as async, so adding `async def
+    stream_cluster_state(self): yield ...` widens the actor for real, and every
+    `iscoroutinefunction`-based version of this check passed with one present.
+
+    Measured at the time of writing, and these are the three things the arm
+    actually reads: no `max_concurrency` and no `concurrency_groups` in the
+    decorator's options; neither of them at the construction site; and Ray's
+    `has_async_methods` False with 0 public async members. Nothing unwraps any
+    more -- the class is read as Ray reads it.
     """
     import inspect
 
@@ -733,11 +912,65 @@ def test_the_proxy_actor_is_still_serialised():
         if not name.startswith("_")
     ]
     assert public, "found no public methods on the proxy actor; the probe is wrong"
-    coroutines = [n for n in public if inspect.iscoroutinefunction(getattr(cls, n))]
-    assert not coroutines, (
-        f"{len(coroutines)} proxy-actor methods are now `async def` ({coroutines}); "
-        "the actor is no longer serialised onto one thread even at "
-        "max_concurrency=1, so the width derived from the option understates it."
+    # ASK RAY, DO NOT RE-DERIVE IT. Whether this actor is serialised onto one
+    # thread is Ray's decision, made by `has_async_methods` on the modified
+    # class (`ray.actor`, at the point the actor class is built), and Ray does
+    # NOT unwrap: it reads the class members as they are. So that predicate is
+    # the oracle here, and anything this file computes itself is at best a
+    # mirror of it.
+    #
+    # Two measurements say why this is not pedantry, both on Ray 2.55.1:
+    #
+    #  - An `async def` method behind the unchanged SYNC `_touch_on_call`
+    #    wrapper leaves `has_async_methods` FALSE. The actor stays serialised,
+    #    and is merely broken -- it returns an un-awaited coroutine. An earlier
+    #    version of this arm unwrapped `__wrapped__` first, went RED on that
+    #    mutant, and said "the actor is no longer serialised", which is the
+    #    opposite of what Ray does with it.
+    #  - An async GENERATOR method widens the actor for real, because Ray
+    #    counts `isasyncgenfunction` as async too, and no `iscoroutinefunction`
+    #    check sees it. Both this arm and the limitation arm passed with one
+    #    added.
+    try:
+        from ray._private.async_compat import has_async_methods
+    except Exception as err:  # pragma: no cover - import shape, not behaviour
+        raise AssertionError(
+            "cannot import Ray's own async predicate "
+            f"(ray._private.async_compat.has_async_methods): {err!r}. The "
+            "async-method half of this check did NOT run, so treat this as "
+            "CANTRUN and not as a pass. If Ray moved it, find where "
+            "`ray.actor` decides whether an actor class is asyncio and assert "
+            "THAT -- re-deriving the rule here is what this comment exists to "
+            "prevent."
+        ) from err
+    # The names, by Ray's own rule, so the failure says which members did it.
+    # Deliberately NOT unwrapped, because Ray does not unwrap either.
+    async_members = [
+        name
+        for name, fn in inspect.getmembers(cls, inspect.isroutine)
+        if not name.startswith("_")
+        and (inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn))
+    ]
+    blamed = async_members or "no PUBLIC member explains it; look at the private ones"
+    assert not has_async_methods(cls), (
+        f"Ray now reads this actor as asyncio ({blamed}), so it is no longer "
+        "serialised onto one thread and the width derived from "
+        "`_default_options` understates it. Re-read the pair rather than "
+        "trusting it."
+    )
+    # And the mirror must agree with Ray. Note WHICH direction this can catch,
+    # because the obvious reading is backwards: if Ray WIDENS its rule, the
+    # assert above fires and this line is never reached. This one can only fire
+    # when `inspect` sees an async member and Ray says the actor is not asyncio
+    # -- i.e. when Ray NARROWS its rule, or when the two stop meaning the same
+    # thing. That is still worth catching, because it is the case where this
+    # arm would otherwise go quiet while believing itself covered.
+    assert not async_members, (
+        f"{async_members} look async to `inspect` while Ray's own predicate "
+        "says this actor is not asyncio. One of the two is now wrong: either "
+        "Ray stopped counting a shape it used to count, or these members are "
+        "private to the actor in a way this probe cannot see. Either way the "
+        "shape-3 half of this arm is no longer measuring what it claims."
     )
 
 
