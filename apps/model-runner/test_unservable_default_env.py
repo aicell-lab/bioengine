@@ -231,6 +231,8 @@ class _RuntimeHarness:
         self._warm = None
         self.smoke_calls: List[str] = []
         self.test_calls: List[tuple] = []
+        self.smoke_envs: List[Optional[str]] = []
+        self.venv_builds: List[tuple] = []
         self._smoke_result = smoke or {"status": "passed", "error": None}
         self.test = _method_of(_RUNTIME_CLS, "test", self)
 
@@ -247,15 +249,111 @@ class _RuntimeHarness:
         self.test_calls.append((rdf_path, custom_environment))
         return {"name": "bioimageio validation", "status": "passed"}
 
-    def _run_inference_smoke_test(self, rdf_path: str) -> dict:
+    def _run_inference_smoke_test(
+        self, rdf_path: str, python_env: Optional[str] = None
+    ) -> dict:
         self.smoke_calls.append(rdf_path)
+        self.smoke_envs.append(python_env)
         return dict(self._smoke_result)
 
+    def _ensure_alt_venv(self, name: str) -> str:
+        # Records whether the GPU lock was held while the venv was built: a
+        # multi-gigabyte build must not hold the card, exactly as in infer.
+        self.venv_builds.append((name, self._gpu_lock.locked()))
+        return f"/venvs/{name}/bin/python"
 
-def _run_runtime_test(harness, rdf_path: Path, *, custom_environment: bool) -> dict:
-    return asyncio.run(
-        harness.test(rdf_path=str(rdf_path), custom_environment=custom_environment)
+
+def _run_runtime_test(
+    harness, rdf_path: Path, *, custom_environment: bool, python_env=None
+) -> dict:
+    kwargs = {"rdf_path": str(rdf_path), "custom_environment": custom_environment}
+    if python_env is not None:
+        kwargs["python_env"] = python_env
+    return asyncio.run(harness.test(**kwargs))
+
+
+def test_the_smoke_test_runs_in_the_venv_infer_serves_the_model_in(tmp_path):
+    """Live D3 run on #1102: famous-fish (a Cellpose-3 model infer serves in
+    the cellpose3 venv) failed the smoke test under the runtime's own venv with
+    "ImportError: Failed to import model.py". The check has to measure the
+    interpreter infer uses, or it records a failure infer never has."""
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _RuntimeHarness()
+    _run_runtime_test(harness, rdf, custom_environment=True, python_env="cellpose3")
+
+    assert harness.smoke_envs == ["cellpose3"]
+    # Built once, before the GPU lock was taken.
+    assert harness.venv_builds == [("cellpose3", False)]
+
+
+def test_a_model_infer_serves_in_the_runtime_venv_builds_nothing(tmp_path):
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _RuntimeHarness()
+    _run_runtime_test(harness, rdf, custom_environment=True)
+
+    assert harness.smoke_envs == [None]
+    assert harness.venv_builds == []
+
+
+def test_a_failed_venv_build_is_not_fatal_to_the_test(tmp_path):
+    """The build failure is logged and the smoke test still runs (it retries
+    the build and records any launch failure in ``inference_check``)."""
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _RuntimeHarness()
+
+    def _boom(name):
+        raise RuntimeError("building the cellpose3 inference venv failed")
+
+    harness._ensure_alt_venv = _boom
+    report = _run_runtime_test(
+        harness, rdf, custom_environment=True, python_env="cellpose3"
     )
+
+    assert harness.smoke_envs == ["cellpose3"]
+    assert report["inference_check"] == {"status": "passed", "error": None}
+
+
+class _SmokeHarness:
+    """The real ``_run_inference_smoke_test`` and ``_interpreter``; only the
+    venv build and the child process are stubbed."""
+
+    def __init__(self) -> None:
+        self.built: List[str] = []
+        self._run_inference_smoke_test = _method_of(
+            _RUNTIME_CLS, "_run_inference_smoke_test", self
+        )
+        self._interpreter = _method_of(_RUNTIME_CLS, "_interpreter", self)
+
+    def _ensure_alt_venv(self, name: str) -> str:
+        self.built.append(name)
+        return f"/venvs/{name}/bin/python"
+
+    def _safe_subprocess_env(self) -> dict:
+        return {}
+
+
+@pytest.mark.parametrize("python_env", [None, "cellpose3"])
+def test_the_smoke_child_is_launched_under_that_interpreter(
+    tmp_path, monkeypatch, python_env
+):
+    import subprocess
+    import sys
+
+    launched: List[list] = []
+
+    def _fake_run(cmd, **kwargs):
+        launched.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="SMOKE_OK\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    harness = _SmokeHarness()
+    result = harness._run_inference_smoke_test(str(tmp_path / "rdf.yaml"), python_env)
+
+    assert result == {"status": "passed", "error": None}
+    assert len(launched) == 1
+    expected = sys.executable if python_env is None else "/venvs/cellpose3/bin/python"
+    assert launched[0][0] == expected
+    assert harness.built == ([] if python_env is None else ["cellpose3"])
 
 
 def test_a_custom_environment_test_still_checks_the_default_environment(tmp_path):

@@ -3810,6 +3810,7 @@ class EntryDeployment:
                     test_report = await self.runtime.test(
                         rdf_path=package.source,
                         custom_environment=custom_environment,
+                        python_env=_python_env_for(model_id),
                     )
                     logger.info(f"✅ Model test completed for '{model_id}'.")
 
@@ -3835,6 +3836,7 @@ class EntryDeployment:
                             test_report = await self.runtime.test(
                                 rdf_path=package.source,
                                 custom_environment=custom_environment,
+                                python_env=_python_env_for(model_id),
                             )
                             if self._compute_report_score(test_report) == 0.0:
                                 report_is_trustworthy = False

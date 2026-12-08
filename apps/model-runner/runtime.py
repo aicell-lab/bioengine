@@ -1644,6 +1644,7 @@ class RuntimeDeployment:
         self,
         rdf_path: str,
         custom_environment: bool = False,
+        python_env: Optional[str] = None,
     ) -> dict:
         """Test model inference.
 
@@ -1658,7 +1659,28 @@ class RuntimeDeployment:
         creation uses ``mamba`` (via a swapping ``run_command``); envs
         are pre-built and cached on the shared PVC by the EntryDeployment
         (LRU-evicted under a size ceiling), not removed per call.
+
+        ``python_env`` names the venv ``infer()`` serves this model in (the
+        entry's ``_python_env_for``), and the default-environment inference
+        smoke test runs under that same interpreter. Without it the smoke
+        test would measure a venv ``infer()`` never uses for the model: the
+        Cellpose-3 models fail to import under the runtime's Cellpose 4, the
+        report records an ``ImportError``, and the report-path refusal then
+        refuses a model ``infer()`` serves (live D3 run on #1102,
+        famous-fish).
         """
+        # Build the alternate venv BEFORE taking the lock, as ``infer`` does:
+        # a multi-gigabyte build touches no GPU and must not hold it. A failed
+        # build is not fatal here; the smoke test retries it and records the
+        # failure as a launch error.
+        if python_env:
+            try:
+                await asyncio.to_thread(self._ensure_alt_venv, python_env)
+            except Exception as e:
+                logger.warning(
+                    f"⚠️ [test] Building the {python_env} venv for the "
+                    f"inference smoke test failed: {e}"
+                )
         # GPU serialisation: ``max_ongoing_requests=10`` allows requests
         # to queue at the replica so the autoscaler sees them, but only
         # one may hold the GPU at a time.
@@ -1742,7 +1764,7 @@ class RuntimeDeployment:
                 # environment, whatever ``custom_environment`` was.
                 try:
                     inference_check = await asyncio.to_thread(
-                        self._run_inference_smoke_test, rdf_path
+                        self._run_inference_smoke_test, rdf_path, python_env
                     )
                 except Exception as e:  # pragma: no cover - defensive backstop
                     inference_check = {
@@ -1782,10 +1804,13 @@ class RuntimeDeployment:
             )
             return test_report
 
-    def _run_inference_smoke_test(self, rdf_path: str) -> dict:
-        """Run the model on its own declared test input in THIS replica's
-        active venv (the default environment ``infer()`` serves in) and
-        report whether it produced output.
+    def _run_inference_smoke_test(
+        self, rdf_path: str, python_env: Optional[str] = None
+    ) -> dict:
+        """Run the model on its own declared test input under the interpreter
+        ``infer()`` serves it with (``_interpreter(python_env)``: the replica's
+        active venv, or the named alternate venv) and report whether it
+        produced output.
 
         A *runs-at-all* check in the default env — distinct from the
         reproducibility test, which may run in the model's declared conda
@@ -1816,7 +1841,7 @@ class RuntimeDeployment:
         )
         try:
             result = subprocess.run(
-                [sys.executable, "-c", script, rdf_path],
+                [self._interpreter(python_env), "-c", script, rdf_path],
                 capture_output=True,
                 text=True,
                 env=self._safe_subprocess_env(),
