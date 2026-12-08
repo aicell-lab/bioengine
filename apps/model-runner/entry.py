@@ -4657,25 +4657,27 @@ class EntryDeployment:
                 f"environment ({e}); the next call will have to learn it again."
             )
 
-    async def _cached_remote_modified(self, model_id: str) -> float:
-        """The cached package's ``latest_remote_modified``, or ``0.0``.
+    async def _published_remote_modified(self, model_id: str) -> float:
+        """The version of the package the SERVER publishes now, or ``0.0``.
 
-        Reads the local ``.file_metadata.json`` the model cache already keeps —
-        no network, no download. ``0.0`` means "no cached package", which every
-        caller must treat as *unknown* rather than as a version: a record can
-        only be acted on when the version it was keyed to is still the one on
-        disk, so an evicted cache entry makes the model callable again. That
-        direction is the safe one, and it is the same value the cache itself
-        returns for a package with no metadata.
+        Fetched, not read off the local cache. The record is keyed on the
+        version that failed, and the only way to learn that a re-upload has
+        replaced it is to ask the server: the local ``.file_metadata.json`` is
+        refreshed only by a download, and a refused call never downloads --
+        so a check against the local copy refuses the fixed version for as
+        long as the old one stays cached (review round 1 on #1102, finding 1).
+
+        ``0.0`` means unknown, and every caller treats it as "do not refuse":
+        a record can only be acted on when it is known to describe the
+        version that is published now.
         """
         try:
-            return await self.model_cache._get_latest_remote_modified_time(
-                self.model_cache.cache_dir / model_id
-            )
+            return float(await self.model_cache.remote_package_version(model_id))
         except Exception as e:
             logger.warning(
-                f"⚠️ Could not read the cached package version for '{model_id}' "
-                f"({type(e).__name__}: {e}); not consulting the unservable record."
+                f"⚠️ Could not read the published package version for "
+                f"'{model_id}' ({type(e).__name__}: {e}); not consulting the "
+                f"unservable record."
             )
             return 0.0
 
@@ -4726,21 +4728,30 @@ class EntryDeployment:
         check = await self._published_inference_check(model_id)
         status = (check or {}).get("status")
         if status == "failed":
-            return _unservable_environment_refusal(
-                model_id,
-                _dependency_error_in((check or {}).get("error"))
-                or str((check or {}).get("error") or "an unrecorded error"),
-            )
-        if status == "passed":
+            # Refuse only on a DEPENDENCY error, the same rule D1 records by.
+            # The refusal says "this runner's environment lacks something the
+            # model needs"; a check that failed by timing out, running out of
+            # memory or being killed measured nothing of the kind, and naming
+            # it as an environment limitation would refuse a model this runner
+            # can serve, with a false reason, until someone re-tests it
+            # (review round 1 on #1102, finding 2). Such a report is treated
+            # like any other non-measurement and falls through to the record.
+            dependency_error = _dependency_error_in((check or {}).get("error"))
+            if dependency_error is not None:
+                return _unservable_environment_refusal(model_id, dependency_error)
+        elif status == "passed":
             # Measured to run here. Nothing learned may override that.
             return None
 
-        remote_modified = await self._cached_remote_modified(model_id)
-        if not remote_modified:
-            return None
         records = await asyncio.to_thread(self._load_unservable_records)
         record = records.get(model_id)
-        if not record or record.get("latest_remote_modified") != remote_modified:
+        if not record:
+            # The common case pays for no network round-trip.
+            return None
+        remote_modified = await self._published_remote_modified(model_id)
+        if not remote_modified:
+            return None
+        if record.get("latest_remote_modified") != remote_modified:
             return None
         return _unservable_environment_refusal(
             model_id, str(record.get("error") or "a missing dependency")

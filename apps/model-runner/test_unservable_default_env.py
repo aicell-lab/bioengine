@@ -413,14 +413,23 @@ class _Package:
 
 
 class _ModelCache:
-    """The slice of the model cache these paths touch: a package to hand back,
-    and the on-disk version metadata the up-front lookup reads."""
+    """The slice of the model cache these paths touch.
+
+    It keeps the two versions a real cache has APART, because finding 1 of
+    review round 1 lived in the gap between them: ``remote_modified`` is what
+    the server publishes now (moved by a re-upload), ``local_modified`` is the
+    ``.file_metadata.json`` on disk (moved ONLY by a download). A stub that
+    answered both from one dict could not tell a check of the published
+    version from a check of a stale cached one.
+    """
 
     def __init__(self, cache_dir: Path, package: Optional[_Package]) -> None:
         self.cache_dir = cache_dir
         self._package = package
         self.remote_modified: Dict[str, float] = {}
-        self.read_calls: List[Path] = []
+        self.local_modified: Dict[str, float] = {}
+        self.remote_reads: List[str] = []
+        self.remote_error: Optional[Exception] = None
 
     async def get_model_package(self, **kwargs):
         if self._package is None:
@@ -428,8 +437,13 @@ class _ModelCache:
         return self._package
 
     async def _get_latest_remote_modified_time(self, package_path: Path) -> float:
-        self.read_calls.append(package_path)
-        return self.remote_modified.get(package_path.name, 0.0)
+        return self.local_modified.get(package_path.name, 0.0)
+
+    async def remote_package_version(self, model_id: str) -> float:
+        self.remote_reads.append(model_id)
+        if self.remote_error is not None:
+            raise self.remote_error
+        return self.remote_modified.get(model_id, 0.0)
 
 
 class _EntryHarness:
@@ -462,7 +476,7 @@ class _EntryHarness:
         for name in (
             "_load_unservable_records",
             "_write_unservable_record",
-            "_cached_remote_modified",
+            "_published_remote_modified",
             "_published_inference_check",
             "_unservable_environment_error",
             "_note_unservable_environment",
@@ -596,10 +610,10 @@ def test_a_model_that_declares_no_environment_is_never_refused(tmp_path):
     )
 
 
-def test_an_uncached_package_is_not_refused_from_a_record(tmp_path):
-    """``0.0`` from the cache means "no version known", not a version. Acting
-    on a record whose key cannot be compared would refuse a model on the
-    strength of a failure that may have been about a different upload."""
+def test_an_unknown_published_version_is_not_refused_from_a_record(tmp_path):
+    """``0.0`` means "no version known", not a version. Acting on a record
+    whose key cannot be compared would refuse a model on the strength of a
+    failure that may have been about a different upload."""
     rdf = _write_rdf(tmp_path, declares_env=True)
     harness = _EntryHarness(tmp_path)
     asyncio.run(
@@ -607,7 +621,7 @@ def test_an_uncached_package_is_not_refused_from_a_record(tmp_path):
             "stupendous-sheep", str(rdf), 1_700_000_000.0, _EMPANADA_TAIL
         )
     )
-    # No entry in ``remote_modified`` -> the cache answers 0.0.
+    # No entry in ``remote_modified`` -> the server's version is unknown.
     assert (
         asyncio.run(
             harness._unservable_environment_error(
@@ -932,3 +946,202 @@ def test_infer_queues_the_job_when_nothing_refuses_it(tmp_path):
     request_id = _call_infer(harness)
     assert request_id.startswith("ij-")
     assert harness.executed == ["stupendous-sheep"]
+
+
+# ============================================================================
+# Review round 1 on #1102 — the two refusal findings
+# ============================================================================
+
+
+class _EndToEndHarness(_EntryHarness):
+    """The real ``infer`` wired to the REAL refusal, record and version read.
+
+    ``_InferHarness`` stubs the refusal out, and ``_EntryHarness`` never calls
+    ``infer``; finding 1 sits in the join, so neither could see it.
+    """
+
+    def __init__(self, tmp_path: Path, **kwargs) -> None:
+        super().__init__(tmp_path, **kwargs)
+        self._inference_dir = tmp_path / "requests"
+        self._inference_dir.mkdir(exist_ok=True)
+        self._infer_jobs: Dict[str, dict] = {}
+        self._infer_jobs_ttl_sec = 3600
+        self.executed: List[str] = []
+        for name in (
+            "infer",
+            "_new_infer_job",
+            "_update_infer_job",
+            "_sweep_expired_infer_jobs",
+            "_blank_infer_job",
+        ):
+            setattr(self, name, _method_of(_ENTRY_CLS, name, self))
+
+    async def _read_rdf_for_preflight(self, model_id: str):
+        return _rdf_dict(declares_env=True), None
+
+    async def _persist_infer_job(self, job) -> None:
+        return None
+
+    async def _execute_infer(self, **kwargs) -> None:
+        self.executed.append(kwargs["model_id"])
+
+
+def test_a_re_upload_clears_the_record_while_the_old_version_is_still_cached(
+    tmp_path,
+):
+    """Finding 1. A refused ``infer`` raises before anything downloads, so the
+    cached ``.file_metadata.json`` keeps naming the FAILED version for as long
+    as the package stays cached. Checking the record against that copy refused
+    the author's fixed upload indefinitely. RED at ac96c0dc: the second call
+    was still refused."""
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _EndToEndHarness(
+        tmp_path, published_report=_report("skipped", "predates D3")
+    )
+    v1, v2 = 1_700_000_000.0, 1_800_000_000.0
+    harness.model_cache.remote_modified["stupendous-sheep"] = v1
+    harness.model_cache.local_modified["stupendous-sheep"] = v1
+    asyncio.run(
+        harness._note_unservable_environment(
+            "stupendous-sheep", str(rdf), v1, _EMPANADA_TAIL
+        )
+    )
+    # Control: the version that failed IS refused, through the real infer().
+    with pytest.raises(ValueError, match="empanada"):
+        _call_infer(harness)
+    assert harness.executed == []
+
+    # The author re-uploads. Nothing on this replica downloads it.
+    harness.model_cache.remote_modified["stupendous-sheep"] = v2
+    assert harness.model_cache.local_modified["stupendous-sheep"] == v1
+
+    request_id = _call_infer(harness)
+    assert request_id.startswith("ij-")
+    assert harness.executed == ["stupendous-sheep"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "inference smoke test timed out",
+        "RuntimeError: CUDA out of memory. Tried to allocate 2.00 GiB",
+        "Inference child exited with signal 9",
+    ],
+)
+def test_a_failed_check_that_is_not_a_dependency_error_does_not_refuse(tmp_path, error):
+    """Finding 2. The refusal tells the user this runner's environment lacks
+    something the model needs. A check that timed out, ran out of memory or was
+    killed measured nothing of the kind, so it must not refuse -- naked-rabbit
+    timed out at 600 s on this row's own reproduction. RED at ac96c0dc, which
+    refused on ANY failed status and quoted the timeout as an environment
+    limitation."""
+    harness = _EntryHarness(tmp_path, published_report=_report("failed", error))
+    assert (
+        asyncio.run(
+            harness._unservable_environment_error(
+                "naked-rabbit", _rdf_dict(declares_env=True)
+            )
+        )
+        is None
+    )
+
+
+def test_a_non_dependency_failure_in_the_report_still_lets_a_record_refuse(
+    tmp_path,
+):
+    """A timed-out report is a NON-measurement, like ``skipped``: it must
+    neither refuse by itself nor shadow a dependency failure learned by D1."""
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _EntryHarness(
+        tmp_path,
+        published_report=_report("failed", "inference smoke test timed out"),
+    )
+    harness.model_cache.remote_modified["stupendous-sheep"] = 1_700_000_000.0
+    asyncio.run(
+        harness._note_unservable_environment(
+            "stupendous-sheep", str(rdf), 1_700_000_000.0, _EMPANADA_TAIL
+        )
+    )
+    error = asyncio.run(
+        harness._unservable_environment_error(
+            "stupendous-sheep", _rdf_dict(declares_env=True)
+        )
+    )
+    assert error is not None and "empanada" in error
+    assert "timed out" not in error
+
+
+def test_no_record_means_no_version_request(tmp_path):
+    """The version read is a network call on the ``infer`` path. It is made
+    only for a model this runner has already recorded as failing."""
+    harness = _EntryHarness(
+        tmp_path, published_report=_report("skipped", "predates D3")
+    )
+    harness.model_cache.remote_modified["affable-shark"] = 1_700_000_000.0
+    assert (
+        asyncio.run(
+            harness._unservable_environment_error(
+                "affable-shark", _rdf_dict(declares_env=True)
+            )
+        )
+        is None
+    )
+    assert harness.model_cache.remote_reads == []
+
+
+def test_an_unreachable_version_queues_the_job_exactly_as_before(tmp_path):
+    """Fail open: a record whose version cannot be compared refuses nothing."""
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _EntryHarness(tmp_path)
+    asyncio.run(
+        harness._note_unservable_environment(
+            "stupendous-sheep", str(rdf), 1_700_000_000.0, _EMPANADA_TAIL
+        )
+    )
+    harness.model_cache.remote_error = RuntimeError("artifact server unreachable")
+    assert (
+        asyncio.run(
+            harness._unservable_environment_error(
+                "stupendous-sheep", _rdf_dict(declares_env=True)
+            )
+        )
+        is None
+    )
+    assert harness.model_cache.remote_reads == ["stupendous-sheep"]
+
+
+def test_the_published_version_is_computed_like_the_cached_one(tmp_path):
+    """The record is WRITTEN with the cached package's version and READ
+    against the server's. Those are two code paths describing one number; if
+    they disagree the record never matches and D1 silently stops refusing.
+    Drives the real cache on both sides with a file list whose NEWEST entry is
+    ``test_report.json``, which the cached version excludes."""
+    from model_cache.cache import ModelCache
+
+    file_list = [
+        {"name": "rdf.yaml", "type": "file", "last_modified": 1_700_000_000.5},
+        {"name": "weights.pt", "type": "file", "last_modified": 1_700_000_100.25},
+        {"name": "test_report.json", "type": "file", "last_modified": 1_900_000_000.0},
+        {"name": "sub", "type": "directory", "last_modified": 1_950_000_000.0},
+    ]
+    cache = ModelCache.__new__(ModelCache)
+
+    async def fetch(model_id, stage=False):
+        return file_list
+
+    async def download(model_id, model_dir, file_meta, stage=False):
+        return file_meta["name"], file_meta["last_modified"]
+
+    cache._fetch_file_list = fetch
+    cache._download_file = download
+    model_dir = tmp_path / "stupendous-sheep"
+
+    asyncio.run(
+        cache._download_model_files(
+            "stupendous-sheep", model_dir, check_newer_files=False, file_list=file_list
+        )
+    )
+    cached = asyncio.run(cache._get_latest_remote_modified_time(model_dir))
+    published = asyncio.run(cache.remote_package_version("stupendous-sheep"))
+
+    assert cached == published == 1_700_000_100.25
