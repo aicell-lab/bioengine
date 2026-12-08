@@ -291,18 +291,25 @@ Don't blanket-delete: dev tags + `:latest` move-tags are intentional. Only purge
 
 For app-side changes (anything under `apps/<name>/**` that changes the deployment's API surface or behaviour — e.g. a new method signature, changed return shape, a new dependency), validate on a live cluster by running the dev version SIDE-BY-SIDE with production, not by replacing it. The pattern:
 
-### Running `scripts/upload_app.py` — the two things that are not in `--help`
+### Running `scripts/upload_app.py` — the three things that are not in `--help`
 
 ```sh
 set -a; . ./.env; set +a    # from the repo root
-python3 scripts/upload_app.py \
+PYTHONPATH="$(pwd -P)" python3 scripts/upload_app.py \
   -d apps/<name> --workspace bioimage-io --token "$BIOIMAGE_IO_TOKEN"
 ```
 
-**`PYTHONPATH` is no longer needed since PR #341** — the script appends the repo root to `sys.path` itself, and runs from any cwd. Before that it died with `ModuleNotFoundError: No module named 'bioengine'` even in a good checkout, because running a script puts the *script's* directory on `sys.path` and not the cwd. If you meet that error, you are on an older checkout; the workaround was `PYTHONPATH="$(pwd -P)"`.
+1. **`PYTHONPATH` is needed again, for a different reason than before.** Two separate things have been true here, and the second one reverses the practical advice:
 
-1. **`--workspace bioimage-io` is required.** The flag is passed to `connect_to_server`, and the script then rebinds `workspace = server.config.workspace` from the live connection and publishes *there*. The workspace is **encoded in the token**, so the flag does not select a destination — it **asserts** one, and a mismatch is refused before anything is written: `Current workspace encoded in the token (ws-user-…) does not match the specified workspace (bioimage-io)`. Omit it and you silently publish into whatever workspace the token carries, **while reporting success**. With `$BIOIMAGE_IO_TOKEN` that happens to be `bioimage-io` and no harm is done; with `$HYPHA_TOKEN` it is your personal workspace. An artifact version is immutable, so a rung burned that way is unrecoverable — which is why you pass the flag every time rather than reasoning about which token you have.
-2. **Use `--token "$BIOIMAGE_IO_TOKEN"`,** not `HYPHA_TOKEN`. The script falls back to `os.environ["HYPHA_TOKEN"]` and then to an interactive `login()`, neither of which is what you want in a worktree. Together with (1) this is belt and braces: the wrong token alone fails loudly, and the missing flag alone is harmless with the right token — it takes *both* mistakes to publish to the wrong place quietly.
+    - PR #341 made the script append the repo root to `sys.path` itself, which fixed `ModuleNotFoundError: No module named 'bioengine'` in a good checkout. Running a script puts the *script's* directory on `sys.path`, never the cwd, so before #341 the import failed outright. That part still holds — the import no longer fails.
+    - The append is deliberately an **append**, so an installed `bioengine` still wins, and the script now **refuses** when the `bioengine` it imported is not this checkout's: the file-exclusion rules that keep `.git`, `.env` and stale bytecode out of an immutable artifact version live in this checkout's packer. So on any machine with `bioengine` installed — which is every worker image, and any environment where someone ran `pip install .` — the bare command exits 1 with `Refusing to upload: the imported bioengine is NOT this checkout's`.
+
+    Measured in a worker image with `bioengine` installed: bare command → that refusal, `packer: bioengine … from /usr/local/lib/python3.11/site-packages/bioengine/__init__.py`; the same command with `PYTHONPATH` → `packer: bioengine … from <checkout>/bioengine/__init__.py` and on past the fence to login. **Both exit 1 in a sandbox with no network**, so do not read the exit code — read the `packer:` line, which the script prints on every run precisely so the two cases are distinguishable in a log.
+
+    Do not "fix" this by reordering the append to an insert: that would overturn the decision that `pip install "bioengine[cli]"` gives you the package you installed. Pass `PYTHONPATH` instead.
+
+2. **`--workspace bioimage-io` is required.** The flag is passed to `connect_to_server`, and the script then rebinds `workspace = server.config.workspace` from the live connection and publishes *there*. The workspace is **encoded in the token**, so the flag does not select a destination — it **asserts** one, and a mismatch is refused before anything is written: `Current workspace encoded in the token (ws-user-…) does not match the specified workspace (bioimage-io)`. Omit it and you silently publish into whatever workspace the token carries, **while reporting success**. With `$BIOIMAGE_IO_TOKEN` that happens to be `bioimage-io` and no harm is done; with `$HYPHA_TOKEN` it is your personal workspace. An artifact version is immutable, so a rung burned that way is unrecoverable — which is why you pass the flag every time rather than reasoning about which token you have.
+3. **Use `--token "$BIOIMAGE_IO_TOKEN"`,** not `HYPHA_TOKEN`. The script falls back to `os.environ["HYPHA_TOKEN"]` and then to an interactive `login()`, neither of which is what you want in a worktree. Together with (2) this is belt and braces: the wrong token alone fails loudly, and the missing flag alone is harmless with the right token — it takes *both* mistakes to publish to the wrong place quietly.
 
 **Then assert the workspace from the script's own log** rather than trusting exit 0 — `INFO - Connected to workspace bioimage-io as user …`, followed by `Editing existing artifact 'bioimage-io/<name>' (new version: X.Y.Z)` and `Successfully committed artifact … (version=X.Y.Z)`.
 
