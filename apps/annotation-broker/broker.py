@@ -1734,6 +1734,27 @@ class AnnotationBroker:
                 "Only managers or the annotation's author may delete an annotation."
             )
         base = f"{core.label_folder(label)}/{user_folder}/{stem}-{timestamp}"
+        # An example pointing at this save would keep one of the label's 3
+        # slots and serve annotators a pair that no longer exists. Unmark it
+        # BEFORE removing the files: if the examples cannot be read, the delete
+        # is refused with nothing changed, rather than leaving a dangling
+        # pointer behind a delete that succeeded.
+        unmarked = False
+        if core.is_safe_path_component(
+            user_folder
+        ) and not core.stem_can_aim_a_storage_key(stem):
+            async with self._label_example_lock(artifact_id, label):
+                current = await self._read_label_examples_for_write(artifact_id, label)
+                if current is not None:
+                    doc, unmarked = core.remove_label_example(current, f"{base}.png")
+                    if unmarked:
+
+                        async def _write_examples():
+                            await self._write_json_file(
+                                artifact_id, core.label_examples_path(label), doc
+                            )
+
+                        await self._ensure_staged(artifact_id, _write_examples)
         removed = []
         for ext in ("png", "geojson"):
             path = f"{base}.{ext}"
@@ -1751,7 +1772,7 @@ class AnnotationBroker:
         if not removed:
             raise ValueError(f"No annotation files found for {base}.*")
         await self._apply_permissions(artifact_id, meta)
-        return {"deleted": removed}
+        return {"deleted": removed, "unmarked_example": unmarked}
 
     @bioengine.method(context=True)
     async def delete_label(
@@ -3896,17 +3917,22 @@ class AnnotationBroker:
         `_read_json_file` returns its default both for an absent file and for a
         read that failed, so a read-modify-write built on it alone would turn
         one failed read into "no examples" and overwrite the real list. The
-        listing tells the two apart: an absent directory lists as empty and
-        does not raise (`_list_files_or_none`), so `None` from it is a failure.
+        listing tells the two apart, and only a COMPLETE listing without the
+        file counts as "absent"; an incomplete one refuses.
         """
-        entries = await self._list_files_or_none(artifact_id, core.label_folder(label))
-        if entries is None:
-            raise RuntimeError(
-                f"Could not list the folder of label '{label}', so its examples "
-                "are not known and nothing was changed. Retry."
-            )
+        # ALL pages: `list_files` answers one page (1000 by default), and a
+        # label folder holds one directory per annotator, so a single call
+        # could miss examples.json and this would overwrite the real list.
+        entries, complete = await self._list_files_all(
+            artifact_id, core.label_folder(label)
+        )
         names = {e.get("name") if isinstance(e, dict) else str(e) for e in entries}
         if "examples.json" not in names:
+            if not complete:
+                raise RuntimeError(
+                    f"Could not list the whole folder of label '{label}', so its "
+                    "examples are not known and nothing was changed. Retry."
+                )
             return None
         doc = await self._read_json_file(
             artifact_id, core.label_examples_path(label), _UNREADABLE
@@ -3960,17 +3986,21 @@ class AnnotationBroker:
 
         # The pair has to be there: an example pointing at nothing would show
         # annotators a broken image, and the caller would not find out.
-        listing = await self._list_files_or_none(
+        # ALL pages: an annotator folder holds two files per save, so an
+        # active annotator passes one 1000-entry page within 500 saves, and a
+        # pair past it would be refused as absent.
+        listing, complete = await self._list_files_all(
             artifact_id, f"{core.label_folder(label)}/{user_folder}"
         )
-        if listing is None:
-            raise RuntimeError(
-                "Could not list the annotator folder, so the annotation could "
-                "not be checked and nothing was marked. Retry."
-            )
         present = {e.get("name") if isinstance(e, dict) else str(e) for e in listing}
         wanted = {f"{stem}-{timestamp}.png", f"{stem}-{timestamp}.geojson"}
         if not wanted <= present:
+            if not complete:
+                raise RuntimeError(
+                    "Could not list the whole annotator folder, so the "
+                    "annotation could not be checked and nothing was marked. "
+                    "Retry."
+                )
             raise ValueError(
                 f"{core.REFUSED_ANNOTATION_NOT_FOUND}: no saved annotation "
                 f"{stem}-{timestamp} (png and geojson) for label '{label}' in "
@@ -3990,7 +4020,9 @@ class AnnotationBroker:
                 await self._ensure_staged(artifact_id, _write)
         return {
             "added": added,
-            "examples": [core.public_example_view(e) for e in doc["examples"]],
+            "examples": [
+                core.public_example_view(e, with_location=True) for e in doc["examples"]
+            ],
         }
 
     @bioengine.method(context=True)
@@ -4028,7 +4060,9 @@ class AnnotationBroker:
                 await self._ensure_staged(artifact_id, _write)
         return {
             "removed": removed,
-            "examples": [core.public_example_view(e) for e in doc["examples"]],
+            "examples": [
+                core.public_example_view(e, with_location=True) for e in doc["examples"]
+            ],
         }
 
     @bioengine.method(context=True)
@@ -4039,17 +4073,18 @@ class AnnotationBroker:
         context=None,
     ) -> List[Dict[str, Any]]:
         """Presigned GET URLs for every example of *label* (at most 3), for
-        the annotation page's "what this label looks like" panel. Anyone who
-        may read the dataset may read its examples, like the index itself."""
+        the annotation page's "what this label looks like" panel. Annotator or
+        above: a read URL names the annotator's folder in its key, which a
+        public visitor is not shown."""
         artifact_id = self._canonical_id(artifact_id)
-        meta, _caller, _role = self._require_role(context, artifact_id, "public")
+        meta, _caller, _role = self._require_role(context, artifact_id, "annotator")
         self._require_label(meta, label)
         doc = await self._read_json_file(
             artifact_id, core.label_examples_path(label), None
         )
         out = []
         for e in core.parse_label_examples(doc):
-            view = core.public_example_view(e)
+            view = core.public_example_view(e, with_location=True)
             view["png_read_url"] = await self._am.get_file(
                 artifact_id=artifact_id, file_path=e["png"], stage=True
             )
@@ -4060,7 +4095,7 @@ class AnnotationBroker:
         return out
 
     async def _label_examples_by_name(
-        self, artifact_id: str, label_names: List[str]
+        self, artifact_id: str, label_names: List[str], *, with_location: bool
     ) -> Dict[str, List[Dict[str, Any]]]:
         """Each label's examples, read concurrently. A label whose file is
         absent or unreadable has none, so the index still renders."""
@@ -4070,7 +4105,8 @@ class AnnotationBroker:
                 artifact_id, core.label_examples_path(name), None
             )
             return name, [
-                core.public_example_view(e) for e in core.parse_label_examples(doc)
+                core.public_example_view(e, with_location=with_location)
+                for e in core.parse_label_examples(doc)
             ]
 
         pairs = await asyncio.gather(*(_one(n) for n in label_names))
@@ -4207,7 +4243,9 @@ class AnnotationBroker:
         # progress. One small read per label, concurrent.
         label_list = [dict(l) for l in meta.get("labels", []) or []]
         examples = await self._label_examples_by_name(
-            artifact_id, [l["name"] for l in label_list if l.get("name")]
+            artifact_id,
+            [l["name"] for l in label_list if l.get("name")],
+            with_location=core.role_at_least(role, "annotator"),
         )
         for l in label_list:
             l["examples"] = examples.get(l.get("name"), [])

@@ -3633,14 +3633,23 @@ def remove_label_example(doc: Any, png_path: str) -> tuple:
     return {"examples": kept}, len(kept) != len(examples)
 
 
-def public_example_view(entry: Mapping) -> Dict[str, Any]:
-    """What the index hands a page about one example: where the pair is, and
-    whose annotation it is by folder. ``marked_by`` is an account id and stays
-    out, the same reason the public gallery leaves ``owner`` out."""
-    return {
-        k: entry.get(k)
-        for k in ("stem", "user_folder", "timestamp", "png", "geojson", "marked_at")
-    }
+def public_example_view(entry: Mapping, *, with_location: bool) -> Dict[str, Any]:
+    """What a page is told about one example.
+
+    ``marked_by`` is never included: it is the raw account id of the manager
+    who marked it, and nothing a page does needs it.
+
+    ``user_folder`` and the two paths are derived from the ANNOTATOR's account
+    id (``user-github-12345``). They are included only *with_location*, which
+    callers set for annotators and above: an annotator has to fetch the files,
+    and a presigned read URL carries the same key in its path, so withholding
+    the folder from them would hide nothing. A ``public`` visitor gets the
+    stem and the timestamps only.
+    """
+    keys = ("stem", "timestamp", "marked_at")
+    if with_location:
+        keys += ("user_folder", "png", "geojson")
+    return {k: entry.get(k) for k in keys}
 
 
 # ---------------------------------------------------------------------------

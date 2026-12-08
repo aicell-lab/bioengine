@@ -28,12 +28,31 @@ def ctx(user):
 
 
 class FileStoreAm:
-    """In-memory artifact manager: path -> bytes, with directory listings."""
+    """In-memory artifact manager: path -> bytes, with PAGINATED listings.
+
+    The page is capped at ``PAGE`` whatever limit is asked for, as the server
+    may do, so a caller reading one page sees only the first ``PAGE`` entries.
+    ``fail_page`` makes one (dir, page index) raise, for an incomplete read.
+    """
+
+    PAGE = 5
 
     def __init__(self):
         self.files: dict = {}
+        self.fail_page: set = set()
 
-    async def list_files(self, _artifact_id, dir_path="", stage=True, **_kw):
+    async def list_files(
+        self, _artifact_id, dir_path="", stage=True, limit=1000, offset=0, **_kw
+    ):
+        page = min(limit, self.PAGE)
+        if (dir_path, offset // page) in self.fail_page:
+            raise RuntimeError("page broke")
+        return (await self._everything(dir_path))[offset : offset + page]
+
+    async def remove_file(self, artifact_id=None, file_path=None, **_kw):
+        del self.files[file_path]
+
+    async def _everything(self, dir_path):
         prefix = f"{dir_path}/" if dir_path else ""
         names, dirs = set(), set()
         for p in self.files:
@@ -83,6 +102,11 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(b, "_read_json_file", _read_json_file)
     monkeypatch.setattr(b, "_write_json_file", _write_json_file)
     monkeypatch.setattr(b, "_ensure_staged", _ensure_staged)
+
+    async def _no_acl(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(b, "_apply_permissions", _no_acl)
     am.files[core.label_metadata_path(LABEL)] = json.dumps(
         {"name": LABEL, "description": "old description", "created_at": "T0"}
     ).encode()
@@ -375,3 +399,135 @@ async def test_example_urls_cover_both_files(setup):
     )
     assert u["png_read_url"].endswith(f"slice0-{ts(0)}.png")
     assert u["geojson_read_url"].endswith(f"slice0-{ts(0)}.geojson")
+
+
+# ---------------------------------------------------------------------------
+# review round 1: pagination, delete leaves no dangling pointer, public view
+# ---------------------------------------------------------------------------
+
+
+def busy_folder(am, n):
+    """An annotator folder with n other saves, sorting BEFORE the target."""
+    for i in range(n):
+        save(am, f"aaa{i:03d}", ts(0))
+
+
+@pytest.mark.asyncio
+async def test_a_save_past_the_first_listing_page_can_be_marked(setup):
+    b, am, _root = setup
+    busy_folder(am, 4)  # 8 files, so the target pair is on page 2
+    save(am, "zzz", ts(1))
+    out = await mark(b, MANAGER, "zzz", ts(1))
+    assert out["added"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_listing_refuses_instead_of_answering_not_found(setup):
+    b, am, _root = setup
+    busy_folder(am, 4)
+    save(am, "zzz", ts(1))
+    am.fail_page.add((f"label_{LABEL}/{FOLDER}", 1))
+    with pytest.raises(RuntimeError, match="whole annotator folder"):
+        await mark(b, MANAGER, "zzz", ts(1))
+    assert core.label_examples_path(LABEL) not in am.files
+
+
+@pytest.mark.asyncio
+async def test_examples_json_past_the_first_page_is_not_overwritten(setup):
+    """The label folder holds one directory per annotator. With examples.json
+    on page 2, a one-page read would call it absent and replace the list."""
+    import json
+
+    b, am, _root = setup
+    save(am, "slice0", ts(0))
+    save(am, "slice1", ts(1))
+    await mark(b, MANAGER, "slice0", ts(0))
+    for i in range(6):  # directories list first, pushing the files to page 2
+        save(am, f"x{i}", ts(0), folder=f"user-other-{i}")
+    await mark(b, MANAGER, "slice1", ts(1))
+    stored = json.loads(am.files[core.label_examples_path(LABEL)])
+    assert [e["stem"] for e in stored["examples"]] == ["slice0", "slice1"]
+
+
+async def delete(b, user, stem, t, folder=FOLDER):
+    return await bk.AnnotationBroker.delete_annotation(
+        b,
+        artifact_id=ARTIFACT,
+        label=LABEL,
+        user_folder=folder,
+        stem=stem,
+        timestamp=t,
+        context=ctx(user),
+    )
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_marked_annotation_frees_its_example_slot(setup):
+    import json
+
+    b, am, _root = setup
+    save(am, "slice0", ts(0))
+    save(am, "slice1", ts(1))
+    await mark(b, MANAGER, "slice0", ts(0))
+    await mark(b, MANAGER, "slice1", ts(1))
+
+    out = await delete(b, MANAGER, "slice0", ts(0))
+
+    assert out["unmarked_example"] is True
+    stored = json.loads(am.files[core.label_examples_path(LABEL)])
+    assert [e["stem"] for e in stored["examples"]] == ["slice1"]
+    assert f"label_{LABEL}/{FOLDER}/slice0-{ts(0)}.png" not in am.files
+
+
+@pytest.mark.asyncio
+async def test_a_delete_whose_examples_cannot_be_read_changes_nothing(setup):
+    b, am, _root = setup
+    save(am, "slice0", ts(0))
+    await mark(b, MANAGER, "slice0", ts(0))
+    before = dict(am.files)
+    am.fail_page.add((core.label_folder(LABEL), 0))
+    with pytest.raises(RuntimeError):
+        await delete(b, MANAGER, "slice0", ts(0))
+    assert am.files == before
+
+
+@pytest.mark.asyncio
+async def test_a_delete_of_an_unmarked_annotation_leaves_the_examples(setup):
+    import json
+
+    b, am, _root = setup
+    save(am, "slice0", ts(0))
+    save(am, "slice1", ts(1))
+    await mark(b, MANAGER, "slice0", ts(0))
+    out = await delete(b, MANAGER, "slice1", ts(1))
+    assert out["unmarked_example"] is False
+    stored = json.loads(am.files[core.label_examples_path(LABEL)])
+    assert [e["stem"] for e in stored["examples"]] == ["slice0"]
+
+
+@pytest.mark.asyncio
+async def test_a_public_visitor_is_not_told_whose_folder_an_example_is_in(
+    setup, monkeypatch
+):
+    b, am, root = setup
+
+    async def _no_manifest(*_a, **_kw):
+        return {}
+
+    monkeypatch.setattr(b, "_image_manifest", _no_manifest)
+    core.update_metadata(ARTIFACT, lambda r: {**r, "public": True}, root=root)
+    save(am, "slice0", ts(0))
+    await mark(b, MANAGER, "slice0", ts(0))
+    anon = {"user": {"id": "http-anonymous", "is_anonymous": True}}
+
+    out = await bk.AnnotationBroker.get_dataset_index(
+        b, artifact_id=ARTIFACT, context=anon
+    )
+
+    assert out["role"] == "public"
+    (ex,) = out["labels"][0]["examples"]
+    assert ex == {"stem": "slice0", "timestamp": ts(0), "marked_at": ex["marked_at"]}
+    with pytest.raises(PermissionError):
+        await bk.AnnotationBroker.get_label_example_urls(
+            b, artifact_id=ARTIFACT, label=LABEL, context=anon
+        )
