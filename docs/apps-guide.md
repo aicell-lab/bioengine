@@ -730,6 +730,28 @@ cd bioengine-worker
 pip install .
 ```
 
+**Run the uploader with the checkout on the import path.** Every command below is
+written as `PYTHONPATH="$(pwd -P)" python scripts/upload_app.py …`, from the root of
+the checkout. That is not boilerplate: the script refuses to run when the
+`bioengine` it imported is not this checkout's, because the rules that keep `.git`,
+`.env` and stale bytecode out of the upload live in this checkout, and a published
+artifact version is immutable — anything swept in could never be removed. The
+`pip install .` above puts a *second* copy of `bioengine` in your environment, and
+that copy deliberately wins the import, so without `PYTHONPATH` the refusal is the
+normal outcome rather than an edge case. It names the remedy when it fires:
+
+```
+Refusing to upload: the imported `bioengine` is NOT this checkout's …
+  Re-run with this checkout first on the import path:
+  PYTHONPATH=<checkout> python scripts/upload_app.py ...
+```
+
+Checking by hand will not warn you, and reads as reassuring: `python -c "import
+bioengine; print(bioengine.__file__)"` run from the checkout root reports the
+checkout, because the current directory is on `sys.path` for `-c`. Running a
+*script* puts the script's own directory (`scripts/`) there instead, never the cwd,
+so the uploader resolves a different `bioengine` than that check just showed you.
+
 **Prepare your application directory**: Ensure your directory contains at minimum:
 - `manifest.yaml` with all required fields
 - Python deployment file(s) referenced in the manifest
@@ -737,7 +759,7 @@ pip install .
 #### How to Upload
 
 ```bash
-python scripts/upload_app.py --directory <path-to-your-app>
+PYTHONPATH="$(pwd -P)" python scripts/upload_app.py --directory <path-to-your-app>
 ```
 
 This command will:
@@ -751,7 +773,7 @@ This command will:
 You can use the `--worker-service-id` flag to upload applications through a BioEngine worker service. This approach has several advantages:
 
 ```bash
-python scripts/upload_app.py \
+PYTHONPATH="$(pwd -P)" python scripts/upload_app.py \
     --directory <path-to-your-app> \
     --worker-service-id bioimage-io/bioengine-worker
 ```
@@ -768,7 +790,7 @@ python scripts/upload_app.py \
     ```
 - **`--token` command-line argument**: You can also pass the token directly as an argument to the script:
     ```bash
-    python scripts/upload_app.py --directory <path-to-your-app> --token "your-hypha-token-here"
+    PYTHONPATH="$(pwd -P)" python scripts/upload_app.py --directory <path-to-your-app> --token "your-hypha-token-here"
     ```
 - **Interactive login**: If no token is provided, you'll be prompted to log in interactively when running the script.
 
@@ -781,7 +803,7 @@ In addition to authentication, you can specify the Hypha server URL and workspac
 
 **Full Example:**
 ```bash
-python scripts/upload_app.py \
+PYTHONPATH="$(pwd -P)" python scripts/upload_app.py \
     --directory "apps/model-runner" \
     --server-url "https://hypha.aicell.io" \
     --workspace "bioimage-io" \
@@ -790,7 +812,7 @@ python scripts/upload_app.py \
 
 **Example with BioEngine Worker:**
 ```bash
-python scripts/upload_app.py \
+PYTHONPATH="$(pwd -P)" python scripts/upload_app.py \
     --directory "apps/model-runner" \
     --server-url "https://hypha.aicell.io" \
     --worker-service-id "bioimage-io/bioengine-worker"
