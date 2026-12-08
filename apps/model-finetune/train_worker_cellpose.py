@@ -370,6 +370,24 @@ def _surface_cellpose_logs() -> None:
         lg.addHandler(logging.StreamHandler(sys.stdout))
 
 
+def refuse_ignore_mask(session_id: str) -> None:
+    """Refuse a run whose data carries an ignore mask.
+
+    ``train_seg`` (cellpose 4.2.1.1) reduces its flow and cell-probability
+    losses over every pixel, reads labels from files, and has no loss or
+    per-pixel weight hook, so it would train every unannotated pixel as
+    background. ``materialize_pairs`` already refuses such a run for this
+    backend before any GPU is claimed; this is the same check at the last point
+    before training, so a mask cannot be dropped silently whatever route the
+    data took here."""
+    if training.read_ignore_manifest(session_id) is not None:
+        raise training.IgnoreMaskRefused(
+            training.REFUSAL_FEATURE_UNSUPPORTED,
+            "the training data carries an ignore mask, and the cellpose "
+            "trainer cannot exclude unannotated pixels from its loss.",
+        )
+
+
 def main(session_id: str) -> None:
     import torch
     from cellpose import models as cpmodels
@@ -447,6 +465,7 @@ def main(session_id: str) -> None:
     heartbeat.start()
 
     try:
+        refuse_ignore_mask(session_id)
         resume = p.get("checkpoint_path")
         if resume:
             # A fine-tuned checkpoint carries its architecture — cellpose
