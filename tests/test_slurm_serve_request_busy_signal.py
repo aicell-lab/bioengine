@@ -18,6 +18,7 @@ well — where it fails on behaviour, releasing a node the counter says is in
 use, rather than failing to import.
 """
 
+import asyncio
 import logging
 import time
 from types import SimpleNamespace
@@ -284,6 +285,51 @@ async def test_a_sampling_gap_does_not_discard_the_counter_baseline():
 
     assert await _find(scaler, nodes) == set()
     assert "n1" in scaler.gpu_observed_busy
+
+
+# --------------------------------------------------------------------------- #
+# The two probes for one node must not add up
+# --------------------------------------------------------------------------- #
+
+
+async def test_the_two_probes_for_a_node_run_concurrently():
+    """Serially the probe timeouts ADD, and the sum is not merely slower.
+
+    ``_find_gpu_idle_nodes`` clears every idle clock once a turn overruns twice
+    the check interval, so a turn stretched by probe timeouts stops idle time
+    accumulating at all — healthy idle nodes then never reach the threshold.
+    Serial probes would lower the number of wedged nodes needed to cause that.
+
+    This is a real concurrency assertion, not a count of calls: each probe waits
+    on an event that only the OTHER probe can set, so if they were awaited one
+    after another the first would wait for something that cannot happen and the
+    test would fail on the timeout.
+    """
+    both_in_flight = asyncio.Event()
+    started = []
+
+    class _Concurrent(_Scaler):
+        async def _arrive(self, tag):
+            started.append(tag)
+            if len(started) == 2:
+                both_in_flight.set()
+            await asyncio.wait_for(both_in_flight.wait(), timeout=5)
+
+        async def _sample_gpu_is_busy(self, job_id):
+            await self._arrive("gpu")
+            return False
+
+        async def _sample_serve_requests(self, job_id, replica_ids):
+            await self._arrive("serve")
+            return 1.0
+
+    scaler = _Concurrent({"1": False})
+    scaler.serve_requests_seen["n1"] = 1.0  # a baseline, so the read is reached
+
+    await _find(scaler, {"n1": _node("1")})
+
+    assert sorted(started) == ["gpu", "serve"]
+    assert both_in_flight.is_set()
 
 
 # --------------------------------------------------------------------------- #

@@ -1464,14 +1464,30 @@ class SlurmWorkers:
                 continue
 
             job_id = node_resources["slurm_job_id"]
-            gpu_is_busy = await self._sample_gpu_is_busy(job_id)
-            serve_rose = await self._serve_traffic_rose(
-                node_id,
-                job_id,
-                (
-                    None
-                    if replicas_by_node is None
-                    else replicas_by_node.get(node_id, set())
+            # Concurrently, because the two probes are independent and each has
+            # its own timeout. Serially they ADD, and the sum matters: this
+            # function clears every node's idle clock once a turn overruns twice
+            # the check interval (see the sampling_gap reset above), so stretching
+            # a turn does not merely delay the decision, it stops idle time
+            # accumulating at all. Two serial probes would lower the number of
+            # wedged nodes needed to trigger that, which would be a regression in
+            # the very release path this signal is here to improve.
+            #
+            # They are NOT collapsed into "skip the Serve read when the GPU probe
+            # could not answer": an unmeasurable GPU with a counter that rose is
+            # BUSY by the table below -- traffic wins over a GPU reading nobody
+            # obtained -- so short-circuiting on the GPU probe would discard the
+            # one signal that can still decide.
+            gpu_is_busy, serve_rose = await asyncio.gather(
+                self._sample_gpu_is_busy(job_id),
+                self._serve_traffic_rose(
+                    node_id,
+                    job_id,
+                    (
+                        None
+                        if replicas_by_node is None
+                        else replicas_by_node.get(node_id, set())
+                    ),
                 ),
             )
 
