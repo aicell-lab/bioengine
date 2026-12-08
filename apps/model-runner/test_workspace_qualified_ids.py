@@ -46,6 +46,7 @@ future reader does not have to re-derive this.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from pathlib import Path
@@ -377,24 +378,79 @@ def test_the_temp_download_dir_sits_directly_in_the_cache_dir(tmp_path):
     assert len(temp.relative_to(cache.cache_dir).parts) == 1
 
 
-def test_the_claimer_and_the_waiter_name_the_same_temp_directory(tmp_path):
-    """They disagreed, and the disagreement only showed up for a qualified id.
-
-    The claimer built ``.temp_{model_id}_{start}``; the cleanup path built
-    ``.temp_{package_dir.name}_{start}``. Identical while an id is bare, so
-    the bug was invisible until a workspace appeared in the id — at which
-    point the stale-download cleanup looks for a directory that was never
-    created and gives up. One function now answers for both, and this pins
-    that the start time is the only other input.
-    """
+def test_the_temp_directory_is_keyed_on_the_whole_qualified_id(tmp_path):
+    """Two workspaces sharing an alias must not share a temp directory."""
     cache = _bare_cache(tmp_path)
     start = 1_700_000_000.123456
-    assert cache._temp_download_dir("my-lab/m", start) == cache._temp_download_dir(
-        "my-lab/m", start
-    )
     assert cache._temp_download_dir("my-lab/m", start) != cache._temp_download_dir(
         "other-lab/m", start
     )
+
+
+def _claim_like_the_claimer(cache, model_id: str, start_time: float) -> Path:
+    """Write the marker exactly where ``_create_package`` writes it."""
+    marker = cache._downloading_marker(model_id)
+    marker.write_text(
+        json.dumps({"replica_id": "other-replica", "start_time": start_time})
+    )
+    return marker
+
+
+def test_the_waiter_sees_another_replicas_download_finish(tmp_path):
+    """Drive the real ``_wait_for_download_completion``, not the path helpers.
+
+    The claimer and the waiter are two replicas building one marker path. If
+    the waiter derives it differently it finds no marker and no package, and
+    reports a download that is still running as FAILED -- so the waiting
+    replica starts a second download of the same model. Every helper-level arm
+    stays GREEN when only the waiter is wrong (review round 3 on #1078).
+    """
+    cache = _bare_cache(tmp_path)
+    cache.timeout_threshold = 240.0
+    model_id = "my-lab/m"
+    package_dir = cache._package_dir(model_id)
+    marker = _claim_like_the_claimer(cache, model_id, time.time())
+
+    async def other_replica_finishes():
+        await asyncio.sleep(0.2)
+        package_dir.mkdir(parents=True)
+        marker.unlink()
+
+    async def scenario():
+        finisher = asyncio.create_task(other_replica_finishes())
+        ok = await cache._wait_for_download_completion(
+            model_id, package_dir, max_wait_time=30
+        )
+        await finisher
+        return ok
+
+    assert asyncio.run(scenario()) is True
+
+
+def test_a_stale_download_is_cleaned_up_where_the_claimer_put_it(tmp_path):
+    """The stale-marker branch must remove the temp directory the CLAIMER made.
+
+    It used to derive that directory from ``package_dir.name``, which drops
+    the workspace, so the cleanup looked for a directory nobody created and a
+    dead replica's partial download leaked for ever.
+    """
+    cache = _bare_cache(tmp_path)
+    cache.timeout_threshold = 240.0
+    model_id = "my-lab/m"
+    stale_start = time.time() - 1000.0
+    _claim_like_the_claimer(cache, model_id, stale_start)
+    temp_dir = cache._temp_download_dir(model_id, stale_start)
+    temp_dir.mkdir()
+    (temp_dir / "partial.bin").write_bytes(b"\x00")
+
+    ok = asyncio.run(
+        cache._wait_for_download_completion(
+            model_id, cache._package_dir(model_id), max_wait_time=30
+        )
+    )
+
+    assert ok is False
+    assert not temp_dir.exists(), "the dead replica's partial download leaked"
 
 
 # ----------------------------------------------------------------------
