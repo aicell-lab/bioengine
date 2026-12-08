@@ -14,7 +14,7 @@ links:
   - https://github.com/yfukai/laptrack
 tags: [tracking, cell-tracking, smart-microscopy, trackmate-compatible]
 type: ray-serve
-version: 0.1.0
+version: 0.1.1
 entry: entry:TrackmateTracker
 authorized_users:
   - "*"

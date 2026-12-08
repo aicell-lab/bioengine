@@ -116,7 +116,9 @@ class TrackmateTracker:
                 )
             except Exception as e:  # exports then come back inline only
                 logger.warning(f"S3 storage unavailable, exports are inline only: {e}")
-        logger.info(f"Connected to {SERVER_URL} (token: {'yes' if self._token else 'no'})")
+        logger.info(
+            f"Connected to {SERVER_URL} (token: {'yes' if self._token else 'no'})"
+        )
 
     @bioengine.health_check
     async def _health(self) -> None:
@@ -128,9 +130,15 @@ class TrackmateTracker:
 
     def _sweep(self) -> None:
         now = time.time()
-        for sid in [s for s, v in self._sessions.items() if now - v["last_used"] > SESSION_TTL_S]:
+        for sid in [
+            s for s, v in self._sessions.items() if now - v["last_used"] > SESSION_TTL_S
+        ]:
             del self._sessions[sid]
-        for jid in [j for j, v in self._jobs.items() if v.get("completed_at") and now - v["completed_at"] > JOB_TTL_S]:
+        for jid in [
+            j
+            for j, v in self._jobs.items()
+            if v.get("completed_at") and now - v["completed_at"] > JOB_TTL_S
+        ]:
             del self._jobs[jid]
 
     def _get_session(self, session_id: str) -> dict:
@@ -152,15 +160,21 @@ class TrackmateTracker:
         if isinstance(value, list):
             return np.asarray(value)
         if not isinstance(value, str):
-            raise TypeError(f"{what} must be a numpy array, a URL or an uploaded file path, got {type(value).__name__}")
+            raise TypeError(
+                f"{what} must be a numpy array, a URL or an uploaded file path, got {type(value).__name__}"
+            )
         ext = Path(value.split("?")[0]).suffix.lower()
         if ext not in SUPPORTED_FILE_TYPES:
-            raise ValueError(f"{what}: unsupported file type {ext!r}; use one of {SUPPORTED_FILE_TYPES}")
+            raise ValueError(
+                f"{what}: unsupported file type {ext!r}; use one of {SUPPORTED_FILE_TYPES}"
+            )
         if value.startswith(("http://", "https://")):
             url = value
         else:
             if self._s3 is None:
-                raise RuntimeError("uploaded file paths need the S3 service, which this deployment has no token for")
+                raise RuntimeError(
+                    "uploaded file paths need the S3 service, which this deployment has no token for"
+                )
             url = await self._s3.get_file(file_path=value, use_proxy=True)
         resp = await self._http.get(url)
         if resp.status_code == 404:
@@ -225,18 +239,48 @@ class TrackmateTracker:
             "bioimage-io/model-finetune), 'threshold' (label a probability map by connected components), "
             "'timeout_s' (default 300). None = the caller passes precomputed masks.",
         ),
-        max_link_distance: float = Field(15.0, description="Largest frame-to-frame displacement linked, in pixels."),
-        max_frame_gap: int = Field(2, description="TrackMate's Max frame gap: the largest frame difference a link may span. 2 bridges one missing frame; 1 disables gap closing."),
-        gap_closing_max_distance: Optional[float] = Field(None, description="Largest displacement across a gap, pixels. Default: max_link_distance."),
-        allow_splitting: bool = Field(True, description="LAP only: detect divisions (one spot linked to two)."),
-        splitting_max_distance: Optional[float] = Field(None, description="Largest mother-daughter distance, pixels. Default: max_link_distance."),
-        allow_merging: bool = Field(False, description="LAP only: allow two tracks to merge into one."),
-        merging_max_distance: Optional[float] = Field(None, description="Largest merge distance, pixels. Default: max_link_distance."),
-        kalman_initial_search_radius: Optional[float] = Field(None, description="Kalman only: search radius for a track's second spot. Default: max_link_distance."),
-        pixel_size: float = Field(1.0, description="Physical size of a pixel, for the exported features."),
-        frame_interval: float = Field(1.0, description="Time between frames, for the exported features."),
-        space_unit: str = Field("pixel", description="Unit of pixel_size, written into the TrackMate XML."),
-        time_unit: str = Field("frame", description="Unit of frame_interval, written into the TrackMate XML."),
+        max_link_distance: float = Field(
+            15.0, description="Largest frame-to-frame displacement linked, in pixels."
+        ),
+        max_frame_gap: int = Field(
+            2,
+            description="TrackMate's Max frame gap: the largest frame difference a link may span. 2 bridges one missing frame; 1 disables gap closing.",
+        ),
+        gap_closing_max_distance: Optional[float] = Field(
+            None,
+            description="Largest displacement across a gap, pixels. Default: max_link_distance.",
+        ),
+        allow_splitting: bool = Field(
+            True, description="LAP only: detect divisions (one spot linked to two)."
+        ),
+        splitting_max_distance: Optional[float] = Field(
+            None,
+            description="Largest mother-daughter distance, pixels. Default: max_link_distance.",
+        ),
+        allow_merging: bool = Field(
+            False, description="LAP only: allow two tracks to merge into one."
+        ),
+        merging_max_distance: Optional[float] = Field(
+            None,
+            description="Largest merge distance, pixels. Default: max_link_distance.",
+        ),
+        kalman_initial_search_radius: Optional[float] = Field(
+            None,
+            description="Kalman only: search radius for a track's second spot. Default: max_link_distance.",
+        ),
+        pixel_size: float = Field(
+            1.0, description="Physical size of a pixel, for the exported features."
+        ),
+        frame_interval: float = Field(
+            1.0, description="Time between frames, for the exported features."
+        ),
+        space_unit: str = Field(
+            "pixel", description="Unit of pixel_size, written into the TrackMate XML."
+        ),
+        time_unit: str = Field(
+            "frame",
+            description="Unit of frame_interval, written into the TrackMate XML.",
+        ),
     ) -> Dict[str, Any]:
         """Open a tracking session and return its ``session_id``.
 
@@ -248,7 +292,9 @@ class TrackmateTracker:
 
         self._sweep()
         if len(self._sessions) >= MAX_SESSIONS:
-            raise RuntimeError(f"{MAX_SESSIONS} sessions are open; end one with end_session first")
+            raise RuntimeError(
+                f"{MAX_SESSIONS} sessions are open; end one with end_session first"
+            )
         params = _params_from(
             tracker=tracker,
             max_link_distance=max_link_distance,
@@ -266,8 +312,12 @@ class TrackmateTracker:
             "session": TrackingSession(params),
             "segmentation": seg,
             "lock": asyncio.Lock(),
-            "units": {"pixel_size": float(pixel_size), "frame_interval": float(frame_interval),
-                      "space_unit": str(space_unit), "time_unit": str(time_unit)},
+            "units": {
+                "pixel_size": float(pixel_size),
+                "frame_interval": float(frame_interval),
+                "space_unit": str(space_unit),
+                "time_unit": str(time_unit),
+            },
             "shape": None,
             "created": time.time(),
             "last_used": time.time(),
@@ -279,11 +329,17 @@ class TrackmateTracker:
         self,
         session_id: str = Field(..., description="From start_session."),
         image: Optional[Union[np.ndarray, str]] = Field(
-            None, description="2D image (Y, X) to segment with the session's provider: an array, an http(s) URL, "
-            "or a get_upload_url file path (.npy/.tif/.png). With mask=, it is only used for MEAN_INTENSITY."),
+            None,
+            description="2D image (Y, X) to segment with the session's provider: an array, an http(s) URL, "
+            "or a get_upload_url file path (.npy/.tif/.png). With mask=, it is only used for MEAN_INTENSITY.",
+        ),
         mask: Optional[Union[np.ndarray, str]] = Field(
-            None, description="Precomputed 2D instance label mask (0 = background). Skips segmentation."),
-        frame: Optional[int] = Field(None, description="Frame number. Default: one after the last frame."),
+            None,
+            description="Precomputed 2D instance label mask (0 = background). Skips segmentation.",
+        ),
+        frame: Optional[int] = Field(
+            None, description="Frame number. Default: one after the last frame."
+        ),
     ) -> Dict[str, Any]:
         """Add one frame and return the live track id of every object in it.
 
@@ -314,14 +370,18 @@ class TrackmateTracker:
             if s["shape"] is None:
                 s["shape"] = tuple(int(x) for x in m.shape)
             elif tuple(m.shape) != s["shape"]:
-                raise ValueError(f"frame shape {tuple(m.shape)} differs from the session's {s['shape']}")
+                raise ValueError(
+                    f"frame shape {tuple(m.shape)} differs from the session's {s['shape']}"
+                )
             out = await asyncio.to_thread(s["session"].add_frame, m, frame, img)
         out["timing_ms"]["segment"] = round(seg_ms, 3)
         out["timing_ms"]["total"] = round((time.perf_counter() - t0) * 1e3, 3)
         out["label_to_track"] = {str(k): v for k, v in out["label_to_track"].items()}
         if mask is None:
             m32 = m.astype(np.int32)
-            out["mask_labels"] = m32 if m32.nbytes <= 200_000 else await self._store_npy(m32)
+            out["mask_labels"] = (
+                m32 if m32.nbytes <= 200_000 else await self._store_npy(m32)
+            )
         out["replayed"] = False
         s["last_response"] = out
         return out
@@ -346,7 +406,9 @@ class TrackmateTracker:
             "Default: ['tracks', 'segments'].",
         ),
         export: Optional[ExportFormat] = Field(
-            None, description="Also export the result: 'trackmate_xml', 'csv' (spots/edges/tracks/segments) or 'ctc' (res_track.txt)."),
+            None,
+            description="Also export the result: 'trackmate_xml', 'csv' (spots/edges/tracks/segments) or 'ctc' (res_track.txt).",
+        ),
     ) -> Dict[str, Any]:
         """Solve the session so far and return TrackMate-style tables.
 
@@ -363,13 +425,17 @@ class TrackmateTracker:
         async with s["lock"]:
             return await self._result(s, include or ["tracks", "segments"], export)
 
-    async def _result(self, s: dict, include: List[str], export: Optional[str]) -> Dict[str, Any]:
+    async def _result(
+        self, s: dict, include: List[str], export: Optional[str]
+    ) -> Dict[str, Any]:
         import export as ex
 
         sess = s["session"]
         t = time.perf_counter()
         fin = await asyncio.to_thread(sess.finalize)
-        tabs = await asyncio.to_thread(ex.tables, sess, s["units"]["pixel_size"], s["units"]["frame_interval"])
+        tabs = await asyncio.to_thread(
+            ex.tables, sess, s["units"]["pixel_size"], s["units"]["frame_interval"]
+        )
         n_tracks_with_edges = sum(1 for tr in tabs["tracks"] if tr["NUMBER_SPOTS"] > 1)
         out: Dict[str, Any] = {
             "tracker": sess.params.tracker,
@@ -380,18 +446,26 @@ class TrackmateTracker:
             "n_single_spot_tracks": len(tabs["tracks"]) - n_tracks_with_edges,
             "n_segments": len(tabs["segments"]),
             "n_splits": int(sum(tr["NUMBER_SPLITS"] for tr in tabs["tracks"])),
-            "id_changes": {str(k): [int(x) for x in v] for k, v in fin["id_changes"].items()},
+            "id_changes": {
+                str(k): [int(x) for x in v] for k, v in fin["id_changes"].items()
+            },
             "truncated": {},
         }
         full: Dict[str, Any] = {}
         for name in include:
             if name == "label_to_track":
-                maps = {str(sess.frame_numbers[i]): {str(k): v for k, v in sess.label_to_track(i).items()}
-                        for i in range(len(sess.frames))}
+                maps = {
+                    str(sess.frame_numbers[i]): {
+                        str(k): v for k, v in sess.label_to_track(i).items()
+                    }
+                    for i in range(len(sess.frames))
+                }
                 out["label_to_track"] = full["label_to_track"] = maps
                 continue
             if name not in tabs:
-                raise ValueError(f"unknown table {name!r}; choose from {sorted(tabs) + ['label_to_track']}")
+                raise ValueError(
+                    f"unknown table {name!r}; choose from {sorted(tabs) + ['label_to_track']}"
+                )
             full[name] = tabs[name]
             out[name] = tabs[name]
             out["truncated"][name] = False
@@ -435,10 +509,18 @@ class TrackmateTracker:
         sess = s["session"]
         h, w = s["shape"] or (0, 0)
         if fmt == "trackmate_xml":
-            files = {"tracks.xml": ex.to_trackmate_xml(
-                tabs, width=w, height=h, n_frames=len(sess.frames),
-                pixel_size=s["units"]["pixel_size"], frame_interval=s["units"]["frame_interval"],
-                space_unit=s["units"]["space_unit"], time_unit=s["units"]["time_unit"])}
+            files = {
+                "tracks.xml": ex.to_trackmate_xml(
+                    tabs,
+                    width=w,
+                    height=h,
+                    n_frames=len(sess.frames),
+                    pixel_size=s["units"]["pixel_size"],
+                    frame_interval=s["units"]["frame_interval"],
+                    space_unit=s["units"]["space_unit"],
+                    time_unit=s["units"]["time_unit"],
+                )
+            }
         elif fmt == "csv":
             files = {f"{k}.csv": v for k, v in ex.to_csv(tabs).items()}
         else:
@@ -447,7 +529,9 @@ class TrackmateTracker:
                 "res_track.txt": text,
                 # {frame: {mask label: CTC label}}, to relabel the masks the
                 # caller holds into CTC result masks (maskTTT.tif).
-                "label_maps.json": json.dumps({str(k): {str(a): b for a, b in v.items()} for k, v in maps.items()}),
+                "label_maps.json": json.dumps(
+                    {str(k): {str(a): b for a, b in v.items()} for k, v in maps.items()}
+                ),
             }
         out = {}
         for name, text in files.items():
@@ -456,7 +540,9 @@ class TrackmateTracker:
             else:
                 url = await self._store_text(text, Path(name).suffix)
                 if url is None:
-                    raise RuntimeError(f"{name} is {len(text)} bytes, too large inline, and this deployment has no S3 access")
+                    raise RuntimeError(
+                        f"{name} is {len(text)} bytes, too large inline, and this deployment has no S3 access"
+                    )
                 out[name] = {"url": url, "bytes": len(text)}
         return out
 
@@ -464,7 +550,9 @@ class TrackmateTracker:
     async def end_session(
         self,
         session_id: str = Field(..., description="From start_session."),
-        export: Optional[ExportFormat] = Field(None, description="Export the final result before the session is dropped."),
+        export: Optional[ExportFormat] = Field(
+            None, description="Export the final result before the session is dropped."
+        ),
     ) -> Dict[str, Any]:
         """Finish a session: return the final summary (and export), then free it."""
         s = self._get_session(session_id)
@@ -479,8 +567,13 @@ class TrackmateTracker:
         """Open sessions with their tracker, frame count and idle time."""
         now = time.time()
         return [
-            {"session_id": sid, "tracker": v["session"].params.tracker, "n_frames": len(v["session"].frames),
-             "idle_s": round(now - v["last_used"], 1), "segmentation": (v["segmentation"] or {}).get("type", "masks")}
+            {
+                "session_id": sid,
+                "tracker": v["session"].params.tracker,
+                "n_frames": len(v["session"].frames),
+                "idle_s": round(now - v["last_used"], 1),
+                "segmentation": (v["segmentation"] or {}).get("type", "masks"),
+            }
             for sid, v in self._sessions.items()
         ]
 
@@ -490,11 +583,17 @@ class TrackmateTracker:
     async def submit_stack(
         self,
         masks: Optional[Union[np.ndarray, str, List[Any]]] = Field(
-            None, description="Precomputed label masks: a (T, Y, X) array, a list of 2D arrays/URLs, "
-            "or one URL / uploaded path to a (T, Y, X) .npy or .tif."),
+            None,
+            description="Precomputed label masks: a (T, Y, X) array, a list of 2D arrays/URLs, "
+            "or one URL / uploaded path to a (T, Y, X) .npy or .tif.",
+        ),
         images: Optional[Union[np.ndarray, str, List[Any]]] = Field(
-            None, description="Images to segment with `segmentation` (same forms as masks). With masks, used for MEAN_INTENSITY only."),
-        segmentation: Optional[Dict[str, Any]] = Field(None, description="Provider spec, as in start_session."),
+            None,
+            description="Images to segment with `segmentation` (same forms as masks). With masks, used for MEAN_INTENSITY only.",
+        ),
+        segmentation: Optional[Dict[str, Any]] = Field(
+            None, description="Provider spec, as in start_session."
+        ),
         tracker: TrackerName = Field("lap", description="As in start_session."),
         max_link_distance: float = Field(15.0, description="As in start_session."),
         max_frame_gap: int = Field(2, description="As in start_session."),
@@ -502,9 +601,13 @@ class TrackmateTracker:
         allow_merging: bool = Field(False, description="As in start_session."),
         pixel_size: float = Field(1.0, description="As in start_session."),
         frame_interval: float = Field(1.0, description="As in start_session."),
-        export: Optional[ExportFormat] = Field("trackmate_xml", description="Export to produce with the result."),
+        export: Optional[ExportFormat] = Field(
+            "trackmate_xml", description="Export to produce with the result."
+        ),
         include: Optional[List[str]] = Field(
-            None, description="Tables to return, as in get_tracks. Default: ['tracks', 'segments', 'label_to_track']."),
+            None,
+            description="Tables to return, as in get_tracks. Default: ['tracks', 'segments', 'label_to_track'].",
+        ),
     ) -> str:
         """Track a whole 2D+t stack in the background; returns a ``job_id``.
 
@@ -517,18 +620,36 @@ class TrackmateTracker:
         if masks is None and segmentation is None:
             raise ValueError("images= needs a segmentation provider")
         start = await self.start_session(
-            tracker=tracker, segmentation=segmentation, max_link_distance=max_link_distance,
-            max_frame_gap=max_frame_gap, gap_closing_max_distance=None, allow_splitting=allow_splitting,
-            splitting_max_distance=None, allow_merging=allow_merging, merging_max_distance=None,
-            kalman_initial_search_radius=None, pixel_size=pixel_size, frame_interval=frame_interval,
-            space_unit="pixel" if pixel_size == 1.0 else "unit", time_unit="frame" if frame_interval == 1.0 else "unit",
+            tracker=tracker,
+            segmentation=segmentation,
+            max_link_distance=max_link_distance,
+            max_frame_gap=max_frame_gap,
+            gap_closing_max_distance=None,
+            allow_splitting=allow_splitting,
+            splitting_max_distance=None,
+            allow_merging=allow_merging,
+            merging_max_distance=None,
+            kalman_initial_search_radius=None,
+            pixel_size=pixel_size,
+            frame_interval=frame_interval,
+            space_unit="pixel" if pixel_size == 1.0 else "unit",
+            time_unit="frame" if frame_interval == 1.0 else "unit",
         )
         jid = f"tj-{uuid.uuid4().hex[:12]}"
-        self._jobs[jid] = {"state": "queued", "session_id": start["session_id"], "frames_done": 0,
-                           "n_frames": None, "submitted_at": time.time(), "completed_at": None,
-                           "result": None, "error": None}
+        self._jobs[jid] = {
+            "state": "queued",
+            "session_id": start["session_id"],
+            "frames_done": 0,
+            "n_frames": None,
+            "submitted_at": time.time(),
+            "completed_at": None,
+            "result": None,
+            "error": None,
+        }
         include = include or ["tracks", "segments", "label_to_track"]
-        task = asyncio.create_task(self._run_stack(jid, start["session_id"], masks, images, include, export))
+        task = asyncio.create_task(
+            self._run_stack(jid, start["session_id"], masks, images, include, export)
+        )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return jid
@@ -545,7 +666,9 @@ class TrackmateTracker:
             raise ValueError(f"{what} must be (T, Y, X); got shape {arr.shape}")
         return [arr[t] for t in range(arr.shape[0])]
 
-    async def _run_stack(self, jid: str, sid: str, masks, images, include, export) -> None:
+    async def _run_stack(
+        self, jid: str, sid: str, masks, images, include, export
+    ) -> None:
         job = self._jobs[jid]
         try:
             job["state"] = "running"
@@ -557,8 +680,12 @@ class TrackmateTracker:
             job["n_frames"] = n
             seg_ms = []
             for t in range(n):
-                r = await self.add_frame(session_id=sid, image=None if ilist is None else ilist[t],
-                                         mask=None if mlist is None else mlist[t], frame=t)
+                r = await self.add_frame(
+                    session_id=sid,
+                    image=None if ilist is None else ilist[t],
+                    mask=None if mlist is None else mlist[t],
+                    frame=t,
+                )
                 seg_ms.append(r["timing_ms"]["segment"])
                 job["frames_done"] = t + 1
             s = self._get_session(sid)
@@ -576,11 +703,15 @@ class TrackmateTracker:
             self._sessions.pop(sid, None)
 
     @bioengine.method
-    async def get_job(self, job_id: str = Field(..., description="From submit_stack.")) -> Dict[str, Any]:
+    async def get_job(
+        self, job_id: str = Field(..., description="From submit_stack.")
+    ) -> Dict[str, Any]:
         """State of a batch job: queued / running / completed / failed, with the result when done."""
         job = self._jobs.get(job_id)
         if job is None:
-            raise KeyError(f"unknown job_id {job_id!r} (finished jobs are kept {JOB_TTL_S} s)")
+            raise KeyError(
+                f"unknown job_id {job_id!r} (finished jobs are kept {JOB_TTL_S} s)"
+            )
         return {k: v for k, v in job.items() if k != "session_id"}
 
     # ------------------------------------------------------------------ misc
@@ -588,13 +719,20 @@ class TrackmateTracker:
     @bioengine.method
     async def get_upload_url(
         self,
-        file_type: Literal[".npy", ".tif", ".tiff", ".png"] = Field(".npy", description="File type of the upload."),
+        file_type: Literal[".npy", ".tif", ".tiff", ".png"] = Field(
+            ".npy", description="File type of the upload."
+        ),
     ) -> Dict[str, str]:
         """Presigned PUT URL (1 h) for a frame or stack; pass ``file_path`` as image=/mask=/masks=/images=."""
         if self._s3 is None:
-            raise RuntimeError("this deployment has no S3 access (it was deployed without a token)")
+            raise RuntimeError(
+                "this deployment has no S3 access (it was deployed without a token)"
+            )
         file_path = f"temp/trackmate-tracker/{uuid.uuid4()}{file_type}"
-        return {"upload_url": await self._s3.put_file(file_path=file_path, ttl=3600), "file_path": file_path}
+        return {
+            "upload_url": await self._s3.put_file(file_path=file_path, ttl=3600),
+            "file_path": file_path,
+        }
 
     @bioengine.method
     async def get_status(self) -> Dict[str, Any]:
@@ -607,7 +745,10 @@ class TrackmateTracker:
             "trackers": ["lap", "simple_lap", "kalman"],
             "providers": ["masks", "model-runner", "model-finetune", "service"],
             "open_sessions": len(self._sessions),
-            "jobs": {st: sum(1 for j in self._jobs.values() if j["state"] == st) for st in ("queued", "running", "completed", "failed")},
+            "jobs": {
+                st: sum(1 for j in self._jobs.values() if j["state"] == st)
+                for st in ("queued", "running", "completed", "failed")
+            },
             "s3_available": self._s3 is not None,
             "uptime_s": round(time.time() - self._started, 1),
         }

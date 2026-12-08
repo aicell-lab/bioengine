@@ -70,12 +70,20 @@ TRACK_FEATURES = [
     ("TRACK_MAX_SPEED", "Track max speed", "Max speed", "VELOCITY", False),
     ("TRACK_MIN_SPEED", "Track min speed", "Min speed", "VELOCITY", False),
     ("TRACK_MEDIAN_SPEED", "Track median speed", "Med. speed", "VELOCITY", False),
-    ("TOTAL_DISTANCE_TRAVELED", "Total distance traveled", "Total dist.", "LENGTH", False),
+    (
+        "TOTAL_DISTANCE_TRAVELED",
+        "Total distance traveled",
+        "Total dist.",
+        "LENGTH",
+        False,
+    ),
     ("CONFINEMENT_RATIO", "Confinement ratio", "Cfn. ratio", "NONE", False),
 ]
 
 
-def tables(session: TrackingSession, pixel_size: float = 1.0, frame_interval: float = 1.0) -> Dict[str, List[dict]]:
+def tables(
+    session: TrackingSession, pixel_size: float = 1.0, frame_interval: float = 1.0
+) -> Dict[str, List[dict]]:
     """Spots, edges, tracks and segments of the final solution."""
     fin = session.finalize()
     frames = session.frames
@@ -93,25 +101,33 @@ def tables(session: TrackingSession, pixel_size: float = 1.0, frame_interval: fl
         f = frames[fidx[g]]
         i = local[g]
         y, x = f.yx[i]
-        xs[g], ys[g], ts[g] = x * pixel_size, y * pixel_size, fnum[fidx[g]] * frame_interval
-        spots.append({
-            "ID": g,
-            "name": f"ID{g}",
-            "LABEL_ID": int(f.labels[i]),
-            "FRAME": int(fnum[fidx[g]]),
-            "POSITION_X": float(xs[g]),
-            "POSITION_Y": float(ys[g]),
-            "POSITION_Z": 0.0,
-            "POSITION_T": float(ts[g]),
-            "RADIUS": float(math.sqrt(f.area[i] / math.pi) * pixel_size),
-            "AREA": float(f.area[i] * pixel_size ** 2),
-            "MEAN_INTENSITY": None if f.mean_intensity is None else float(f.mean_intensity[i]),
-            "QUALITY": 1.0,
-            "VISIBILITY": 1,
-            "TRACK_ID": int(track[g]),
-            "SEGMENT_ID": int(seg[g]),
-            "LIVE_TRACK_ID": int(live[g]),
-        })
+        xs[g], ys[g], ts[g] = (
+            x * pixel_size,
+            y * pixel_size,
+            fnum[fidx[g]] * frame_interval,
+        )
+        spots.append(
+            {
+                "ID": g,
+                "name": f"ID{g}",
+                "LABEL_ID": int(f.labels[i]),
+                "FRAME": int(fnum[fidx[g]]),
+                "POSITION_X": float(xs[g]),
+                "POSITION_Y": float(ys[g]),
+                "POSITION_Z": 0.0,
+                "POSITION_T": float(ts[g]),
+                "RADIUS": float(math.sqrt(f.area[i] / math.pi) * pixel_size),
+                "AREA": float(f.area[i] * pixel_size**2),
+                "MEAN_INTENSITY": (
+                    None if f.mean_intensity is None else float(f.mean_intensity[i])
+                ),
+                "QUALITY": 1.0,
+                "VISIBILITY": 1,
+                "TRACK_ID": int(track[g]),
+                "SEGMENT_ID": int(seg[g]),
+                "LIVE_TRACK_ID": int(live[g]),
+            }
+        )
 
     edges = []
     for a, b in fin["edges"]:
@@ -119,18 +135,20 @@ def tables(session: TrackingSession, pixel_size: float = 1.0, frame_interval: fl
             a, b = b, a
         disp = float(math.hypot(xs[b] - xs[a], ys[b] - ys[a]))
         dt = float(ts[b] - ts[a]) or 1.0
-        cost = ((xs[b] - xs[a]) ** 2 + (ys[b] - ys[a]) ** 2) / pixel_size ** 2
-        edges.append({
-            "SPOT_SOURCE_ID": int(a),
-            "SPOT_TARGET_ID": int(b),
-            "TRACK_ID": int(track[a]),
-            "LINK_COST": float(cost),
-            "EDGE_TIME": float((ts[a] + ts[b]) / 2),
-            "EDGE_X_LOCATION": float((xs[a] + xs[b]) / 2),
-            "EDGE_Y_LOCATION": float((ys[a] + ys[b]) / 2),
-            "DISPLACEMENT": disp,
-            "SPEED": disp / dt,
-        })
+        cost = ((xs[b] - xs[a]) ** 2 + (ys[b] - ys[a]) ** 2) / pixel_size**2
+        edges.append(
+            {
+                "SPOT_SOURCE_ID": int(a),
+                "SPOT_TARGET_ID": int(b),
+                "TRACK_ID": int(track[a]),
+                "LINK_COST": float(cost),
+                "EDGE_TIME": float((ts[a] + ts[b]) / 2),
+                "EDGE_X_LOCATION": float((xs[a] + xs[b]) / 2),
+                "EDGE_Y_LOCATION": float((ys[a] + ys[b]) / 2),
+                "DISPLACEMENT": disp,
+                "SPEED": disp / dt,
+            }
+        )
 
     by_track: Dict[int, List[int]] = {}
     for g in range(n):
@@ -146,33 +164,43 @@ def tables(session: TrackingSession, pixel_size: float = 1.0, frame_interval: fl
     for idx, (tid, members) in enumerate(sorted(by_track.items())):
         es = e_by_track.get(tid, [])
         fr = [int(fnum[fidx[g]]) for g in members]
-        gaps = [int(round((ts[e["SPOT_TARGET_ID"]] - ts[e["SPOT_SOURCE_ID"]]) / frame_interval)) - 1 for e in es]
+        gaps = [
+            int(
+                round(
+                    (ts[e["SPOT_TARGET_ID"]] - ts[e["SPOT_SOURCE_ID"]]) / frame_interval
+                )
+            )
+            - 1
+            for e in es
+        ]
         speeds = [e["SPEED"] for e in es]
         first = min(members, key=lambda g: ts[g])
         last = max(members, key=lambda g: ts[g])
         total = float(sum(e["DISPLACEMENT"] for e in es))
         disp = float(math.hypot(xs[last] - xs[first], ys[last] - ys[first]))
-        tracks.append({
-            "TRACK_ID": tid,
-            "TRACK_INDEX": idx,
-            "NUMBER_SPOTS": len(members),
-            "NUMBER_GAPS": int(sum(1 for g in gaps if g > 0)),
-            "LONGEST_GAP": int(max([0] + gaps)),
-            "NUMBER_SPLITS": int(sum(1 for g in members if out_deg.get(g, 0) > 1)),
-            "NUMBER_MERGES": int(sum(1 for g in members if in_deg.get(g, 0) > 1)),
-            "TRACK_DURATION": float((max(fr) - min(fr)) * frame_interval),
-            "TRACK_START": float(min(fr) * frame_interval),
-            "TRACK_STOP": float(max(fr) * frame_interval),
-            "TRACK_DISPLACEMENT": disp,
-            "TRACK_X_LOCATION": float(np.mean(xs[members])),
-            "TRACK_Y_LOCATION": float(np.mean(ys[members])),
-            "TRACK_MEAN_SPEED": float(np.mean(speeds)) if speeds else 0.0,
-            "TRACK_MAX_SPEED": float(np.max(speeds)) if speeds else 0.0,
-            "TRACK_MIN_SPEED": float(np.min(speeds)) if speeds else 0.0,
-            "TRACK_MEDIAN_SPEED": float(np.median(speeds)) if speeds else 0.0,
-            "TOTAL_DISTANCE_TRAVELED": total,
-            "CONFINEMENT_RATIO": disp / total if total > 0 else 0.0,
-        })
+        tracks.append(
+            {
+                "TRACK_ID": tid,
+                "TRACK_INDEX": idx,
+                "NUMBER_SPOTS": len(members),
+                "NUMBER_GAPS": int(sum(1 for g in gaps if g > 0)),
+                "LONGEST_GAP": int(max([0] + gaps)),
+                "NUMBER_SPLITS": int(sum(1 for g in members if out_deg.get(g, 0) > 1)),
+                "NUMBER_MERGES": int(sum(1 for g in members if in_deg.get(g, 0) > 1)),
+                "TRACK_DURATION": float((max(fr) - min(fr)) * frame_interval),
+                "TRACK_START": float(min(fr) * frame_interval),
+                "TRACK_STOP": float(max(fr) * frame_interval),
+                "TRACK_DISPLACEMENT": disp,
+                "TRACK_X_LOCATION": float(np.mean(xs[members])),
+                "TRACK_Y_LOCATION": float(np.mean(ys[members])),
+                "TRACK_MEAN_SPEED": float(np.mean(speeds)) if speeds else 0.0,
+                "TRACK_MAX_SPEED": float(np.max(speeds)) if speeds else 0.0,
+                "TRACK_MIN_SPEED": float(np.min(speeds)) if speeds else 0.0,
+                "TRACK_MEDIAN_SPEED": float(np.median(speeds)) if speeds else 0.0,
+                "TOTAL_DISTANCE_TRAVELED": total,
+                "CONFINEMENT_RATIO": disp / total if total > 0 else 0.0,
+            }
+        )
 
     segments = []
     seg_members: Dict[int, List[int]] = {}
@@ -180,13 +208,15 @@ def tables(session: TrackingSession, pixel_size: float = 1.0, frame_interval: fl
         seg_members.setdefault(int(seg[g]), []).append(g)
     for sid, members in sorted(seg_members.items()):
         fr = [int(fnum[fidx[g]]) for g in members]
-        segments.append({
-            "SEGMENT_ID": sid,
-            "TRACK_ID": int(track[members[0]]),
-            "START_FRAME": min(fr),
-            "END_FRAME": max(fr),
-            "PARENT_SEGMENT_ID": int(fin["segment_parent"].get(sid, 0)),
-        })
+        segments.append(
+            {
+                "SEGMENT_ID": sid,
+                "TRACK_ID": int(track[members[0]]),
+                "START_FRAME": min(fr),
+                "END_FRAME": max(fr),
+                "PARENT_SEGMENT_ID": int(fin["segment_parent"].get(sid, 0)),
+            }
+        )
     return {"spots": spots, "edges": edges, "tracks": tracks, "segments": segments}
 
 
@@ -239,7 +269,9 @@ def to_trackmate_xml(
     w = out.write
     w('<?xml version="1.0" encoding="UTF-8"?>\n')
     w('<TrackMate version="8.1.6">\n')
-    w(f"  <Log>{_esc('Written by the BioEngine trackmate-tracker app (TrackMate-compatible re-implementation). ' + source)}</Log>\n")
+    w(
+        f"  <Log>{_esc('Written by the BioEngine trackmate-tracker app (TrackMate-compatible re-implementation). ' + source)}</Log>\n"
+    )
     w(f'  <Model spatialunits="{_esc(space_unit)}" timeunits="{_esc(time_unit)}">\n')
     w("    <FeatureDeclarations>\n")
     w(_decl("SpotFeatures", SPOT_FEATURES))
@@ -251,7 +283,9 @@ def to_trackmate_xml(
         w(f'      <SpotsInFrame frame="{fr}">\n')
         for s in by_frame[fr]:
             attrs = " ".join(
-                f"{k}={quoteattr(_fmt(s[k]))}" for k in spot_keys if s.get(k) is not None
+                f"{k}={quoteattr(_fmt(s[k]))}"
+                for k in spot_keys
+                if s.get(k) is not None
             )
             w(f'        <Spot ID="{s["ID"]}" name="{s["name"]}" {attrs} />\n')
         w("      </SpotsInFrame>\n")
@@ -322,7 +356,11 @@ def ctc_segments(frame_of: np.ndarray, edges: List[tuple]) -> tuple:
     nxt = 0
     for i in np.argsort(frame_of, kind="stable"):
         ps = pred.get(int(i), [])
-        if len(ps) == 1 and len(succ[ps[0]]) == 1 and frame_of[i] - frame_of[ps[0]] == 1:
+        if (
+            len(ps) == 1
+            and len(succ[ps[0]]) == 1
+            and frame_of[i] - frame_of[ps[0]] == 1
+        ):
             lab[i] = lab[ps[0]]
             span[int(lab[i])][1] = int(frame_of[i])
             continue
@@ -345,14 +383,18 @@ def to_ctc(session: TrackingSession, masks: Optional[List[np.ndarray]] = None):
     """
     fin = session.finalize()
     offs = np.cumsum([0] + [len(f) for f in session.frames])
-    frame_of = np.asarray(session.frame_numbers)[fin["spot_frame_index"]] if offs[-1] else np.zeros(0, int)
+    frame_of = (
+        np.asarray(session.frame_numbers)[fin["spot_frame_index"]]
+        if offs[-1]
+        else np.zeros(0, int)
+    )
     lab, rows = ctc_segments(frame_of, fin["edges"])
     text = "".join(f"{l} {b} {e} {p}\n" for l, b, e, p in rows)
     if masks == "maps":
         maps = {}
         for fi, f in enumerate(session.frames):
             maps[int(session.frame_numbers[fi])] = {
-                int(l): int(c) for l, c in zip(f.labels, lab[offs[fi]: offs[fi + 1]])
+                int(l): int(c) for l, c in zip(f.labels, lab[offs[fi] : offs[fi + 1]])
             }
         return text, maps
     out_masks = None
@@ -361,6 +403,6 @@ def to_ctc(session: TrackingSession, masks: Optional[List[np.ndarray]] = None):
         for fi, m in enumerate(masks):
             f = session.frames[fi]
             lut = np.zeros(int(m.max()) + 1 if m.size else 1, np.uint32)
-            lut[f.labels] = lab[offs[fi]: offs[fi + 1]]
+            lut[f.labels] = lab[offs[fi] : offs[fi + 1]]
             out_masks.append(lut[m])
     return text, out_masks

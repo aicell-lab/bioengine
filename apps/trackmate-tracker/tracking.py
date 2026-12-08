@@ -74,7 +74,9 @@ class TrackerParams:
         self.gap_closing_max_distance = float(self.gap_closing_max_distance or d)
         self.splitting_max_distance = float(self.splitting_max_distance or d)
         self.merging_max_distance = float(self.merging_max_distance or d)
-        self.kalman_initial_search_radius = float(self.kalman_initial_search_radius or d)
+        self.kalman_initial_search_radius = float(
+            self.kalman_initial_search_radius or d
+        )
         if self.tracker == "simple_lap":
             # TrackMate's "Simple LAP tracker": linking + gap closing, no split/merge.
             self.allow_splitting = False
@@ -99,17 +101,23 @@ class FrameSpots:
     yx: np.ndarray  # (n, 2) float64 centroid, pixel units
     area: np.ndarray  # (n,) float64 pixel count
     mean_intensity: Optional[np.ndarray] = None  # (n,) float64
-    ids: np.ndarray = field(default_factory=lambda: np.zeros(0, np.int64))  # global spot ids
+    ids: np.ndarray = field(
+        default_factory=lambda: np.zeros(0, np.int64)
+    )  # global spot ids
 
     def __len__(self) -> int:
         return len(self.labels)
 
 
-def extract_spots(mask: np.ndarray, frame: int, image: Optional[np.ndarray] = None) -> FrameSpots:
+def extract_spots(
+    mask: np.ndarray, frame: int, image: Optional[np.ndarray] = None
+) -> FrameSpots:
     """One spot per non-zero label of a 2D instance mask (centroid, area, intensity)."""
     mask = np.asarray(mask)
     if mask.ndim != 2:
-        raise ValueError(f"label mask for frame {frame} must be 2D (Y, X), got shape {mask.shape}")
+        raise ValueError(
+            f"label mask for frame {frame} must be 2D (Y, X), got shape {mask.shape}"
+        )
     if not np.issubdtype(mask.dtype, np.integer):
         if mask.dtype == bool:
             mask = mask.astype(np.int64)
@@ -128,7 +136,13 @@ def extract_spots(mask: np.ndarray, frame: int, image: Optional[np.ndarray] = No
     labels = np.nonzero(count)[0]
     labels = labels[labels > 0].astype(np.int64)
     if len(labels) == 0:
-        return FrameSpots(frame, labels, np.zeros((0, 2)), np.zeros(0), None if image is None else np.zeros(0))
+        return FrameSpots(
+            frame,
+            labels,
+            np.zeros((0, 2)),
+            np.zeros(0),
+            None if image is None else np.zeros(0),
+        )
     h, w = mask.shape
     ys = np.repeat(np.arange(h, dtype=np.float64), w)
     xs = np.tile(np.arange(w, dtype=np.float64), h)
@@ -139,8 +153,15 @@ def extract_spots(mask: np.ndarray, frame: int, image: Optional[np.ndarray] = No
     if image is not None:
         image = np.asarray(image)
         if image.shape != mask.shape:
-            raise ValueError(f"image shape {image.shape} != mask shape {mask.shape} at frame {frame}")
-        mean_int = np.bincount(flat, weights=image.ravel().astype(np.float64), minlength=nbins)[labels] / area
+            raise ValueError(
+                f"image shape {image.shape} != mask shape {mask.shape} at frame {frame}"
+            )
+        mean_int = (
+            np.bincount(
+                flat, weights=image.ravel().astype(np.float64), minlength=nbins
+            )[labels]
+            / area
+        )
     return FrameSpots(frame, labels, np.stack([cy, cx], axis=1), area, mean_int)
 
 
@@ -152,7 +173,9 @@ def extract_spots(mask: np.ndarray, frame: int, image: Optional[np.ndarray] = No
 def _alternative_cost(costs: np.ndarray, percentile: float) -> float:
     if costs.size == 0:
         return 1.0
-    return float(ALTERNATIVE_COST_FACTOR * np.percentile(costs, percentile, method="lower"))
+    return float(
+        ALTERNATIVE_COST_FACTOR * np.percentile(costs, percentile, method="lower")
+    )
 
 
 def solve_lap(
@@ -184,7 +207,10 @@ def solve_lap(
     rows = np.concatenate([r, np.arange(n), n + np.arange(m), n + c])
     cols = np.concatenate([c, m + np.arange(n), np.arange(m), m + r])
     lr_cost = w.min() if len(w) else 0.0
-    data = np.concatenate([w, np.full(n, alt), np.full(m, alt), np.full(len(r), lr_cost)]) + eps
+    data = (
+        np.concatenate([w, np.full(n, alt), np.full(m, alt), np.full(len(r), lr_cost)])
+        + eps
+    )
     mat = coo_matrix((data, (rows, cols)), shape=(n + m, m + n)).tocsr()
     row_ind, col_ind = min_weight_full_bipartite_matching(mat)
     return [(int(i), int(j)) for i, j in zip(row_ind, col_ind) if i < n and j < m]
@@ -209,11 +235,17 @@ class _Kalman:
     F = np.array([[1, 0, 1, 0], [0, 1, 0, 1], [0, 0, 1, 0], [0, 0, 0, 1]], np.float64)
     H = np.array([[1, 0, 0, 0], [0, 1, 0, 0]], np.float64)
 
-    def __init__(self, yx: np.ndarray, velocity: np.ndarray, process_std: float, measurement_std: float):
+    def __init__(
+        self,
+        yx: np.ndarray,
+        velocity: np.ndarray,
+        process_std: float,
+        measurement_std: float,
+    ):
         self.x = np.concatenate([yx, velocity]).astype(np.float64)
-        self.P = np.eye(4) * (process_std ** 2)
-        self.Q = np.eye(4) * (process_std ** 2)
-        self.R = np.eye(2) * (measurement_std ** 2)
+        self.P = np.eye(4) * (process_std**2)
+        self.Q = np.eye(4) * (process_std**2)
+        self.R = np.eye(2) * (measurement_std**2)
 
     def predict(self) -> np.ndarray:
         self.x = self.F @ self.x
@@ -259,23 +291,38 @@ class TrackingSession:
         self.frames: List[FrameSpots] = []
         self.frame_numbers: List[int] = []
         self.live_ids: List[np.ndarray] = []  # per frame, per spot live track id
-        self.live_edges: List[Tuple[int, int, int, int, float]] = []  # (fi, si, fj, sj, cost)
+        self.live_edges: List[Tuple[int, int, int, int, float]] = (
+            []
+        )  # (fi, si, fj, sj, cost)
         self._tracks: Dict[int, _LiveTrack] = {}
         self._next_track = 1
         self._next_spot = 0
-        self._orphans: List[int] = []  # Kalman: spot indices of the previous frame without a track
-        self._fresh_ids: Dict[Tuple[int, int], int] = {}  # (frame index, spot) -> id given by finalize
+        self._orphans: List[int] = (
+            []
+        )  # Kalman: spot indices of the previous frame without a track
+        self._fresh_ids: Dict[Tuple[int, int], int] = (
+            {}
+        )  # (frame index, spot) -> id given by finalize
         self.final: Optional[dict] = None
 
     # ---- streaming ----
 
-    def add_frame(self, mask: np.ndarray, frame: Optional[int] = None, image: Optional[np.ndarray] = None) -> dict:
+    def add_frame(
+        self,
+        mask: np.ndarray,
+        frame: Optional[int] = None,
+        image: Optional[np.ndarray] = None,
+    ) -> dict:
         t0 = time.perf_counter()
         frame = len(self.frames) if frame is None else int(frame)
         if self.frame_numbers and frame <= self.frame_numbers[-1]:
-            raise ValueError(f"frame {frame} is not after the last frame {self.frame_numbers[-1]}")
+            raise ValueError(
+                f"frame {frame} is not after the last frame {self.frame_numbers[-1]}"
+            )
         spots = extract_spots(mask, frame, image)
-        spots.ids = np.arange(self._next_spot, self._next_spot + len(spots), dtype=np.int64)
+        spots.ids = np.arange(
+            self._next_spot, self._next_spot + len(spots), dtype=np.int64
+        )
         self._next_spot += len(spots)
         fi = len(self.frames)
         self.frames.append(spots)
@@ -294,7 +341,10 @@ class TrackingSession:
             "label_to_track": {int(l): int(i) for l, i in zip(spots.labels, ids)},
             "n_active_tracks": len(self._tracks),
             "final": self.params.tracker == "kalman",
-            "timing_ms": {"spots": round((t1 - t0) * 1e3, 3), "link": round((t2 - t1) * 1e3, 3)},
+            "timing_ms": {
+                "spots": round((t1 - t0) * 1e3, 3),
+                "link": round((t2 - t1) * 1e3, 3),
+            },
         }
 
     def _new_track(self, fi: int, si: int, kalman: Optional[_Kalman] = None) -> int:
@@ -312,26 +362,37 @@ class TrackingSession:
         ids = np.zeros(len(cur), np.int64)
         # Candidate sources: tracks whose last spot is within max_frame_gap frames.
         cand = [
-            tr for tr in self._tracks.values()
+            tr
+            for tr in self._tracks.values()
             if self._dframe(tr.last_frame_index, fi) <= p.max_frame_gap
         ]
         if cand and len(cur):
-            src = np.array([self.frames[tr.last_frame_index].yx[tr.last_spot] for tr in cand])
+            src = np.array(
+                [self.frames[tr.last_frame_index].yx[tr.last_spot] for tr in cand]
+            )
             gaps = np.array([self._dframe(tr.last_frame_index, fi) for tr in cand])
             cost = _sqdist(src, cur.yx)
             # Direct links use max_link_distance; gap closings their own cutoff.
-            lim = np.where(gaps == 1, p.max_link_distance ** 2, p.gap_closing_max_distance ** 2)
+            lim = np.where(
+                gaps == 1, p.max_link_distance**2, p.gap_closing_max_distance**2
+            )
             cost = np.where(cost <= lim[:, None], cost, np.inf)
             cutoff = max(p.max_link_distance, p.gap_closing_max_distance) ** 2
             for i, j in solve_lap(cost, cutoff):
                 tr = cand[i]
                 ids[j] = tr.track_id
-                self.live_edges.append((tr.last_frame_index, tr.last_spot, fi, j, float(cost[i, j])))
+                self.live_edges.append(
+                    (tr.last_frame_index, tr.last_spot, fi, j, float(cost[i, j]))
+                )
                 tr.last_frame_index, tr.last_spot = fi, j
         for j in np.nonzero(ids == 0)[0]:
             ids[j] = self._new_track(fi, int(j))
         # Retire tracks that no later frame can continue.
-        for tid in [t for t, tr in self._tracks.items() if self._dframe(tr.last_frame_index, fi) >= p.max_frame_gap]:
+        for tid in [
+            t
+            for t, tr in self._tracks.items()
+            if self._dframe(tr.last_frame_index, fi) >= p.max_frame_gap
+        ]:
             del self._tracks[tid]
         return ids
 
@@ -345,30 +406,46 @@ class TrackingSession:
         measurement_std = max(radius / 10.0, 1e-3)
         # 1. Existing tracks: predict, then link predictions to spots.
         # Tracks too long unseen for this frame cannot continue: retire them.
-        for tid in [t for t, tr in self._tracks.items() if self._dframe(tr.last_frame_index, fi) > p.max_frame_gap]:
+        for tid in [
+            t
+            for t, tr in self._tracks.items()
+            if self._dframe(tr.last_frame_index, fi) > p.max_frame_gap
+        ]:
             del self._tracks[tid]
         active = list(self._tracks.values())
         steps = self._dframe(fi - 1, fi) if fi > 0 else 1
         if active:
-            pred = np.array([[tr.kalman.predict() for _ in range(steps)][-1] for tr in active])
+            pred = np.array(
+                [[tr.kalman.predict() for _ in range(steps)][-1] for tr in active]
+            )
             if len(cur):
                 cost = _sqdist(pred, cur.yx)
-                for i, j in solve_lap(cost, p.max_link_distance ** 2):
+                for i, j in solve_lap(cost, p.max_link_distance**2):
                     tr = active[i]
                     tr.kalman.update(cur.yx[j])
                     ids[j] = tr.track_id
                     free[j] = False
-                    self.live_edges.append((tr.last_frame_index, tr.last_spot, fi, j, float(cost[i, j])))
+                    self.live_edges.append(
+                        (tr.last_frame_index, tr.last_spot, fi, j, float(cost[i, j]))
+                    )
                     tr.last_frame_index, tr.last_spot, tr.occluded = fi, j, 0
             for tr in active:
-                if tr.last_frame_index != fi and self._dframe(tr.last_frame_index, fi) >= p.max_frame_gap:
+                if (
+                    tr.last_frame_index != fi
+                    and self._dframe(tr.last_frame_index, fi) >= p.max_frame_gap
+                ):
                     del self._tracks[tr.track_id]
         # 2. Orphans of the previous frame: link to the remaining spots and seed a filter.
-        if fi > 0 and self._orphans and free.any() and self._dframe(fi - 1, fi) <= p.max_frame_gap:
+        if (
+            fi > 0
+            and self._orphans
+            and free.any()
+            and self._dframe(fi - 1, fi) <= p.max_frame_gap
+        ):
             prev = self.frames[fi - 1]
             js = np.nonzero(free)[0]
             cost = _sqdist(prev.yx[self._orphans], cur.yx[js])
-            for a, b in solve_lap(cost, p.kalman_initial_search_radius ** 2):
+            for a, b in solve_lap(cost, p.kalman_initial_search_radius**2):
                 si, j = self._orphans[a], int(js[b])
                 # The seed velocity is per frame: a link across skipped frame
                 # numbers spans `steps` frames, so divide by it and predict
@@ -426,14 +503,18 @@ class TrackingSession:
         back = {k: fi for fi, k in enumerate(slot)}
         lt = LapTrack(
             metric="sqeuclidean",
-            cutoff=p.max_link_distance ** 2,
+            cutoff=p.max_link_distance**2,
             gap_closing_metric="sqeuclidean",
-            gap_closing_cutoff=(p.gap_closing_max_distance ** 2) if p.max_frame_gap >= 2 else False,
+            gap_closing_cutoff=(
+                (p.gap_closing_max_distance**2) if p.max_frame_gap >= 2 else False
+            ),
             gap_closing_max_frame_count=p.max_frame_gap,
             splitting_metric="sqeuclidean",
-            splitting_cutoff=(p.splitting_max_distance ** 2) if p.allow_splitting else False,
+            splitting_cutoff=(
+                (p.splitting_max_distance**2) if p.allow_splitting else False
+            ),
             merging_metric="sqeuclidean",
-            merging_cutoff=(p.merging_max_distance ** 2) if p.allow_merging else False,
+            merging_cutoff=(p.merging_max_distance**2) if p.allow_merging else False,
             alternative_cost_factor=ALTERNATIVE_COST_FACTOR,
             alternative_cost_percentile=ALTERNATIVE_COST_PERCENTILE,
         )
@@ -457,8 +538,16 @@ class TrackingSession:
             a, b = gid(fa, sa), gid(fb, sb)
             succ.setdefault(a, []).append(b)
             pred.setdefault(b, []).append(a)
-        frame_of = np.repeat(np.arange(nf), [len(f) for f in self.frames]) if n else np.zeros(0, int)
-        local_of = np.concatenate([np.arange(len(f)) for f in self.frames]) if n else np.zeros(0, int)
+        frame_of = (
+            np.repeat(np.arange(nf), [len(f) for f in self.frames])
+            if n
+            else np.zeros(0, int)
+        )
+        local_of = (
+            np.concatenate([np.arange(len(f)) for f in self.frames])
+            if n
+            else np.zeros(0, int)
+        )
         yx = np.concatenate([f.yx for f in self.frames]) if n else np.zeros((0, 2))
         live = np.concatenate(self.live_ids) if n else np.zeros(0, np.int64)
 
@@ -520,7 +609,11 @@ class TrackingSession:
                 tid = self._fresh_ids[key]
             claimed.add(tid)
             track_of_root[r] = tid
-        track = np.array([track_of_root[int(r)] for r in roots], np.int64) if n else np.zeros(0, np.int64)
+        track = (
+            np.array([track_of_root[int(r)] for r in roots], np.int64)
+            if n
+            else np.zeros(0, np.int64)
+        )
         # Every live id whose spots did not all keep it: {live id: [final ids]}.
         finals: Dict[int, set] = {}
         for i in range(n):

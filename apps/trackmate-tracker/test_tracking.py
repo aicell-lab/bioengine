@@ -23,7 +23,7 @@ def disc_mask(shape, centers, r=4, labels=None):
     m = np.zeros(shape, np.int32)
     yy, xx = np.indices(shape)
     for k, (y, x) in enumerate(centers):
-        lab = (labels[k] if labels is not None else k + 1)
+        lab = labels[k] if labels is not None else k + 1
         m[(yy - y) ** 2 + (xx - x) ** 2 <= r * r] = lab
     return m
 
@@ -60,7 +60,10 @@ def test_solve_lap_respects_cutoff_and_empty():
 @pytest.mark.parametrize("tracker", ["lap", "simple_lap", "kalman"])
 def test_parallel_movers_keep_their_ids(tracker):
     shape = (64, 96)
-    masks = [disc_mask(shape, [(16, 10 + 3 * t), (48, 80 - 3 * t)], labels=[7, 3]) for t in range(12)]
+    masks = [
+        disc_mask(shape, [(16, 10 + 3 * t), (48, 80 - 3 * t)], labels=[7, 3])
+        for t in range(12)
+    ]
     s, live = run(masks, tracker=tracker, max_link_distance=6)
     maps = tracks_by_first_label(s)
     assert len({m[7] for m in maps}) == 1 and len({m[3] for m in maps}) == 1
@@ -75,7 +78,10 @@ def _crossing_movie():
     # position and 6 px from its own, so a linker without a motion model
     # swaps them; a constant-velocity prediction does not.
     shape = (60, 90)
-    return [disc_mask(shape, [(30, 13 + 6 * t), (33, 67 - 6 * t)], r=1, labels=[1, 2]) for t in range(10)]
+    return [
+        disc_mask(shape, [(30, 13 + 6 * t), (33, 67 - 6 * t)], r=1, labels=[1, 2])
+        for t in range(10)
+    ]
 
 
 def _keeps_lines(s):
@@ -102,9 +108,16 @@ def test_gap_is_closed_within_max_frame_gap(tracker):
     masks = []
     for t in range(10):
         centers = [(20, 10 + 5 * t)]
-        masks.append(disc_mask(shape, centers) if t not in (4, 5) else np.zeros(shape, np.int32))
-    s, _ = run(masks, tracker=tracker, max_link_distance=8, max_frame_gap=3,
-               gap_closing_max_distance=20)
+        masks.append(
+            disc_mask(shape, centers) if t not in (4, 5) else np.zeros(shape, np.int32)
+        )
+    s, _ = run(
+        masks,
+        tracker=tracker,
+        max_link_distance=8,
+        max_frame_gap=3,
+        gap_closing_max_distance=20,
+    )
     ids = {s.label_to_track(i)[1] for i in range(10) if i not in (4, 5)}
     assert len(ids) == 1, ids
     _assert_one_id_per_track(s)
@@ -114,9 +127,21 @@ def test_gap_is_closed_within_max_frame_gap(tracker):
 def test_gap_one_frame_too_long_is_not_closed(tracker):
     # The same movie with max_frame_gap=2 must NOT bridge 3 -> 6.
     shape = (40, 120)
-    masks = [disc_mask(shape, [(20, 10 + 5 * t)]) if t not in (4, 5) else np.zeros(shape, np.int32)
-             for t in range(10)]
-    s, _ = run(masks, tracker=tracker, max_link_distance=8, max_frame_gap=2, gap_closing_max_distance=20)
+    masks = [
+        (
+            disc_mask(shape, [(20, 10 + 5 * t)])
+            if t not in (4, 5)
+            else np.zeros(shape, np.int32)
+        )
+        for t in range(10)
+    ]
+    s, _ = run(
+        masks,
+        tracker=tracker,
+        max_link_distance=8,
+        max_frame_gap=2,
+        gap_closing_max_distance=20,
+    )
     ids = {s.label_to_track(i)[1] for i in range(10) if i not in (4, 5)}
     assert len(ids) == 2, ids
 
@@ -128,8 +153,14 @@ def test_skipped_frame_numbers_count_as_gaps(tracker):
     nums = [0, 1, 3, 4]
     masks = [disc_mask(shape, [(20, 10 + 5 * t)]) for t in nums]
     for gap, n_ids in ((2, 1), (1, 2)):
-        s = TrackingSession(TrackerParams(tracker=tracker, max_link_distance=8, max_frame_gap=gap,
-                                          gap_closing_max_distance=20))
+        s = TrackingSession(
+            TrackerParams(
+                tracker=tracker,
+                max_link_distance=8,
+                max_frame_gap=gap,
+                gap_closing_max_distance=20,
+            )
+        )
         for t, m in zip(nums, masks):
             s.add_frame(m, frame=t)
         assert len({s.label_to_track(i)[1] for i in range(4)}) == n_ids, (gap, tracker)
@@ -142,8 +173,14 @@ def test_kalman_seed_velocity_is_per_frame_across_skipped_frame_numbers():
     # the cell at frame 3 by 8 px, beyond max_link_distance.
     shape = (40, 120)
     nums = [0, 2, 3, 4, 5]
-    s = TrackingSession(TrackerParams(tracker="kalman", max_link_distance=5, max_frame_gap=2,
-                                      kalman_initial_search_radius=20))
+    s = TrackingSession(
+        TrackerParams(
+            tracker="kalman",
+            max_link_distance=5,
+            max_frame_gap=2,
+            kalman_initial_search_radius=20,
+        )
+    )
     for t in nums:
         s.add_frame(disc_mask(shape, [(20, 10 + 8 * t)]), frame=t)
     assert len({s.label_to_track(i)[1] for i in range(len(nums))}) == 1
@@ -151,9 +188,21 @@ def test_kalman_seed_velocity_is_per_frame_across_skipped_frame_numbers():
 
 def test_gap_longer_than_max_frame_gap_is_not_closed():
     shape = (40, 120)
-    masks = [disc_mask(shape, [(20, 10 + 5 * t)]) if t not in (3, 4, 5) else np.zeros(shape, np.int32)
-             for t in range(10)]
-    s, _ = run(masks, tracker="lap", max_link_distance=8, max_frame_gap=2, gap_closing_max_distance=30)
+    masks = [
+        (
+            disc_mask(shape, [(20, 10 + 5 * t)])
+            if t not in (3, 4, 5)
+            else np.zeros(shape, np.int32)
+        )
+        for t in range(10)
+    ]
+    s, _ = run(
+        masks,
+        tracker="lap",
+        max_link_distance=8,
+        max_frame_gap=2,
+        gap_closing_max_distance=30,
+    )
     ids = {s.label_to_track(i)[1] for i in range(10) if i not in (3, 4, 5)}
     assert len(ids) == 2
 
@@ -166,7 +215,9 @@ def _division_movie():
             masks.append(disc_mask(shape, [(30, 30)], labels=[1]))
         else:
             d = 4 + 2 * (t - 5)
-            masks.append(disc_mask(shape, [(30, 30 - d), (30, 30 + d)], r=3, labels=[2, 3]))
+            masks.append(
+                disc_mask(shape, [(30, 30 - d), (30, 30 + d)], r=3, labels=[2, 3])
+            )
     return masks
 
 
@@ -176,7 +227,10 @@ def test_lap_detects_division_and_ctc_parent():
     tabs = tables(s)
     assert sum(t["NUMBER_SPLITS"] for t in tabs["tracks"]) == 1
     # mother and both daughters form ONE TrackMate track
-    assert len({s.label_to_track(i)[l] for i in range(10) for l in s.label_to_track(i)}) == 1
+    assert (
+        len({s.label_to_track(i)[l] for i in range(10) for l in s.label_to_track(i)})
+        == 1
+    )
     text, _ = to_ctc(s)
     rows = [tuple(map(int, l.split())) for l in text.strip().splitlines()]
     assert len(rows) == 3
@@ -200,7 +254,10 @@ def test_shuffled_frames_score_worse_than_true_order():
     rng = np.random.default_rng(0)
     shape = (100, 100)
     starts = rng.uniform(15, 85, size=(6, 2))
-    masks = [disc_mask(shape, [tuple(p + [0, 1.5 * t]) for p in starts], r=3) for t in range(10)]
+    masks = [
+        disc_mask(shape, [tuple(p + [0, 1.5 * t]) for p in starts], r=3)
+        for t in range(10)
+    ]
     s, _ = run(masks, tracker="lap", max_link_distance=4)
     order = rng.permutation(10)
     s2, _ = run([masks[i] for i in order], tracker="lap", max_link_distance=4)
@@ -296,21 +353,34 @@ def test_provider_spec_and_output_conversion():
 
 def test_fit_to_axes_grid_channels_and_fixed():
     img = np.arange(700 * 1100, dtype=np.float32).reshape(700, 1100)
-    axes = [{"type": "batch"}, {"type": "channel", "channel_names": ["a", "b", "c"]},
-            {"id": "y", "type": "space", "size": {"min": 64, "step": 8}},
-            {"id": "x", "type": "space", "size": {"min": 64, "step": 8}}]
+    axes = [
+        {"type": "batch"},
+        {"type": "channel", "channel_names": ["a", "b", "c"]},
+        {"id": "y", "type": "space", "size": {"min": 64, "step": 8}},
+        {"id": "x", "type": "space", "size": {"min": 64, "step": 8}},
+    ]
     x = fit_to_axes(img, axes)
     assert x.shape == (1, 3, 704, 1104)
     assert np.array_equal(x[0, 2, :700, :1100], img)
     # a fixed size larger than the image pads; smaller is refused
-    fixed = [{"type": "batch"}, {"type": "channel", "channel_names": ["c"]},
-             {"id": "y", "size": 1024}, {"id": "x", "size": 1024}]
+    fixed = [
+        {"type": "batch"},
+        {"type": "channel", "channel_names": ["c"]},
+        {"id": "y", "size": 1024},
+        {"id": "x", "size": 1024},
+    ]
     assert fit_to_axes(np.zeros((700, 900)), fixed).shape == (1, 1, 1024, 1024)
     with pytest.raises(ValueError):
         fit_to_axes(np.zeros((700, 1100)), fixed)
     # no channel axis
-    assert fit_to_axes(np.zeros((70, 70)), [{"type": "batch"}, {"id": "y", "size": {"min": 16, "step": 16}},
-                                            {"id": "x", "size": {"min": 16, "step": 16}}]).shape == (1, 80, 80)
+    assert fit_to_axes(
+        np.zeros((70, 70)),
+        [
+            {"type": "batch"},
+            {"id": "y", "size": {"min": 16, "step": 16}},
+            {"id": "x", "size": {"min": 16, "step": 16}},
+        ],
+    ).shape == (1, 80, 80)
 
 
 # ---------------------------------------------------------------- final ids

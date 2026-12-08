@@ -37,17 +37,25 @@ def normalize_provider(spec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any
     if spec is None:
         return None
     if not isinstance(spec, dict):
-        raise ValueError("segmentation must be a dict such as {'type': 'model-runner', 'model_id': '...'}")
+        raise ValueError(
+            "segmentation must be a dict such as {'type': 'model-runner', 'model_id': '...'}"
+        )
     spec = dict(spec)
     ptype = spec.get("type")
     if ptype not in PROVIDER_TYPES:
-        raise ValueError(f"segmentation.type must be one of {PROVIDER_TYPES}, got {ptype!r}")
+        raise ValueError(
+            f"segmentation.type must be one of {PROVIDER_TYPES}, got {ptype!r}"
+        )
     if ptype == "model-runner" and not spec.get("model_id"):
-        raise ValueError("segmentation.model_id is required for the model-runner provider")
+        raise ValueError(
+            "segmentation.model_id is required for the model-runner provider"
+        )
     if ptype == "service":
         for k in ("service_id", "method"):
             if not spec.get(k):
-                raise ValueError(f"segmentation.{k} is required for the service provider")
+                raise ValueError(
+                    f"segmentation.{k} is required for the service provider"
+                )
     spec.setdefault("service_id", DEFAULT_SERVICE_IDS.get(ptype))
     spec.setdefault("kwargs", {})
     if not isinstance(spec["kwargs"], dict):
@@ -123,7 +131,9 @@ def fit_to_axes(image: np.ndarray, axes: list) -> np.ndarray:
     if img.ndim == 2:
         img = img[None]
     if img.ndim != 3:
-        raise ValueError(f"image must be (Y, X) or (C, Y, X), got shape {np.asarray(image).shape}")
+        raise ValueError(
+            f"image must be (Y, X) or (C, Y, X), got shape {np.asarray(image).shape}"
+        )
     c, h, w = img.shape
     ids = [(a.get("id") or a.get("type")) for a in axes]
     if any(i in ("z",) for i in ids):
@@ -140,7 +150,11 @@ def fit_to_axes(image: np.ndarray, axes: list) -> np.ndarray:
         k = a.get("id") or a.get("type")
         if k == "channel" or a.get("type") == "channel":
             names = a.get("channel_names")
-            want_c = len(names) if isinstance(names, list) else (a.get("size") if isinstance(a.get("size"), int) else c)
+            want_c = (
+                len(names)
+                if isinstance(names, list)
+                else (a.get("size") if isinstance(a.get("size"), int) else c)
+            )
     if want_c is not None and want_c != c:
         if c != 1:
             raise ValueError(f"the model takes {want_c} channels and the image has {c}")
@@ -148,8 +162,11 @@ def fit_to_axes(image: np.ndarray, axes: list) -> np.ndarray:
     parts = []
     for a in axes:
         k = a.get("id") or a.get("type")
-        parts.append("c" if (k == "channel" or a.get("type") == "channel") else
-                     "b" if (k == "batch" or a.get("type") == "batch") else k)
+        parts.append(
+            "c"
+            if (k == "channel" or a.get("type") == "channel")
+            else "b" if (k == "batch" or a.get("type") == "batch") else k
+        )
     arr = src.astype(np.float32)
     if "c" not in parts:
         arr = arr[0]
@@ -189,7 +206,9 @@ class SegmentationClient:
         attempts = int(spec.get("retries", 2)) + 1
         for attempt in range(attempts):
             try:
-                return await asyncio.wait_for(self._segment(spec, image), timeout=float(spec["timeout_s"]))
+                return await asyncio.wait_for(
+                    self._segment(spec, image), timeout=float(spec["timeout_s"])
+                )
             except (ValueError, KeyError, TypeError):
                 raise  # the provider answered, and the answer is unusable: retrying cannot help
             except Exception:
@@ -209,7 +228,9 @@ class SegmentationClient:
         elif ptype == "model-finetune":
             res = await svc.infer(input_arrays=[image], **self._finetune_kwargs(spec))
             if not isinstance(res, list) or not res:
-                raise RuntimeError(f"model-finetune returned {type(res).__name__}, expected a non-empty list")
+                raise RuntimeError(
+                    f"model-finetune returned {type(res).__name__}, expected a non-empty list"
+                )
             out = res[0]
         else:
             fn = getattr(svc, spec["method"])
@@ -219,7 +240,14 @@ class SegmentationClient:
     @staticmethod
     def _finetune_kwargs(spec: Dict[str, Any]) -> Dict[str, Any]:
         kw = dict(spec["kwargs"])
-        for k in ("model_type", "session_id", "model_id", "model_token", "min_size", "postprocessing"):
+        for k in (
+            "model_type",
+            "session_id",
+            "model_id",
+            "model_token",
+            "min_size",
+            "postprocessing",
+        ):
             if spec.get(k) is not None:
                 kw[k] = spec[k]
         return kw
@@ -229,8 +257,16 @@ class SegmentationClient:
         if key not in self._services:
             rdf = await svc.get_model_rdf(model_id=model_id)
             ins = rdf.get("inputs") or []
-            axes = ins[0].get("axes") if len(ins) == 1 and isinstance(ins[0], dict) else None
-            self._services[key] = axes if isinstance(axes, list) and all(isinstance(a, dict) for a in axes) else None
+            axes = (
+                ins[0].get("axes")
+                if len(ins) == 1 and isinstance(ins[0], dict)
+                else None
+            )
+            self._services[key] = (
+                axes
+                if isinstance(axes, list) and all(isinstance(a, dict) for a in axes)
+                else None
+            )
         return self._services[key]
 
     async def _model_runner(self, svc, spec: Dict[str, Any], image: np.ndarray):
@@ -240,19 +276,31 @@ class SegmentationClient:
             axes = await self._input_axes(svc, spec["model_id"])
             if axes is not None:
                 x = fit_to_axes(np.squeeze(image), axes)
-        request_id = await svc.infer(model_id=spec["model_id"], inputs=x, **spec["kwargs"])
+        request_id = await svc.infer(
+            model_id=spec["model_id"], inputs=x, **spec["kwargs"]
+        )
         delay = 0.05
         t_end = time.monotonic() + float(spec["timeout_s"])
         while True:
             st = await svc.get_infer_status(request_id)
             state = st.get("state")
-            if state == "completed" or (st.get("result") is not None and state not in ("failed", "cancelled")):
+            if state == "completed" or (
+                st.get("result") is not None and state not in ("failed", "cancelled")
+            ):
                 result = st.get("result") or {}
                 if isinstance(result, dict) and "error" in result and len(result) == 1:
                     raise RuntimeError(f"model-runner failed: {result['error']}")
-                return {"__crop__": (h, w), **result} if isinstance(result, dict) else result
+                return (
+                    {"__crop__": (h, w), **result}
+                    if isinstance(result, dict)
+                    else result
+                )
             if state in ("failed", "cancelled"):
-                err = (st.get("result") or {}).get("error") if isinstance(st.get("result"), dict) else None
+                err = (
+                    (st.get("result") or {}).get("error")
+                    if isinstance(st.get("result"), dict)
+                    else None
+                )
                 raise RuntimeError(f"model-runner request {request_id} {state}: {err}")
             if time.monotonic() > t_end:
                 raise TimeoutError(f"model-runner request {request_id} still {state}")
@@ -269,12 +317,22 @@ class SegmentationClient:
         if isinstance(out, dict):
             if key is not None:
                 if key not in out:
-                    raise KeyError(f"segmentation output has no key {key!r}; keys: {sorted(out)}")
+                    raise KeyError(
+                        f"segmentation output has no key {key!r}; keys: {sorted(out)}"
+                    )
                 val = out[key]
             else:
-                cands = {k: v for k, v in out.items() if isinstance(v, (np.ndarray, str, list))}
+                cands = {
+                    k: v
+                    for k, v in out.items()
+                    if isinstance(v, (np.ndarray, str, list))
+                }
                 # Prefer integer arrays (instance labels) when there are several outputs.
-                ints = [k for k, v in cands.items() if isinstance(v, np.ndarray) and np.issubdtype(v.dtype, np.integer)]
+                ints = [
+                    k
+                    for k, v in cands.items()
+                    if isinstance(v, np.ndarray) and np.issubdtype(v.dtype, np.integer)
+                ]
                 if len(cands) == 1:
                     val = next(iter(cands.values()))
                 elif len(ints) == 1:
@@ -295,11 +353,15 @@ class SegmentationClient:
         if spec.get("output_channel") is not None:
             val = np.squeeze(val)
             if val.ndim != 3:
-                raise ValueError(f"output_channel needs a (C, Y, X) output, got shape {val.shape}")
+                raise ValueError(
+                    f"output_channel needs a (C, Y, X) output, got shape {val.shape}"
+                )
             val = val[int(spec["output_channel"])]
         mask = to_label_mask(val, spec.get("threshold"))
         if crop is not None:
             if mask.shape[0] < crop[0] or mask.shape[1] < crop[1]:
-                raise ValueError(f"segmentation output {mask.shape} is smaller than the image {tuple(crop)}")
+                raise ValueError(
+                    f"segmentation output {mask.shape} is smaller than the image {tuple(crop)}"
+                )
             mask = mask[: crop[0], : crop[1]]
         return mask
