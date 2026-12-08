@@ -13,8 +13,9 @@ Public surface used by ``EntryDeployment``:
   against a non-public Hypha fetches models from that server
 * ``await cache.get_model_package(model_id, stage, allow_unpublished, cache,
   workspace)`` — returns a :class:`BioimageioPackage` ready to use in an
-  ``async with``. Models live under ``<cache_dir>/<workspace>/<alias>``, so
-  one alias in two workspaces is two cache entries
+  ``async with``. Models live under ``<cache_dir>/.ws-<workspace>/<alias>``,
+  so one alias in two workspaces is two cache entries. The dot is load-
+  bearing: see :attr:`ModelCache.WORKSPACE_DIR_PREFIX`
 * ``cache.client`` — the shared ``httpx.AsyncClient`` for downloads
 * ``cache._get_url_with_retry(url, params)`` — exposed because the entry
   uses the same retry/backoff for RDF and documentation fetches
@@ -154,6 +155,23 @@ class ModelCache:
     #: always passes its own ``server_url``; this only keeps the module
     #: importable and unit-testable on its own.
     DEFAULT_SERVER_URL = "https://hypha.aicell.io"
+    #: Prefix of the per-workspace directory under ``cache_dir``. It starts
+    #: with a dot ON PURPOSE, and the reason is a rolling update, not taste.
+    #:
+    #: Every replica of one ``application_id`` shares ``cache_dir``, and a
+    #: Helm or Ray Serve rolling update runs old-code and new-code replicas
+    #: side by side. Old code keys the cache by bare alias, one level down,
+    #: and BOTH of its directory scans (the LRU accounting and the startup
+    #: validation) skip any entry whose name starts with ``.``. A plain
+    #: ``<cache_dir>/bioimage-io/`` would therefore be read by an old replica
+    #: as ONE model -- with no ``.last_access``, so the least recently used
+    #: -- and evicted whole, taking every migrated model with it. Under
+    #: ``.ws-bioimage-io/`` an old replica sees nothing to evict.
+    #:
+    #: ``test_an_old_code_replica_cannot_see_the_new_layout`` pins this
+    #: against the old scan rule; changing the prefix to anything without a
+    #: leading dot turns it RED.
+    WORKSPACE_DIR_PREFIX = ".ws-"
     #: Both are set per instance by ``__init__``. The class-level fallbacks
     #: exist so every id-resolving helper below answers on an instance built
     #: without the constructor — which is how the unit tests exercise them,
@@ -209,8 +227,8 @@ class ModelCache:
     #
     # INVARIANT: every ``model_id`` below is the QUALIFIED ``workspace/alias``
     # form. ``get_model_package`` qualifies its argument once, on the way in.
-    # Two things follow for free:
-    #   * ``self.cache_dir / model_id`` is ``<cache_dir>/<workspace>/<alias>``,
+    # Two things follow:
+    #   * ``_package_dir(model_id)`` is ``<cache_dir>/.ws-<workspace>/<alias>``,
     #     so two models sharing an alias in different workspaces no longer
     #     share a directory, and
     #   * the artifact URL carries the workspace that actually holds the model.
@@ -260,6 +278,20 @@ class ModelCache:
         """
         return quote(model_id, safe="")
 
+    def _workspace_dir(self, workspace: str) -> Path:
+        """``<cache_dir>/.ws-<workspace>`` -- see :attr:`WORKSPACE_DIR_PREFIX`."""
+        return self.cache_dir / f"{self.WORKSPACE_DIR_PREFIX}{workspace}"
+
+    def _package_dir(self, model_id: str) -> Path:
+        """Where a qualified id's package lives: ``<cache_dir>/.ws-<ws>/<alias>``.
+
+        The ONE definition. Writing ``self.cache_dir / model_id`` instead gives
+        ``<cache_dir>/<ws>/<alias>``, a directory an old-code replica sharing
+        this cache would evict as a single model.
+        """
+        workspace, alias = self._split(model_id)
+        return self._workspace_dir(workspace) / alias
+
     def _artifact_base(self, model_id: str) -> str:
         """``<server>/<workspace>/artifacts/<alias>`` for a qualified id."""
         workspace, alias = self._split(model_id)
@@ -272,7 +304,7 @@ class ModelCache:
         replica used to build this path independently -- the claimer from
         ``model_id``, the waiter from ``package_dir.parent`` and
         ``package_dir.name``. Those two agree only while an id is bare: under
-        ``<cache_dir>/<workspace>/<alias>`` the waiter looks inside the
+        ``<cache_dir>/.ws-<workspace>/<alias>`` the waiter looks inside the
         workspace directory while the claimer writes beside it, so the waiter
         sees no marker and no package and reports the other replica's download
         as FAILED while it is still running.
@@ -295,7 +327,7 @@ class ModelCache:
     async def _iter_cached_model_dirs(self) -> List[tuple]:
         """``[(qualified_id, path)]`` for every model directory in the cache.
 
-        The layout is ``<cache_dir>/<workspace>/<alias>``, so a one-level
+        The layout is ``<cache_dir>/.ws-<workspace>/<alias>``, so a one-level
         ``iterdir()`` enumerates WORKSPACES. That is the shape every caller of
         this used to assume, and it fails silently: a workspace directory
         carries neither ``.last_access`` nor ``.file_metadata.json``, so the
@@ -310,18 +342,26 @@ class ModelCache:
 
         def _scan() -> List[tuple]:
             found = []
+            prefix = self.WORKSPACE_DIR_PREFIX
             for first in sorted(self.cache_dir.iterdir()):
-                if not first.is_dir() or first.name.startswith("."):
+                if not first.is_dir():
+                    continue
+                if first.name.startswith(prefix) and len(first.name) > len(prefix):
+                    workspace = first.name[len(prefix) :]
+                    for second in sorted(first.iterdir()):
+                        if not second.is_dir() or second.name.startswith("."):
+                            continue
+                        found.append((f"{workspace}/{second.name}", second))
+                    continue
+                if first.name.startswith("."):
+                    # Markers: .temp_*, .backup_*, .removing_*.
                     continue
                 if any(
                     (first / rdf).exists() for rdf in ("bioimageio.yaml", "rdf.yaml")
                 ):
+                    # A legacy one-level model the migration could not move.
                     found.append((first.name, first))
-                    continue
-                for second in sorted(first.iterdir()):
-                    if not second.is_dir() or second.name.startswith("."):
-                        continue
-                    found.append((f"{first.name}/{second.name}", second))
+                # Anything else at the top level is not this class's.
             return found
 
         try:
@@ -431,7 +471,7 @@ class ModelCache:
         """Move legacy ``<cache_dir>/<alias>`` models under the default workspace.
 
         The layout changed from ``<cache_dir>/<alias>`` to
-        ``<cache_dir>/<workspace>/<alias>``. Without this, every model already
+        ``<cache_dir>/.ws-<workspace>/<alias>``. Without this, every model already
         on disk becomes invisible and is downloaded again -- on a cold replica
         that is exactly the cost this cache exists to avoid.
 
@@ -444,18 +484,16 @@ class ModelCache:
             entries = list(self.cache_dir.iterdir())
         except (OSError, IOError):
             return
-        destination_root = self.cache_dir / self.default_workspace
+        destination_root = self._workspace_dir(self.default_workspace)
         for entry in entries:
             try:
                 if not entry.is_dir() or entry.name.startswith("."):
-                    continue
-                if entry.name == self.default_workspace:
+                    # Markers, and every .ws-<workspace> directory.
                     continue
                 if not any(
                     (entry / rdf).exists() for rdf in ("bioimageio.yaml", "rdf.yaml")
                 ):
-                    # Not a model: either already a workspace directory, or
-                    # something this class did not put here.
+                    # Not a model: something this class did not put here.
                     continue
                 if self._has_in_use_lock(entry):
                     # ANOTHER REPLICA IS READING THIS PACKAGE RIGHT NOW.
@@ -478,7 +516,7 @@ class ModelCache:
                     # finds it, so it stays evictable rather than holding the
                     # budget invisibly. But a request for the same model
                     # arriving under the new layout misses, re-downloads it
-                    # under <workspace>/, and the deferred copy is then removed
+                    # under .ws-<workspace>/, and the deferred copy is then removed
                     # as the stale one. So the cost is one re-download of one
                     # model, bounded by the rolling-update window -- paid to
                     # avoid breaking a request that is in flight right now.
@@ -497,7 +535,7 @@ class ModelCache:
                 entry.rename(target)
                 logger.info(
                     f"📦 Migrated cached model '{entry.name}' to "
-                    f"'{self.default_workspace}/{entry.name}'."
+                    f"'{destination_root.name}/{entry.name}'."
                 )
             except (OSError, IOError) as e:
                 # A model that cannot be moved is left where it is: it will be
@@ -1136,7 +1174,7 @@ class ModelCache:
         """
         import aiofiles
 
-        package_dir = self.cache_dir / model_id
+        package_dir = self._package_dir(model_id)
         downloading_marker = self._downloading_marker(model_id)
 
         # Fetch file list once at the beginning
@@ -1288,7 +1326,7 @@ class ModelCache:
             )
 
             await asyncio.to_thread(temp_download_dir.mkdir)
-            # The final location is <cache_dir>/<workspace>/<alias>, so the
+            # The final location is <cache_dir>/.ws-<workspace>/<alias>, so the
             # workspace level has to exist before the rename below. A plain
             # rename into a missing parent raises FileNotFoundError, which the
             # wrapper would report as a failed DOWNLOAD.
@@ -1440,7 +1478,7 @@ class ModelCache:
         if not allow_unpublished:
             await self._check_model_published_status(model_id, stage=stage)
 
-        package_path = self.cache_dir / model_id
+        package_path = self._package_dir(model_id)
         if cache == "skip" and await asyncio.to_thread(package_path.exists):
             await self._remove_package(package_path)
 

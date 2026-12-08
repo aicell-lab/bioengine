@@ -314,8 +314,8 @@ def test_split_is_the_inverse_of_qualify(tmp_path):
 
 def test_a_qualified_id_is_two_path_components_under_the_cache(tmp_path):
     cache = _bare_cache(tmp_path)
-    path = cache.cache_dir / cache._qualify("affable-shark")
-    assert path == tmp_path / "bioimage-io" / "affable-shark"
+    path = cache._package_dir(cache._qualify("affable-shark"))
+    assert path == tmp_path / ".ws-bioimage-io" / "affable-shark"
 
 
 def test_one_alias_in_two_workspaces_is_two_cache_entries(tmp_path):
@@ -326,8 +326,8 @@ def test_one_alias_in_two_workspaces_is_two_cache_entries(tmp_path):
     them as up to date, and served THEM.
     """
     cache = _bare_cache(tmp_path)
-    a = cache.cache_dir / cache._qualify("lab-a/unet")
-    b = cache.cache_dir / cache._qualify("lab-b/unet")
+    a = cache._package_dir(cache._qualify("lab-a/unet"))
+    b = cache._package_dir(cache._qualify("lab-b/unet"))
     assert a != b
     assert a.name == b.name == "unet"
 
@@ -422,13 +422,13 @@ def test_an_existing_cache_is_migrated_rather_than_orphaned(tmp_path):
     cache = _bare_cache(tmp_path)
     cache._migrate_flat_cache_layout()
 
-    moved = tmp_path / "bioimage-io" / "affable-shark"
+    moved = tmp_path / ".ws-bioimage-io" / "affable-shark"
     assert moved.is_dir()
     assert (moved / "weights.bin").read_bytes() == b"\x00\x01\x02"
     assert (moved / ".file_metadata.json").exists()
     assert not (tmp_path / "affable-shark").exists()
     # And the migrated path is exactly where a bare id now resolves to.
-    assert moved == cache.cache_dir / cache._qualify("affable-shark")
+    assert moved == cache._package_dir(cache._qualify("affable-shark"))
 
 
 def test_a_legacy_model_under_rdf_yaml_is_migrated_too(tmp_path):
@@ -439,7 +439,7 @@ def test_a_legacy_model_under_rdf_yaml_is_migrated_too(tmp_path):
     """
     _make_model_dir(tmp_path, "affable-shark", rdf="rdf.yaml")
     _bare_cache(tmp_path)._migrate_flat_cache_layout()
-    assert (tmp_path / "bioimage-io" / "affable-shark" / "rdf.yaml").exists()
+    assert (tmp_path / ".ws-bioimage-io" / "affable-shark" / "rdf.yaml").exists()
 
 
 def test_the_constructor_migrates_before_it_reads_the_tree():
@@ -496,7 +496,7 @@ def test_migration_leaves_a_directory_that_is_not_a_model_alone(tmp_path):
     cache = _bare_cache(tmp_path)
     cache._migrate_flat_cache_layout()
     assert (tmp_path / "my-lab" / "my-model").is_dir()
-    assert not (tmp_path / "bioimage-io" / "my-lab").exists()
+    assert not (tmp_path / ".ws-bioimage-io" / "my-lab").exists()
     assert (tmp_path / "not-a-model").is_dir()
 
 
@@ -504,13 +504,13 @@ def test_a_migration_target_that_already_exists_keeps_the_newer_copy(tmp_path):
     """Half-migrated, then re-downloaded: the workspace copy is the live one."""
     legacy = _make_model_dir(tmp_path, "affable-shark")
     (legacy / "weights.bin").write_bytes(b"old")
-    fresh = _make_model_dir(tmp_path, "bioimage-io", "affable-shark")
+    fresh = _make_model_dir(tmp_path, ".ws-bioimage-io", "affable-shark")
     (fresh / "weights.bin").write_bytes(b"new")
 
     _bare_cache(tmp_path)._migrate_flat_cache_layout()
 
     assert (
-        tmp_path / "bioimage-io" / "affable-shark" / "weights.bin"
+        tmp_path / ".ws-bioimage-io" / "affable-shark" / "weights.bin"
     ).read_bytes() == (b"new")
     assert not (tmp_path / "affable-shark").exists()
 
@@ -526,14 +526,14 @@ def test_eviction_enumerates_models_two_levels_down(tmp_path):
     Nothing raises: the LRU accounting simply reads 0 bytes for every model,
     concludes there is nothing to evict, and the cache grows past its ceiling.
     """
-    _make_model_dir(tmp_path, "bioimage-io", "affable-shark")
-    _make_model_dir(tmp_path, "my-lab", "my-model")
+    _make_model_dir(tmp_path, ".ws-bioimage-io", "affable-shark")
+    _make_model_dir(tmp_path, ".ws-my-lab", "my-model")
     cache = _bare_cache(tmp_path)
 
     found = dict(asyncio.run(cache._iter_cached_model_dirs()))
 
     assert set(found) == {"bioimage-io/affable-shark", "my-lab/my-model"}
-    assert found["my-lab/my-model"] == tmp_path / "my-lab" / "my-model"
+    assert found["my-lab/my-model"] == tmp_path / ".ws-my-lab" / "my-model"
 
 
 def test_a_model_the_migration_could_not_move_stays_visible(tmp_path):
@@ -543,7 +543,7 @@ def test_a_model_the_migration_could_not_move_stays_visible(tmp_path):
     while the accounting cannot see it.
     """
     _make_model_dir(tmp_path, "stuck-model")
-    _make_model_dir(tmp_path, "my-lab", "my-model")
+    _make_model_dir(tmp_path, ".ws-my-lab", "my-model")
     cache = _bare_cache(tmp_path)
 
     found = dict(asyncio.run(cache._iter_cached_model_dirs()))
@@ -554,8 +554,8 @@ def test_a_model_the_migration_could_not_move_stays_visible(tmp_path):
 
 def test_the_eviction_record_names_the_workspace(tmp_path):
     """So an eviction log line says WHICH copy of a shared alias went."""
-    _make_model_dir(tmp_path, "lab-a", "unet")
-    _make_model_dir(tmp_path, "lab-b", "unet")
+    _make_model_dir(tmp_path, ".ws-lab-a", "unet")
+    _make_model_dir(tmp_path, ".ws-lab-b", "unet")
     cache = _bare_cache(tmp_path)
 
     ids = sorted(mid for mid, _ in asyncio.run(cache._iter_cached_model_dirs()))
@@ -565,14 +565,137 @@ def test_the_eviction_record_names_the_workspace(tmp_path):
 
 def test_dot_directories_are_not_reported_as_models(tmp_path):
     """The markers live in the cache dir, and they are not models."""
-    _make_model_dir(tmp_path, "my-lab", "my-model")
+    _make_model_dir(tmp_path, ".ws-my-lab", "my-model")
     (tmp_path / ".temp_my-lab%2Fmy-model_1700000000000000").mkdir()
-    (tmp_path / "my-lab" / ".in_progress").mkdir()
+    (tmp_path / ".ws-my-lab" / ".in_progress").mkdir()
     cache = _bare_cache(tmp_path)
 
     ids = [mid for mid, _ in asyncio.run(cache._iter_cached_model_dirs())]
 
     assert ids == ["my-lab/my-model"]
+
+
+def _old_code_model_candidates(cache_dir: Path) -> list:
+    """What a replica running main's model-runner treats as a cached model.
+
+    Main keys the cache by bare alias, one level down, and both of its scans
+    select top-level entries with the SAME rule -- the LRU accounting in
+    ``_get_cached_models_info`` and the startup validation in
+    ``_scan_cache_dir``::
+
+        if item.is_dir() and not item.name.startswith("."):
+
+    Written out here rather than imported because CI has only this tree. The
+    rule is what main ran when this was written (2026-12-08, origin/main
+    e22a0715); if main's rule ever changes, this helper is stale and the arm
+    below stops meaning anything.
+    """
+    return [e for e in cache_dir.iterdir() if e.is_dir() and not e.name.startswith(".")]
+
+
+def test_an_old_code_replica_cannot_see_the_new_layout(tmp_path):
+    """The rolling-update hazard the ``.ws-`` prefix exists to close.
+
+    Old and new replicas share one ``cache_dir`` during a rolling update. If
+    the new layout put ``bioimage-io/`` at the top level, an old replica would
+    read it as ONE model with no ``.last_access`` -- the least recently used
+    -- and evict it, deleting every migrated model at once. Laid out by the
+    new code's own path helper, nothing must be a candidate for the old scan.
+    RED if ``WORKSPACE_DIR_PREFIX`` loses its leading dot.
+    """
+    cache = _bare_cache(tmp_path)
+    for model_id in ("bioimage-io/affable-shark", "my-lab/unet"):
+        d = cache._package_dir(model_id)
+        d.mkdir(parents=True)
+        (d / "rdf.yaml").write_text("name: a model\n")
+
+    assert _old_code_model_candidates(tmp_path) == []
+    # And the guard is not vacuous: the same rule DOES see a legacy model.
+    _make_model_dir(tmp_path, "legacy-model")
+    assert _old_code_model_candidates(tmp_path) == [tmp_path / "legacy-model"]
+
+
+def test_the_package_path_and_the_eviction_scan_agree(tmp_path):
+    """A package written where ``_package_dir`` says is found by the scan.
+
+    The writer and the scanner are two pieces of code describing one layout;
+    if they disagree, nothing raises -- the cache simply never evicts what it
+    downloads.
+    """
+    cache = _bare_cache(tmp_path)
+    for model_id in ("bioimage-io/affable-shark", "my-lab/unet"):
+        cache._package_dir(model_id).mkdir(parents=True)
+
+    found = dict(asyncio.run(cache._iter_cached_model_dirs()))
+
+    assert found == {
+        "bioimage-io/affable-shark": cache._package_dir("bioimage-io/affable-shark"),
+        "my-lab/unet": cache._package_dir("my-lab/unet"),
+    }
+
+
+def test_a_download_lands_under_the_dot_workspace_directory(tmp_path):
+    """Drive ``_create_package`` itself, with the network stubbed out.
+
+    The path helper is only as good as the call sites that use it: reverting
+    ``_create_package`` to ``self.cache_dir / model_id`` puts the download at
+    ``<cache_dir>/my-lab/unet`` -- exactly where an old-code replica sees a
+    model and evicts it -- while every helper-level arm above stays GREEN.
+    """
+    cache = _bare_cache(tmp_path)
+
+    async def file_list(model_id, stage=False):
+        return [{"name": "rdf.yaml", "type": "file", "last_modified": 1.0, "size": 3}]
+
+    async def size(file_list):
+        return 3
+
+    async def no_space_check(model_id, size_bytes):
+        return None
+
+    async def download(model_id, model_dir, stage, check_newer_files, file_list):
+        (model_dir / "rdf.yaml").write_text("x: 1")
+        return {"downloaded": ["rdf.yaml"]}
+
+    cache._fetch_file_list = file_list
+    cache._calculate_remote_model_size = size
+    cache._ensure_cache_space = no_space_check
+    cache._download_model_files = download
+
+    asyncio.run(cache._create_package("my-lab/unet", stage=False))
+
+    assert (tmp_path / ".ws-my-lab" / "unet" / "rdf.yaml").exists()
+    assert _old_code_model_candidates(tmp_path) == []
+
+
+def test_get_model_package_reads_from_the_dot_workspace_directory(tmp_path):
+    """And the reader: ``get_model_package`` must look where the writer put it.
+
+    With ``cache="reuse"`` and a package already on disk, nothing is fetched.
+    Reverting the path here makes the existing package invisible, so the call
+    falls through to a download -- stubbed to fail loudly.
+    """
+    cache = _bare_cache(tmp_path)
+    package = cache._package_dir("my-lab/unet")
+    package.mkdir(parents=True)
+    (package / "rdf.yaml").write_text("x: 1")
+
+    async def must_not_download(model_id, stage):
+        raise AssertionError(f"re-downloaded {model_id}: the cached copy was missed")
+
+    cache._create_package = must_not_download
+
+    got = asyncio.run(
+        cache.get_model_package(
+            "unet",
+            stage=False,
+            allow_unpublished=True,
+            cache="reuse",
+            workspace="my-lab",
+        )
+    )
+
+    assert got.package_path == tmp_path / ".ws-my-lab" / "unet"
 
 
 # ----------------------------------------------------------------------
@@ -1047,7 +1170,7 @@ def test_the_migration_leaves_a_package_another_replica_is_using(tmp_path):
     _bare_cache(tmp_path)._migrate_flat_cache_layout()
 
     assert model.is_dir(), "renamed a package another replica had open"
-    assert not (tmp_path / "bioimage-io" / "affable-shark").exists()
+    assert not (tmp_path / ".ws-bioimage-io" / "affable-shark").exists()
 
 
 def test_an_abandoned_lock_does_not_block_the_migration_for_ever(tmp_path):
@@ -1063,7 +1186,7 @@ def test_an_abandoned_lock_does_not_block_the_migration_for_ever(tmp_path):
 
     _bare_cache(tmp_path)._migrate_flat_cache_layout()
 
-    assert (tmp_path / "bioimage-io" / "affable-shark").is_dir()
+    assert (tmp_path / ".ws-bioimage-io" / "affable-shark").is_dir()
     assert not model.exists()
 
 
@@ -1074,7 +1197,7 @@ def test_an_unparseable_lock_name_does_not_block_the_migration(tmp_path):
 
     _bare_cache(tmp_path)._migrate_flat_cache_layout()
 
-    assert (tmp_path / "bioimage-io" / "affable-shark").is_dir()
+    assert (tmp_path / ".ws-bioimage-io" / "affable-shark").is_dir()
 
 
 def test_the_in_use_check_and_the_eviction_scan_share_one_staleness_limit(tmp_path):
