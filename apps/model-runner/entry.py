@@ -3926,7 +3926,20 @@ class EntryDeployment:
         0 unless the format is valid; then +1 (valid format) +2 (default-env
         inference passed) +4 (reproducibility passed) + metadata completeness
         (0..1). Tier gaps exceed the max metadata bonus, so a higher tier
-        always outranks a lower one. Each tier presupposes the one below it.
+        always outranks a lower one.
+
+        Each tier presupposes the one below it, and the code enforces that:
+        +4 is granted only together with +2. A score at or above
+        ``_INFERENCE_PASS_SCORE`` is what ``search_models`` offers as
+        runnable, and +2 is the tier that attests "model-runner's default
+        environment served this model". A reproducibility pass alone,
+        possibly in an environment the model declared for itself, does not
+        attest that.
+
+        An ``inference_check`` that did not pass earns nothing, whatever the
+        reason. ``skipped`` is worth exactly what ``failed`` is: a skip
+        attests nothing about whether the runner can serve the model. The
+        same holds for ``unavailable`` and for a report without the field.
         """
         status = test_report.get("status")
         if status not in ("valid-format", "passed"):
@@ -3935,8 +3948,8 @@ class EntryDeployment:
         inference_check = test_report.get("inference_check") or {}
         if inference_check.get("status") == "passed":
             score += 2.0
-        if status == "passed":
-            score += 4.0
+            if status == "passed":
+                score += 4.0
         try:
             score += float(test_report.get("metadata_completeness") or 0.0)
         except (TypeError, ValueError):
