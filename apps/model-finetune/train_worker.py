@@ -9,6 +9,8 @@ trainer (microsam-interactive) set ``with_segmentation_decoder: false`` -- and
 writes the terminal status. Runs in the runtime's pip env (micro-sam / torch-em installed).
 """
 
+import contextlib
+import inspect
 import sys
 import threading
 import time
@@ -43,6 +45,130 @@ def make_sampler():
     return MinInstanceSampler(
         min_num_instances=1, exclude_ids=[0], min_size=SAM_MIN_OBJECT_SIZE
     )
+
+
+# --- Ignore mask -------------------------------------------------------------
+#
+# A run whose annotations mark unannotated areas carries an ignore mask (see
+# ``training.load_ignore_masks``). train_sam trains two heads, and only one of
+# them supervises pixels densely:
+#
+# * the PROMPT head's loss scores sampled OBJECTS (a Dice per object mask), so a
+#   pixel nobody annotated is never pushed toward background by it;
+# * the automatic-segmentation DECODER is trained with
+#   ``DiceBasedDistanceLoss(mask_distances_in_bg=True)``, whose foreground Dice
+#   counts every pixel. That is where an unannotated cell is taught as
+#   background, and that loss is also the decoder's validation metric.
+#
+# train_sam builds that loss in its body with no parameter to replace it
+# (micro_sam/training/training.py:322 at 1.8.11), by looking up
+# ``torch_em.loss.DiceBasedDistanceLoss`` when it runs. So for the duration of
+# the call that name is pointed at a subclass that takes the ignore channel off
+# the target and zeroes ignored pixels in prediction and target -- a zeroed
+# pixel drops out of a Dice score entirely. The ignore channel gets there by
+# riding the labels through the dataset's crop and augmentation (as a sentinel
+# value, turned into a channel by the label transform), so it is cropped,
+# flipped and rotated exactly like the labels it belongs to.
+#
+# Both ends are checked rather than trusted, because the failure is silent: if
+# the name stopped being looked up there, the unmasked loss would train ignored
+# pixels as background and the run would look fine. Before training, train_sam's
+# source must still construct the loss by that name; after, the masked loss must
+# have been called. A target reaching it without the ignore channel raises.
+
+#: How train_sam constructs the decoder loss this worker replaces.
+PATCHED_LOSS_CALL = "torch_em.loss.DiceBasedDistanceLoss("
+
+
+def train_sam_builds_patchable_loss(source: str) -> bool:
+    """Whether *source* (train_sam's) still builds the decoder loss by the
+    looked-up name the ignore path replaces."""
+    return PATCHED_LOSS_CALL in source
+
+
+@contextlib.contextmanager
+def ignore_masked_decoder_loss(calls: list):
+    """Point ``torch_em.loss.DiceBasedDistanceLoss`` at a masked subclass for
+    the duration, counting its calls in ``calls[0]``. This worker is a
+    dedicated subprocess, so nothing else is training in it."""
+    import torch_em.loss as tl
+
+    base = tl.DiceBasedDistanceLoss
+
+    class IgnoreMaskedDiceBasedDistanceLoss(base):
+        def forward(self, input_, target):
+            calls[0] += 1
+            input_, target = training.apply_ignore_channel(input_, target)
+            return super().forward(input_, target)
+
+    tl.DiceBasedDistanceLoss = IgnoreMaskedDiceBasedDistanceLoss
+    try:
+        yield
+    finally:
+        tl.DiceBasedDistanceLoss = base
+
+
+def write_combined_labels(session_id, split, label_paths, masks):
+    """Label files with ignored pixels set to ``training.IGNORE_SENTINEL``, for
+    the dataset to crop and augment the mask together with the labels."""
+    import numpy as np
+    import tifffile
+
+    out_dir = training.session_dir(session_id) / "data" / split / "labels_with_ignore"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for lp, mask in zip(label_paths, masks):
+        lbl = np.squeeze(tifffile.imread(lp))
+        dest = out_dir / f"{len(paths):04d}.tif"
+        tifffile.imwrite(str(dest), training.combine_labels_and_ignore(lbl, mask))
+        paths.append(str(dest))
+    return paths
+
+
+def add_ignore_channel(loader):
+    """Wrap every dataset's label transform so its target gains the ignore
+    channel. Refuses if there is no label transform to wrap."""
+    ds = loader.dataset
+    parts = list(getattr(ds, "datasets", None) or [ds])
+    for part in parts:
+        if getattr(part, "label_transform", None) is None:
+            raise training.IgnoreMaskRefused(
+                training.REFUSAL_IGNORE_MASK_NOT_APPLIED,
+                f"the training dataset ({type(part).__name__}) has no label "
+                f"transform to carry the ignore mask.",
+            )
+        part.label_transform = training.IgnoreChannelLabelTransform(
+            part.label_transform
+        )
+    return loader
+
+
+class _WithoutIgnoreChannel:
+    """A loader view whose targets lack the ignore channel, for train_sam's own
+    loader check (which insists on exactly 4 target channels)."""
+
+    def __init__(self, loader):
+        self.loader = loader
+
+    def __iter__(self):
+        for x, y in self.loader:
+            yield x, y[:, :-1]
+
+    def __len__(self):
+        return len(self.loader)
+
+
+def check_loaders_like_train_sam(mst, train_loader, val_loader, n_batches=50):
+    """Run train_sam's label check on the ignore-mode loaders.
+
+    train_sam is called with the check OFF in ignore mode, because its targets
+    carry a 5th channel. Skipping it would not only lose the validation: the
+    check iterates both loaders, so skipping it also changes which random crops
+    training then draws. Running it here, on the targets minus the ignore
+    channel, keeps both the validation and the exact crop sequence of a run
+    without a mask. ``n_batches`` is train_sam's default."""
+    mst._check_loader(_WithoutIgnoreChannel(train_loader), True, "train", n_batches)
+    mst._check_loader(_WithoutIgnoreChannel(val_loader), True, "val", n_batches)
 
 
 def _epochs_completed(session_id: str):
@@ -120,9 +246,36 @@ def main(session_id: str) -> None:
         num_workers=p.get("num_workers", 0),
     )
     try:
+        masks = training.load_ignore_masks(
+            session_id, p["train_labels"], p["val_labels"]
+        )
+        train_labels, val_labels = p["train_labels"], p["val_labels"]
+        extra = {}
+        if masks is not None:
+            import micro_sam.training.training as mst
+
+            if not train_sam_builds_patchable_loss(inspect.getsource(mst.train_sam)):
+                raise training.IgnoreMaskRefused(
+                    training.REFUSAL_IGNORE_MASK_NOT_APPLIED,
+                    "this micro-sam's train_sam no longer builds its decoder "
+                    f"loss as {PATCHED_LOSS_CALL}...), so the ignore mask "
+                    "cannot be applied to it.",
+                )
+            train_labels = write_combined_labels(
+                session_id, "train", train_labels, masks["train"]
+            )
+            val_labels = write_combined_labels(
+                session_id, "val", val_labels, masks["val"]
+            )
+            common["sampler"] = training.IgnoreAwareSampler(common["sampler"])
+            # train_sam's own loader check insists on exactly 4 target
+            # channels; the ignore channel is the 5th. It runs below on the
+            # targets without it (check_loaders_like_train_sam).
+            extra["verify_n_labels_in_loader"] = None
+            training.write_status_best_effort(session_id, ignore_mask=True)
         train_loader = default_sam_loader(
             raw_paths=p["train_images"],
-            label_paths=p["train_labels"],
+            label_paths=train_labels,
             is_train=True,
             shuffle=True,
             n_samples=p.get("n_samples"),
@@ -130,24 +283,44 @@ def main(session_id: str) -> None:
         )
         val_loader = default_sam_loader(
             raw_paths=p["val_images"],
-            label_paths=p["val_labels"],
+            label_paths=val_labels,
             is_train=False,
             shuffle=False,
             **common,
         )
-        train_sam(
-            name=session_id,
-            model_type=sam_model_type,
-            train_loader=train_loader,
-            val_loader=val_loader,
-            n_epochs=p["n_epochs"],
-            n_objects_per_batch=p.get("n_objects_per_batch", 8),
-            with_segmentation_decoder=with_decoder,
-            save_root=str(sdir),
-            device=device,
-            lr=p["learning_rate"],
-            checkpoint_path=p.get("checkpoint_path"),
-        )
+        calls = [0]
+        if masks is not None:
+            add_ignore_channel(train_loader)
+            add_ignore_channel(val_loader)
+            check_loaders_like_train_sam(mst, train_loader, val_loader)
+            loss_ctx = ignore_masked_decoder_loss(calls)
+        else:
+            loss_ctx = contextlib.nullcontext()
+        with loss_ctx:
+            train_sam(
+                name=session_id,
+                # ``sam_model_type`` and ``with_decoder`` rather than
+                # ``p["model_type"]`` and a hardcoded True: the trainer
+                # interface resolves the runtime model type, and whether the
+                # AIS decoder is trained is the run's choice, not this call's.
+                model_type=sam_model_type,
+                train_loader=train_loader,
+                val_loader=val_loader,
+                n_epochs=p["n_epochs"],
+                n_objects_per_batch=p.get("n_objects_per_batch", 8),
+                with_segmentation_decoder=with_decoder,
+                save_root=str(sdir),
+                device=device,
+                lr=p["learning_rate"],
+                checkpoint_path=p.get("checkpoint_path"),
+                **extra,
+            )
+        if masks is not None and not calls[0]:
+            raise training.IgnoreMaskRefused(
+                training.REFUSAL_IGNORE_MASK_NOT_APPLIED,
+                "training finished without ever calling the masked decoder "
+                "loss, so the ignored pixels were not excluded.",
+            )
         stop.set()
         ok = training.checkpoint_path(session_id).exists()
         training.write_status(

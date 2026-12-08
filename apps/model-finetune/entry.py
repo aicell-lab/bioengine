@@ -1460,9 +1460,11 @@ class EntryApp:
             timeout=timeout,
         )
 
-    async def _load_image_from_source(self, source: str) -> np.ndarray:
+    async def _load_image_from_source(self, source: str, raw: bool = False) -> Any:
+        """The decoded array at *source*; with ``raw``, its bytes (any suffix),
+        with the same staged-source error handling."""
         ext = Path(source.split("?")[0]).suffix.lower()
-        if ext not in SUPPORTED_FILE_TYPES.__args__:
+        if not raw and ext not in SUPPORTED_FILE_TYPES.__args__:
             raise ValueError(
                 f"Unsupported file extension '{ext}' in source '{source}'. "
                 f"Supported: {SUPPORTED_FILE_TYPES.__args__}"
@@ -1502,6 +1504,8 @@ class EntryApp:
                 f"a 404 cannot distinguish these."
             )
         resp.raise_for_status()
+        if raw:
+            return resp.content
         buffer = BytesIO(resp.content)
         if ext == ".npy":
             return await asyncio.to_thread(np.load, buffer)
@@ -1620,7 +1624,27 @@ class EntryApp:
                         f"region origin."
                     )
             return mask
+        if ext == training.STAGED_LABEL_SUFFIX:
+            return training.decode_staged_label(
+                await self._load_image_from_source(source, raw=True)
+            )
         return await self._load_image_from_source(source)
+
+    async def _save_staged_label_to_temp(self, label: np.ndarray) -> str:
+        """Stage a prepared label. One that carries an ignore mask goes up as
+        an ``.npz`` holding labels AND mask (``training.encode_staged_label``):
+        ``np.save`` would write the labels alone, and every ignored pixel would
+        then train as background with nothing refusing. A label without a mask
+        is staged as ``.npy``, exactly as before."""
+        import training
+
+        if training.ignore_mask_of(label) is None:
+            return await self._save_npy_to_temp(label)
+        info = await self.get_upload_url(file_type=training.STAGED_LABEL_SUFFIX)
+        await self._http.put(
+            info["upload_url"], content=training.encode_staged_label(label)
+        )
+        return await self._get_download_url(info["file_path"])
 
     async def _save_npy_to_temp(self, array: np.ndarray) -> str:
         info = await self.get_upload_url(file_type=".npy")
@@ -3541,6 +3565,8 @@ class EntryApp:
                     lbl = np.squeeze(
                         await self._resolve_label_array(lbl_src, img.shape)
                     )
+                    # Read BEFORE any conversion below: a new array drops it.
+                    ignore = getattr(lbl, "ignore_mask", None)
                     img_hw = tuple(int(x) for x in img.shape[:2])
                     if lbl.ndim != 2:
                         raise ValueError(
@@ -3568,7 +3594,17 @@ class EntryApp:
                         staged_imgs.append(
                             await self._save_npy_to_temp(np.asarray(img))
                         )
-                        staged_lbls.append(await self._save_npy_to_temp(lbl))
+                        if ignore is None:
+                            staged_lbls.append(await self._save_npy_to_temp(lbl))
+                        else:
+                            # np.save would drop the mask: stage both arrays.
+                            import training
+
+                            staged_lbls.append(
+                                await self._save_staged_label_to_temp(
+                                    training.LabelImage(np.asarray(lbl), ignore)
+                                )
+                            )
                 except Exception as exc:
                     item.update(ok=False, error=str(exc))
                 report.append(item)

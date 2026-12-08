@@ -1050,10 +1050,20 @@ def test_a_REGION_feature_is_neither_drawn_nor_given_an_id(caplog):
     # Nothing of the region is labelled except where an object sits on it.
     assert not (region & ~_object_footprint(48)).__and__(objects).any()
     assert mask[36, 36] == 0 and mask[2, 2] == 0
-    logged = [r for r in caplog.records if "region" in r.getMessage()]
-    assert len(logged) == 1 and "1" in logged[0].getMessage(), [
-        r.getMessage() for r in caplog.records
-    ]
+    # A region used to be SKIPPED and counted in one log line. It is now DRAWN,
+    # into the ignore mask rather than into the labels, so the count is gone and
+    # what replaces it is the mask itself -- a stronger statement than the log
+    # was, and the one a trainer actually reads.
+    ignored = training.ignore_mask_of(mask)
+    assert ignored is not None, "a payload with a region must carry an ignore mask"
+    assert ignored.shape == mask.shape, (ignored.shape, mask.shape)
+    # Inside the region but on no object: annotated, so NOT ignored.
+    assert not ignored[2, 2] and not ignored[36, 36]
+    # Outside every region and every object: nobody looked at it, so ignored.
+    assert ignored[44, 44]
+    # And the labels are still 0 there, which is exactly why reading the mask is
+    # load-bearing: 0 alone cannot tell "background" from "never annotated".
+    assert mask[44, 44] == 0
 
 
 def _object_footprint(n):

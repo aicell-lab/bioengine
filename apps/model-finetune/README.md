@@ -723,7 +723,7 @@ published contract and are only ever added to, never renamed:
 | `trainer_unreachable` | an external trainer's service could not be found |
 | `trainer_ambiguous` | an external trainer matches services on different Ray clusters, or matches that do not report a head address |
 | `trainer_config_invalid` | `MODEL_FINETUNE_TRAINERS` / `..._ALLOWLIST` is malformed (fails the deployment) |
-| `feature_unsupported` | the trainer lacks the feature the call needs; the message also carries `[feature:<name>]` (`embedding`, `onnx_decoder`, `automatic_segmentation`, `pool_contribution`, `base_checkpoint_preflight`), so a page can tell which |
+| `feature_unsupported` | the trainer lacks the feature the call needs; the message also carries `[feature:<name>]` (`embedding`, `onnx_decoder`, `automatic_segmentation`, `pool_contribution`, `base_checkpoint_preflight`, `ignore_mask`), so a page can tell which |
 | `fixed_tile_size` | the model type accepts only one `train_tile_size` |
 | `no_gpu` | the trainer's runtime has no GPU |
 | `insufficient_gpu_memory` | the GPU is smaller than the model type needs |
@@ -734,9 +734,14 @@ published contract and are only ever added to, never renamed:
 | `trainer_status_invalid` | an external trainer's `status` answer had no valid state word (recorded on the run) |
 | `trainer_no_checkpoint` | an external trainer answered `COMPLETED` without a `checkpoint` (recorded on the run) |
 | `annotation_only_regions` | a GeoJSON label holds only region features (`properties.kind == "region"`), so there is no object to train on |
+| `ignore_mask_missing` | the run was prepared with an ignore mask and the mask for an image could not be read back |
+| `ignore_mask_shape_mismatch` | an ignore mask does not match the shape of the label it belongs to |
+| `ignore_mask_dtype_invalid` | an ignore mask is neither a boolean array nor an integer array holding only 0 and 1. A float mask, a 255-valued PNG or a label image passed by mistake is refused rather than thresholded, because guessing what it meant decides which pixels are trained |
+| `ignore_mask_not_applied` | the trainer was asked to honour an ignore mask and could not confirm it did, so the run is refused rather than reported as masked training that did not happen |
 
-The last four are not raised by `start_training`. They appear in a run's
-`message` (`get_training_status`), where the same pattern finds them.
+Every code in that last group also carries `[feature:ignore_mask]`, and so does the `feature_unsupported` refusal a backend without the capability gives, so one `[feature:…]` read tells a page that a refusal is about ignored pixels whichever of the five it is.
+
+`trainer_lost_run`, `trainer_status_invalid`, `trainer_no_checkpoint` and `ignore_mask_not_applied` are not raised by `start_training`. They appear in a run's `message` (`get_training_status`), where the same pattern finds them.
 
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 
