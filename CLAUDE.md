@@ -54,7 +54,7 @@ The table decides which pull requests need a version bump:
 2. While it is a draft, every required check reports `completed/skipped`, which ran nothing. The evidence is your own test run, not the PR's checks.
 3. **Get the clearance the change needs.** An independent reviewer's approval is enough for a fix, a test or a doc change. A new feature, anything user-facing on the bioimage.io pages, and anything added to the BioEngine workspace or the model zoo also needs the user's go.
 4. **Then bump, mark ready and merge in one sitting.** Re-check both version baselines, bump both files in one commit (`chore(release): bump version to X.Y.Z`), push, and only after that push has registered run `gh pr ready <number>` — never both at once.
-5. **Never merge your own PR.** A PR is merged only after an independent reviewer has re-run the evidence and approved. If no such reviewer exists, the merge is the user's.
+5. **Never merge your own PR.** A PR is merged only after an independent reviewer has re-run the evidence, rather than reading it, and approved — never on one agent's own judgement. A review that cannot name what would have made the result RED is a refusal. If no such reviewer exists, the merge is the user's.
 6. **Whoever merges** waits until each required check *by name* reports `completed/success` on the head commit (a skipped run is also `completed`), and re-reads the branch's version against both baselines, since a green `check-version` is not re-run when `main` advances. Details: maintainer skill → *Merging*.
 
 For deployment-side PRs (`bioengine/**`, runtime_env transport, Ray client/server plumbing) the **dev image testing workflow** in the maintainer skill applies: build `<next-version>-devN`, validate in the `bioengine-devtest` workspace, then mark the PR ready.
@@ -63,7 +63,7 @@ For deployment-side PRs (`bioengine/**`, runtime_env transport, Ray client/serve
 
 - Bump `version` in `apps/<name>/manifest.yaml` whenever app code changes.
 - A committed artifact version is **immutable**: a version string maps to one bundle forever. Never delete-and-recreate a version, and deploy only pinned, committed versions, never a staged one. `upload_app` rejects any version not strictly greater than every existing one (PEP 440).
-- To iterate, upload `X.Y.Z-devN` pre-releases, test, then publish the verified bundle once as `X.Y.Z`. **Never delete an artifact version**, pre-releases included: a delete re-indexes later versions onto other versions' files. Leave the `-devN` versions in the history. See `scripts/upload_app.py` and the user-facing skill's dev-iteration workflow.
+- To iterate, upload `X.Y.Z-devN` pre-releases, test, then publish the verified bundle once as `X.Y.Z`. **Never delete an artifact version**, pre-releases included: a delete re-indexes later versions onto other versions' files. Leave the `-devN` versions in the history. Publish with this repo's `scripts/upload_app.py`, which deletes nothing. The user-facing skill's dev-iteration workflow and its `upload_app.py --release` still delete pre-releases; do not use that step.
 - No CI path deploys an app. Upload and deploy through the worker API before committing, so a commit records a version that is already published; merging to `main` never changes what a worker runs.
 
 ## Testing apps
@@ -93,7 +93,7 @@ await worker.deploy_app(
 )
 ```
 
-`deploy_app` returns `{'application_id', 'artifact_id', 'version', 'version_source'}`. `version_source` is `requested` (you passed `version`), `latest` (no `version`, new instance) or `inherited` (no `version`, the running `application_id` kept its version). **`inherited` means nothing new shipped**: after an upload, pass the version you uploaded or treat `inherited` as a failure. A guard on `version_source != 'requested'` after an explicit `version` is unreachable.
+`deploy_app` returns `{'application_id', 'artifact_id', 'version', 'version_source'}`. `version_source` is `requested` (you passed `version`), `latest` (no `version`, new instance) or `inherited` (no `version`, the running `application_id` kept its version). **`inherited` means nothing new shipped**: after an upload, pass the version you uploaded or treat `inherited` as a failure. A guard on `version_source != 'requested'` after an explicit `version` is unreachable, and `requested` only echoes your own argument back: it is not independent confirmation of what the artifact served.
 
 ## `hypha_token` on `deploy_app`
 
