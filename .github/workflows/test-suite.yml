@@ -177,7 +177,19 @@ jobs:
           apps=$(python3 .github/scripts/app_bundle_suites.py list)
           for app in $apps; do
             echo "::group::$app"
-            python -m pytest -p no:cacheprovider "apps/$app" -q \
+            # An app whose suite needs packages the image does not ship lists
+            # them in apps/<app>/requirements-test.txt. They go into a venv of
+            # that app's own, layered over the image, so they cannot change
+            # what the other apps' suites (or tests/) import. A failed install
+            # leaves no JUnit report, which the assert step below refuses.
+            py=python
+            if [ -f "apps/$app/requirements-test.txt" ]; then
+              python -m venv --system-site-packages "/tmp/venv-$app" \
+                && "/tmp/venv-$app/bin/pip" install --no-cache-dir -q -r "apps/$app/requirements-test.txt" \
+                && py="/tmp/venv-$app/bin/python" \
+                || { echo "::error::could not install apps/$app/requirements-test.txt"; echo "::endgroup::"; continue; }
+            fi
+            "$py" -m pytest -p no:cacheprovider "apps/$app" -q \
               -o addopts="" -o testpaths="apps/$app" \
               --junitxml="junit-app-$app.xml" || true
             echo "::endgroup::"
