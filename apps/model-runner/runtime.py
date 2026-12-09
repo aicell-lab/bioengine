@@ -662,6 +662,32 @@ def _read_pip(name: str) -> List[str]:
 CUSTOM_ENV_PYDANTIC_PIN = "pydantic<2.14"
 
 
+def _alt_venv_dirname(name: str, requirements: bytes) -> str:
+    """Directory name of an alternate inference venv, keyed on its requirements.
+
+    The venv lives on the shared HOME and is reused for as long as its ``.ready``
+    marker exists. Keyed on the name alone, a venv built from an older
+    requirements file was reused FOREVER: fixing the file (#1502, a pydantic
+    bound) changed nothing on any HOME that already held a broken venv. Keyed on
+    the requirements, a changed set builds a new venv beside the old one, and a
+    warm child still running from the old directory is never pulled out from
+    under itself. The old directory is left for a later cleanup.
+
+    Only the requirement lines count: comments, blank lines and surrounding
+    whitespace are dropped before hashing, so editing the file's prose does not
+    force a multi-gigabyte rebuild on every HOME.
+    """
+    import hashlib
+
+    lines = []
+    for raw in requirements.decode("utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            lines.append(line)
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    return f"{name}-{digest[:12]}"
+
+
 def _is_pydantic_req(dep) -> bool:
     """True if ``dep`` pins the ``pydantic`` distribution itself.
 
@@ -1956,7 +1982,7 @@ class RuntimeDeployment:
 
         root = Path(os.environ.get("HOME", "/tmp")) / ".model-runner-envs"
         root.mkdir(parents=True, exist_ok=True)
-        target = root / name
+        target = root / _alt_venv_dirname(name, req.read_bytes())
         python = target / "bin" / "python"
         if (target / ".ready").exists():
             return str(python)
