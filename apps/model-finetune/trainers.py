@@ -91,12 +91,20 @@ FEATURE_POOL_CONTRIBUTION = "pool_contribution"  # contribute / aggregate
 # Masks with no prompt: infer / evaluate on images or embeddings. A trainer
 # that fine-tunes only the interactive prompt head has no decoder to do it.
 FEATURE_AUTOMATIC_SEGMENTATION = "automatic_segmentation"
+# Training that leaves unannotated pixels out of the loss. WHICH trainers offer
+# it is answered by `training.TRAINER_FEATURES` rather than by a spec's
+# `features`, because it is a property of the trainer's loss and is decided
+# inside `training.py`; the name lives HERE so that `refusal_feature_of` can
+# resolve it, which is what makes an ignore-mask refusal readable by the same
+# parser as every other refusal.
+FEATURE_IGNORE_MASK = "ignore_mask"
 FEATURES: Tuple[str, ...] = (
     FEATURE_EMBEDDING,
     FEATURE_ONNX_DECODER,
     FEATURE_BASE_CHECKPOINT_PREFLIGHT,
     FEATURE_POOL_CONTRIBUTION,
     FEATURE_AUTOMATIC_SEGMENTATION,
+    FEATURE_IGNORE_MASK,
 )
 
 
@@ -139,6 +147,15 @@ class RefusalCode:
     # A GeoJSON label whose only features are regions (properties.kind ==
     # "region"): regions are not drawn, so there is no object to train on.
     ANNOTATION_ONLY_REGIONS = "annotation_only_regions"
+    # A run carrying an ignore mask (pixels nobody annotated, which must stay
+    # out of the loss) that could not be honoured. Raised as
+    # `training.IgnoreMaskRefused`, which is NOT a `TrainerRefusal` subclass --
+    # it predates this enumeration -- but writes the same `[refusal:<code>]
+    # [feature:ignore_mask]` prefix, so one parser reads both.
+    IGNORE_MASK_MISSING = "ignore_mask_missing"
+    IGNORE_MASK_SHAPE_MISMATCH = "ignore_mask_shape_mismatch"
+    IGNORE_MASK_DTYPE_INVALID = "ignore_mask_dtype_invalid"
+    IGNORE_MASK_NOT_APPLIED = "ignore_mask_not_applied"
 
 
 REFUSAL_CODES: FrozenSet[str] = frozenset(
