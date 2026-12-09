@@ -662,6 +662,32 @@ def _read_pip(name: str) -> List[str]:
 CUSTOM_ENV_PYDANTIC_PIN = "pydantic<2.14"
 
 
+def _alt_venv_dirname(name: str, requirements: bytes) -> str:
+    """Directory name of an alternate inference venv, keyed on its requirements.
+
+    The venv lives on the shared HOME and is reused for as long as its ``.ready``
+    marker exists. Keyed on the name alone, a venv built from an older
+    requirements file was reused FOREVER: fixing the file (#1502, a pydantic
+    bound) changed nothing on any HOME that already held a broken venv. Keyed on
+    the requirements, a changed set builds a new venv beside the old one, and a
+    warm child still running from the old directory is never pulled out from
+    under itself. The old directory is left for a later cleanup.
+
+    Only the requirement lines count: comments, blank lines and surrounding
+    whitespace are dropped before hashing, so editing the file's prose does not
+    force a multi-gigabyte rebuild on every HOME.
+    """
+    import hashlib
+
+    lines = []
+    for raw in requirements.decode("utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            lines.append(line)
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    return f"{name}-{digest[:12]}"
+
+
 def _is_pydantic_req(dep) -> bool:
     """True if ``dep`` pins the ``pydantic`` distribution itself.
 
@@ -834,6 +860,75 @@ def _declared_weight_formats(rdf_path: str) -> Optional[str]:
         return ",".join(names) or None
     except Exception:
         return None
+
+
+def rdf_declares_own_environment(rdf: Optional[dict]) -> bool:
+    """True iff any weight-format entry declares an authored dependency file,
+    in either spec dialect.
+
+    **This is the one definition of "the model declares its own environment",
+    and it is a question about the MODEL, not about the caller.** Both
+    deployments read it: ``RuntimeDeployment`` stamps the answer onto every
+    test report, and ``EntryDeployment`` uses it to decide whether a
+    ``custom_environment=True`` test can mean anything and whether an
+    ``infer`` refusal is entitled to say the model declares an environment of
+    its own. Deciding it from the caller's ``custom_environment`` flag instead
+    made the report assert a false claim about any model tested with the flag
+    set that declares no dependency file.
+
+    The RDF is read as raw YAML rather than through ``bioimageio.spec``, so
+    both dialects appear verbatim and BOTH must be handled:
+
+    * v0.5 — ``dependencies: {source: environment.yaml, ...}``
+    * v0.4 — ``dependencies: "conda:environment.yaml"``, a
+      ``"<manager>:<path>"`` string
+
+    Matching only the v0.5 mapping silently denied every v0.4 model its
+    declared environment: 9 of the zoo's models use the string form
+    (7 ``conda:environment.yaml``, 1 ``conda:dependencies.yaml``, 1
+    ``pip:./requirements.txt``). ``stupendous-sheep`` is one, which is why a
+    ``custom_environment=True`` test on it came back stamped
+    ``test_environment=standard`` in ~90s, too fast to have solved an env.
+
+    When False, ``bioimageio.spec.get_conda_env`` builds a framework-default
+    env from the framework name alone. Those defaults are frequently
+    unsolvable in practice — the classic example is ``pytorch_state_dict``
+    without deps, where ``mkl==2024.*`` is pinned against ``pytorch<1.14``
+    which requires ``mkl<2023``. ``_execute_test`` uses this to force
+    ``custom_environment=False`` silently rather than surfacing a confusing
+    mamba-solve failure to the caller.
+    """
+    weights = (rdf or {}).get("weights") or {}
+    if not isinstance(weights, dict):
+        return False
+    for wf in weights.values():
+        if not isinstance(wf, dict):
+            continue
+        deps = wf.get("dependencies")
+        if isinstance(deps, dict) and deps.get("source"):
+            return True
+        # v0.4: "<manager>:<path>". Require a non-empty path so a bare
+        # "conda:" does not read as a declaration.
+        if isinstance(deps, str) and deps.partition(":")[2].strip():
+            return True
+    return False
+
+
+def model_declares_own_environment(rdf_path: str) -> bool:
+    """:func:`rdf_declares_own_environment` for an RDF still on disk.
+
+    Unreadable or unparseable answers False — the same direction every other
+    RDF-derived guard in this bundle fails: a model whose RDF cannot be read
+    is not accused of declaring anything.
+    """
+    try:
+        import yaml
+
+        with open(rdf_path, "r") as f:
+            rdf = yaml.safe_load(f)
+    except Exception:
+        return False
+    return rdf_declares_own_environment(rdf if isinstance(rdf, dict) else None)
 
 
 class _PeakGpuMemorySampler:
@@ -1022,6 +1117,26 @@ class _PeakGpuMemorySampler:
             "exclusive": None,
             "upper_bound": True,
         }
+
+
+def _venv_build_failed_check(python_env: Optional[str]) -> dict:
+    """``inference_check`` for a test whose alternate venv could not be built.
+
+    The smoke test was NOT run, so this records no measurement of the model.
+    The message is fixed text on purpose: a pip build failure's stderr can
+    contain ``ModuleNotFoundError:`` (a failed sdist build), and the report path
+    refuses ``infer`` on any dependency marker in this field. Quoting the build
+    error would publish a one-off build failure as "the runner's environment
+    lacks a module" and refuse a servable model for everyone (review round 3 on
+    #1102). The full error is in the replica log.
+    """
+    return {
+        "status": "failed",
+        "error": (
+            f"inference smoke test not run: the {python_env} venv this model is "
+            "served in could not be built on this replica (see the replica log)"
+        ),
+    }
 
 
 @bioengine.app(
@@ -1575,6 +1690,7 @@ class RuntimeDeployment:
         self,
         rdf_path: str,
         custom_environment: bool = False,
+        python_env: Optional[str] = None,
     ) -> dict:
         """Test model inference.
 
@@ -1589,7 +1705,32 @@ class RuntimeDeployment:
         creation uses ``mamba`` (via a swapping ``run_command``); envs
         are pre-built and cached on the shared PVC by the EntryDeployment
         (LRU-evicted under a size ceiling), not removed per call.
+
+        ``python_env`` names the venv ``infer()`` serves this model in (the
+        entry's ``_python_env_for``), and the default-environment inference
+        smoke test runs under that same interpreter. Without it the smoke
+        test would measure a venv ``infer()`` never uses for the model: the
+        Cellpose-3 models fail to import under the runtime's Cellpose 4, the
+        report records an ``ImportError``, and the report-path refusal then
+        refuses a model ``infer()`` serves (live D3 run on #1102,
+        famous-fish).
         """
+        # Build the alternate venv BEFORE taking the lock, as ``infer`` does:
+        # a multi-gigabyte build touches no GPU and must not hold it. A failed
+        # build is NOT retried: the smoke test resolves its interpreter through
+        # ``_ensure_alt_venv`` too, and would rebuild (up to ~50 min of pip)
+        # while holding the card (review round 3 on #1102). The smoke test is
+        # skipped instead and recorded as not run (``_venv_build_failed_check``).
+        venv_build_failed = False
+        if python_env:
+            try:
+                await asyncio.to_thread(self._ensure_alt_venv, python_env)
+            except Exception as e:
+                venv_build_failed = True
+                logger.warning(
+                    f"⚠️ [test] Building the {python_env} venv for the "
+                    f"inference smoke test failed; the smoke test is skipped: {e}"
+                )
         # GPU serialisation: ``max_ongoing_requests=10`` allows requests
         # to queue at the replica so the autoscaler sees them, but only
         # one may hold the GPU at a time.
@@ -1645,24 +1786,38 @@ class RuntimeDeployment:
                 # to confirm it actually runs where infer() will serve it.
                 # Fully guarded — any failure is recorded as a report field,
                 # never propagated, so it cannot fail the test itself.
-                # A model that declares its own environment does so because the
-                # runner venv lacks its dependencies, so this check would fail on an
-                # import every time and report nothing about the model (#0079).
-                if custom_environment:
-                    # ``error`` rather than a new key because that is the field the
-                    # website renders in its failure dialog; leaving it null blanks
-                    # the message the user sees.
-                    inference_check = {
-                        "status": "skipped",
-                        "error": (
-                            "model declares its own environment; the "
-                            "default-environment check does not apply"
-                        ),
-                    }
+                #
+                # IT RUNS FOR EVERY MODEL, including one that declares its own
+                # conda environment. It used to be SKIPPED for those, on the
+                # reasoning that "a model that declares its own environment
+                # does so because the runner venv lacks its dependencies, so
+                # this check would fail on an import every time and report
+                # nothing about the model". That reasoning is refuted
+                # by measurement: of the 12 published zoo models
+                # that declare an environment and carried the skip, 10 run in
+                # the default environment anyway — four measured directly
+                # (famous-fish, happy-elephant, merry-gorilla,
+                # thoughtful-chipmunk, all completed) and six covered by
+                # standard-environment test reports from 2026-09-01 that
+                # passed. Only stupendous-sheep (empanada) and naked-rabbit
+                # (sam3) actually fail. So the declaration predicts nothing
+                # about the default environment, and skipping the one check
+                # that would have told them apart is what let the runner
+                # offer a model it cannot serve and then crash 14-38 s into
+                # the call.
+                #
+                # The field answers "can model-runner serve this model", which
+                # is a question about the pair (model, this runtime) and is
+                # DISTINCT from "is this model sound", the question a check in
+                # the model's declared environment answers. They are
+                # two fields, not one; this one is always the DEFAULT
+                # environment, whatever ``custom_environment`` was.
+                if venv_build_failed:
+                    inference_check = _venv_build_failed_check(python_env)
                 else:
                     try:
                         inference_check = await asyncio.to_thread(
-                            self._run_inference_smoke_test, rdf_path
+                            self._run_inference_smoke_test, rdf_path, python_env
                         )
                     except Exception as e:  # pragma: no cover - defensive backstop
                         inference_check = {
@@ -1674,6 +1829,12 @@ class RuntimeDeployment:
 
             if isinstance(test_report, dict):
                 test_report["inference_check"] = inference_check
+                # Read off the RDF, never off ``custom_environment``: the flag
+                # is what the caller asked for, this field is a claim about the
+                # model, and a refusal message downstream quotes it.
+                test_report["declares_own_environment"] = (
+                    model_declares_own_environment(rdf_path)
+                )
                 test_report["replica_accelerator"] = self._get_accelerator_name()
                 # Absent when it could not be measured — never 0, which would
                 # read as "needs no GPU memory", and never "cpu", which would
@@ -1696,10 +1857,13 @@ class RuntimeDeployment:
             )
             return test_report
 
-    def _run_inference_smoke_test(self, rdf_path: str) -> dict:
-        """Run the model on its own declared test input in THIS replica's
-        active venv (the default environment ``infer()`` serves in) and
-        report whether it produced output.
+    def _run_inference_smoke_test(
+        self, rdf_path: str, python_env: Optional[str] = None
+    ) -> dict:
+        """Run the model on its own declared test input under the interpreter
+        ``infer()`` serves it with (``_interpreter(python_env)``: the replica's
+        active venv, or the named alternate venv) and report whether it
+        produced output.
 
         A *runs-at-all* check in the default env — distinct from the
         reproducibility test, which may run in the model's declared conda
@@ -1730,7 +1894,7 @@ class RuntimeDeployment:
         )
         try:
             result = subprocess.run(
-                [sys.executable, "-c", script, rdf_path],
+                [self._interpreter(python_env), "-c", script, rdf_path],
                 capture_output=True,
                 text=True,
                 env=self._safe_subprocess_env(),
@@ -1956,7 +2120,7 @@ class RuntimeDeployment:
 
         root = Path(os.environ.get("HOME", "/tmp")) / ".model-runner-envs"
         root.mkdir(parents=True, exist_ok=True)
-        target = root / name
+        target = root / _alt_venv_dirname(name, req.read_bytes())
         python = target / "bin" / "python"
         if (target / ".ready").exists():
             return str(python)

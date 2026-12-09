@@ -59,6 +59,62 @@ def _method_of(cls, name: str, instance):
     return getattr(cls, name).__get__(instance)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_id, expected_env",
+    [
+        # A Cellpose-3 model: ``infer`` serves it in the cellpose3 venv, so the
+        # default-environment smoke test must run there too. Live D3 run on
+        # #1102: without this, famous-fish's inference_check failed with
+        # "ImportError: Failed to import model.py" under the runtime's
+        # Cellpose 4, and the report path would refuse a model infer serves.
+        ("bioimage-io/famous-fish", "cellpose3"),
+        ("famous-fish", "cellpose3"),
+        # The control: every other model is served in the runtime's own venv.
+        ("bioimage-io/stupendous-sheep", None),
+    ],
+)
+async def test_the_runtime_test_is_told_the_venv_infer_serves_the_model_in(
+    tmp_path, monkeypatch, model_id, expected_env
+):
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
+    harness = _Harness(
+        _write_rdf(tmp_path, declares_env=True), report=dict(_PASSING_REPORT)
+    )
+    _, coro = _run(harness, custom_environment=True, model_id=model_id)
+
+    await coro
+
+    assert len(harness.runtime.calls) == 1
+    assert harness.runtime.calls[0]["python_env"] == expected_env
+    assert harness.runtime.calls[0]["python_env"] == entry._python_env_for(model_id)
+
+
+@pytest.mark.asyncio
+async def test_the_re_run_before_a_zero_score_uses_the_same_venv(tmp_path, monkeypatch):
+    """``_execute_test`` re-runs a test once when it would drop a passing
+    published verdict to zero. Both runs must measure the same venv."""
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
+    failing = {
+        "name": "bioimageio validation",
+        "status": "failed",
+        "details": [{"name": "reproduce test outputs", "status": "failed"}],
+        "env": [],
+    }
+    harness = _Harness(_write_rdf(tmp_path, declares_env=True), report=failing)
+
+    async def _prior(model_alias, stage):
+        return dict(_PASSING_REPORT)
+
+    harness._read_published_report = _prior
+    _, coro = _run(harness, custom_environment=True, model_id="bioimage-io/famous-fish")
+
+    await coro
+
+    assert len(harness.runtime.calls) == 2
+    assert [c["python_env"] for c in harness.runtime.calls] == ["cellpose3"] * 2
+
+
 # --- fixtures: an RDF that declares a custom env, and one that does not ---
 
 
