@@ -583,6 +583,7 @@ class BioEngineWorker:
         mode: Literal["single-machine", "slurm", "external-cluster"],
         admin_users: Optional[List[str]] = None,
         enable_access_requests: bool = False,
+        service_visibility: Literal["public", "protected"] = "public",
         workspace_dir: Union[str, Path] = f"{os.environ['HOME']}/.bioengine",
         ray_workspace_dir: Optional[Union[str, Path]] = None,
         startup_applications: Optional[List[dict]] = None,
@@ -640,6 +641,11 @@ class BioEngineWorker:
                         non-admin can ask to become an admin of this worker. Off by
                         default — turning it on puts a method on the public worker
                         service that an unauthenticated caller can invoke.
+            service_visibility: Hypha visibility of the worker service, "public"
+                        (default; listed to and readable by every client, anonymous
+                        included) or "protected" (only members of the worker's
+                        workspace can see or call it). Admin-only methods are
+                        guarded by admin_users either way.
             workspace_dir: Directory path for temporary files, Ray data storage, and worker state.
                       Must be accessible and have sufficient space for Ray operations.
             ray_workspace_dir: Directory path for Ray cluster workspace when connecting to an external
@@ -733,6 +739,12 @@ class BioEngineWorker:
         self._load_persisted_admin_users()
 
         self.enable_access_requests = enable_access_requests
+        if service_visibility not in ("public", "protected"):
+            raise ValueError(
+                f"service_visibility must be 'public' or 'protected', "
+                f"got {service_visibility!r}"
+            )
+        self.service_visibility = service_visibility
         self._access_requests_file = self.workspace_dir / "access_requests.json"
         self._access_requests = self._load_access_requests()
 
@@ -1549,7 +1561,7 @@ class BioEngineWorker:
                 "type": "bioengine-worker",
                 "description": description,
                 "config": {
-                    "visibility": "public",
+                    "visibility": self.service_visibility,
                     "require_context": True,
                 },
                 **worker_services,
