@@ -669,13 +669,23 @@ def _alt_venv_dirname(name: str, requirements: bytes) -> str:
     marker exists. Keyed on the name alone, a venv built from an older
     requirements file was reused FOREVER: fixing the file (#1502, a pydantic
     bound) changed nothing on any HOME that already held a broken venv. Keyed on
-    the file's content, a changed file builds a new venv beside the old one,
-    and a warm child still running from the old directory is never pulled out
-    from under itself. The old directory is left for a later cleanup.
+    the requirements, a changed set builds a new venv beside the old one, and a
+    warm child still running from the old directory is never pulled out from
+    under itself. The old directory is left for a later cleanup.
+
+    Only the requirement lines count: comments, blank lines and surrounding
+    whitespace are dropped before hashing, so editing the file's prose does not
+    force a multi-gigabyte rebuild on every HOME.
     """
     import hashlib
 
-    return f"{name}-{hashlib.sha256(requirements).hexdigest()[:12]}"
+    lines = []
+    for raw in requirements.decode("utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            lines.append(line)
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    return f"{name}-{digest[:12]}"
 
 
 def _is_pydantic_req(dep) -> bool:

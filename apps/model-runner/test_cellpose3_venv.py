@@ -76,6 +76,19 @@ def test_the_venv_directory_name_is_keyed_on_the_requirements():
     assert a.startswith("cellpose3-")
 
 
+def test_a_comment_only_edit_does_not_rebuild_the_venv():
+    """Review round 1 on #1502: hashing the whole file made a prose edit force
+    a multi-gigabyte rebuild on every HOME."""
+    base = b"# header\ncellpose==3.1.1.2\npydantic<2.14\n"
+    edited = (
+        b"# a reworded header\n\ncellpose==3.1.1.2   # inline note\npydantic<2.14\n"
+    )
+    changed = b"# header\ncellpose==3.1.1.2\npydantic<2.13\n"
+    name = runtime._alt_venv_dirname
+    assert name("cellpose3", base) == name("cellpose3", edited)
+    assert name("cellpose3", base) != name("cellpose3", changed)
+
+
 class _Builder:
     """The real ``_ensure_alt_venv``; only ``subprocess.run`` is stubbed."""
 
