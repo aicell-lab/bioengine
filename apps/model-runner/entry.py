@@ -48,7 +48,9 @@ from runtime import (
     CONDA_IMPLEMENTATIONS,
     SINGLE_INPUT_KEY,
     RuntimeDeployment,
+    model_declares_own_environment,
     pin_bioimageio_conda_env,
+    rdf_declares_own_environment,
     resolve_conda_binary,
 )
 
@@ -612,6 +614,83 @@ def _unrepresentable_output_error(model_rdf, arrays):
     return None
 
 
+#: Python's own wording for "this environment does not have that package". The
+#: two failures this exists for arrive as a ``RuntimeError`` from the inference
+#: child wrapping a stderr tail, so the match is on the tail, not on an
+#: exception type: ``stupendous-sheep`` -> ``No module named 'empanada'`` and
+#: ``naked-rabbit`` -> ``No module named 'sam3'``, each the package the model's
+#: own declared environment exists to supply.
+#:
+#: Deliberately NARROW. Anything this does not match is not recorded and not
+#: refused, so an OOM, a shape error, a CUDA fault or a timeout leaves the
+#: model exactly as callable as before. The cost of a miss is one slow failure;
+#: the cost of a false positive is a model refused up front until it is
+#: re-uploaded, which is much worse.
+_DEPENDENCY_ERROR_MARKERS = ("ModuleNotFoundError:", "ImportError:")
+
+#: Cap on the quoted error. The stderr tail the inference child wraps can be
+#: 800 characters of traceback on one line; the refusal quotes the error, not
+#: the traceback.
+_DEPENDENCY_ERROR_MAX_CHARS = 300
+
+
+def _dependency_error_in(text: Optional[str]) -> Optional[str]:
+    """The first import/dependency error in ``text``, or ``None``.
+
+    Returns the error itself, not a boolean, because the refusal message has to
+    quote the error the user would otherwise have waited 14-38 s to see.
+
+    Two shapes, because both occur. A real traceback puts the error on its own
+    last line; the inference child's wrapper folds its stderr tail into one
+    ``RuntimeError`` message, so the marker is mid-string there. The first
+    branch handles the first shape exactly; the second scans the raw string
+    and stops at the next newline or at
+    :data:`_DEPENDENCY_ERROR_MAX_CHARS`.
+
+    A ``ModuleNotFoundError`` raised while *writing* the result (a missing
+    optional encoder, say) is not distinguishable here and would be recorded
+    too; that is accepted, because the record is keyed to the model version and
+    a re-upload clears it.
+    """
+    if not text:
+        return None
+    text = str(text)
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(_DEPENDENCY_ERROR_MARKERS):
+            return stripped[:_DEPENDENCY_ERROR_MAX_CHARS]
+    starts = [text.find(marker) for marker in _DEPENDENCY_ERROR_MARKERS]
+    starts = [s for s in starts if s >= 0]
+    if not starts:
+        return None
+    start = min(starts)
+    end = text.find("\n", start)
+    tail = text[start:] if end < 0 else text[start:end]
+    return tail.strip()[:_DEPENDENCY_ERROR_MAX_CHARS]
+
+
+def _unservable_environment_refusal(model_id: str, dependency_error: str) -> str:
+    """The refusal ``infer`` raises for a model this runner cannot serve.
+
+    Names the four things the user needs and no fewer: that the
+    model declares its own environment, that ``infer`` serves in the default
+    one rather than that one, the dependency error actually observed, and the
+    supported way to exercise the model anyway. An opaque server-side crash
+    14-38 s into the call is what this replaces, so dropping any of the four
+    puts the user back where they started with a faster error.
+    """
+    return (
+        f"Cannot run inference on '{model_id}' here: the model declares its own "
+        f"conda environment (a 'dependencies' entry on its weights), and "
+        f"model-runner serves infer() in this runner's DEFAULT environment, not "
+        f"in the one the model declares. Running it in the default environment "
+        f"fails with: {dependency_error}. This is a limitation of this runner's "
+        f"environment, not a fault in the model — to exercise the model in the "
+        f"environment it declares, call "
+        f"test(model_id='{model_id}', custom_environment=True)."
+    )
+
+
 @bioengine.app(
     num_cpus=1,
     memory_mb=4 * 1024,
@@ -762,6 +841,32 @@ class EntryDeployment:
     # ``state.json``. Kept in sync with ``RuntimeDeployment._INFERENCE_DIR_NAME``.
     _INFERENCE_DIR_NAME = ".model-runner-inference"
 
+    # What this runner has LEARNED it cannot serve: one record per model,
+    # written the first time an ``infer`` run fails on a missing dependency in
+    # the default environment, read before queueing the next one.
+    # On the app's PVC-backed HOME rather than in memory so the
+    # lesson survives a replica replacement, and so two Entry replicas do not
+    # each have to learn it from a user's failed call.
+    #
+    # Each record carries the model package's ``latest_remote_modified``, and a
+    # refusal fires only when the CURRENT value still equals the recorded one.
+    # That is what makes a re-upload clear the record without anything having
+    # to delete it: the new upload moves ``last_modified``, the key stops
+    # matching, and the model gets a fresh chance.
+    _UNSERVABLE_FILE_NAME = ".model-runner-unservable.json"
+    # One entry per broken model, so the natural size is the handful of zoo
+    # models whose declared environment supplies something this runtime lacks
+    # (2 of 198 as measured). The cap is a backstop against a pathological
+    # caller inventing model ids, not a working limit; the oldest records are
+    # dropped first.
+    _UNSERVABLE_RECORD_LIMIT = 200
+    # How long a published report's ``inference_check`` is reused rather than
+    # re-fetched. The pre-check runs on every ``infer`` and the report body is
+    # ~50 KB; the field only changes when someone re-runs ``test`` on the
+    # model, so a stale read costs one more slow failure and a fresh read on
+    # every call costs 50 KB per inference.
+    _INFERENCE_CHECK_MEMO_TTL_S = 300.0
+
     # Durable per-request record written alongside that request's data.
     # ``$HOME`` is per-app, not per-replica, so these outlive the replica
     # that wrote them and ``_recover_infer_jobs`` rebuilds the in-memory
@@ -846,6 +951,15 @@ class EntryDeployment:
         # Filled in ``_async_init`` — HOME isn't guaranteed to be the
         # final PVC path until then.
         self._inference_dir: Optional[Path] = None
+        # Same: the file holding what this runner has learned it cannot serve.
+        # ``None`` until ``_async_init``, and every reader treats ``None`` as
+        # "nothing recorded" so an un-inited replica queues work as before.
+        self._unservable_path: Optional[Path] = None
+        # Per-replica memo of the published reports' default-environment
+        # ``inference_check``: ``{alias: (monotonic_expiry, check | None)}``.
+        # In memory on purpose — it is a cache of a public file, so losing it
+        # on a replica swap costs one re-fetch.
+        self._inference_check_memo: Dict[str, tuple] = {}
         # Per-report-artifact locks serialize concurrent uploads to the
         # same ``test-report-<model>`` artifact (a published and a staged
         # test of one model would otherwise race on its single staging area).
@@ -926,6 +1040,7 @@ class EntryDeployment:
         # are adopted into this replica's registry rather than reaped.
         self._inference_dir = Path(os.environ["HOME"]) / self._INFERENCE_DIR_NAME
         self._inference_dir.mkdir(parents=True, exist_ok=True)
+        self._unservable_path = Path(os.environ["HOME"]) / self._UNSERVABLE_FILE_NAME
         await asyncio.to_thread(self._recover_infer_jobs)
 
         # Reports are published under the app's own token. Publishing
@@ -2078,51 +2193,20 @@ class EntryDeployment:
 
     @staticmethod
     def _model_declares_custom_env(rdf_path: str) -> bool:
-        """True iff any weight-format entry declares an authored dependency
-        file, in either spec dialect.
+        """Whether the model declares its own environment —
+        :func:`runtime.model_declares_own_environment`, kept under this name
+        because that is what the conda pre-build call sites read.
 
-        The RDF is read as raw YAML rather than through ``bioimageio.spec``,
-        so both dialects appear verbatim and BOTH must be handled:
-
-        * v0.5 — ``dependencies: {source: environment.yaml, ...}``
-        * v0.4 — ``dependencies: "conda:environment.yaml"``, a
-          ``"<manager>:<path>"`` string
-
-        Matching only the v0.5 mapping silently denied every v0.4 model its
-        declared environment: 9 of the zoo's models use the string form
-        (7 ``conda:environment.yaml``, 1 ``conda:dependencies.yaml``, 1
-        ``pip:./requirements.txt``). ``stupendous-sheep`` is one, which is why
-        a ``custom_environment=True`` test on it came back stamped
-        ``test_environment=standard`` in ~90s, too fast to have solved an env.
-
-        When False, ``bioimageio.spec.get_conda_env`` builds a
-        framework-default env from the framework name alone. Those
-        defaults are frequently unsolvable in practice — the classic
-        example is ``pytorch_state_dict`` without deps, where
-        ``mkl==2024.*`` is pinned against ``pytorch<1.14`` which
-        requires ``mkl<2023``. ``_execute_test`` uses this to force
-        ``custom_environment=False`` silently rather than surfacing a
-        confusing mamba-solve failure to the caller.
+        **Delegation, not a copy.** The same question is asked in three places
+        — this pre-build decision, the ``declares_own_environment`` field every
+        test report now carries, and the ``infer`` refusal that tells a user
+        their model declares an environment this runner does not serve in — and
+        a refusal is entitled to make that claim only if all three answer it
+        identically. Two implementations of a predicate a public error message
+        quotes is how the report came to assert something it had not checked
+        in a public error message.
         """
-        try:
-            with open(rdf_path, "r") as f:
-                rdf = yaml.safe_load(f)
-        except (OSError, yaml.YAMLError):
-            return False
-        weights = (rdf or {}).get("weights") or {}
-        if not isinstance(weights, dict):
-            return False
-        for wf in weights.values():
-            if not isinstance(wf, dict):
-                continue
-            deps = wf.get("dependencies")
-            if isinstance(deps, dict) and deps.get("source"):
-                return True
-            # v0.4: "<manager>:<path>". Require a non-empty path so a bare
-            # "conda:" does not read as a declaration.
-            if isinstance(deps, str) and deps.partition(":")[2].strip():
-                return True
-        return False
+        return model_declares_own_environment(rdf_path)
 
     async def _prebuild_conda_envs(
         self, rdf_path: str, model_id: str, job: Optional[dict] = None
@@ -3726,6 +3810,7 @@ class EntryDeployment:
                     test_report = await self.runtime.test(
                         rdf_path=package.source,
                         custom_environment=custom_environment,
+                        python_env=_python_env_for(model_id),
                     )
                     logger.info(f"✅ Model test completed for '{model_id}'.")
 
@@ -3751,6 +3836,7 @@ class EntryDeployment:
                             test_report = await self.runtime.test(
                                 rdf_path=package.source,
                                 custom_environment=custom_environment,
+                                python_env=_python_env_for(model_id),
                             )
                             if self._compute_report_score(test_report) == 0.0:
                                 report_is_trustworthy = False
@@ -4484,6 +4570,225 @@ class EntryDeployment:
         # Unreachable: the loop either returns or exhausts into the branch above.
         return model_rdf, None
 
+    # === Models this runner cannot serve in its default environment =========
+    #
+    # Two sources, one refusal. The test report is the authoritative one: every
+    # report written by this version of the app carries an ``inference_check``
+    # measured in the DEFAULT environment, for custom-environment models too,
+    # so ``failed`` there is a measurement that the runner cannot serve the
+    # model. The LEARNED RECORD covers the models whose published reports
+    # PREDATE that change and still read ``skipped`` — the first ``infer`` that
+    # fails on a missing dependency writes it, and later calls are refused up
+    # front. Both are needed: the report only becomes truthful about a given
+    # model once someone re-runs ``test`` on it.
+    #
+    # BOTH are gated on the model declaring its own environment, read off the
+    # RDF by the one definition in ``runtime``. That is not decoration: the
+    # refusal TELLS the user their model declares an environment this runner
+    # does not serve in, and a message that says so about a model that declares
+    # nothing is a false claim — the same flag-vs-model confusion that put
+    # "model declares its own environment" into reports for models that did not
+    # not. It also bounds the blast radius: a transient import failure in
+    # the runtime itself can only ever be recorded against a model whose own
+    # declaration explains it.
+    #
+    # EVERY path FAILS OPEN. An unreadable RDF, an unreachable report, an
+    # unparseable record file and an uninitialised replica all queue the job
+    # exactly as before. A refusal that fires on a guess withholds work the
+    # runner would have completed, which is strictly worse than the slow
+    # failure it replaces.
+
+    def _load_unservable_records(self) -> Dict[str, dict]:
+        """Everything this runner has learned it cannot serve, by model id.
+
+        Synchronous file read, called through ``asyncio.to_thread``. Returns
+        ``{}`` for every failure mode there is — no file yet, a half-written
+        file, a file holding something that is not an object — because the
+        alternative is refusing to serve anything over a corrupt cache of a
+        refusal.
+        """
+        if self._unservable_path is None:
+            return {}
+        try:
+            with open(self._unservable_path, "r") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {k: v for k, v in data.items() if isinstance(v, dict)}
+
+    def _write_unservable_record(
+        self, model_id: str, remote_modified: float, dependency_error: str
+    ) -> None:
+        """Record that ``model_id`` at ``remote_modified`` failed on a missing
+        dependency in the default environment.
+
+        Read-modify-write, written to a sibling temp file and ``os.replace``d
+        into place, so a reader never sees a half-written file and a replica
+        killed mid-write leaves the previous contents intact.
+
+        Two Entry replicas writing concurrently is last-writer-wins on the
+        whole file, so one of them can lose a record. That is deliberate: the
+        loser is re-learned by the next failed call on that model, and the
+        alternative — a lock file on a shared PVC, which must then be made
+        robust against a replica that dies holding it — buys a guarantee this
+        does not need.
+        """
+        if self._unservable_path is None:
+            return
+        records = self._load_unservable_records()
+        records[model_id] = {
+            "latest_remote_modified": remote_modified,
+            "error": dependency_error,
+            "recorded_at": time.time(),
+        }
+        if len(records) > self._UNSERVABLE_RECORD_LIMIT:
+            ordered = sorted(
+                records.items(), key=lambda kv: kv[1].get("recorded_at") or 0.0
+            )
+            records = dict(ordered[-self._UNSERVABLE_RECORD_LIMIT :])
+        tmp_path = self._unservable_path.with_name(self._unservable_path.name + ".tmp")
+        try:
+            with open(tmp_path, "w") as f:
+                json.dump(records, f)
+            os.replace(tmp_path, self._unservable_path)
+        except OSError as e:
+            logger.warning(
+                f"⚠️ Could not record '{model_id}' as unservable in the default "
+                f"environment ({e}); the next call will have to learn it again."
+            )
+
+    async def _published_remote_modified(self, model_id: str) -> float:
+        """The version of the package the SERVER publishes now, or ``0.0``.
+
+        Fetched, not read off the local cache. The record is keyed on the
+        version that failed, and the only way to learn that a re-upload has
+        replaced it is to ask the server: the local ``.file_metadata.json`` is
+        refreshed only by a download, and a refused call never downloads --
+        so a check against the local copy refuses the fixed version for as
+        long as the old one stays cached (review round 1 on #1102, finding 1).
+
+        ``0.0`` means unknown, and every caller treats it as "do not refuse":
+        a record can only be acted on when it is known to describe the
+        version that is published now.
+        """
+        try:
+            return float(await self.model_cache.remote_package_version(model_id))
+        except Exception as e:
+            logger.warning(
+                f"⚠️ Could not read the published package version for "
+                f"'{model_id}' ({type(e).__name__}: {e}); not consulting the "
+                f"unservable record."
+            )
+            return 0.0
+
+    async def _published_inference_check(self, model_id: str) -> Optional[dict]:
+        """The published report's default-environment ``inference_check``.
+
+        ``None`` when there is no published report, when it carries no such
+        field, or when the fetch failed — all of which mean "nothing measured",
+        not "measured and fine".
+
+        Memoised for ``_INFERENCE_CHECK_MEMO_TTL_S`` because this runs on the
+        ``infer`` hot path and the report body is ~50 KB, while the answer
+        changes only when someone re-runs ``test`` on the model.
+        """
+        alias = model_id.rsplit("/", 1)[-1]
+        now = time.monotonic()
+        cached = self._inference_check_memo.get(alias)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        try:
+            report = await self._read_published_report(alias, stage=False)
+        except Exception as e:
+            logger.warning(
+                f"⚠️ Could not read the published report for '{model_id}' "
+                f"({type(e).__name__}: {e}); not pre-checking its environment."
+            )
+            return None
+        check = (report or {}).get("inference_check")
+        check = check if isinstance(check, dict) else None
+        self._inference_check_memo[alias] = (
+            now + self._INFERENCE_CHECK_MEMO_TTL_S,
+            check,
+        )
+        return check
+
+    async def _unservable_environment_error(
+        self, model_id: str, model_rdf: Optional[dict]
+    ) -> Optional[str]:
+        """Why ``infer`` cannot serve this model here, or ``None``.
+
+        The report is consulted first and wins both ways: a measured
+        ``passed`` in the default environment clears any learned record, since
+        a measurement of the model running beats a remembered failure of it.
+        """
+        if not rdf_declares_own_environment(model_rdf):
+            return None
+
+        check = await self._published_inference_check(model_id)
+        status = (check or {}).get("status")
+        if status == "failed":
+            # Refuse only on a DEPENDENCY error, the same rule D1 records by.
+            # The refusal says "this runner's environment lacks something the
+            # model needs"; a check that failed by timing out, running out of
+            # memory or being killed measured nothing of the kind, and naming
+            # it as an environment limitation would refuse a model this runner
+            # can serve, with a false reason, until someone re-tests it
+            # (review round 1 on #1102, finding 2). Such a report is treated
+            # like any other non-measurement and falls through to the record.
+            dependency_error = _dependency_error_in((check or {}).get("error"))
+            if dependency_error is not None:
+                return _unservable_environment_refusal(model_id, dependency_error)
+        elif status == "passed":
+            # Measured to run here. Nothing learned may override that.
+            return None
+
+        records = await asyncio.to_thread(self._load_unservable_records)
+        record = records.get(model_id)
+        if not record:
+            # The common case pays for no network round-trip.
+            return None
+        remote_modified = await self._published_remote_modified(model_id)
+        if not remote_modified:
+            return None
+        if record.get("latest_remote_modified") != remote_modified:
+            return None
+        return _unservable_environment_refusal(
+            model_id, str(record.get("error") or "a missing dependency")
+        )
+
+    async def _note_unservable_environment(
+        self, model_id: str, rdf_path: Optional[str], remote_modified: float, error: str
+    ) -> None:
+        """Learn from a failed ``infer`` run, when there is anything to learn.
+
+        Records nothing unless ALL THREE hold: the failure carries an
+        import/dependency error, the model declares its own environment, and a
+        package version is known to key the record to. Any other failure — an
+        OOM, a shape error, a CUDA fault, a timeout — leaves the model exactly
+        as callable as it was.
+        """
+        dependency_error = _dependency_error_in(error)
+        if dependency_error is None or not remote_modified:
+            return
+        if not rdf_path or not await asyncio.to_thread(
+            model_declares_own_environment, rdf_path
+        ):
+            return
+        await asyncio.to_thread(
+            self._write_unservable_record,
+            model_id,
+            remote_modified,
+            dependency_error,
+        )
+        logger.warning(
+            f"📝 Recorded '{model_id}' as unservable in this runner's default "
+            f"environment ({dependency_error}). Later infer() calls on this "
+            f"version are refused up front; a re-upload clears the record."
+        )
+
     @bioengine.method
     async def infer(
         self,
@@ -4691,6 +4996,21 @@ class EntryDeployment:
                     f"{output_error}"
                 )
                 raise ValueError(output_error)
+
+        # A third pre-check, on the same RDF read: this runner's default
+        # environment cannot supply what the model's own declared environment
+        # exists to supply, so the run would reach the inference child and die
+        # there on an import -- measured at 14.4 s for stupendous-sheep and
+        # 38.5 s for naked-rabbit, after the queue wait, with the cause buried
+        # in a wrapped stderr tail. Refusing here costs none of
+        # that and names what the user can do instead.
+        unservable_error = await self._unservable_environment_error(model_id, model_rdf)
+        if unservable_error:
+            logger.info(
+                f"⛔ Refusing inference for '{model_id}' before queueing: "
+                f"{unservable_error}"
+            )
+            raise ValueError(unservable_error)
 
         job = self._new_infer_job(
             model_id=model_id, return_download_url=bool(return_download_url)
@@ -4935,6 +5255,12 @@ class EntryDeployment:
         from ray.exceptions import RayTaskError
 
         request_id = job["job_id"]
+        # Captured as the package becomes known so the ``except`` below can key
+        # a learned refusal to the version that actually failed. Both stay
+        # ``None`` when the failure happened before the download, and
+        # ``_note_unservable_environment`` records nothing without them.
+        failed_rdf_path: Optional[str] = None
+        failed_remote_modified: float = 0.0
         try:
             self._update_infer_job(job, state="model_download")
             await self._persist_infer_job(job)
@@ -4950,6 +5276,8 @@ class EntryDeployment:
                     f"{package.source} "
                     f"(latest_remote_modified: {package.latest_remote_modified})"
                 )
+                failed_rdf_path = package.source
+                failed_remote_modified = package.latest_remote_modified
 
                 # Package preparation: fetch any gated huggingface.co weight
                 # source with the HF token and repoint the RDF at the local
@@ -4989,6 +5317,21 @@ class EntryDeployment:
                     f"Runtime call failed for request {request_id!r}: {exc}"
                 )
             logger.error(f"❌ Infer run {request_id!r} for '{model_id}' failed: {exc}")
+            # Learn from this one, if there is anything to learn: a model that
+            # declares its own environment and died on a missing dependency in
+            # ours is refused up front next time instead of costing another
+            # caller the queue wait. Guarded so a fault in the
+            # bookkeeping cannot change what the caller is told about their own
+            # run, which is already decided.
+            try:
+                await self._note_unservable_environment(
+                    model_id, failed_rdf_path, failed_remote_modified, str(exc)
+                )
+            except Exception as note_error:  # pragma: no cover - defensive
+                logger.warning(
+                    f"⚠️ Could not record the environment failure for "
+                    f"'{model_id}': {type(note_error).__name__}: {note_error}"
+                )
             # Clean up any staged on-disk data — we don't want it
             # sitting around after failure.
             if self._inference_dir is not None:
