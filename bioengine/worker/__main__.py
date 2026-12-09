@@ -147,6 +147,25 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "service that any logged-in caller on the Hypha server can invoke.",
     )
     core_group.add_argument(
+        "--service-visibility",
+        type=str,
+        choices=["public", "protected"],
+        default="public",
+        metavar="VISIBILITY",
+        help="Hypha visibility of the worker service: 'public' (default) or 'protected'. "
+        "A public worker is listed to every client of the Hypha server, including "
+        "anonymous ones, and anyone can call its read-only methods such as 'get_status' "
+        "and 'get_app_status'. A protected worker is visible and callable only by "
+        "members of its own workspace, which suits an internal worker. That limit "
+        "applies to every method, so under 'protected' an --admin-users entry who is "
+        "not a workspace member cannot control the worker, and --enable-access-requests "
+        "only reaches workspace members. It also refuses a tokenless call to "
+        "'get_status', so a startup or liveness probe that curls it without a token "
+        "fails: switch the probe to the heartbeat file or give it a token first. "
+        "Deployed apps register their own services, which stay public; their callers "
+        "are limited by each app's authorized_users.",
+    )
+    core_group.add_argument(
         "--workspace-dir",
         type=str,
         metavar="PATH",

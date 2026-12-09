@@ -75,6 +75,7 @@ def _worker(tmp_path, admin_users, founding=None, enabled=True, **attrs):
     worker._founding_admin_users = tuple(admin_users if founding is None else founding)
     worker._wildcard_admin_users_warned = False
     worker.enable_access_requests = enabled
+    worker.service_visibility = "public"
     worker._access_requests_file = tmp_path / "access_requests.json"
     worker._access_requests = {}
     for key, value in attrs.items():
