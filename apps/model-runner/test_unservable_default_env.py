@@ -295,22 +295,83 @@ def test_a_model_infer_serves_in_the_runtime_venv_builds_nothing(tmp_path):
     assert harness.venv_builds == []
 
 
-def test_a_failed_venv_build_is_not_fatal_to_the_test(tmp_path):
-    """The build failure is logged and the smoke test still runs (it retries
-    the build and records any launch failure in ``inference_check``)."""
+# A pip failure whose stderr carries a dependency marker, as a failed sdist
+# build does. Review round 3 on #1102 used exactly this text.
+_BUILD_FAILURE = (
+    "building the cellpose3 inference venv failed: "
+    "ModuleNotFoundError: No module named 'setuptools'"
+)
+
+
+def test_a_failed_venv_build_skips_the_smoke_test_and_records_it_as_not_run(
+    tmp_path,
+):
+    """Review round 3 on #1102: a failed pre-lock build used to be retried by
+    the smoke test, under the GPU lock. Now the smoke test is not run at all,
+    and the build is attempted exactly once, outside the lock."""
     rdf = _write_rdf(tmp_path, declares_env=True)
     harness = _RuntimeHarness()
+    builds = []
 
     def _boom(name):
-        raise RuntimeError("building the cellpose3 inference venv failed")
+        builds.append((name, harness._gpu_lock.locked()))
+        raise RuntimeError(_BUILD_FAILURE)
 
     harness._ensure_alt_venv = _boom
     report = _run_runtime_test(
         harness, rdf, custom_environment=True, python_env="cellpose3"
     )
 
-    assert harness.smoke_envs == ["cellpose3"]
-    assert report["inference_check"] == {"status": "passed", "error": None}
+    assert harness.smoke_envs == []
+    assert builds == [("cellpose3", False)]
+    check = report["inference_check"]
+    assert check["status"] == "failed"
+    assert "not run" in check["error"]
+
+
+class _RealSmokeRuntimeHarness(_RuntimeHarness):
+    """``test``, ``_run_inference_smoke_test`` and ``_interpreter`` are all the
+    real methods; only the venv build is stubbed. This is the reviewer's round-3
+    probe: the plain harness stubs the smoke test, which is why it could not see
+    the retry under the lock."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.builds: List[tuple] = []
+        self._run_inference_smoke_test = _method_of(
+            _RUNTIME_CLS, "_run_inference_smoke_test", self
+        )
+        self._interpreter = _method_of(_RUNTIME_CLS, "_interpreter", self)
+
+    def _ensure_alt_venv(self, name: str) -> str:
+        self.builds.append((name, self._gpu_lock.locked()))
+        raise RuntimeError(_BUILD_FAILURE)
+
+    def _safe_subprocess_env(self) -> dict:
+        return {}
+
+
+def test_a_failed_venv_build_is_never_retried_under_the_gpu_lock(tmp_path):
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _RealSmokeRuntimeHarness()
+    _run_runtime_test(harness, rdf, custom_environment=True, python_env="cellpose3")
+
+    assert [locked for _, locked in harness.builds] == [False]
+
+
+def test_a_venv_build_failure_is_not_published_as_a_dependency_error(tmp_path):
+    """The build error's text can contain a dependency marker. If it reached
+    ``inference_check``, the report path would refuse ``infer`` for the model
+    for everyone, naming a missing module the runtime does not lack."""
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _RealSmokeRuntimeHarness()
+    report = _run_runtime_test(
+        harness, rdf, custom_environment=True, python_env="cellpose3"
+    )
+
+    error = report["inference_check"]["error"]
+    assert _entry_fn("_dependency_error_in")(_BUILD_FAILURE) is not None  # control
+    assert _entry_fn("_dependency_error_in")(error) is None
 
 
 class _SmokeHarness:

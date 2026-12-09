@@ -1093,6 +1093,26 @@ class _PeakGpuMemorySampler:
         }
 
 
+def _venv_build_failed_check(python_env: Optional[str]) -> dict:
+    """``inference_check`` for a test whose alternate venv could not be built.
+
+    The smoke test was NOT run, so this records no measurement of the model.
+    The message is fixed text on purpose: a pip build failure's stderr can
+    contain ``ModuleNotFoundError:`` (a failed sdist build), and the report path
+    refuses ``infer`` on any dependency marker in this field. Quoting the build
+    error would publish a one-off build failure as "the runner's environment
+    lacks a module" and refuse a servable model for everyone (review round 3 on
+    #1102). The full error is in the replica log.
+    """
+    return {
+        "status": "failed",
+        "error": (
+            f"inference smoke test not run: the {python_env} venv this model is "
+            "served in could not be built on this replica (see the replica log)"
+        ),
+    }
+
+
 @bioengine.app(
     num_cpus=1,
     gpu_memory_mb=-1,
@@ -1671,15 +1691,19 @@ class RuntimeDeployment:
         """
         # Build the alternate venv BEFORE taking the lock, as ``infer`` does:
         # a multi-gigabyte build touches no GPU and must not hold it. A failed
-        # build is not fatal here; the smoke test retries it and records the
-        # failure as a launch error.
+        # build is NOT retried: the smoke test resolves its interpreter through
+        # ``_ensure_alt_venv`` too, and would rebuild (up to ~50 min of pip)
+        # while holding the card (review round 3 on #1102). The smoke test is
+        # skipped instead and recorded as not run (``_venv_build_failed_check``).
+        venv_build_failed = False
         if python_env:
             try:
                 await asyncio.to_thread(self._ensure_alt_venv, python_env)
             except Exception as e:
+                venv_build_failed = True
                 logger.warning(
                     f"⚠️ [test] Building the {python_env} venv for the "
-                    f"inference smoke test failed: {e}"
+                    f"inference smoke test failed; the smoke test is skipped: {e}"
                 )
         # GPU serialisation: ``max_ongoing_requests=10`` allows requests
         # to queue at the replica so the autoscaler sees them, but only
@@ -1762,15 +1786,18 @@ class RuntimeDeployment:
                 # the model's declared environment answers. They are
                 # two fields, not one; this one is always the DEFAULT
                 # environment, whatever ``custom_environment`` was.
-                try:
-                    inference_check = await asyncio.to_thread(
-                        self._run_inference_smoke_test, rdf_path, python_env
-                    )
-                except Exception as e:  # pragma: no cover - defensive backstop
-                    inference_check = {
-                        "status": "failed",
-                        "error": f"inference smoke-test harness error: {e}",
-                    }
+                if venv_build_failed:
+                    inference_check = _venv_build_failed_check(python_env)
+                else:
+                    try:
+                        inference_check = await asyncio.to_thread(
+                            self._run_inference_smoke_test, rdf_path, python_env
+                        )
+                    except Exception as e:  # pragma: no cover - defensive backstop
+                        inference_check = {
+                            "status": "failed",
+                            "error": f"inference smoke-test harness error: {e}",
+                        }
             finally:
                 gpu_sampler.stop()
 
