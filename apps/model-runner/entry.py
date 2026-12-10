@@ -3556,6 +3556,10 @@ class EntryDeployment:
             description="Unique identifier of the bioimage.io model to test, either the "
             "bare alias ('ambitious-ant') or fully qualified ('bioimage-io/ambitious-ant')",
         ),
+        model_version: Optional[str] = Field(
+            None,
+            description="Test this committed version of the model instead of the latest: the artifact's version name ('v0') or the model's own version ('0.1.0'). An unknown version is refused, never substituted. A pinned test is returned to the caller only: it is never published, and it never reuses a published report, because the collection holds one report per model, for its latest version. Cannot be combined with stage=True. What ran is reported under ``model`` in the report.",
+        ),
         stage: Optional[bool] = Field(
             False,
             description="Whether to test the staged version of the model (True) or the committed version (False). The report is published to the matching slot: staged/ or published/.",
@@ -3645,6 +3649,18 @@ class EntryDeployment:
             returned via ``get_test_status``.
         """
         model_id = self._normalize_model_id(model_id)
+        # Resolved BEFORE anything is queued, so an unknown version is the
+        # caller's error now, not a failed run later.
+        resolved_version = None
+        if model_version:
+            if stage:
+                raise ValueError(
+                    "model_version names a committed version, so it cannot be "
+                    "combined with stage=True (which tests the staged edits)."
+                )
+            resolved_version = await self.model_cache.resolve_version(
+                model_id, model_version
+            )
 
         # Resolve the default (None) env from the model's prior report for the
         # matching slot: a model last tested in its custom env re-tests custom,
@@ -3675,6 +3691,8 @@ class EntryDeployment:
                     custom_environment=custom_environment,
                     cache=cache,
                     caller=caller,
+                    resolved_version=resolved_version,
+                    requested_version=model_version or None,
                 )
                 self._update_test_job(job, state="completed", result=report)
             except Exception as exc:
@@ -3697,6 +3715,8 @@ class EntryDeployment:
         custom_environment: bool,
         cache: str,
         caller: Optional[Dict[str, Any]] = None,
+        resolved_version: Optional[Dict[str, str]] = None,
+        requested_version: Optional[str] = None,
     ) -> dict:
         """Run the full test pipeline for a scheduled run and return the report.
 
@@ -3737,11 +3757,13 @@ class EntryDeployment:
 
         self._update_test_job(job, state="model_download")
         # Get model package with access tracking
+        pinned_version = (resolved_version or {}).get("hypha_version")
         package = await self.model_cache.get_model_package(
             model_id=model_id,
             stage=stage,
             allow_unpublished=True,
             cache=cache,
+            **({"version": pinned_version} if pinned_version else {}),
         )
 
         # Silent fallback: models that declare no custom env yaml (no
@@ -3862,7 +3884,14 @@ class EntryDeployment:
 
             # Fall back to the published report in the collection when the
             # local cache is absent (evicted / fresh package download).
-            if should_run_test and cache != "skip" and not local_report_stale:
+            # A pinned run never reuses the collection's report: that report
+            # is for the latest version, not the one asked for.
+            if (
+                should_run_test
+                and cache != "skip"
+                and not local_report_stale
+                and not pinned_version
+            ):
                 model_alias = model_id.rsplit("/", 1)[-1]
                 published = await self._read_published_report(model_alias, stage)
                 if published and self._report_is_current(
@@ -3923,7 +3952,10 @@ class EntryDeployment:
                     # to be real. If the second run fails too we publish it, but
                     # do not trust it as the cached answer: a wedged GPU node
                     # fails both attempts identically.
-                    if self._compute_report_score(test_report) == 0.0:
+                    if (
+                        self._compute_report_score(test_report) == 0.0
+                        and not pinned_version
+                    ):
                         prior = await self._read_published_report(
                             model_id.rsplit("/", 1)[-1], stage
                         )
@@ -4064,7 +4096,13 @@ class EntryDeployment:
             # the model is broken. Publishing it would overwrite the model's
             # durable public verdict with an artefact of our infrastructure.
             published = False
-            if not report_is_trustworthy:
+            if pinned_version:
+                logger.info(
+                    f"📌 Not publishing the report for '{model_id}': it tests "
+                    f"pinned version {pinned_version!r}, and the collection "
+                    "holds the latest version's report. Returned to the caller."
+                )
+            elif not report_is_trustworthy:
                 logger.warning(
                     f"⚠️ Not publishing the fallback report for '{model_id}': "
                     "the test did not run, so it is not a verdict on the model."
@@ -4079,6 +4117,22 @@ class EntryDeployment:
             else:
                 published = await self._upload_test_report(model_id, stage, test_report)
             test_report["published"] = published
+
+        # What ran, read off the package that was tested: the same shape as
+        # infer's ``model`` (RDF version and each weights file's sha256).
+        try:
+            test_report["model"] = {
+                "model_id": model_id,
+                "requested_version": requested_version,
+                "hypha_version": pinned_version,
+                "rdf_version": (resolved_version or {}).get("rdf_version"),
+                **await self._served_model_identity(package),
+            }
+        except Exception as ident_error:  # pragma: no cover - defensive
+            logger.warning(
+                f"⚠️ Could not read the tested model identity for '{model_id}': "
+                f"{type(ident_error).__name__}: {ident_error}"
+            )
 
         return test_report
 

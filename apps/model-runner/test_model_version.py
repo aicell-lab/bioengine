@@ -156,3 +156,44 @@ def test_a_version_cannot_be_smuggled_into_the_model_id(bad):
 def test_ordinary_ids_still_normalise(good, expected):
     """Control: the refusal must not touch a real alias."""
     assert _normalize(good) == expected
+
+
+# --- test() takes a pin too -------------------------------------------------
+
+
+class _TestSelf:
+    """Just enough of the entry for ``test()`` to reach its version check."""
+
+    _MODELS_WORKSPACE = "bioimage-io"
+
+    def __init__(self, resolver):
+        self.model_cache = resolver
+        self.jobs = []
+
+    def _normalize_model_id(self, model_id):
+        return _ENTRY_CLS._normalize_model_id(self, model_id)
+
+    def _new_test_job(self, model_id, custom_environment):  # pragma: no cover
+        self.jobs.append(model_id)
+        raise AssertionError("a refused pin must not queue a run")
+
+
+def _call_test(self, **kw):
+    args = dict(stage=False, custom_environment=False, cache="check", context=None)
+    args.update(kw)
+    return asyncio.run(_ENTRY_CLS.test(self, **args))
+
+
+def test_a_pinned_test_refuses_stage_true_before_resolving_anything():
+    fake = _FakeHypha(**EAGLE)
+    me = _TestSelf(fake)
+    with pytest.raises(ValueError, match="stage=True"):
+        _call_test(me, model_id="idealistic-eagle", model_version="v0", stage=True)
+    assert fake.calls == [] and me.jobs == []
+
+
+def test_a_pinned_test_with_an_unknown_version_is_refused_before_queueing():
+    me = _TestSelf(_FakeHypha(**EAGLE))
+    with pytest.raises(ModelVersionError):
+        _call_test(me, model_id="idealistic-eagle", model_version="9.9.9")
+    assert me.jobs == []
