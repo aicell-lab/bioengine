@@ -589,6 +589,49 @@ class BioEngineProxyActor:
             filtered.append(entry)
         return filtered
 
+    def _get_resource_demands(self) -> Optional[List[Dict[str, Any]]]:
+        """Resource requests that Ray could not place on any current node.
+
+        Read from Ray's autoscaler view of the GCS, which is what Ray's own
+        autoscaler scales on. A request whose resources a node has already
+        granted is NOT in it, even while that actor is still
+        ``PENDING_CREATION`` building its runtime environment. The state API
+        lists cannot make that distinction: such an actor carries no node id
+        there, while its GPU is already reserved on the node.
+
+        Returns:
+            One ``{"required_resources": {...}}`` entry per unplaced request
+            (placement-group bundles included, one entry per bundle), or None if
+            the view could not be read.
+        """
+        try:
+            from ray.autoscaler.v2.sdk import get_cluster_status
+
+            summary = get_cluster_status(self.gcs_address).resource_demands
+        except Exception as e:
+            logger.warning(f"Could not read Ray's unplaced resource requests: {e}")
+            return None
+
+        demands: List[Dict[str, Any]] = []
+        for demand in [
+            *summary.ray_task_actor_demand,
+            *summary.placement_group_demand,
+        ]:
+            for request in demand.bundles_by_count:
+                bundle = dict(request.bundle)
+                # Same rule as _get_pending_actors: a request for no CPU, GPU or
+                # memory (a router actor, a probe pinned to one node) never
+                # needs a new worker node.
+                if not any(
+                    float(bundle.get(key, 0) or 0) > 0
+                    for key in ("CPU", "GPU", "memory")
+                ):
+                    continue
+                demands.extend(
+                    {"required_resources": dict(bundle)} for _ in range(request.count)
+                )
+        return demands
+
     def _get_pending_tasks(self) -> List[Dict[str, Any]]:
         """Get list of tasks waiting for node assignment in the cluster.
 
@@ -1087,8 +1130,6 @@ class BioEngineProxyActor:
                     cluster_state["cluster"][resource_name] += node_value
 
         if self.check_pending_resources:
-            # TODO: Don't count task/actor/job in runtime creation
-            # Check if there are any runtime environment creations in progress
             cluster_state["cluster"]["pending_resources"] = {
                 "actors": self._get_pending_actors(),
                 "jobs": self._get_pending_jobs(),
@@ -1100,6 +1141,16 @@ class BioEngineProxyActor:
                     "pending_resources"
                 ].values()
             )
+            # What actually needs a NEW node. The three lists above also hold
+            # an actor that already has its node and is only building its
+            # runtime environment (it stays PENDING_CREATION throughout), so
+            # scaling on them provisions a node for work that is already
+            # placed. Added after "total" so it is not counted twice; absent
+            # when it could not be read, so callers can tell that apart from
+            # "nothing to place".
+            demands = self._get_resource_demands()
+            if demands is not None:
+                cluster_state["cluster"]["pending_resources"]["demands"] = demands
 
         return cluster_state
 

@@ -990,15 +990,34 @@ class SlurmWorkers:
         # braked one. The order is the order that was preferred before -- the
         # last item of `actors`, then `tasks`, then `jobs` -- so when nothing is
         # braked the choice is exactly what it was.
-        candidates = []
-        for resource_type in ("actors", "tasks", "jobs"):
-            pending_items = self.ray_cluster.status["cluster"]["pending_resources"].get(
-                resource_type, []
-            )
-            for item in reversed(pending_items):
-                candidate = item.get("required_resources") if item else None
-                if candidate:
-                    candidates.append(candidate)
+        pending_view = self.ray_cluster.status["cluster"]["pending_resources"]
+        demands = pending_view.get("demands")
+        if demands is not None:
+            # Ray's own list of requests no current node can take. A replica
+            # that already holds its node and is building its runtime
+            # environment is pending in the lists below but NOT here, so
+            # scaling on those lists gave such a replica one new GPU node per
+            # turn for as long as the build ran.
+            candidates = [
+                item["required_resources"]
+                for item in reversed(demands)
+                if item and item.get("required_resources")
+            ]
+            if not candidates:
+                self.logger.debug(
+                    "Work is pending, but none of it is waiting for a node (for "
+                    "example a replica building its runtime environment on the "
+                    "node it already holds); not scaling up."
+                )
+                return
+        else:
+            candidates = []
+            for resource_type in ("actors", "tasks", "jobs"):
+                pending_items = pending_view.get(resource_type, [])
+                for item in reversed(pending_items):
+                    candidate = item.get("required_resources") if item else None
+                    if candidate:
+                        candidates.append(candidate)
         if not candidates:
             self.logger.info(
                 "No pending resources with explicit requirements found; "
