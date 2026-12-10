@@ -152,6 +152,7 @@ def test_cellpose_selector_serves_the_best_epoch_and_keeps_the_last(tmp_path):
     class FakeModel:
         def __init__(self):
             self.calls = 0
+            self.net = net
 
         def eval(self, imgs, **kw):
             assert kw == val_select.cellpose_serve_eval_kwargs()
@@ -190,6 +191,8 @@ def test_cellpose_selector_leaves_the_checkpoint_alone_when_the_last_epoch_is_be
     net = torch.nn.Linear(2, 2)
 
     class FakeModel:
+        net = None
+
         def eval(self, imgs, **kw):
             return [GT], None, None
 
@@ -206,6 +209,8 @@ def test_cellpose_selector_records_a_failed_score_instead_of_failing_the_run():
     import train_worker_cellpose as twc
 
     class Broken:
+        net = None
+
         def eval(self, imgs, **kw):
             raise RuntimeError("out of memory")
 
@@ -215,6 +220,68 @@ def test_cellpose_selector_records_a_failed_score_instead_of_failing_the_run():
     sel.on_epoch(1, [])
     assert sel.tracker.scores == [None]
     assert "out of memory" in sel.status_fields("instance_f1")["val_score_errors"][0]
+
+
+def test_cellpose_selector_scores_a_copy_in_the_serving_dtype():
+    """infer loads the checkpoint in bfloat16 while training runs float32, so the
+    score must come from a bfloat16 copy holding the CURRENT weights -- and the
+    training net must come out untouched, still in train mode, still on the model."""
+    torch = pytest.importorskip("torch")
+    import train_worker_cellpose as twc
+
+    net = torch.nn.Linear(2, 2)
+    net.train()
+    seen = []
+
+    class FakeModel:
+        def __init__(self):
+            self.net = net
+
+        def eval(self, imgs, **kw):
+            n = self.net
+            seen.append((n is net, n.weight.dtype, n.training, float(n.weight[0, 0])))
+            return [GT] * len(imgs), None, None
+
+    model = FakeModel()
+    sel = twc.BestEpochSelector(
+        model, net, ["i"], ["lab"], torch, lambda f: GT, serve_dtype=torch.bfloat16
+    )
+    for e in (1.0, 2.0):
+        with torch.no_grad():
+            net.weight.fill_(e)
+        sel.on_epoch(1, [])
+    assert seen == [
+        (False, torch.bfloat16, False, 1.0),
+        (False, torch.bfloat16, False, 2.0),
+    ]
+    assert model.net is net and net.training and net.weight.dtype == torch.float32
+
+
+def test_cellpose_serving_loads_the_model_in_the_dtype_the_scorer_uses(monkeypatch):
+    import runtime_cellpose
+
+    built = []
+
+    class _Models:
+        @staticmethod
+        def CellposeModel(**kw):
+            built.append(kw)
+            return object()
+
+    fake = types.ModuleType("cellpose")
+    fake.models = _Models
+    monkeypatch.setitem(sys.modules, "cellpose", fake)
+    cls = getattr(
+        runtime_cellpose.CellposeRuntime,
+        "func_or_class",
+        runtime_cellpose.CellposeRuntime,
+    )
+    rt = object.__new__(cls)
+    rt._loaded_key, rt._model = None, None
+    rt._release_model = lambda: None
+    rt._device = lambda: "cpu"
+    rt._ensure_model("/x/model", "cpsam")
+    assert built and built[0]["use_bfloat16"] is val_select.CELLPOSE_SERVE_BFLOAT16
 
 
 # --- micro-sam: torch_em's per-epoch latest.pt is scored, best becomes best.pt ---

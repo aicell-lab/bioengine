@@ -399,9 +399,15 @@ class BestEpochSelector:
     requested epoch when the NEXT training batch's loss is computed (or, for the
     last epoch, when the hook is closed after ``train_seg`` returns). At that
     moment the previous batch's optimizer step is done and the next one's is not,
-    so the net holds exactly the end-of-epoch weights. Scoring runs under
-    ``torch.no_grad`` with the net switched to eval mode and back, so it neither
-    adds to the autograd graph nor leaves the net in the wrong mode.
+    so the net holds exactly the end-of-epoch weights.
+
+    IN THE SERVING PRECISION. Training runs the net in float32; ``infer`` loads
+    the checkpoint in bfloat16 (``val_select.CELLPOSE_SERVE_BFLOAT16``). Given a
+    ``serve_dtype``, scoring copies the current weights into a second net of that
+    dtype and evaluates THAT, under ``torch.no_grad`` in eval mode, so the score
+    is the one ``infer`` reproduces and the training net is never touched. The
+    copy is made once and refreshed every epoch (one extra bfloat16 net on the
+    GPU, about 0.6 GB for cpsam).
 
     WHAT IT KEEPS. Only the best epoch's weights, as one CPU copy of the state
     dict (about one checkpoint's size). Writing every epoch to disk was rejected
@@ -409,21 +415,44 @@ class BestEpochSelector:
     checkpoint is about 1.2 GB.
     """
 
-    def __init__(self, model, net, val_images, val_labels, torch_mod, reader):
+    def __init__(
+        self, model, net, val_images, val_labels, torch_mod, reader, serve_dtype=None
+    ):
         self._model = model
         self._net = net
         self._torch = torch_mod
+        self._serve_dtype = serve_dtype
+        self._serve_net = None
         self.imgs, self.gts = val_select.read_pairs(val_images, val_labels, reader)
         self.tracker = val_select.BestTracker()
         self.best_state = None
         self.errors = []
 
+    def _scoring_net(self):
+        """The net to evaluate: the training net itself, or (with ``serve_dtype``)
+        a copy in the serving dtype holding the training net's current weights."""
+        if self._serve_dtype is None:
+            return self._net
+        if self._serve_net is None:
+            import copy
+
+            self._serve_net = copy.deepcopy(self._net)
+            if hasattr(self._serve_net, "dtype"):
+                self._serve_net.dtype = self._serve_dtype
+            self._serve_net.to(self._serve_dtype)
+            self._serve_net.requires_grad_(False)
+        self._serve_net.load_state_dict(self._net.state_dict())  # copies + casts
+        return self._serve_net
+
     def predict(self):
         """Masks for the validation images, through the serving path's settings."""
         import numpy as np
 
-        was_training = self._net.training
-        self._net.eval()
+        net = self._scoring_net()
+        was_training = net.training
+        trained_net = self._model.net
+        net.eval()
+        self._model.net = net
         try:
             with self._torch.no_grad():
                 masks = self._model.eval(
@@ -431,8 +460,9 @@ class BestEpochSelector:
                     **val_select.cellpose_serve_eval_kwargs(),
                 )[0]
         finally:
+            self._model.net = trained_net
             if was_training:
-                self._net.train()
+                net.train()
         return [np.asarray(m).astype(np.int32) for m in masks]
 
     def score(self):
@@ -604,7 +634,17 @@ def main(session_id: str) -> None:
 
             selector_slot.append(
                 BestEpochSelector(
-                    model, net, p["val_images"], p["val_labels"], torch, cpio.imread
+                    model,
+                    net,
+                    p["val_images"],
+                    p["val_labels"],
+                    torch,
+                    cpio.imread,
+                    serve_dtype=(
+                        torch.bfloat16
+                        if val_select.CELLPOSE_SERVE_BFLOAT16
+                        else torch.float32
+                    ),
                 )
             )
 

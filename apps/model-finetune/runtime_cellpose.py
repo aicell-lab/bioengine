@@ -380,7 +380,13 @@ class CellposeRuntime:
             label = f"finetuned: {checkpoint}" if checkpoint else f"base {base}"
             logger.info(f"🔄 Loading Cellpose model ({label}) gpu={gpu}...")
             pretrained = checkpoint if checkpoint else base
-            self._model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=pretrained)
+            import val_select
+
+            self._model = cpmodels.CellposeModel(
+                gpu=gpu,
+                pretrained_model=pretrained,
+                use_bfloat16=val_select.CELLPOSE_SERVE_BFLOAT16,
+            )
             self._loaded_key = key
             logger.info(f"✅ Cellpose model ({label}) loaded.")
         return self._model

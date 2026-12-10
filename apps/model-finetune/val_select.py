@@ -119,6 +119,13 @@ def cellpose_hwc3(array: Any) -> np.ndarray:
     return array.astype(np.float32)
 
 
+#: ``infer`` runs Cellpose in bfloat16 weights (cellpose 4's ``CellposeModel``
+#: default, passed explicitly by the runtime), while training casts the net to
+#: float32. The per-epoch scorer therefore scores a bfloat16 COPY of the net, so
+#: its number is the one ``infer`` reproduces -- measured on a live run, scoring
+#: the float32 net instead put the score 0.005 F1 away from what ``infer`` returned.
+CELLPOSE_SERVE_BFLOAT16 = True
+
 #: Match CellposeSAMWrapper's eval kwargs so served masks reproduce the exported
 #: package's self-test output; diameter is cpsam's mean-diameter prior.
 CELLPOSE_SERVE_DIAMETER = 30.0
