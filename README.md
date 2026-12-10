@@ -6,7 +6,7 @@
   **The execution and adaptation layer between curated bioimage AI and scalable compute**
 
   [![GitHub](https://img.shields.io/badge/github-aicell--lab%2Fbioengine-black?logo=github)](https://github.com/aicell-lab/bioengine)
-  [![Docker Image](https://img.shields.io/badge/docker-ghcr.io-blue)](https://github.com/orgs/aicell-lab/packages/container/package/bioengine)
+  [![Docker Image](https://img.shields.io/badge/docker-ghcr.io-blue)](https://github.com/orgs/aicell-lab/packages/container/package/bioengine-worker)
   [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
   [![Python](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
   [![Paper](https://img.shields.io/badge/paper-bioRxiv-red)](https://www.biorxiv.org/content/10.64898/2026.04.19.719496v1)
@@ -34,8 +34,8 @@ The community BioEngine instance runs at [BioImage.IO](https://bioimage.io). Use
 | | |
 |--|--|
 | [**BioEngine Dashboard**](https://bioimage.io/#/bioengine) | Browse all available BioEngine workers and open their management panels |
-| [**Worker Dashboard**](https://bioimage.io/#/bioengine/worker?service_id=bioimage-io/bioengine-worker) | Deploy and manage apps on the public worker — cluster resources, running deployments, available apps |
-| [**Deployment Wizard**](https://bioimage.io/#/bioengine/worker?service_id=bioimage-io/bioengine-worker) | Interactive setup guide for deploying your own BioEngine worker (Docker, SLURM, Kubernetes) |
+| [**Worker Dashboard**](https://bioimage.io/#/bioengine/worker-admin?service_id=bioimage-io/bioengine-worker) | Deploy and manage apps on the public worker — cluster resources, running deployments, available apps |
+| [**Deployment Wizard**](https://bioimage.io/#/bioengine/worker-setup) | Interactive setup guide for deploying your own BioEngine worker (Docker, SLURM, Kubernetes) |
 
 ### 🤖 AI agent
 
@@ -62,7 +62,7 @@ BioEngine exposes all capabilities through a **SKILL.md contract** — a plain-t
 
 ## Deploy your own BioEngine worker
 
-Facility managers and system administrators can deploy a private worker on any hardware. The [interactive deployment wizard](https://bioimage.io/#/bioengine/worker?service_id=bioimage-io/bioengine-worker) on BioImage.IO walks through the full setup for all supported modes.
+Facility managers and system administrators can deploy a private worker on any hardware. The [interactive deployment wizard](https://bioimage.io/#/bioengine/worker-setup) on BioImage.IO walks through the full setup for all supported modes.
 
 | Mode | Use case |
 |------|----------|
@@ -71,17 +71,25 @@ Facility managers and system administrators can deploy a private worker on any h
 | **Kubernetes** | Production deployment with KubeRay |
 
 ```bash
-# Single machine quickstart — runs the worker image in a container
-pip install "bioengine[cli]"
+# Single machine quickstart — runs the worker image in a container.
+# BioEngine is not on PyPI yet, so install the CLI from GitHub.
+pip install "bioengine[cli] @ git+https://github.com/aicell-lab/bioengine.git"
 bioengine worker start -- --mode single-machine --head-num-cpus 4
 ```
 
 ```bash
-# Or from a clone, with docker compose
+# Or from a clone, with docker compose (the worker service needs an NVIDIA GPU;
+# edit docker-compose.yaml for a CPU-only machine)
 git clone https://github.com/aicell-lab/bioengine.git
 cd bioengine
-mkdir -p .bioengine data
-UID=$(id -u) GID=$(id -g) docker compose up
+mkdir -p ~/.bioengine data
+cat > .env <<EOF
+UID=$(id -u)
+GID=$(id -g)
+DATA_DIR=$(pwd -P)/data
+HYPHA_TOKEN=<your-hypha-token>
+EOF
+docker compose up
 ```
 
 #### Building against a specific Ray version
@@ -107,7 +115,7 @@ docker build \
     -t bioengine-worker:<bioengine-version>-ray2.54.1 .
 ```
 
-Both paths produce equivalent images. The active Ray version is exposed inside the image as `$BIOENGINE_RAY_VERSION` for diagnostics. The supported Ray range is `>=2.33.0, <3.0.0` (set in `pyproject.toml`).
+Both paths produce equivalent images. The active Ray version is exposed inside the image as `$BIOENGINE_RAY_VERSION` for diagnostics. The supported Ray range is `>=2.53.0, <3.0.0` (set in `pyproject.toml`).
 
 See [Deployment Guide](docs/deployment-guide.md) for full instructions for all modes.
 
@@ -155,6 +163,7 @@ bioengine worker start -- --mode single-machine --head-num-cpus 2
 | `get_status()` | | Worker and cluster status |
 | `deploy_app(artifact_id, ...)` | ✓ | Deploy an application; returns `{application_id, artifact_id, version, version_source}` |
 | `stop_app(application_id)` | ✓ | Stop a running application |
+| `delete_app(artifact_id)` | ✓ | Delete an application artifact (clean up after testing) |
 | `get_app_status(application_ids)` | | Status of specific applications |
 | `list_apps()` | ✓ | All deployed applications |
 | `upload_app(files, workspace, hypha_token)` | | Create/update application artifact |
@@ -162,15 +171,21 @@ bioengine worker start -- --mode single-machine --head-num-cpus 2
 | `clear_app_directory(application_id)` | ✓ | Delete a stopped app's working directory |
 | `run_code(code, ...)` | ✓ | Run Python in a Ray task |
 | `list_datasets()` | | Available datasets |
+| `get_logs()` | ✓ | Worker logs |
+
+This table is a subset. For every method and its parameters, run `bioengine call <worker-service-id> --list-methods`.
 
 ### Applications
 
 BioEngine applications are self-contained deployable units: a `manifest.yaml` + Python deployment code + optional web frontend. They can compose multiple AI models, wrap models with custom pre/post-processing, and expose arbitrary web UIs. Once deployed, they register as Hypha services immediately discoverable and callable by other AI agents.
 
 **Reference apps:**
-- [`apps/demo-app/`](apps/demo-app/) — minimal single-deployment app
-- [`apps/cellpose-finetuning/`](apps/cellpose-finetuning/) — browser-based collaborative fine-tuning
-- [`apps/model-runner/`](apps/model-runner/) — production BioImage Model Zoo inference
+- [`apps/model-runner/`](apps/model-runner/README.md) — BioImage Model Zoo inference, model search and validation
+- [`apps/model-finetune/`](apps/model-finetune/README.md) — micro-sam and Cellpose fine-tuning with in-browser annotation and BioImage.IO export
+- [`apps/trackmate-tracker/`](apps/trackmate-tracker/README.md) — TrackMate-compatible cell tracking for smart microscopy
+- [`apps/demo-app/`](apps/demo-app/README.md) — minimal starting point
+
+Every app on `main` is in [`apps/`](apps/).
 
 See [Applications Guide](docs/apps-guide.md).
 
@@ -226,6 +241,8 @@ pytest tests/end_to_end/ -v
 - [Datasets Guide](docs/datasets-guide.md) — share and stream large scientific datasets
 - [Deployment Guide](docs/deployment-guide.md) — single-machine, Kubernetes, and SLURM setup
 - [Glossary](docs/glossary.md) — canonical names for app packages, applications, workers, and services
+- [deploy_app flow](docs/deploy_app_flow.md) — what happens end to end when an app is deployed
+- [Migrating to v0.11](docs/migration/v0.11.md) — upgrade notes for apps written before v0.11
 
 ---
 
