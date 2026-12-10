@@ -26,6 +26,9 @@ Two deliberate choices, each with a defect behind it:
 
 A PR that removes an app's WHOLE directory is skipped for that app, with a line in the log saying
 so; a PR that deletes only the manifest and leaves other files behind is refused.
+An app that is absent on the base because an earlier commit removed it is NOT new: leg 1 compares
+against the version it had before that removal, so removing an app and re-adding it with changed
+code at the same, already published, version is refused.
 """
 
 from __future__ import annotations
@@ -128,6 +131,41 @@ def manifest_version(ref: str, app: str) -> str | None:
     return str(version)
 
 
+def version_before_removal(ref: str, app: str) -> tuple[str, str] | None:
+    """``(version, commit)`` for an app whose manifest was deleted somewhere in ``ref``'s history.
+
+    ``version`` is what the manifest said just before the most recent commit that deleted it, and
+    ``commit`` is that deleting commit. None when ``ref``'s history never deleted the manifest,
+    i.e. the app is genuinely new.
+
+    This closes a two-PR hole. Removing a whole app is skipped (see ``check_app``), so without
+    this an app could be removed in one PR and re-added in the next with changed code at its
+    already-published version: the second PR would find no manifest on the base, call the app
+    new, skip the increase check, and pass the membership leg because that version IS published
+    -- the code and the published artifact would differ and nothing would force a bump.
+    """
+    path = f"apps/{app}/manifest.yaml"
+    # Absence of a deleting commit means "never removed" only when the history is complete. In a
+    # shallow clone the deletion can sit below the cut, and the app would read as new -- the
+    # hole this function exists to close. Refuse rather than guess.
+    if git("rev-parse", "--is-shallow-repository").strip() == "true":
+        raise GateError(
+            f"apps/{app}/manifest.yaml is absent at {ref} and this clone is shallow, so it "
+            f"cannot tell a new app from a removed one. Fetch full history (fetch-depth: 0)."
+        )
+    commit = git(
+        "log", "-1", "--no-renames", "--diff-filter=D", "--format=%H", ref, "--", path
+    ).strip()
+    if not commit:
+        return None
+    version = manifest_version(f"{commit}^", app)
+    if version is None:
+        raise GateError(
+            f"git reports {commit} deleted {path}, but the manifest is not at its parent"
+        )
+    return version, commit
+
+
 def published_versions(artifact_id: str, server_url: str) -> list[str] | None:
     """Versions published for ``artifact_id``, or None if it does not exist.
 
@@ -226,6 +264,15 @@ def check_app(
         raise GateError(
             f"apps/{app}/manifest.yaml is missing at {head_ref} and {main_ref}"
         )
+
+    if old_version is None:
+        removed = version_before_removal(main_ref, app)
+        if removed is not None:
+            old_version, removed_in = removed
+            print(
+                f"ℹ️  apps/{app} is absent on {main_ref} but was removed in {removed_in[:12]} at "
+                f"{old_version}; a re-added app must be bumped past that version"
+            )
 
     failures = []
     if old_version is None:
