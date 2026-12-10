@@ -49,7 +49,7 @@ _RUNTIME_IMPORTS = ("torch", "cellpose")
 
 # Match CellposeSAMWrapper's eval kwargs so served masks reproduce the exported
 # package's self-test output; diameter is cpsam's mean-diameter prior.
-_SERVE_DIAMETER = 30.0
+_SERVE_DIAMETER = 30.0  # == val_select.CELLPOSE_SERVE_DIAMETER (asserted by a test)
 
 # A merge weighs up to a full candidate batch of 1.1 GiB members and is
 # all-or-nothing, so one truncated read loses every completed gate pass.
@@ -352,25 +352,14 @@ class CellposeRuntime:
 
     @staticmethod
     def _to_hwc3(array: np.ndarray) -> np.ndarray:
-        """Coerce input to HxWx3 float32 (cellpose normalizes internally)."""
-        if not isinstance(array, np.ndarray):
-            array = np.asarray(array)
-        if array.ndim == 2:
-            array = np.stack([array, array, array], axis=-1)
-        elif array.ndim == 3:
-            if array.shape[0] in (1, 3, 4) and array.shape[-1] not in (1, 3):
-                array = np.transpose(array, (1, 2, 0))  # CHW -> HWC
-            if array.shape[-1] == 1:
-                array = np.concatenate([array, array, array], axis=-1)
-            elif array.shape[-1] == 2:
-                array = np.concatenate([array, array[..., :1]], axis=-1)
-            array = array[..., :3]
-        else:
-            raise ValueError(
-                f"Invalid input image of shape {array.shape}. Expected 2D (HxW) or "
-                "3-channel (HxWx3 / 3xHxW)."
-            )
-        return array.astype(np.float32)
+        """Coerce input to HxWx3 float32 (cellpose normalizes internally).
+
+        Defined in ``val_select`` and only delegated to here, because the
+        per-epoch validation score of ``select_best_by`` must see exactly the
+        input this serving path sees."""
+        import val_select
+
+        return val_select.cellpose_hwc3(array)
 
     def _ensure_model(self, checkpoint: Optional[str], model_type: str = "cpsam"):
         """Load a resident CellposeModel, reusing it when the target is unchanged.
@@ -464,17 +453,11 @@ class CellposeRuntime:
         """Cellpose instance segmentation → int32 [H,W] mask. Blocking."""
         model = self._ensure_model(checkpoint, model_type)
         img = self._to_hwc3(image)
-        eval_kwargs = dict(
-            channels=[0, 0],
-            channel_axis=None,
-            diameter=_SERVE_DIAMETER,
-            flow_threshold=0.4,
-            cellprob_threshold=0.0,
-            stitch_threshold=0.0,
-            batch_size=8,
-            normalize=True,
-            do_3D=False,
-        )
+        import val_select
+
+        # The defaults live in val_select so the per-epoch validation score of
+        # select_best_by runs this exact inference (see that module).
+        eval_kwargs = val_select.cellpose_serve_eval_kwargs()
         if generate_kwargs.get("min_size") is not None:
             eval_kwargs["min_size"] = generate_kwargs["min_size"]
         if generate_kwargs.get("diameter") is not None:

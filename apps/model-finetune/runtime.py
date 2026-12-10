@@ -693,24 +693,14 @@ class RuntimeApp:
 
     @staticmethod
     def _to_image_format(array: np.ndarray) -> np.ndarray:
-        """Coerce input to HxWx3 uint8 RGB, as the SAM image encoder expects."""
-        if not isinstance(array, np.ndarray):
-            array = np.asarray(array)
-        if array.ndim == 2:
-            array = np.concatenate([array[..., None]] * 3, axis=-1)
-        elif array.ndim == 3 and array.shape[0] == 3:
-            array = np.transpose(array, [1, 2, 0])
-        if array.ndim != 3 or array.shape[-1] != 3:
-            raise ValueError(
-                f"Invalid input image of shape {array.shape}. Expected 2D (HxW) "
-                "grayscale or 3-channel (HxWx3 / 3xHxW) RGB."
-            )
-        if array.dtype != np.uint8:
-            array = array.astype("float32") - array.min(axis=(0, 1))
-            denom = array.max(axis=(0, 1))
-            denom[denom == 0] = 1.0
-            array = (array / denom * 255).astype("uint8")
-        return array
+        """Coerce input to HxWx3 uint8 RGB, as the SAM image encoder expects.
+
+        Defined in ``val_select`` and only delegated to here, because the
+        per-epoch validation score of ``select_best_by`` must see exactly the
+        input this serving path sees."""
+        import val_select
+
+        return val_select.sam_image_format(array)
 
     @staticmethod
     def _nd(arr: np.ndarray) -> Dict[str, Any]:

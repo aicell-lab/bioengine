@@ -3090,6 +3090,7 @@ RUN_CONFIG_FIELDS = (
     "train_tile_size",
     "patch_shape",
     "metrics",
+    "select_best_by",
     "resume_session_id",
     "pool_provenance",
 )

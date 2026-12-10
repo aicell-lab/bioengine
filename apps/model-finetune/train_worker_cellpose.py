@@ -16,13 +16,16 @@ fine-tuned net to ``<session_dir>/models/model`` — the cellpose checkpoint lay
 """
 
 import logging
+import os
 import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 
 import epoch_progress
 import training
+import val_select
 
 
 def _measure_diameters(label_files):
@@ -388,6 +391,95 @@ def refuse_ignore_mask(session_id: str) -> None:
         )
 
 
+class BestEpochSelector:
+    """``select_best_by`` for cellpose: score each requested epoch, keep the best.
+
+    WHERE IT RUNS. ``train_seg`` has no per-epoch callback, so this rides the
+    one boundary signal the worker already has: ``EpochLossTracker`` closes a
+    requested epoch when the NEXT training batch's loss is computed (or, for the
+    last epoch, when the hook is closed after ``train_seg`` returns). At that
+    moment the previous batch's optimizer step is done and the next one's is not,
+    so the net holds exactly the end-of-epoch weights. Scoring runs under
+    ``torch.no_grad`` with the net switched to eval mode and back, so it neither
+    adds to the autograd graph nor leaves the net in the wrong mode.
+
+    WHAT IT KEEPS. Only the best epoch's weights, as one CPU copy of the state
+    dict (about one checkpoint's size). Writing every epoch to disk was rejected
+    for the same reason ``epoch_progress`` rejects ``save_every``: a cpsam
+    checkpoint is about 1.2 GB.
+    """
+
+    def __init__(self, model, net, val_images, val_labels, torch_mod, reader):
+        self._model = model
+        self._net = net
+        self._torch = torch_mod
+        self.imgs, self.gts = val_select.read_pairs(val_images, val_labels, reader)
+        self.tracker = val_select.BestTracker()
+        self.best_state = None
+        self.errors = []
+
+    def predict(self):
+        """Masks for the validation images, through the serving path's settings."""
+        import numpy as np
+
+        was_training = self._net.training
+        self._net.eval()
+        try:
+            with self._torch.no_grad():
+                masks = self._model.eval(
+                    [val_select.cellpose_hwc3(im) for im in self.imgs],
+                    **val_select.cellpose_serve_eval_kwargs(),
+                )[0]
+        finally:
+            if was_training:
+                self._net.train()
+        return [np.asarray(m).astype(np.int32) for m in masks]
+
+    def score(self):
+        return val_select.pooled_f1(self.gts, self.predict())
+
+    def on_epoch(self, _n_completed, _curve):
+        try:
+            value = self.score()
+        except Exception as exc:  # recorded, never fatal mid-run
+            value = None
+            self.errors.append(f"epoch {len(self.tracker.scores)}: {str(exc)[:200]}")
+        if self.tracker.observe(value):
+            self.best_state = {
+                k: v.detach().to("cpu", copy=True)
+                for k, v in self._net.state_dict().items()
+            }
+
+    def finish(self, checkpoint):
+        """Make *checkpoint* hold the best epoch. Returns True when it changed.
+
+        The last epoch's weights are kept beside it as ``<name>_last``, so the
+        unselected model is not lost. Afterwards the in-memory net holds the best
+        weights too, so the end-of-run metrics describe the checkpoint served."""
+        last = len(self.tracker.scores) - 1
+        best = self.tracker.best_epoch
+        if best is None or self.best_state is None or best == last:
+            return False
+        checkpoint = Path(checkpoint)
+        os.replace(checkpoint, checkpoint.with_name(checkpoint.name + "_last"))
+        tmp = checkpoint.with_name(checkpoint.name + ".best.tmp")
+        self._torch.save(self.best_state, tmp)
+        os.replace(tmp, checkpoint)
+        self._net.load_state_dict(
+            {
+                k: v.to(next(self._net.parameters()).device)
+                for k, v in self.best_state.items()
+            }
+        )
+        return True
+
+    def status_fields(self, select_best_by):
+        out = self.tracker.status_fields(select_best_by)
+        if self.errors:
+            out["val_score_errors"] = self.errors[-10:]
+        return out
+
+
 def main(session_id: str) -> None:
     import torch
     from cellpose import models as cpmodels
@@ -431,15 +523,30 @@ def main(session_id: str) -> None:
         f" ({k} per requested epoch)",
         flush=True,
     )
+    select_best_by = p.get("select_best_by")
+    publish = (
+        _publish_epoch(session_id, bool(p.get("val_images")))
+        if "loss" in metrics_requested
+        else None
+    )
+    # The selector needs the model, which does not exist yet; the tracker is
+    # built now so epoch 0 is captured, and calls whatever is in this slot.
+    selector_slot = []
+
+    def on_epoch(n_completed, curve):
+        if publish is not None:
+            publish(n_completed, curve)
+        if selector_slot:
+            selector_slot[0].on_epoch(n_completed, curve)
+            training.write_status_best_effort(
+                session_id, **selector_slot[0].status_fields(select_best_by)
+            )
+
     tracker = epoch_progress.EpochLossTracker(
         nimg_per_epoch=(
             max(1, n_train) if cp_nimg_per_epoch is None else k * cp_nimg_per_epoch
         ),
-        on_epoch=(
-            _publish_epoch(session_id, bool(p.get("val_images")))
-            if "loss" in metrics_requested
-            else None
-        ),
+        on_epoch=on_epoch if (publish is not None or select_best_by) else None,
     )
     # None when the anchors are absent — a later cellpose that renames a loss
     # function, or no torch. Nothing is patched then and no progress is claimed: a
@@ -480,6 +587,26 @@ def main(session_id: str) -> None:
         if net.dtype == torch.bfloat16:
             net.dtype = torch.float32
             net.to(torch.float32)
+        if select_best_by:
+            # Refused rather than ignored: without the hook nothing would ever
+            # be scored, and the run would serve its last epoch while claiming
+            # to have selected.
+            if hook is None:
+                raise RuntimeError(
+                    "select_best_by needs the per-epoch boundary hook, which this "
+                    "cellpose version does not expose; nothing was trained."
+                )
+            if not p.get("val_images") or not p.get("val_labels"):
+                raise ValueError(
+                    "select_best_by needs validation images; this run has none."
+                )
+            from cellpose import io as cpio
+
+            selector_slot.append(
+                BestEpochSelector(
+                    model, net, p["val_images"], p["val_labels"], torch, cpio.imread
+                )
+            )
 
         result = train_seg(
             net,
@@ -534,6 +661,17 @@ def main(session_id: str) -> None:
             train_losses = fold_epochs(train_losses, k, "mean")
             test_losses = fold_epochs(test_losses, k, "last")
         ok = training.checkpoint_path(session_id).exists()
+        selection = {}
+        if ok and selector_slot:
+            sel = selector_slot[0]
+            changed = sel.finish(training.checkpoint_path(session_id))
+            selection = sel.status_fields(select_best_by)
+            print(
+                f"select_best_by={select_best_by}: val_scores={sel.tracker.scores} "
+                f"best_epoch={sel.tracker.best_epoch} "
+                f"({'checkpoint replaced by best epoch' if changed else 'last epoch is best'})",
+                flush=True,
+            )
         cell_diameters = None
         pixel_metrics = instance_metrics = None
         if ok:
@@ -608,6 +746,7 @@ def main(session_id: str) -> None:
             test_losses=test_losses,
             pixel_metrics=pixel_metrics,
             instance_metrics=instance_metrics,
+            **selection,
         )
     except Exception as e:
         stop.set()
