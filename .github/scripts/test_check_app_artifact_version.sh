@@ -235,13 +235,13 @@ expect_absent "listed reference app is never asked to be published first" pass \
   "is not published to" -- \
   --base-ref "$DEMO_BASE" --head-ref "$DEMO_BUMPED" --main-ref "$DEMO_BASE"
 
-# 5e. An UNLISTED app with no published version must go RED. slack-notify is published, so
+# 5e. An UNLISTED app with no published version must go RED. trackmate-tracker is published, so
 #     bumping it to a version nobody uploaded is the unlisted-unpublished case — and it is the
 #     discriminator for 5d: without it, 5d would also pass if the gate exempted everything.
-SN_BASE=$(synth "$HEAD_SHA" slack-notify 90.0.0)
-SN_BUMPED=$(synth "$SN_BASE" slack-notify 90.0.1)
+SN_BASE=$(synth "$HEAD_SHA" trackmate-tracker 90.0.0)
+SN_BUMPED=$(synth "$SN_BASE" trackmate-tracker 90.0.1)
 expect "unlisted app bumped to an unpublished version is rejected" fail \
-  "is not published to bioimage-io/slack-notify" -- \
+  "is not published to bioimage-io/trackmate-tracker" -- \
   --base-ref "$SN_BASE" --head-ref "$SN_BUMPED" --main-ref "$SN_BASE"
 
 # 5f. DELETING a manifest must not make the app invisible. Discovering apps from the head ref
