@@ -18,7 +18,19 @@ import subprocess
 
 import pytest
 
-from bioengine.cluster.slurm_workers import RAY_PORT_SELECTION, SlurmWorkers
+import asyncio
+import signal
+import sys
+import time
+from types import SimpleNamespace
+
+from bioengine.cluster import slurm_workers as slurm_workers_module
+from bioengine.cluster.slurm_workers import (
+    RAY_PORT_SELECTION,
+    SCOPED_RAY_STOP,
+    SlurmWorkers,
+    scoped_ray_stop_argv,
+)
 
 PORT_FLAGS = {
     "--node-manager-port": "RAY_NODE_MANAGER_PORT",
@@ -79,7 +91,6 @@ def test_two_jobs_on_one_node_get_their_own_ports_and_temp_dirs(tmp_path):
         assert all(20000 <= p < 52000 for p in ports), ports
     assert first["RAY_TEMP_DIR"] != second["RAY_TEMP_DIR"]
     assert first["RAY_TEMP_DIR"].endswith("/ray-101")
-    assert (tmp_path / "ray-101").is_dir()
 
 
 def test_ray_start_uses_every_port_the_fragment_chooses(sbatch_script):
@@ -96,8 +107,119 @@ def test_ports_are_chosen_before_the_container_starts(sbatch_script):
     assert sbatch_script.index("RAY_TEMP_DIR=") < sbatch_script.index("ray start")
 
 
-def test_the_job_removes_its_temp_dir(sbatch_script):
-    assert re.search(r'^\s*rm -rf "\$RAY_TEMP_DIR"\s*$', sbatch_script, re.M)
-    assert sbatch_script.index("ray start") < sbatch_script.index(
-        'rm -rf "$RAY_TEMP_DIR"'
+def test_the_job_removes_its_temp_dir_on_exit_and_on_term(tmp_path):
+    """The temp dir holds the job's pip environments. It must go when Ray
+    returns and also when the job is terminated mid-run."""
+    fragment = RAY_PORT_SELECTION.replace("/tmp/ray-", f"{tmp_path}/ray-")
+    env = {"SLURM_JOB_ID": "201", "PATH": "/usr/bin:/bin"}
+    subprocess.run(["bash", "-c", fragment + "\ntrue\n"], env=env, check=True)
+    assert not (tmp_path / "ray-201").exists()
+
+    env["SLURM_JOB_ID"] = "202"
+    job = subprocess.Popen(["bash", "-c", fragment + "\nsleep 30 & wait\n"], env=env)
+    for _ in range(100):
+        if (tmp_path / "ray-202").is_dir():
+            break
+        time.sleep(0.05)
+    assert (tmp_path / "ray-202").is_dir()
+    job.send_signal(signal.SIGTERM)
+    job.wait(timeout=10)
+    assert not (tmp_path / "ray-202").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Stopping one job must not stop its neighbour on the same node
+# --------------------------------------------------------------------------- #
+
+
+def _fake_ray_process(tmp_path, job_id):
+    """A process whose command line names a job's session dir, as Ray's do."""
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            f"--session-dir={tmp_path}/ray-{job_id}/session_2026",
+        ]
     )
+
+
+def _stop(marker):
+    subprocess.run(
+        [sys.executable, "-c", SCOPED_RAY_STOP, marker, "0"], check=True, timeout=30
+    )
+
+
+def test_stopping_one_job_leaves_the_neighbour_job_running(tmp_path):
+    first = _fake_ray_process(tmp_path, "101")
+    neighbour = _fake_ray_process(tmp_path, "102")
+    try:
+        _stop(f"{tmp_path}/ray-101/")
+        assert first.wait(timeout=15) is not None
+        assert neighbour.poll() is None, "the neighbour job's process was stopped"
+    finally:
+        for p in (first, neighbour):
+            p.kill()
+            p.wait()
+
+
+def test_control_an_unscoped_stop_kills_both(tmp_path):
+    """What ``ray stop`` did: matched every Ray process on the node. Shows the
+    test above can tell a scoped stop from an unscoped one."""
+    first = _fake_ray_process(tmp_path, "101")
+    neighbour = _fake_ray_process(tmp_path, "102")
+    try:
+        _stop(f"{tmp_path}/ray-")
+        assert first.wait(timeout=15) is not None
+        assert neighbour.wait(timeout=15) is not None
+    finally:
+        for p in (first, neighbour):
+            p.kill()
+            p.wait()
+
+
+def test_the_stop_marker_is_the_job_temp_dir_the_job_script_uses():
+    argv = scoped_ray_stop_argv("4242")
+    assert argv[3] == "/tmp/ray-4242/"
+    assert 'RAY_TEMP_DIR="/tmp/ray-$SLURM_JOB_ID"' in RAY_PORT_SELECTION
+
+
+async def test_closing_a_worker_runs_the_scoped_stop_not_ray_stop(monkeypatch):
+    """Drives the real ``_close_worker``: the command it starts on the node
+    must be the scoped stop for that job, never ``ray stop``."""
+    started = []
+
+    class _Remote:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def remote(self, *args):
+            self.fn(*args)
+            fut = asyncio.get_event_loop().create_future()
+            fut.set_result(None)
+            return fut
+
+    monkeypatch.setattr(
+        slurm_workers_module.ray, "remote", lambda **kw: (lambda fn: _Remote(fn))
+    )
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda argv, **kw: started.append(list(argv))
+    )
+
+    w = SlurmWorkers.__new__(SlurmWorkers)
+    w.logger = slurm_workers_module.logging.getLogger("test")
+    w.grace_period = 1
+    w.ray_cluster = SimpleNamespace(status={"nodes": {}})
+    w.worker_deletion_tasks = {}
+
+    async def cancel_jobs(ids):
+        return ids
+
+    w._cancel_jobs = cancel_jobs
+    await SlurmWorkers._close_worker(w, "node-a", "4242")
+
+    assert len(started) == 1
+    argv = started[0]
+    assert argv[0] == sys.executable
+    assert argv[3] == "/tmp/ray-4242/"
+    assert "stop" not in argv[:2]

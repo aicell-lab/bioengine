@@ -50,15 +50,24 @@ GPU_CHURN_BACKOFF_MAX_SECONDS = 3600
 # exiting after 38 s. Each port is drawn at random and checked free on this
 # node; the temp dir is per job so two raylets never share a session directory.
 # Plain bash on purpose: it runs on the compute node before the container.
+# Root of each worker job's Ray temp dir; the job id is appended. Shared by the
+# job script and the scoped stop below, which finds a job's processes by it.
+RAY_JOB_TEMP_ROOT = "/tmp/ray-"
+
 RAY_PORT_SELECTION = r"""
 RAY_PORTS_TAKEN=" "
+RAY_NODE_IP=$(hostname -i 2>/dev/null | awk '{print $1}')
 for RAY_PORT_NAME in NODE_MANAGER OBJECT_MANAGER DASHBOARD_AGENT_LISTEN DASHBOARD_AGENT_GRPC RUNTIME_ENV_AGENT METRICS_EXPORT; do
     RAY_PORT=""
     for RAY_PORT_TRY in $(seq 1 200); do
-        RAY_CANDIDATE=$(( 20000 + RANDOM % 32000 ))
+        # Below Linux's default ephemeral range (32768-60999), where an outbound
+        # connection's source port would be invisible to the probe below.
+        RAY_CANDIDATE=$(( 20000 + RANDOM % 12000 ))
         case "$RAY_PORTS_TAKEN" in *" $RAY_CANDIDATE "*) continue ;; esac
-        # A connect that succeeds means something already listens there.
-        if ! (exec 3<>"/dev/tcp/127.0.0.1/$RAY_CANDIDATE") 2>/dev/null; then
+        # A connect that succeeds means something already listens there. Ray
+        # binds some listeners to the node IP only, so probe that too.
+        if ! (exec 3<>"/dev/tcp/127.0.0.1/$RAY_CANDIDATE") 2>/dev/null \
+            && { [ -z "$RAY_NODE_IP" ] || ! (exec 3<>"/dev/tcp/$RAY_NODE_IP/$RAY_CANDIDATE") 2>/dev/null; }; then
             RAY_PORT=$RAY_CANDIDATE
             break
         fi
@@ -72,8 +81,58 @@ for RAY_PORT_NAME in NODE_MANAGER OBJECT_MANAGER DASHBOARD_AGENT_LISTEN DASHBOAR
 done
 RAY_TEMP_DIR="/tmp/ray-$SLURM_JOB_ID"
 mkdir -p "$RAY_TEMP_DIR"
+# Removed however the job ends short of SIGKILL: it holds the job's pip
+# runtime environments, which can be gigabytes.
+trap 'rm -rf "$RAY_TEMP_DIR"' EXIT
+trap 'exit 143' TERM
 echo "Ray ports:$RAY_PORTS_TAKEN temp dir: $RAY_TEMP_DIR"
 """.strip()
+
+
+# Stops only the Ray processes of ONE worker job, found by that job's temp dir
+# in their command line. `ray stop` takes no selector and kills every Ray
+# process the user owns on the node; two worker jobs of one user on one node
+# share the PID namespace, so it killed the neighbour job's raylet and the
+# replica on it. Runs detached, after a short pause, so the task that starts it
+# can return before its own process is stopped with the rest of the job.
+SCOPED_RAY_STOP = r"""
+import os, signal, sys, time
+marker = sys.argv[1]
+time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 1.0)
+me = os.getpid()
+
+def targets():
+    found = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            continue
+        if marker in cmd:
+            found.append(int(pid))
+    return found
+
+for sig, wait in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 2.0)):
+    pids = targets()
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+    deadline = time.time() + wait
+    while time.time() < deadline and targets():
+        time.sleep(0.2)
+""".strip()
+
+
+def scoped_ray_stop_argv(
+    job_id: str, python: str = "python", delay: float = 1.0
+) -> List[str]:
+    """Command that stops the Ray processes of worker job ``job_id`` only."""
+    return [python, "-c", SCOPED_RAY_STOP, f"{RAY_JOB_TEMP_ROOT}{job_id}/", str(delay)]
 
 
 class SlurmWorkers:
@@ -542,7 +601,6 @@ class SlurmWorkers:
             # Print completion status
             RAY_EXIT=$?
             echo "Job completed with status $RAY_EXIT"
-            rm -rf "$RAY_TEMP_DIR"
             """
 
             # Create a temporary batch script
@@ -941,18 +999,21 @@ class SlurmWorkers:
             # reserved — booking one for the shutdown task would leave it queued
             # behind the very reservations it is there to release.
             @ray.remote(num_cpus=0, resources={f"slurm_job_id:{job_id}": 0.1})
-            def stop_worker():
-                """Stops the worker node by executing 'ray stop'."""
+            def stop_worker(argv):
+                """Stops this job's Ray processes, and no other job's."""
                 import subprocess
+                import sys
 
+                # This node's own interpreter, not the head's.
+                argv = [sys.executable] + argv[1:]
                 subprocess.Popen(
-                    ["ray", "stop"],
+                    argv,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
 
-            # This should only effect a single worker node if the worker runs in a container
-            obj_ref = stop_worker.remote()
+            obj_ref = stop_worker.remote(scoped_ray_stop_argv(job_id))
             stopped_gracefully = True
             try:
                 await asyncio.wait_for(obj_ref, timeout=self.grace_period)
