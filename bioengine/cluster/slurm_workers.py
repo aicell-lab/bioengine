@@ -390,6 +390,9 @@ class SlurmWorkers:
         #: node_id -> first time the node was seen, the age fallback when
         #: ``squeue`` cannot report the job's elapsed time
         self.gpu_node_first_seen = {}
+        #: node_id -> GPUs Ray had reserved on it at the previous check, to see
+        #: a replica newly placed on a node that was idle
+        self.gpu_node_used_gpu = {}
 
         # Initialize state variables
         self.last_scale_up_time = 0
@@ -1466,6 +1469,16 @@ class SlurmWorkers:
 
             job_id = node_resources["slurm_job_id"]
             first_seen = self.gpu_node_first_seen.setdefault(node_id, now)
+            # A replica newly placed on an idle node has not had its chance to
+            # work yet. Without this, a node that had already been low for the
+            # threshold took the new replica down with it within one turn --
+            # measured: a replica landed on three such nodes in three minutes
+            # and lived 31-43 s on each. The deadline rule is unaffected: the
+            # site's clock does not restart, so neither does that rule.
+            used_gpu = node_resources.get("used_gpu", 0) or 0
+            if used_gpu > 0 and not self.gpu_node_used_gpu.get(node_id, 0):
+                self.gpu_power_low_since.pop(node_id, None)
+            self.gpu_node_used_gpu[node_id] = used_gpu
             reading = await self._read_gpu_power(node_id, job_id)
             sample_age = reading.get("sample_age") if reading else None
             if (
@@ -1526,6 +1539,7 @@ class SlurmWorkers:
             self.gpu_power_samplers,
             self.gpu_power_low_since,
             self.gpu_node_first_seen,
+            self.gpu_node_used_gpu,
         ):
             for node_id in set(state) - set(worker_nodes):
                 state.pop(node_id)

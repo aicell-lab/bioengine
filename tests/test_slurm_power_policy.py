@@ -90,6 +90,7 @@ def _worker(clock, sampler, *, policy, threshold=600, tau=300.0):
     w.gpu_power_samplers = {}
     w.gpu_power_low_since = {}
     w.gpu_node_first_seen = {}
+    w.gpu_node_used_gpu = {}
     w.trace_now = None  # (utilization, watts) the instantaneous probe sees
 
     async def sample_gpu_is_busy(job_id):
@@ -401,3 +402,35 @@ def test_the_policy_is_off_by_default(tmp_path):
         image="bioengine-worker.sif",
     )
     assert w.gpu_min_power_watts is None
+
+
+async def test_a_replica_placed_on_a_long_idle_node_gets_a_fresh_threshold(
+    monkeypatch,
+):
+    """A node idle long enough to be released gets a new replica. It must
+    not be released on the next turn: the replica has had no chance to work.
+    Measured before this: a replica landed on three such nodes in a row and
+    lived 31-43 s on each."""
+    clock = _Clock(T0)
+    monkeypatch.setattr(slurm_workers_module.time, "time", clock)
+    sampler = _make_sampler(clock)
+    w = _worker(clock, sampler, policy=True)
+    nodes = _node()
+    nodes["n1"]["used_gpu"] = 0  # nothing placed yet
+
+    released_at = None
+    for t in range(0, 30 * 60 + 1, SAMPLE):
+        clock.now = T0 + t
+        sampler.ingest("0, 58.00", clock.now)
+        if t == 0 or t % TURN:
+            continue
+        if t == 9 * 60:
+            nodes["n1"]["used_gpu"] = 1  # a replica lands after 9 idle min
+        released = await SlurmWorkers._find_gpu_idle_nodes(w, nodes)
+        if released:
+            released_at = t
+            break
+    # Without the restart it would go at about 10 min (low since minute 1);
+    # with it, the threshold counts again from minute 9.
+    assert released_at is not None
+    assert released_at >= 9 * 60 + 600
