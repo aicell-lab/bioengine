@@ -62,6 +62,21 @@ synth_delete_manifest() {
   git commit-tree "$tree" -p "$base" -m "synthetic: delete $app manifest"
 }
 
+# A commit identical to $1 except that the WHOLE apps/$2/ directory is DELETED.
+synth_delete_app() {
+  local base=$1 app=$2 tree
+  GIT_INDEX_FILE="$WORK/index" git read-tree "$base"
+  # -f: only the throwaway index is touched (--cached), and without it git refuses whenever $base
+  # differs from the checkout -- leaving the app in place while the caller believes it is gone.
+  GIT_INDEX_FILE="$WORK/index" git rm -r -q -f --cached "apps/$app" || return 1
+  tree=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+  if [ -n "$(git ls-tree "$tree" "apps/$app")" ]; then
+    echo "synth_delete_app: apps/$app is still in the tree" >&2
+    return 1
+  fi
+  git commit-tree "$tree" -p "$base" -m "synthetic: delete apps/$app"
+}
+
 # A commit identical to $1 except that CLAUDE.md differs — no apps/ change.
 synth_unrelated() {
   local base=$1 blob tree
@@ -244,7 +259,7 @@ expect "unlisted app bumped to an unpublished version is rejected" fail \
   "is not published to bioimage-io/trackmate-tracker" -- \
   --base-ref "$SN_BASE" --head-ref "$SN_BUMPED" --main-ref "$SN_BASE"
 
-# 5f. DELETING a manifest must not make the app invisible. Discovering apps from the head ref
+# 5f. DELETING ONLY a manifest (code left behind) must not make the app invisible. Discovering apps from the head ref
 #     alone removed the app from the list entirely, so the gate printed "No app changed" and
 #     exited 0 while the diff above it removed a published app — green, for a change nobody
 #     could have intended to wave through.
@@ -260,6 +275,41 @@ expect "deleting an app's manifest is refused, not skipped" fail \
 expect_absent "the refusal names a removal, not an unreadable file" fail \
   "is missing at" -- \
   --base-ref "$HEAD_SHA" --head-ref "$MR_DELETED" --main-ref "$HEAD_SHA"
+
+# 5h. Removing an app's WHOLE directory is skipped for that app, and the log says SKIPPED.
+#     Without the skip this failed by design, so every removal PR needed an override.
+MR_GONE=$(synth_delete_app "$HEAD_SHA" model-runner)
+expect "removing a whole app directory is skipped, not refused" pass \
+  "SKIPPED, not passed" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$MR_GONE" --main-ref "$HEAD_SHA"
+
+# 5i. ...and the skip covers ONLY the removed app. Another app changed in the same PR with no
+#     bump is still refused, so a removal cannot carry an ungated change through with it.
+MIX=$(synth_code "$MR_GONE" omezarr-view deployment.py)
+expect "a removal does not wave through another app's unbumped change" fail \
+  "apps/omezarr-view/manifest.yaml version" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$MIX" --main-ref "$HEAD_SHA"
+
+# 5j. REMOVE IN ONE PR, RE-ADD IN THE NEXT. The removal (5h) is skipped, so on the PR that brings
+#     the app back the base has no manifest. Reading that as "new" skipped the increase check, and
+#     the membership leg then passed because the old version IS published: changed code would ship
+#     under a version whose published bundle does not hold it. Pinned: model-runner 2.11.5 and
+#     2.11.6 are both published, and a committed artifact version cannot change.
+MR_PIN=$(synth "$HEAD_SHA" model-runner 2.11.5)
+MR_PIN_GONE=$(synth_delete_app "$MR_PIN" model-runner)
+MR_BACK=$(git commit-tree "$MR_PIN^{tree}" -p "$MR_PIN_GONE" -m "synthetic: re-add model-runner")
+MR_BACK_CHANGED=$(synth_code "$MR_BACK" model-runner entry.py)
+expect "re-adding a removed app with changed code at its old version is rejected" fail \
+  "version (2.11.5) is not greater than" -- \
+  --base-ref "$MR_PIN_GONE" --head-ref "$MR_BACK_CHANGED" --main-ref "$MR_PIN_GONE"
+
+# 5k. The discriminator for 5j: the same re-add, bumped to a published version, passes -- and the
+#     log says which removal it compared against. Without this, 5j would also pass if the gate
+#     refused every re-added app.
+MR_BACK_BUMPED=$(synth "$MR_BACK_CHANGED" model-runner 2.11.6)
+expect "re-adding a removed app bumped past its old version passes" pass \
+  "version increased 2.11.5 -> 2.11.6" -- \
+  --base-ref "$MR_PIN_GONE" --head-ref "$MR_BACK_BUMPED" --main-ref "$MR_PIN_GONE"
 
 echo
 echo "Stubbed server (the existence leg must not fail toward green):"
