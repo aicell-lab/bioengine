@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Cell Tracker — BioEngine</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  [hidden] { display: none !important; }
+  :root {
+    --bg-0: #f8fafc; --bg-1: #ffffff; --bg-2: #ffffff; --bg-3: #f1f5f9;
+    --border: #e2e8f0; --border-strong: #cbd5e1;
+    --fg: #0f172a; --fg-dim: #475569; --fg-muted: #94a3b8;
+    --accent: #0284c7; --accent-soft: rgba(2,132,199,.10);
+    --ok: #16a34a; --warn: #d97706; --err: #dc2626; --err-soft: rgba(220,38,38,.08);
+    --r: .55rem; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg-0); color: var(--fg); }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 1rem; padding: .6rem 1.2rem;
+           background: rgba(255,255,255,.9); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+  header h1 { font-size: 1.05rem; font-weight: 650; letter-spacing: -.01em; }
+  header .sub { color: var(--fg-dim); font-size: .85rem; }
+  header .spacer { flex: 1; }
+  #statusLine { display: flex; align-items: center; gap: .45rem; font-size: .85rem; color: var(--fg-dim); max-width: 46ch; }
+  #statusLine.err { color: var(--err); cursor: pointer; }
+  .dot { width: .55rem; height: .55rem; border-radius: 50%; background: var(--fg-muted); flex: none; }
+  .dot.ok { background: var(--ok); } .dot.err { background: var(--err); } .dot.busy { background: var(--warn); animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  button { font: inherit; border: 1px solid var(--border-strong); background: var(--bg-1); color: var(--fg); border-radius: var(--r);
+           padding: .42rem .85rem; cursor: pointer; transition: transform .12s var(--ease), background .15s; }
+  button:hover:not(:disabled) { background: var(--bg-3); }
+  button:active:not(:disabled) { transform: scale(.97); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: #0369a1; }
+  main { display: grid; grid-template-columns: 330px 1fr; gap: 1rem; padding: 1rem 1.2rem; align-items: start; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--bg-2); border: 1px solid var(--border); border-radius: .8rem; padding: 1rem; margin-bottom: 1rem; }
+  .card h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--fg-dim); margin-bottom: .7rem; font-weight: 650; }
+  label.f { display: block; font-size: .82rem; color: var(--fg-dim); margin: .55rem 0 .2rem; }
+  select, input[type=number] { width: 100%; font: inherit; padding: .38rem .5rem; border: 1px solid var(--border-strong); border-radius: var(--r); background: var(--bg-1); color: var(--fg); }
+  .row { display: flex; gap: .6rem; } .row > * { flex: 1; }
+  #drop { border: 1.5px dashed var(--border-strong); border-radius: .7rem; padding: 1.1rem .8rem; text-align: center; color: var(--fg-dim); cursor: pointer; transition: background .15s, border-color .15s; }
+  #drop.over { background: var(--accent-soft); border-color: var(--accent); }
+  #drop strong { color: var(--fg); }
+  .hint { font-size: .78rem; color: var(--fg-muted); margin-top: .4rem; }
+  .bar { height: .45rem; background: var(--bg-3); border-radius: 99px; overflow: hidden; margin: .35rem 0; }
+  .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .3s var(--ease); }
+  .bar.indet > div { width: 30%; animation: indet 1.2s infinite var(--ease); }
+  @keyframes indet { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  .progress-label { font-size: .8rem; color: var(--fg-dim); display: flex; justify-content: space-between; }
+  table.mini { width: 100%; border-collapse: collapse; font-size: .8rem; }
+  table.mini td, table.mini th { padding: .2rem .3rem; border-bottom: 1px solid var(--border); text-align: left; }
+  table.mini th { color: var(--fg-dim); font-weight: 600; }
+  table.mini td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: .6rem; margin-bottom: .8rem; }
+  .stat { background: var(--bg-3); border-radius: .6rem; padding: .55rem .7rem; }
+  .stat .v { font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .stat .k { font-size: .75rem; color: var(--fg-dim); }
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  @media (max-width: 1200px) { .charts { grid-template-columns: 1fr; } }
+  .chart h3, .plots h3 { font-size: .82rem; font-weight: 600; margin-bottom: .2rem; }
+  svg text { font: 10px system-ui, sans-serif; fill: var(--fg-dim); }
+  .viewer-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 1rem; }
+  @media (max-width: 1300px) { .viewer-wrap { grid-template-columns: 1fr; } }
+  #stage { position: relative; background: #000; border-radius: .6rem; overflow: hidden; cursor: crosshair; }
+  #stage canvas { display: block; width: 100%; height: auto; image-rendering: pixelated; }
+  #frameBadge { position: absolute; left: .5rem; top: .5rem; background: rgba(0,0,0,.6); color: #fff; font: 12px var(--mono); padding: .15rem .45rem; border-radius: .35rem; }
+  .timebar { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
+  .timebar input[type=range] { flex: 1; accent-color: var(--accent); }
+  .timebar .t { font: 12px var(--mono); color: var(--fg-dim); min-width: 7ch; text-align: right; }
+  .toggles { display: flex; gap: 1rem; flex-wrap: wrap; font-size: .8rem; color: var(--fg-dim); margin-top: .4rem; }
+  .sel-info { font-size: .85rem; }
+  .sel-info .big { font-size: 1.05rem; font-weight: 650; }
+  .pill { display: inline-block; font-size: .72rem; padding: .05rem .45rem; border-radius: 99px; background: var(--bg-3); color: var(--fg-dim); margin-right: .25rem; }
+  .empty { color: var(--fg-muted); font-size: .85rem; padding: .6rem 0; }
+  #modal { position: fixed; inset: 0; background: rgba(15,23,42,.45); display: flex; align-items: center; justify-content: center; z-index: 20; }
+  #modal .box { background: var(--bg-1); border-radius: .8rem; max-width: 720px; width: calc(100% - 2rem); padding: 1.1rem; box-shadow: 0 24px 60px rgba(0,0,0,.25); }
+  #modal h3 { color: var(--err); margin-bottom: .3rem; }
+  #modal pre { background: var(--bg-3); padding: .6rem; border-radius: .5rem; max-height: 50vh; overflow: auto; font: 12px var(--mono); white-space: pre-wrap; margin: .6rem 0; }
+  .muted { color: var(--fg-muted); }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Cell Tracker</h1>
+    <div class="sub">Segment with a BioImage Model Zoo model · link with the TrackMate-compatible tracker</div>
+  </div>
+  <div class="spacer"></div>
+  <div id="statusLine"><span class="dot" id="statusDot"></span><span id="status">Starting…</span></div>
+  <button id="loginBtn" hidden>Log in</button>
+  <span id="userWrap" hidden class="muted" style="font-size:.82rem"><span id="userEmail"></span> · <a href="#" id="logoutBtn">log out</a></span>
+</header>
+
+<main>
+  <aside>
+    <section class="card">
+      <h2>1 · Load a time-lapse</h2>
+      <input type="file" id="fileInput" multiple accept=".tif,.tiff,.png,.npy" hidden />
+      <div id="drop" tabindex="0" role="button" aria-label="Choose time-lapse frames">
+        <strong>Choose frames</strong> or drop them here<br/>
+        <span class="hint">One 2D file per frame (t000.tif, t001.tif, …) or one multi-page TIFF stack. Frames are ordered by file name.</span>
+      </div>
+      <div id="fileSummary" class="hint"></div>
+      <div id="uploadProg" hidden>
+        <div class="progress-label"><span id="uploadLbl">Uploading</span><span id="uploadPct"></span></div>
+        <div class="bar"><div id="uploadBar"></div></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2 · Segment &amp; track</h2>
+      <label class="f" for="modelSel">Segmentation model (Model Runner)</label>
+      <select id="modelSel"></select>
+      <div id="modelNote" class="hint"></div>
+      <div class="row">
+        <div><label class="f" for="trackerSel">Tracker</label>
+          <select id="trackerSel">
+            <option value="lap" selected>LAP (divisions)</option>
+            <option value="simple_lap">Simple LAP</option>
+            <option value="kalman">Kalman</option>
+          </select></div>
+        <div><label class="f" for="linkDist">Max link distance (px)</label><input type="number" id="linkDist" value="25" min="1" step="1" /></div>
+      </div>
+      <div class="row">
+        <div><label class="f" for="frameGap">Max frame gap</label><input type="number" id="frameGap" value="2" min="1" max="10" step="1" /></div>
+        <div><label class="f" for="splitChk">Divisions</label>
+          <label style="display:flex;gap:.4rem;align-items:center;padding:.4rem 0;font-size:.85rem"><input type="checkbox" id="splitChk" checked /> detect</label></div>
+      </div>
+      <div style="margin-top:.8rem;display:flex;gap:.5rem">
+        <button class="primary" id="runBtn" disabled>Run tracking</button>
+      </div>
+      <div id="jobProg" hidden style="margin-top:.7rem">
+        <div class="progress-label"><span>Segmented</span><span id="segPct"></span></div>
+        <div class="bar"><div id="segBar"></div></div>
+        <div class="progress-label"><span>Linked</span><span id="linkPct"></span></div>
+        <div class="bar"><div id="linkBar"></div></div>
+        <div class="hint" id="jobPhase"></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Runs</h2>
+      <div id="jobsList" class="empty">No runs yet.</div>
+    </section>
+
+    <section class="card" id="screenCard" hidden>
+      <h2>Model screening (F1 @ IoU 0.5)</h2>
+      <div id="screenTable"></div>
+      <div class="hint">Scored on the 3 annotated frames (t013, t052, t076) of Fluo-N2DL-HeLa/01. Predicted cells that touch no annotated cell are not counted as errors.</div>
+    </section>
+  </aside>
+
+  <section>
+    <div class="card" id="resultsCard" hidden>
+      <h2>Dataset statistics</h2>
+      <div class="stats" id="statsTiles"></div>
+      <div class="charts">
+        <div class="chart"><h3>Cells per frame</h3><div id="cpfChart"></div></div>
+        <div class="chart"><h3>Track lengths (frames per track)</h3><div id="lenChart"></div></div>
+      </div>
+      <div style="margin-top:.8rem;display:flex;gap:.5rem;flex-wrap:wrap">
+        <button id="dlZip">Download results (.zip)</button>
+        <button id="dlCells">cells.csv</button>
+        <button id="dlTracks">tracks.csv</button>
+      </div>
+    </div>
+
+    <div class="card" id="viewerCard" hidden>
+      <h2>Follow a cell — click a nucleus</h2>
+      <div class="viewer-wrap">
+        <div>
+          <div id="stage"><canvas id="canvas"></canvas><span id="frameBadge">t = 0</span></div>
+          <div class="timebar">
+            <button id="playBtn" aria-label="Play">▶</button>
+            <input type="range" id="slider" min="0" max="0" value="0" />
+            <span class="t" id="tLabel">0 / 0</span>
+          </div>
+          <div class="toggles">
+            <label><input type="checkbox" id="showOutlines" checked /> outlines</label>
+            <label><input type="checkbox" id="showTrail" checked /> trajectory</label>
+            <label><input type="checkbox" id="dimOthers" /> dim other cells</label>
+            <label><input type="checkbox" id="zoomCell" /> zoom to selected cell</label>
+            <span class="muted">← / → step frames · space plays</span>
+          </div>
+        </div>
+        <div>
+          <div id="selInfo" class="sel-info"><div class="empty">No cell selected. Click a nucleus in the image to follow it over time.</div></div>
+          <div class="plots" id="plots" hidden>
+            <label class="f" for="metricSel">Measurement</label>
+            <select id="metricSel"></select>
+            <div id="metricChart" style="margin-top:.4rem"></div>
+            <h3 style="margin-top:.6rem">Mean intensity</h3>
+            <div id="intChart"></div>
+            <h3 style="margin-top:.6rem">Area (px²)</h3>
+            <div id="areaChart"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="welcome">
+      <h2>How it works</h2>
+      <p style="max-width:70ch">Load your frames on the left, pick a segmentation model and press <b>Run tracking</b>.
+      Every frame is segmented by a BioImage Model Zoo model through <b>Model Runner</b>, then the nuclei are linked over time
+      by the <b>TrackMate-compatible tracker</b> (LAP linking with gap closing and division detection).
+      When the run finishes you get dataset statistics, and you can click any cell to follow it with the time slider —
+      its track is highlighted and its area and intensity are plotted over time.</p>
+    </div>
+  </section>
+</main>
+
+<div id="modal" hidden role="dialog" aria-modal="true">
+  <div class="box">
+    <h3 id="modalTitle">Error</h3>
+    <div id="modalMsg"></div>
+    <pre id="modalDetail"></pre>
+    <div style="display:flex;gap:.5rem;justify-content:flex-end"><button id="modalCopy">Copy</button><button class="primary" id="modalClose">Close</button></div>
+  </div>
+</div>
+
+<script type="module">
+import { login, connectToServer } from "https://cdn.jsdelivr.net/npm/hypha-rpc@0.20.54/dist/hypha-rpc-websocket.mjs";
+
+const params = new URLSearchParams(location.search);
+const PAGE_ORIGIN = (location.protocol === "http:" || location.protocol === "https:") ? location.origin : null;
+const SERVER_URL = params.get("server") || PAGE_ORIGIN || "https://hypha.aicell.io";
+const SERVICE_ID = params.get("ws_service_id") || "";
+const URL_TOKEN = params.get("token") || "";
+const TOKEN_KEY = "paper-e08-cell-tracker:token", TOKEN_EXP = "paper-e08-cell-tracker:tokenExpiry";
+const TOKEN_TTL_MS = 3 * 3600 * 1000;
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+let server = null, svc = null;
+let files = [];               // File objects, sorted by name
+let job = null;               // current completed job record
+let cells = null;             // column table
+let byFrame = [];             // frame -> Map(label -> row index)
+let trackRows = new Map();    // track_id -> [row indices]
+const frameCache = new Map(); // frame -> {img: ImageBitmap, labels: Uint32Array, w, h}
+let cur = 0, selTrack = null, selSeg = null, playing = false, playTimer = null;
+let deferredErr = null;
+
+/* ---------------- status / errors ---------------- */
+function setStatus(kind, msg) {
+  $("statusDot").className = "dot " + (kind || "");
+  $("statusLine").className = kind === "err" ? "err" : "";
+  $("status").textContent = msg;
+}
+function fmtErr(e) { return (e && (e.stack || e.message)) ? String(e.stack || e.message) : String(e); }
+function showError(title, msg, err) {
+  $("modalTitle").textContent = title;
+  $("modalMsg").textContent = msg || "";
+  $("modalDetail").textContent = err ? fmtErr(err) : "";
+  $("modal").hidden = false;
+}
+$("modalClose").onclick = () => { $("modal").hidden = true; };
+$("modalCopy").onclick = () => navigator.clipboard?.writeText($("modalDetail").textContent);
+$("statusLine").onclick = () => { if (deferredErr) showError(deferredErr.title, deferredErr.msg, deferredErr.err); };
+function deferError(title, msg, err) { deferredErr = { title, msg, err }; setStatus("err", msg + " (click for details)"); }
+
+/* ---------------- auth ---------------- */
+function savedToken() {
+  try { const t = localStorage.getItem(TOKEN_KEY), e = localStorage.getItem(TOKEN_EXP);
+        if (t && e && new Date(e) > new Date()) return t; } catch (_) {}
+  return null;
+}
+function saveToken(t) { try { localStorage.setItem(TOKEN_KEY, t); localStorage.setItem(TOKEN_EXP, new Date(Date.now() + TOKEN_TTL_MS).toISOString()); } catch (_) {} }
+function clearToken() { try { localStorage.removeItem(TOKEN_KEY); localStorage.removeItem(TOKEN_EXP); } catch (_) {} }
+function loggedOut() {
+  $("loginBtn").hidden = false; $("loginBtn").disabled = false; $("userWrap").hidden = true;
+  svc = null; refreshRun(); setStatus("", "Log in (top right) to use the app.");
+}
+async function connectWith(token) {
+  setStatus("busy", "Connecting to Hypha…");
+  server = await connectToServer({ server_url: SERVER_URL, token, method_timeout: 600 });
+  server?.rpc?._connection?.on_disconnected?.(() => { svc = null; refreshRun(); setStatus("err", "Disconnected. Reload the page to reconnect."); });
+  $("loginBtn").hidden = true; $("userWrap").hidden = false;
+  $("userEmail").textContent = (server.config.user && server.config.user.email) || server.config.workspace;
+  if (!SERVICE_ID) { setStatus("err", "No ws_service_id in the URL — open this app from its BioEngine link."); return; }
+  setStatus("busy", "Resolving the app service…");
+  svc = await server.getService(SERVICE_ID, { _rkwargs: true });
+  setStatus("busy", "Loading models…");
+  await loadModels();
+  await refreshJobs();
+  setStatus("ok", "Connected.");
+  refreshRun();
+}
+async function startLogin() {
+  $("loginBtn").disabled = true;
+  try {
+    const token = await login({ server_url: SERVER_URL, login_callback: ctx => { window.open(ctx.login_url); } });
+    saveToken(token);
+    await connectWith(token);
+  } catch (e) {
+    showError("Login failed", "Could not sign in or reach the app. If the app is restricted, your account may not be on its list of authorized users.", e);
+    loggedOut();
+  }
+}
+$("loginBtn").onclick = startLogin;
+$("logoutBtn").onclick = async (ev) => { ev.preventDefault(); clearToken(); try { await server?.disconnect(); } catch (_) {} loggedOut(); };
+
+/* ---------------- models ---------------- */
+async function loadModels() {
+  const r = await svc.list_models({ _rkwargs: true });
+  const scr = r.screening;
+  const f1 = {};
+  if (scr && scr.ranking) for (const row of scr.ranking) f1[row.model] = row.mean;
+  $("modelSel").innerHTML = r.models.map(m =>
+    `<option value="${esc(m.model_id)}" ${m.model_id === r.recommended ? "selected" : ""}>${esc(m.model_id)} — ${esc(m.label)}${f1[m.model_id] != null && f1[m.model_id] !== "" ? ` (F1 ${Number(f1[m.model_id]).toFixed(3)})` : ""}${m.model_id === r.recommended ? " ★" : ""}</option>`).join("");
+  $("modelNote").textContent = `★ = best in screening${r.recommended === r.default ? "" : `; default model is ${r.default}`}.`;
+  if (scr && scr.ranking) {
+    $("screenCard").hidden = false;
+    $("screenTable").innerHTML = `<table class="mini"><tr><th>#</th><th>model</th><th>t013</th><th>t052</th><th>t076</th><th>mean</th></tr>` +
+      scr.ranking.map(r => `<tr><td>${r.rank}</td><td>${esc(r.model)}</td>${["F1_t013","F1_t052","F1_t076","mean"].map(k => `<td class="n">${r[k] === "" || r[k] == null ? "—" : Number(r[k]).toFixed(3)}</td>`).join("")}</tr>`).join("") + `</table>`;
+  }
+}
+
+/* ---------------- file input ---------------- */
+function setFiles(list) {
+  files = [...list].filter(f => /\.(tif|tiff|png|npy)$/i.test(f.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  const mb = files.reduce((s, f) => s + f.size, 0) / 1e6;
+  $("fileSummary").textContent = files.length ? `${files.length} file(s), ${mb.toFixed(1)} MB — ${files[0].name} … ${files[files.length - 1].name}` : "No usable files (TIFF, PNG or NPY).";
+  refreshRun();
+}
+$("drop").onclick = () => $("fileInput").click();
+$("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("fileInput").click(); } };
+$("fileInput").onchange = e => setFiles(e.target.files);
+let dragDepth = 0;
+$("drop").addEventListener("dragenter", e => { e.preventDefault(); dragDepth++; $("drop").classList.add("over"); });
+$("drop").addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; $("drop").classList.remove("over"); } });
+$("drop").addEventListener("dragover", e => e.preventDefault());
+$("drop").addEventListener("drop", e => { e.preventDefault(); dragDepth = 0; $("drop").classList.remove("over"); setFiles(e.dataTransfer.files); });
+
+let running = false;
+function refreshRun() { $("runBtn").disabled = running || !svc || !files.length; }
+
+/* ---------------- run ---------------- */
+$("runBtn").onclick = async () => {
+  running = true; refreshRun();
+  try {
+    setStatus("busy", "Uploading frames…");
+    $("uploadProg").hidden = false;
+    const { dataset_id } = await svc.create_dataset({ name: files[0].name.replace(/\.[^.]+$/, ""), _rkwargs: true });
+    const BATCH_BYTES = 12e6;
+    let i = 0, sent = 0;
+    const total = files.reduce((s, f) => s + f.size, 0);
+    while (i < files.length) {
+      const batch = []; let bytes = 0;
+      while (i < files.length && (batch.length === 0 || bytes + files[i].size <= BATCH_BYTES)) {
+        batch.push({ name: files[i].name, data: new Uint8Array(await files[i].arrayBuffer()) }); bytes += files[i].size; i++;
+      }
+      await svc.add_frames({ dataset_id, files: batch, _rkwargs: true });
+      sent += bytes;
+      $("uploadBar").style.width = (100 * sent / total).toFixed(1) + "%";
+      $("uploadPct").textContent = `${i} / ${files.length}`;
+    }
+    $("uploadLbl").textContent = "Uploaded";
+    const r = await svc.start_tracking({
+      dataset_id, model_id: $("modelSel").value, tracker: $("trackerSel").value,
+      max_link_distance: Number($("linkDist").value), max_frame_gap: Number($("frameGap").value),
+      allow_splitting: $("splitChk").checked, _rkwargs: true });
+    await pollJob(r.job_id);
+  } catch (e) {
+    showError("Run failed", "The run could not be completed.", e);
+    setStatus("err", "Run failed.");
+  } finally { running = false; refreshRun(); refreshJobs().catch(() => {}); }
+};
+
+async function pollJob(jobId) {
+  $("jobProg").hidden = false;
+  const deadline = Date.now() + 4 * 3600 * 1000;
+  for (;;) {
+    const st = await svc.get_job({ job_id: jobId, _rkwargs: true });
+    const n = st.n_frames || 1;
+    $("segBar").style.width = (100 * st.frames_segmented / n) + "%"; $("segPct").textContent = `${st.frames_segmented} / ${n}`;
+    $("linkBar").style.width = (100 * st.frames_linked / n) + "%"; $("linkPct").textContent = `${st.frames_linked} / ${n}`;
+    $("jobPhase").textContent = `${st.model_id} · ${st.phase}`;
+    setStatus("busy", `Run ${jobId}: ${st.phase}…`);
+    if (st.state === "completed") { setStatus("ok", `Run finished: ${st.summary.n_tracks} tracks, ${st.summary.n_divisions} divisions.`); await openJob(jobId); return; }
+    if (st.state === "failed") throw new Error(st.error || "The job failed.");
+    if (Date.now() > deadline) throw new Error("Timed out waiting for the run.");
+    await new Promise(r => setTimeout(r, 4000));
+  }
+}
+
+async function refreshJobs() {
+  if (!svc) return;
+  const jobs = await svc.list_jobs({ _rkwargs: true });
+  if (!jobs.length) { $("jobsList").innerHTML = '<div class="empty">No runs yet.</div>'; return; }
+  $("jobsList").innerHTML = `<table class="mini">` + jobs.sort((a, b) => b.submitted_at - a.submitted_at).map(j =>
+    `<tr><td>${esc(j.dataset)}<br><span class="muted">${esc(j.model_id)} · ${j.n_frames} frames</span></td><td>${esc(j.state)}</td>
+     <td>${j.state === "completed" ? `<button data-job="${esc(j.job_id)}">Open</button>` : (j.state === "running" || j.state === "queued") ? `<button data-poll="${esc(j.job_id)}">Watch</button>` : ""}</td></tr>`).join("") + `</table>`;
+  $("jobsList").querySelectorAll("button[data-job]").forEach(b => b.onclick = () => openJob(b.dataset.job).catch(e => showError("Could not open run", "", e)));
+  $("jobsList").querySelectorAll("button[data-poll]").forEach(b => b.onclick = () => pollJob(b.dataset.poll).catch(e => showError("Run failed", "", e)));
+}
+
+/* ---------------- results ---------------- */
+async function openJob(jobId) {
+  setStatus("busy", "Loading results…");
+  job = await svc.get_job({ job_id: jobId, _rkwargs: true });
+  const c = await svc.get_cells({ job_id: jobId, _rkwargs: true });
+  cells = c.data; cells.columns = c.columns;
+  const n = job.n_frames;
+  byFrame = Array.from({ length: n }, () => new Map());
+  trackRows = new Map();
+  for (let i = 0; i < cells.frame.length; i++) {
+    byFrame[cells.frame[i]].set(cells.label[i], i);
+    const t = cells.track_id[i];
+    if (!trackRows.has(t)) trackRows.set(t, []);
+    trackRows.get(t).push(i);
+  }
+  frameCache.clear(); selTrack = null; selSeg = null;
+  renderStats(job.stats);
+  $("welcome").hidden = true; $("resultsCard").hidden = false; $("viewerCard").hidden = false;
+  $("slider").max = n - 1; $("slider").value = 0; cur = 0;
+  const metrics = c.columns.filter(k => !["frame", "label", "track_id", "segment_id", "bbox_y0", "bbox_x0", "bbox_y1", "bbox_x1"].includes(k));
+  $("metricSel").innerHTML = metrics.map(m => `<option ${m === "eccentricity" ? "selected" : ""}>${m}</option>`).join("");
+  renderSelection();
+  await showFrame(0);
+  setStatus("ok", `Showing run ${jobId} (${job.model_id}).`);
+}
+
+function renderStats(s) {
+  const tiles = [
+    ["Frames", s.n_frames], ["Tracks", s.n_tracks], ["Divisions", s.n_divisions],
+    ["Cells (all frames)", s.n_cells_total],
+    ["Cells / frame (mean)", (s.cells_per_frame.reduce((a, b) => a + b, 0) / s.n_frames).toFixed(1)],
+    ["Track length (median)", s.median_track_length.toFixed(0)],
+    ["Full-length tracks", s.full_length_tracks],
+    ["CTC branches", s.n_branches],
+  ];
+  $("statsTiles").innerHTML = tiles.map(([k, v]) => `<div class="stat"><div class="v">${v}</div><div class="k">${k}</div></div>`).join("");
+  $("cpfChart").innerHTML = lineChart([{ xs: s.cells_per_frame.map((_, i) => i), ys: s.cells_per_frame, color: "#0284c7" }], { xLabel: "frame", yLabel: "cells", h: 170 });
+  const L = s.track_lengths_spots, maxL = Math.max(1, ...L), nb = Math.min(30, maxL);
+  const bins = new Array(nb).fill(0);
+  for (const l of L) bins[Math.min(nb - 1, Math.floor((l - 1) / maxL * nb))]++;
+  $("lenChart").innerHTML = barChart(bins, maxL, { xLabel: "spots per track", yLabel: "tracks", h: 170 });
+}
+
+/* ---------------- tiny SVG charts ---------------- */
+function niceTicks(lo, hi, n = 4) {
+  if (hi === lo) hi = lo + 1;
+  const step0 = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= step0);
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(+v.toPrecision(10));
+  return out;
+}
+function fmtNum(v) { const a = Math.abs(v); return a >= 1e5 ? v.toExponential(1) : a >= 100 ? v.toFixed(0) : a >= 1 ? +v.toFixed(2) + "" : +v.toPrecision(2) + ""; }
+function lineChart(series, { w = 520, h = 160, xLabel = "", yLabel = "", vline = null, xmin = null, xmax = null } = {}) {
+  const m = { l: 46, r: 10, t: 8, b: 28 };
+  const allX = series.flatMap(s => s.xs), allY = series.flatMap(s => s.ys).filter(v => v != null && isFinite(v));
+  if (!allY.length) return '<div class="empty">No data.</div>';
+  let x0 = xmin ?? Math.min(...allX), x1 = xmax ?? Math.max(...allX); if (x1 === x0) x1 = x0 + 1;
+  let y0 = Math.min(...allY), y1 = Math.max(...allY); const pad = (y1 - y0) * 0.08 || Math.abs(y1) * 0.1 || 1; y0 -= pad; y1 += pad;
+  if (Math.min(...allY) >= 0 && y0 < 0) y0 = 0;
+  const X = v => m.l + (v - x0) / (x1 - x0) * (w - m.l - m.r), Y = v => h - m.b - (v - y0) / (y1 - y0) * (h - m.t - m.b);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img">`;
+  for (const t of niceTicks(y0, y1)) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="#e2e8f0"/><text x="${m.l - 4}" y="${Y(t) + 3}" text-anchor="end">${fmtNum(t)}</text>`;
+  for (const t of niceTicks(x0, x1, 6)) if (Number.isInteger(t)) s += `<text x="${X(t)}" y="${h - m.b + 13}" text-anchor="middle">${t}</text>`;
+  s += `<line x1="${m.l}" x2="${w - m.r}" y1="${h - m.b}" y2="${h - m.b}" stroke="#94a3b8"/>`;
+  s += `<text x="${(m.l + w - m.r) / 2}" y="${h - 3}" text-anchor="middle">${xLabel}</text><text x="10" y="${(m.t + h - m.b) / 2}" transform="rotate(-90 10 ${(m.t + h - m.b) / 2})" text-anchor="middle">${yLabel}</text>`;
+  if (vline != null) s += `<line x1="${X(vline)}" x2="${X(vline)}" y1="${m.t}" y2="${h - m.b}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="3 2"/>`;
+  for (const se of series) {
+    let d = "", prev = null;
+    se.xs.forEach((x, i) => { const y = se.ys[i]; if (y == null) { prev = null; return; } d += (prev == null || x - prev > 1 ? "M" : "L") + X(x).toFixed(1) + " " + Y(y).toFixed(1) + " "; prev = x; });
+    s += `<path d="${d}" fill="none" stroke="${se.color}" stroke-width="${se.width || 1.8}" stroke-linejoin="round"/>`;
+    if (se.dots) se.xs.forEach((x, i) => { if (se.ys[i] != null) s += `<circle cx="${X(x).toFixed(1)}" cy="${Y(se.ys[i]).toFixed(1)}" r="${x === vline ? 3.6 : 1.8}" fill="${se.color}"/>`; });
+  }
+  return s + "</svg>";
+}
+function barChart(bins, maxL, { w = 520, h = 160, xLabel = "", yLabel = "" } = {}) {
+  const m = { l: 46, r: 10, t: 8, b: 28 }, nb = bins.length, y1 = Math.max(1, ...bins) * 1.08;
+  const bw = (w - m.l - m.r) / nb, Y = v => h - m.b - v / y1 * (h - m.t - m.b);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img">`;
+  for (const t of niceTicks(0, y1)) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="#e2e8f0"/><text x="${m.l - 4}" y="${Y(t) + 3}" text-anchor="end">${fmtNum(t)}</text>`;
+  bins.forEach((c, i) => { s += `<rect x="${(m.l + i * bw + 1).toFixed(1)}" y="${Y(c).toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${(h - m.b - Y(c)).toFixed(1)}" rx="1.5" fill="#0284c7"><title>${Math.floor(i * maxL / nb) + 1}–${Math.floor((i + 1) * maxL / nb)} spots: ${c} tracks</title></rect>`; });
+  for (let i = 0; i <= nb; i += Math.max(1, Math.round(nb / 6))) s += `<text x="${m.l + i * bw}" y="${h - m.b + 13}" text-anchor="middle">${Math.round(i * maxL / nb)}</text>`;
+  s += `<line x1="${m.l}" x2="${w - m.r}" y1="${h - m.b}" y2="${h - m.b}" stroke="#94a3b8"/>`;
+  s += `<text x="${(m.l + w - m.r) / 2}" y="${h - 3}" text-anchor="middle">${xLabel}</text><text x="10" y="${(m.t + h - m.b) / 2}" transform="rotate(-90 10 ${(m.t + h - m.b) / 2})" text-anchor="middle">${yLabel}</text>`;
+  return s + "</svg>";
+}
+
+/* ---------------- viewer ---------------- */
+const SEG_COLORS = ["#f43f5e", "#22c55e", "#eab308", "#a855f7", "#06b6d4", "#f97316", "#ec4899", "#84cc16"];
+function trackColor(id) { const h = (id * 137.508) % 360; return [h, 75, 60]; }
+function hsl2rgb(h, s, l) { s /= 100; l /= 100; const k = n => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
+  const f = n => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1))); return [255 * f(0), 255 * f(8), 255 * f(4)]; }
+
+function b64ToBlob(b64, type) { const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Blob([u], { type }); }
+async function fetchFrame(t) {
+  if (frameCache.has(t)) return frameCache.get(t);
+  const p = (async () => {
+    const r = await svc.get_frame({ job_id: job.job_id, frame: t, _rkwargs: true });
+    const opts = { colorSpaceConversion: "none", premultiplyAlpha: "none" };
+    const [img, lab] = await Promise.all([createImageBitmap(b64ToBlob(r.image_png, "image/png"), opts), createImageBitmap(b64ToBlob(r.labels_png, "image/png"), opts)]);
+    const oc = new OffscreenCanvas(lab.width, lab.height), cx = oc.getContext("2d", { colorSpace: "srgb" });
+    cx.drawImage(lab, 0, 0);
+    const px = cx.getImageData(0, 0, lab.width, lab.height).data;
+    const labels = new Uint32Array(lab.width * lab.height);
+    for (let i = 0, j = 0; i < labels.length; i++, j += 4) labels[i] = (px[j] << 16) | (px[j + 1] << 8) | px[j + 2];
+    return { img, labels, w: lab.width, h: lab.height };
+  })();
+  frameCache.set(t, p);
+  try { return await p; } catch (e) { frameCache.delete(t); throw e; }
+}
+
+const canvas = $("canvas");
+const full = document.createElement("canvas"), ctx = full.getContext("2d", { willReadFrequently: true });
+const vctx = canvas.getContext("2d");
+let view = { x0: 0, y0: 0, w: 1, h: 1 };
+function computeView(w, h, t) {
+  if (!($("zoomCell").checked && selTrack != null)) return { x0: 0, y0: 0, w, h };
+  const rows = trackRows.get(selTrack) || [];
+  // centre on the track's cells in this frame, or the nearest frame it was seen
+  let best = null, bd = 1e9;
+  for (const ri of rows) { const d = Math.abs(cells.frame[ri] - t); if (d < bd) { bd = d; best = [ri]; } else if (d === bd) best.push(ri); }
+  if (!best) return { x0: 0, y0: 0, w, h };
+  const cx = best.reduce((s, ri) => s + cells.centroid_x[ri], 0) / best.length, cy = best.reduce((s, ri) => s + cells.centroid_y[ri], 0) / best.length;
+  const S = Math.min(220, w, h), vw = Math.round(S * 1.5) > w ? w : Math.round(S * 1.5);
+  const x0 = Math.max(0, Math.min(w - vw, Math.round(cx - vw / 2))), y0 = Math.max(0, Math.min(h - S, Math.round(cy - S / 2)));
+  return { x0, y0, w: vw, h: S };
+}
+let drawToken = 0;
+async function showFrame(t) {
+  cur = t; $("slider").value = t; $("tLabel").textContent = `${t} / ${job.n_frames - 1}`; $("frameBadge").textContent = `t = ${t}`;
+  const my = ++drawToken;
+  const f = await fetchFrame(t);
+  if (my !== drawToken) return;
+  draw(f, t);
+  for (const d of [1, 2, -1]) { const k = t + d; if (k >= 0 && k < job.n_frames && !frameCache.has(k)) fetchFrame(k).catch(() => {}); }
+  renderPlots();
+}
+
+function draw(f, t) {
+  const { w, h, labels } = f;
+  if (full.width !== w) { full.width = w; full.height = h; }
+  ctx.drawImage(f.img, 0, 0);
+  const map = byFrame[t];
+  const outline = $("showOutlines").checked, dim = $("dimOthers").checked && selTrack != null;
+  const id = ctx.getImageData(0, 0, w, h), d = id.data;
+  const colorOf = new Map();
+  for (const [lab, ri] of map) {
+    const tr = cells.track_id[ri];
+    const sel = selTrack != null && tr === selTrack;
+    let rgb;
+    if (sel) rgb = [255, 200, 0];
+    else { const [hh, ss, ll] = trackColor(tr); rgb = hsl2rgb(hh, ss, ll); }
+    colorOf.set(lab, { rgb, sel });
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, l = labels[i];
+    if (!l) { if (dim) { const j = i * 4; d[j] *= .45; d[j + 1] *= .45; d[j + 2] *= .45; } continue; }
+    const c = colorOf.get(l); if (!c) continue;
+    const edge = x === 0 || y === 0 || x === w - 1 || y === h - 1 || labels[i - 1] !== l || labels[i + 1] !== l || labels[i - w] !== l || labels[i + w] !== l;
+    const j = i * 4;
+    if (c.sel) {
+      if (edge) { d[j] = 255; d[j + 1] = 200; d[j + 2] = 0; }
+      else { d[j] = d[j] * .65 + 255 * .35; d[j + 1] = d[j + 1] * .65 + 200 * .35; d[j + 2] *= .65; }
+    } else if (dim) { d[j] *= .45; d[j + 1] *= .45; d[j + 2] *= .45; if (edge && outline) { d[j] = c.rgb[0] * .5; d[j + 1] = c.rgb[1] * .5; d[j + 2] = c.rgb[2] * .5; } }
+    else if (edge && outline) { d[j] = c.rgb[0]; d[j + 1] = c.rgb[1]; d[j + 2] = c.rgb[2]; }
+  }
+  ctx.putImageData(id, 0, 0);
+  // selected track: thicker outline + trajectory per segment
+  if (selTrack != null && $("showTrail").checked) {
+    const rows = trackRows.get(selTrack) || [];
+    const segs = new Map();
+    for (const ri of rows) { const s = cells.segment_id[ri]; if (!segs.has(s)) segs.set(s, []); segs.get(s).push(ri); }
+    const segIds = [...segs.keys()].sort((a, b) => a - b);
+    const parent = job.seg_parent || {};
+    ctx.lineWidth = $("zoomCell").checked ? 1.2 : Math.max(1.5, w / 600); ctx.lineJoin = "round";
+    segIds.forEach((s, k) => {
+      const rs = segs.get(s).sort((a, b) => cells.frame[a] - cells.frame[b]).filter(ri => cells.frame[ri] <= t);
+      if (!rs.length) return;
+      // connect to parent's last point so divisions read as a fork
+      const pts = rs.map(ri => [cells.centroid_x[ri], cells.centroid_y[ri]]);
+      const p = parent[String(s)];
+      if (p && segs.has(p)) { const pr = segs.get(p).sort((a, b) => cells.frame[a] - cells.frame[b]); const last = pr[pr.length - 1]; pts.unshift([cells.centroid_x[last], cells.centroid_y[last]]); }
+      ctx.strokeStyle = SEG_COLORS[k % SEG_COLORS.length];
+      ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x + .5, y + .5) : ctx.moveTo(x + .5, y + .5)); ctx.stroke();
+      ctx.fillStyle = ctx.strokeStyle;
+      const [lx, ly] = pts[pts.length - 1]; ctx.beginPath(); ctx.arc(lx + .5, ly + .5, Math.max(2, w / 350), 0, 7); ctx.fill();
+    });
+  }
+  view = computeView(w, h, t);
+  if (canvas.width !== view.w || canvas.height !== view.h) { canvas.width = view.w; canvas.height = view.h; }
+  vctx.imageSmoothingEnabled = false;
+  vctx.drawImage(full, view.x0, view.y0, view.w, view.h, 0, 0, view.w, view.h);
+}
+
+canvas.addEventListener("click", async ev => {
+  if (!job) return;
+  const r = canvas.getBoundingClientRect();
+  const x = view.x0 + Math.floor((ev.clientX - r.left) / r.width * view.w), y = view.y0 + Math.floor((ev.clientY - r.top) / r.height * view.h);
+  const f = await fetchFrame(cur);
+  let lab = f.labels[y * f.w + x];
+  if (!lab) { // snap to the nearest object within 6 px
+    let best = 1e9;
+    for (let dy = -6; dy <= 6; dy++) for (let dx = -6; dx <= 6; dx++) {
+      const yy = y + dy, xx = x + dx; if (yy < 0 || xx < 0 || yy >= f.h || xx >= f.w) continue;
+      const l = f.labels[yy * f.w + xx]; if (l && dx * dx + dy * dy < best) { best = dx * dx + dy * dy; lab = l; }
+    }
+  }
+  if (!lab) { selTrack = null; selSeg = null; }
+  else { const ri = byFrame[cur].get(lab); selTrack = ri != null ? cells.track_id[ri] : null; selSeg = ri != null ? cells.segment_id[ri] : null; }
+  renderSelection(); draw(f, cur); renderPlots();
+});
+
+function renderSelection() {
+  if (selTrack == null) { $("selInfo").innerHTML = '<div class="empty">No cell selected. Click a nucleus in the image to follow it over time.</div>'; $("plots").hidden = true; return; }
+  const rows = trackRows.get(selTrack) || [];
+  const frames = rows.map(ri => cells.frame[ri]);
+  const segs = [...new Set(rows.map(ri => cells.segment_id[ri]))].sort((a, b) => a - b);
+  const nDiv = segs.filter(s => (job.seg_parent || {})[String(s)]).length / 2;
+  $("selInfo").innerHTML = `<div class="big">Track ${selTrack}</div>
+    <div style="margin:.3rem 0"><span class="pill">frames ${Math.min(...frames)}–${Math.max(...frames)}</span><span class="pill">${rows.length} detections</span><span class="pill">${Math.round(nDiv)} division(s)</span></div>
+    <div class="muted" style="font-size:.78rem">Cell (CTC) segments: ${segs.map((s, k) => `<span style="color:${SEG_COLORS[k % SEG_COLORS.length]};font-weight:600">${s}</span>`).join(", ")}. The yellow outline marks the track in the current frame; lines show its path up to now.</div>
+    <div id="curVals" style="margin-top:.4rem"></div>`;
+  $("plots").hidden = false;
+}
+
+function renderPlots() {
+  if (selTrack == null || !job) return;
+  const rows = (trackRows.get(selTrack) || []).slice().sort((a, b) => cells.frame[a] - cells.frame[b]);
+  const segs = [...new Set(rows.map(ri => cells.segment_id[ri]))].sort((a, b) => a - b);
+  const mk = key => segs.map((s, k) => {
+    const rs = rows.filter(ri => cells.segment_id[ri] === s);
+    return { xs: rs.map(ri => cells.frame[ri]), ys: rs.map(ri => cells[key][ri]), color: SEG_COLORS[k % SEG_COLORS.length], dots: true };
+  });
+  const opts = { xLabel: "frame", h: 140, w: 340, vline: cur, xmin: 0, xmax: job.n_frames - 1 };
+  const m = $("metricSel").value;
+  $("metricChart").innerHTML = lineChart(mk(m), { ...opts, yLabel: m });
+  $("intChart").innerHTML = cells.mean_intensity ? lineChart(mk("mean_intensity"), { ...opts, yLabel: "mean intensity" }) : "";
+  $("areaChart").innerHTML = lineChart(mk("area"), { ...opts, yLabel: "area" });
+  const here = rows.filter(ri => cells.frame[ri] === cur);
+  $("curVals") && ($("curVals").innerHTML = here.length ? `<table class="mini"><tr><th>t=${cur}</th><th>area</th><th>mean int.</th><th>x, y</th></tr>` + here.map(ri =>
+    `<tr><td>seg ${cells.segment_id[ri]}</td><td class="n">${cells.area[ri]}</td><td class="n">${cells.mean_intensity ? fmtNum(cells.mean_intensity[ri]) : "—"}</td><td class="n">${cells.centroid_x[ri].toFixed(0)}, ${cells.centroid_y[ri].toFixed(0)}</td></tr>`).join("") + "</table>"
+    : `<div class="muted" style="font-size:.8rem">Not detected in frame ${cur}.</div>`);
+}
+$("metricSel").onchange = renderPlots;
+
+$("slider").oninput = e => showFrame(Number(e.target.value)).catch(err => deferError("Frame failed", "Could not load the frame.", err));
+for (const id of ["showOutlines", "showTrail", "dimOthers", "zoomCell"]) $(id).onchange = () => fetchFrame(cur).then(f => draw(f, cur));
+function setPlaying(p) {
+  playing = p; $("playBtn").textContent = p ? "❚❚" : "▶";
+  clearTimeout(playTimer);
+  const step = async () => {
+    if (!playing) return;
+    const nx = cur + 1 >= job.n_frames ? 0 : cur + 1;
+    try { await showFrame(nx); } catch (e) { setPlaying(false); deferError("Playback stopped", "Could not load a frame.", e); return; }
+    playTimer = setTimeout(step, 180);
+  };
+  if (p) step();
+}
+$("playBtn").onclick = () => job && setPlaying(!playing);
+document.addEventListener("keydown", e => {
+  if (!job || e.target.matches("input[type=number], select")) return;
+  if (e.key === "ArrowRight") { e.preventDefault(); showFrame(Math.min(job.n_frames - 1, cur + 1)); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); showFrame(Math.max(0, cur - 1)); }
+  else if (e.key === " " && !e.target.matches("button")) { e.preventDefault(); setPlaying(!playing); }
+});
+
+/* ---------------- downloads ---------------- */
+function saveBlob(data, name, type) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+$("dlZip").onclick = async () => {
+  try { setStatus("busy", "Preparing zip…"); const z = await svc.get_results_zip({ job_id: job.job_id, _rkwargs: true }); saveBlob(z, `cell-tracker-${job.job_id}.zip`, "application/zip"); setStatus("ok", "Zip downloaded."); }
+  catch (e) { showError("Download failed", "", e); setStatus("err", "Download failed."); }
+};
+async function dlText(key) {
+  try { const r = await svc.get_text_results({ job_id: job.job_id, _rkwargs: true }); saveBlob(r[key], key, "text/csv"); }
+  catch (e) { showError("Download failed", "", e); }
+}
+$("dlCells").onclick = () => dlText("cells.csv");
+$("dlTracks").onclick = () => dlText("tracks.csv");
+
+/* ---------------- boot ---------------- */
+(async () => {
+  const token = URL_TOKEN || savedToken();
+  if (!token) { loggedOut(); return; }
+  try { await connectWith(token); }
+  catch (e) { clearToken(); loggedOut(); deferError("Could not connect", "Could not connect with the saved session; please log in again.", e); }
+})();
+</script>
+</body>
+</html>

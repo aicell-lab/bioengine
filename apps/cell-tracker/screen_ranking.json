@@ -1,0 +1,56 @@
+{
+ "winner": "idealistic-eagle",
+ "metric": "instance F1 at IoU 0.5 (unannotated predictions not counted)",
+ "frames": [
+  "t013",
+  "t052",
+  "t076"
+ ],
+ "ranking": [
+  {
+   "rank": 1,
+   "model": "idealistic-eagle",
+   "F1_t013": 0.9009,
+   "F1_t052": 0.9722,
+   "F1_t076": 0.9565,
+   "mean": 0.9432,
+   "note": ""
+  },
+  {
+   "rank": 2,
+   "model": "famous-fish",
+   "F1_t013": 0.9174,
+   "F1_t052": 0.9815,
+   "F1_t076": 0.8824,
+   "mean": 0.9271,
+   "note": ""
+  },
+  {
+   "rank": 3,
+   "model": "famous-sheep",
+   "F1_t013": 0.9074,
+   "F1_t052": 0.9626,
+   "F1_t076": 0.9091,
+   "mean": 0.9264,
+   "note": ""
+  },
+  {
+   "rank": 4,
+   "model": "passionate-bug",
+   "F1_t013": 0.8972,
+   "F1_t052": 0.9533,
+   "F1_t076": 0.8788,
+   "mean": 0.9098,
+   "note": ""
+  },
+  {
+   "rank": 5,
+   "model": "affable-shark",
+   "F1_t013": 0.835,
+   "F1_t052": 0.9296,
+   "F1_t076": 0.8857,
+   "mean": 0.8834,
+   "note": ""
+  }
+ ]
+}
