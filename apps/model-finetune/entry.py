@@ -38,23 +38,64 @@ from hypha_rpc import connect_to_server
 from pydantic import Field
 
 
+# The documented value meaning "compose no built-in runtime at all": an
+# external-trainer-only worker, which then reserves no GPU for a built-in it
+# never uses. It is spelled out rather than left to a value that merely happens
+# to parse to nothing, because the previous state of this file offered no such
+# value and the README said so — and a deployment paid for a GPU reservation it
+# did not need as a result.
+NO_BUILTIN_RUNTIME = "none"
+
+
 def _parse_backends(raw: Optional[str]) -> set:
-    """Built-in trainers this worker composes, from ``MODEL_FINETUNE_BACKENDS``
-    (comma list over ``trainers.BUILTIN_NAMES``); unset or empty → all of them. A disabled backend's
+    """Built-in GPU runtimes this worker composes, from ``MODEL_FINETUNE_BACKENDS``
+    (comma list over ``trainers.BUILTIN_RUNTIMES``, NOT ``BUILTIN_NAMES``: the
+    names include ``microsam-interactive``, which is a TRAINER riding on the
+    microsam runtime and is refused here); unset or empty → all of them, and
+    ``"none"`` → none of them. A disabled backend's
     runtime class is left ``None`` so its ``EntryApp.__init__`` annotation resolves
     to ``None`` at introspection — the composition graph drops it, so it reserves
-    no GPU and never builds its pip env."""
+    no GPU and never builds its pip env.
+
+    The four rules, in full, because three of them are easy to get backwards:
+
+    * unset, ``""`` and whitespace-only mean **both** built-ins — NOT none;
+    * ``"none"`` means **no** built-in runtime, and is the documented spelling;
+    * any value that parses to an empty set (``","``, ``",,"``, ``" , "``) is an
+      UNDOCUMENTED equivalent of ``"none"``. It is kept working on purpose, so a
+      deployment that found this spelling before there was a documented one does
+      not break, but it is not the value to write;
+    * ``"none"`` together with a runtime name is **refused**, not silently
+      resolved to one or the other. "None, except cellpose" has no meaning here
+      and guessing which half the author meant is how a worker ends up composing
+      a runtime its operator thought they had turned off.
+    """
     # Runtimes, not trainer names: microsam-interactive rides on the microsam
     # runtime, so enabling "microsam" composes both and there is no third GPU.
     builtins = set(trainers.BUILTIN_RUNTIMES)
     if not raw or not raw.strip():
         return builtins
     picked = {b.strip().lower() for b in raw.split(",") if b.strip()}
+    if NO_BUILTIN_RUNTIME in picked:
+        also = picked - {NO_BUILTIN_RUNTIME}
+        if also:
+            raise ValueError(
+                f"MODEL_FINETUNE_BACKENDS: {NO_BUILTIN_RUNTIME!r} means no built-in "
+                f"runtime at all, so it cannot be combined with {sorted(also)}. "
+                f"Write {NO_BUILTIN_RUNTIME!r} on its own, or name only the runtimes "
+                f"you want."
+            )
+        # Checked BEFORE the unknown-name check below on purpose: "none" is not a
+        # member of BUILTIN_RUNTIMES, so reaching that check would refuse it as an
+        # unknown backend.
+        return set()
     unknown = picked - builtins
     if unknown:
         raise ValueError(
             f"MODEL_FINETUNE_BACKENDS: unknown backend(s) {sorted(unknown)}; "
-            f"valid values are {' and '.join(repr(b) for b in trainers.BUILTIN_RUNTIMES)}."
+            f"valid values are "
+            f"{' and '.join(repr(b) for b in trainers.BUILTIN_RUNTIMES)}, "
+            f"or {NO_BUILTIN_RUNTIME!r} for no built-in runtime at all."
         )
     return picked
 
@@ -987,9 +1028,15 @@ class EntryApp:
         trainer = _trainer_registry(self).for_model_type(model_type)
         if not trainer.enabled:
             enabled = getattr(self, "_enabled_backends", None) or set()
+            # `or NO_BUILTIN_RUNTIME`: an empty set joins to the empty string, and
+            # `MODEL_FINETUNE_BACKENDS=` is the one spelling that means the
+            # OPPOSITE of what is in force here -- an unset or empty value
+            # composes BOTH built-ins. So the bare join showed the operator of a
+            # no-built-in worker exactly the misreading the README warns about.
+            shown = ",".join(sorted(enabled)) or NO_BUILTIN_RUNTIME
             raise trainers.TrainerNotDeployed(
                 f"The '{trainer.name}' backend is not deployed on this worker "
-                f"(MODEL_FINETUNE_BACKENDS={','.join(sorted(enabled))}); "
+                f"(MODEL_FINETUNE_BACKENDS={shown}); "
                 f"model_type '{model_type}' is unavailable here."
             )
         return trainer
