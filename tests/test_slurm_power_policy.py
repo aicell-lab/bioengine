@@ -191,7 +191,10 @@ async def test_a_trickle_of_tiny_calls_is_released_before_the_site_would_cancel_
         monkeypatch, _burst_then_trickle, policy=True, minutes=70
     )
     assert released_at is not None, "held past the site's grace period"
-    assert released_at < GRACE - 2 * TURN
+    # The node holds a replica, so only the deadline rule releases it: one
+    # turn plus the cancellation grace before the hour, so the cancel lands
+    # inside it.
+    assert released_at <= GRACE - 2 * TURN
 
 
 async def test_main_rule_holds_the_trickle_past_the_grace_period(monkeypatch):
@@ -404,33 +407,54 @@ def test_the_policy_is_off_by_default(tmp_path):
     assert w.gpu_min_power_watts is None
 
 
-async def test_a_replica_placed_on_a_long_idle_node_gets_a_fresh_threshold(
-    monkeypatch,
-):
-    """A node idle long enough to be released gets a new replica. It must
-    not be released on the next turn: the replica has had no chance to work.
-    Measured before this: a replica landed on three such nodes in a row and
-    lived 31-43 s on each."""
+def _replay_occupancy(monkeypatch, occupied_at, minutes):
+    """Idle power throughout; ``occupied_at(t)`` says whether a replica sits on
+    the node. Returns the job age at release, or None."""
     clock = _Clock(T0)
     monkeypatch.setattr(slurm_workers_module.time, "time", clock)
     sampler = _make_sampler(clock)
     w = _worker(clock, sampler, policy=True)
     nodes = _node()
-    nodes["n1"]["used_gpu"] = 0  # nothing placed yet
 
-    released_at = None
-    for t in range(0, 30 * 60 + 1, SAMPLE):
-        clock.now = T0 + t
-        sampler.ingest("0, 58.00", clock.now)
-        if t == 0 or t % TURN:
-            continue
-        if t == 9 * 60:
-            nodes["n1"]["used_gpu"] = 1  # a replica lands after 9 idle min
-        released = await SlurmWorkers._find_gpu_idle_nodes(w, nodes)
-        if released:
-            released_at = t
-            break
-    # Without the restart it would go at about 10 min (low since minute 1);
-    # with it, the threshold counts again from minute 9.
+    async def run():
+        for t in range(0, minutes * 60 + 1, SAMPLE):
+            clock.now = T0 + t
+            sampler.ingest("0, 58.00", clock.now)
+            if t == 0 or t % TURN:
+                continue
+            nodes["n1"]["used_gpu"] = 1 if occupied_at(t) else 0
+            if await SlurmWorkers._find_gpu_idle_nodes(w, nodes):
+                return t
+        return None
+
+    return run()
+
+
+async def test_a_node_holding_a_replica_is_kept_until_the_deadline(monkeypatch):
+    """The headline case for occupied nodes. A replica serving one call a
+    minute draws idle power. Releasing its node at the idle threshold only
+    restarts the replica elsewhere -- measured, every ~10 min -- while the site
+    would not act until the hour. So it is kept until the deadline rule."""
+    released_at = await _replay_occupancy(monkeypatch, lambda t: True, minutes=70)
+    assert released_at == GRACE - 2 * TURN
+
+
+async def test_a_replica_placed_on_a_long_idle_node_is_not_taken_down(monkeypatch):
+    """Measured before this: a replica landed on three nodes that had been
+    idle past the threshold, and lived 31-43 s on each."""
+    released_at = await _replay_occupancy(
+        monkeypatch, lambda t: t >= 9 * 60, minutes=70
+    )
+    assert released_at == GRACE - 2 * TURN
+
+
+async def test_an_empty_node_is_released_after_the_threshold_counted_from_empty(
+    monkeypatch,
+):
+    """The ordinary idle release still applies once the replica has left, and
+    its clock starts when the node became empty, not when it went low."""
+    released_at = await _replay_occupancy(
+        monkeypatch, lambda t: t < 20 * 60, minutes=70
+    )
     assert released_at is not None
-    assert released_at >= 9 * 60 + 600
+    assert 20 * 60 + 600 <= released_at <= 20 * 60 + 600 + 2 * TURN

@@ -1428,11 +1428,13 @@ class SlurmWorkers:
 
         - at once, if its age plus that lead time reaches the site's grace
           period, because from then on the site may cancel it at any check;
-        - otherwise after it has been low for ``scale_down_threshold``, the
-          ordinary idle release. This one is skipped when ``deadline_only`` is
-          set, which the caller does while work is pending: a replica still
-          building its runtime draws idle power, and only the site's deadline
-          is a reason to take its node away mid-build.
+        - otherwise, only if it holds no replica, after it has been empty and
+          low for ``scale_down_threshold``: the ordinary idle release. This one
+          is skipped when ``deadline_only`` is set, which the caller does while
+          work is pending: a replica still building its runtime draws idle
+          power, and only the site's deadline is a reason to take its node
+          away mid-build. A node holding a replica is released by the deadline
+          rule alone, since releasing it earlier only moves the replica.
 
         Neither GPU utilization nor request traffic keeps a low job: the site
         counts neither, so a node held for them is cancelled by the site anyway.
@@ -1469,14 +1471,16 @@ class SlurmWorkers:
 
             job_id = node_resources["slurm_job_id"]
             first_seen = self.gpu_node_first_seen.setdefault(node_id, now)
-            # A replica newly placed on an idle node has not had its chance to
-            # work yet. Without this, a node that had already been low for the
-            # threshold took the new replica down with it within one turn --
-            # measured: a replica landed on three such nodes in three minutes
-            # and lived 31-43 s on each. The deadline rule is unaffected: the
-            # site's clock does not restart, so neither does that rule.
+            # A node holding a replica is released by the site's deadline only.
+            # The ordinary idle threshold is for EMPTY nodes, and counts from
+            # when the node became empty. Releasing an occupied low node at the
+            # threshold only restarts its replica on another node every few
+            # minutes, long before the site would act -- measured: a replica
+            # serving one call a minute was moved every ~10 min, and a replica
+            # placed on a node already low for the threshold lived 31-43 s.
             used_gpu = node_resources.get("used_gpu", 0) or 0
-            if used_gpu > 0 and not self.gpu_node_used_gpu.get(node_id, 0):
+            occupied = used_gpu > 0
+            if occupied:
                 self.gpu_power_low_since.pop(node_id, None)
             self.gpu_node_used_gpu[node_id] = used_gpu
             reading = await self._read_gpu_power(node_id, job_id)
@@ -1522,7 +1526,10 @@ class SlurmWorkers:
                     f"{self.gpu_power_grace_seconds:.0f}s grace period"
                 )
             elif not deadline_only and low_for > self.scale_down_threshold:
-                reason = f"it has been below the floor for {low_for:.1f}s"
+                reason = (
+                    f"it has held no replica and been below the floor for "
+                    f"{low_for:.1f}s"
+                )
             else:
                 continue
 
