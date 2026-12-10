@@ -534,6 +534,33 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "twice --scale-down-threshold-seconds for its next GPU instead of about "
         "one turn. Turn it on only where every deployment is long-running.",
     )
+    ray_autoscaling_group.add_argument(
+        "--gpu-min-power-watts",
+        type=float,
+        metavar="WATTS",
+        help="Opt-in, --mode slurm only: the floor of a site that cancels GPU jobs "
+        "whose moving-average power per GPU falls below it (NSC Berzelius "
+        "documents 100). When set, each GPU job's power is averaged every few "
+        "seconds and the job is released before the site would cancel it; GPU "
+        "utilization above 0 no longer counts as busy. Unset by default, which "
+        "keeps the instantaneous idle check.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--gpu-power-ema-seconds",
+        type=float,
+        metavar="SECONDS",
+        help="Time constant of the moving average used with --gpu-min-power-watts "
+        "(default 300). If the site does not publish its own, a shorter value "
+        "releases earlier, which is the safe direction.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--gpu-power-grace-seconds",
+        type=float,
+        metavar="SECONDS",
+        help="With --gpu-min-power-watts: how long after a job starts the site "
+        "leaves it alone (default 3600, NSC's one hour). From shortly before then, "
+        "a job below the floor is released at once.",
+    )
 
     return parser
 
