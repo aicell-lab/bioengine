@@ -427,6 +427,7 @@ START_KWARGS = dict(
     train_tile_size=None,
     batch_size=1,
     learning_rate=1e-5,
+    freeze_batchnorm=False,
     val_fraction=0.2,
     n_samples=None,
     resume_session_id=None,

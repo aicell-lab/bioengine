@@ -108,6 +108,112 @@ def ignore_masked_decoder_loss(calls: list):
         tl.DiceBasedDistanceLoss = base
 
 
+# --- Frozen BatchNorm ----------------------------------------------------------
+#
+# Opt-in (``freeze_batchnorm``). In train mode a BatchNorm layer normalises with
+# the batch's own statistics and folds them into its running mean and variance.
+# At batch size 1 that overwrites the base model's statistics with one patch's.
+# In micro-SAM only the AIS decoder (torch_em's UNETR) has BatchNorm; SAM's ViT
+# uses LayerNorm. Freezing keeps every BatchNorm layer in eval mode: it
+# normalises with its running statistics and never updates them, while its
+# affine weight and bias still train.
+#
+# train_sam builds the model inside its own body and torch_em calls
+# ``model.train()`` at the start of every epoch, so there is no model object to
+# set once. Instead ``_BatchNorm.forward`` is wrapped for the duration of the
+# call: every forward runs with ``training`` off, whatever set it on. This
+# worker is a dedicated subprocess, so nothing else is running in it.
+#
+# Checked, not trusted: the wrapper snapshots each layer's running statistics
+# the first time it sees the layer (before that layer's first forward) and the
+# caller compares them after training. A layer whose statistics moved means the
+# freeze did not hold, and the run fails rather than claiming it did.
+
+
+class FrozenBatchNormReport:
+    """The BatchNorm layers a frozen run saw, with their statistics at first
+    sight, to check after training."""
+
+    def __init__(self):
+        self._seen = {}
+
+    def observe(self, module):
+        if id(module) in self._seen:
+            return
+        snap = {
+            name: buf.detach().clone().cpu()
+            for name, buf in (
+                ("running_mean", module.running_mean),
+                ("running_var", module.running_var),
+                ("num_batches_tracked", module.num_batches_tracked),
+            )
+            if buf is not None
+        }
+        # The module itself is kept so its buffers can be read after train_sam
+        # has returned and dropped its own reference to the model.
+        self._seen[id(module)] = (module, snap)
+
+    @property
+    def n_layers(self) -> int:
+        return len(self._seen)
+
+    def changed_layers(self) -> list:
+        """Indices (in order first seen) of layers whose running statistics
+        differ from their snapshot."""
+        import torch
+
+        changed = []
+        for i, (module, snap) in enumerate(self._seen.values()):
+            for name, before in snap.items():
+                now = getattr(module, name).detach().cpu()
+                if not torch.equal(now, before):
+                    changed.append(i)
+                    break
+        return changed
+
+
+def check_frozen_batchnorm(session_id, report):
+    """Record what the freeze covered on the run, and fail the run if any
+    layer's running statistics moved during training."""
+    changed = report.changed_layers()
+    training.write_status_best_effort(
+        session_id,
+        freeze_batchnorm=True,
+        batchnorm_layers_frozen=report.n_layers,
+        batchnorm_stats_unchanged=not changed,
+    )
+    if changed:
+        raise RuntimeError(
+            f"freeze_batchnorm was set, but the running statistics of "
+            f"{len(changed)} of {report.n_layers} BatchNorm layers changed "
+            "during training, so the freeze did not hold."
+        )
+
+
+@contextlib.contextmanager
+def frozen_batchnorm():
+    """Run every ``torch.nn`` BatchNorm layer in eval mode for the duration.
+    Yields a `FrozenBatchNormReport`."""
+    from torch.nn.modules.batchnorm import _BatchNorm
+
+    report = FrozenBatchNormReport()
+    base_forward = _BatchNorm.forward
+
+    def forward(self, input):
+        report.observe(self)
+        if self.training:
+            # Only BatchNorm's own flag, so its children (none) and the rest
+            # of the model keep their mode.
+            self.training = False
+        return base_forward(self, input)
+
+    _BatchNorm.forward = forward
+    try:
+        yield report
+    finally:
+        _BatchNorm.forward = base_forward
+
+
 def write_combined_labels(session_id, split, label_paths, masks):
     """Label files with ignored pixels set to ``training.IGNORE_SENTINEL``, for
     the dataset to crop and augment the mask together with the labels."""
@@ -296,7 +402,9 @@ def main(session_id: str) -> None:
             loss_ctx = ignore_masked_decoder_loss(calls)
         else:
             loss_ctx = contextlib.nullcontext()
-        with loss_ctx:
+        freeze_bn = bool(p.get("freeze_batchnorm", False))
+        bn_ctx = frozen_batchnorm() if freeze_bn else contextlib.nullcontext()
+        with loss_ctx, bn_ctx as bn_report:
             train_sam(
                 name=session_id,
                 # ``sam_model_type`` and ``with_decoder`` rather than
@@ -321,6 +429,8 @@ def main(session_id: str) -> None:
                 "training finished without ever calling the masked decoder "
                 "loss, so the ignored pixels were not excluded.",
             )
+        if freeze_bn:
+            check_frozen_batchnorm(session_id, bn_report)
         stop.set()
         ok = training.checkpoint_path(session_id).exists()
         training.write_status(
