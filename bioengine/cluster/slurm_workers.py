@@ -87,6 +87,9 @@ class SlurmWorkers:
         scale_down_threshold_seconds: int = 300,  # 5 minutes of idleness before scale down
         grace_period: int = 60,  # Grace period for job cancellation
         enable_gpu_churn_brake: bool = False,  # OFF: see _note_gpu_release
+        max_pending_workers: int = 4,
+        slurm_accounts: Optional[List[str]] = None,
+        account_overflow_after_seconds: int = 1800,
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -139,6 +142,20 @@ class SlurmWorkers:
                 With this off the scaler's submit decisions are the ones it made
                 before the brake existed; ``test_the_disarmed_brake_changes_no_submit_decision``
                 is what holds that true.
+            max_pending_workers: Most worker jobs submitted and not yet joined
+                to Ray at any one time. The scaler submits one job per pending
+                resource request, in parallel, up to this many, so a round that
+                needs eight GPUs waits in the queue once rather than eight times
+                in a row. Every pending job counts toward a site's queue limits,
+                so keep it at or below the share the account may hold pending.
+            slurm_accounts: Ordered SLURM accounts to submit worker jobs under.
+                Each job goes to the first one, unless a job on that account has
+                been pending longer than ``account_overflow_after_seconds``, in
+                which case it goes to the next, and so on. Unset: the account
+                is whatever ``further_slurm_args`` says, as before. Must not be
+                combined with an ``--account``/``-A`` in ``further_slurm_args``.
+            account_overflow_after_seconds: How long a job may wait on one
+                account before new jobs spill over to the next.
             log_file: Optional log file to write logs to
             debug: Enable debug logging
 
@@ -215,12 +232,37 @@ class SlurmWorkers:
         self.grace_period = grace_period
         self.enable_gpu_churn_brake = bool(enable_gpu_churn_brake)
 
+        if max_pending_workers < 1:
+            raise ValueError(
+                f"max_pending_workers must be at least 1 (got: {max_pending_workers!r})"
+            )
+        self.max_pending_workers = int(max_pending_workers)
+        self.slurm_accounts = [a for a in (slurm_accounts or []) if a]
+        if self.slurm_accounts and any(
+            token == "-A" or token.startswith(("--account", "-A"))
+            for token in self.further_slurm_args
+        ):
+            raise ValueError(
+                "slurm_accounts and an --account/-A in further_slurm_args both "
+                "choose the account; set only one of them"
+            )
+        if account_overflow_after_seconds < 0:
+            raise ValueError(
+                "account_overflow_after_seconds must not be negative "
+                f"(got: {account_overflow_after_seconds!r})"
+            )
+        self.account_overflow_after = int(account_overflow_after_seconds)
+        #: slurm job id -> the account it was submitted under (``slurm_accounts``)
+        self.submitted_accounts = {}
+
         # Initialize state variables
         self.last_scale_up_time = 0
         self.last_scale_down_check = 0
         self.last_gpu_sample_time = 0
         self.gpu_idle_since = {}
-        self.worker_creation_task = None
+        #: worker jobs being started: submitted, or about to be, and not yet
+        #: joined to Ray. Several run at once, up to ``max_pending_workers``.
+        self.worker_creation_tasks = set()
         self.worker_deletion_tasks = {}
 
         # GPU-churn brake. A replica that is deployed and never called keeps a
@@ -742,6 +784,7 @@ class SlurmWorkers:
         mem_in_gb_per_cpu: Optional[int] = None,
         time_limit: Optional[str] = None,
         further_slurm_args: Optional[List[str]] = None,
+        account: Optional[str] = None,
     ) -> str:
         """
         Start a new SLURM worker as a Ray worker node.
@@ -756,6 +799,8 @@ class SlurmWorkers:
             mem_in_gb_per_cpu: Memory (GB) to allocate per CPU. Uses default if None
             time_limit: SLURM job time limit (HH:MM:SS format). Uses default if None
             further_slurm_args: Additional SLURM arguments. Uses default if None
+            account: SLURM account to submit under, from ``slurm_accounts``.
+                None leaves the account to ``further_slurm_args``.
 
         Returns:
             The Ray node ID of the started worker
@@ -785,6 +830,8 @@ class SlurmWorkers:
                 if further_slurm_args is not None
                 else self.further_slurm_args
             )
+            if account:
+                further_slurm_args = [*further_slurm_args, f"--account={account}"]
 
             # Create sbatch script using SlurmManager
             sbatch_script = await asyncio.to_thread(
@@ -803,6 +850,8 @@ class SlurmWorkers:
             # ``_note_gpu_release`` needs the pairing to aim a GPU-churn brake
             # at the shape of the node being released rather than at whatever
             # happened to be submitted last.
+            if account:
+                self.submitted_accounts[submitted_job_id] = account
             self.submitted_shapes[submitted_job_id] = self._worker_shape(
                 num_gpus, num_cpus, mem_in_gb_per_cpu
             )
@@ -838,11 +887,17 @@ class SlurmWorkers:
                     for job, shape in self.submitted_shapes.items()
                     if job in live_jobs
                 }
+                self.submitted_accounts = {
+                    job: account
+                    for job, account in self.submitted_accounts.items()
+                    if job in live_jobs
+                }
 
                 # Check if the worker node has already been added to the Ray cluster
                 # Bounded, like every other read of this call: an unbounded await here
                 # never returns and never raises, so the `finally` below never clears
-                # ``worker_creation_task``, and ``can_scale_up`` then refuses every
+                # its entry in ``worker_creation_tasks``, which then counts toward
+                # ``max_pending_workers`` for ever; with every slot held so, the scaler refuses every
                 # future scale-up for the lifetime of the worker. The submitted job
                 # stays submitted and nothing logs, retries or recovers.
                 cluster_state = await self.ray_cluster._get_cluster_state_bounded()
@@ -867,7 +922,7 @@ class SlurmWorkers:
             if submitted_job_id:
                 await self._cancel_jobs([submitted_job_id])
         finally:
-            self.worker_creation_task = None
+            self.worker_creation_tasks.discard(asyncio.current_task())
 
     async def _close_worker(self, node_id: str, job_id: str) -> None:
         """
@@ -962,9 +1017,13 @@ class SlurmWorkers:
         current_time = time.time()
         n_worker_jobs = await self.get_num_worker_jobs()
 
+        self.worker_creation_tasks = {
+            task for task in self.worker_creation_tasks if not task.done()
+        }
+        in_flight = len(self.worker_creation_tasks)
         can_scale_up = (
-            # No worker creation task in progress
-            self.worker_creation_task is None
+            # A free slot for one more pending worker job
+            in_flight < self.max_pending_workers
             # Cooldown period has passed
             and (current_time - self.last_scale_up_time) > self.scale_up_cooldown
             # Not at max worker limit
@@ -1016,7 +1075,7 @@ class SlurmWorkers:
         # submitted most recently. Aiming it at the latest submission instead
         # let an unrelated request that happened to come after the churning one
         # inherit the brake, while the churning request went free.
-        chosen = None
+        chosen = []
         braked = {}
         for required_resources in candidates:
             requested = self._requested_resources(required_resources)
@@ -1027,10 +1086,9 @@ class SlurmWorkers:
                 # holding off never understates how long the hold is.
                 braked[shape] = max(braked.get(shape, 0), until)
                 continue
-            chosen = requested
-            break
+            chosen.append(requested)
 
-        if chosen is None:
+        if not chosen:
             # Every pending shape is braked, so there is nothing to provision
             # this turn. Report the one with the longest remaining hold.
             shape, until = max(braked.items(), key=lambda kv: kv[1])
@@ -1061,24 +1119,71 @@ class SlurmWorkers:
             )
             return
 
-        num_gpus, num_cpus, mem_in_gb_per_cpu = chosen
+        # One job per pending request, in parallel. A request stays pending
+        # until the node submitted for it joins Ray, so the jobs already being
+        # started cover the first ``in_flight`` of them; only the rest are new.
+        # Bounded by the free pending slots and by ``max_workers``, which
+        # counts the pending jobs too.
+        n_submit = min(
+            len(chosen) - in_flight,
+            self.max_pending_workers - in_flight,
+            self.max_workers - n_worker_jobs,
+        )
+        if n_submit <= 0:
+            return
+
+        account = await self._choose_account() if self.slurm_accounts else None
 
         # Update last scale up time
         self.last_scale_up_time = current_time
-        self.logger.info(
-            f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to pending resources"
-        )
+        for num_gpus, num_cpus, mem_in_gb_per_cpu in chosen[in_flight:][:n_submit]:
+            self.logger.info(
+                f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to "
+                f"pending resources ({in_flight + 1} of at most "
+                f"{self.max_pending_workers} pending worker jobs"
+                + (f", account {account})" if account else ")")
+            )
+            task = asyncio.create_task(
+                self._add_worker(
+                    num_gpus=num_gpus,
+                    num_cpus=num_cpus,
+                    mem_in_gb_per_cpu=mem_in_gb_per_cpu,
+                    time_limit=time_limit,
+                    further_slurm_args=further_slurm_args,
+                    account=account,
+                ),
+                name="WorkerScaleUpTask",
+            )
+            self.worker_creation_tasks.add(task)
+            in_flight += 1
 
-        self.worker_creation_task = asyncio.create_task(
-            self._add_worker(
-                num_gpus=num_gpus,
-                num_cpus=num_cpus,
-                mem_in_gb_per_cpu=mem_in_gb_per_cpu,
-                time_limit=time_limit,
-                further_slurm_args=further_slurm_args,
-            ),
-            name="WorkerScaleUpTask",
-        )
+    async def _choose_account(self) -> str:
+        """Pick the account for the next worker job from ``slurm_accounts``.
+
+        The first account, unless one of this worker's jobs has waited on it for
+        longer than ``account_overflow_after_seconds``; then the next, and so
+        on, ending at the last. Only jobs this worker submitted under an account
+        count toward that account, so another user's queue never decides it.
+        """
+        try:
+            queued = (await self.get_job_status())["queued"]
+        except Exception as e:
+            self.logger.warning(f"Could not read the queue to pick an account: {e}")
+            queued = []
+        for account in self.slurm_accounts[:-1]:
+            stuck = [
+                job["job_id"]
+                for job in queued
+                if self.submitted_accounts.get(job["job_id"]) == account
+                and (job.get("pending_seconds") or 0) > self.account_overflow_after
+            ]
+            if not stuck:
+                return account
+            self.logger.info(
+                f"Job(s) {', '.join(stuck)} have waited on account '{account}' for "
+                f"over {self.account_overflow_after}s; trying the next account"
+            )
+        return self.slurm_accounts[-1]
 
     async def _check_is_idle(self, node_resources: Dict) -> bool:
         """
@@ -1705,8 +1810,9 @@ class SlurmWorkers:
         """
         try:
             # Stop current worker creation task if it exists
-            if self.worker_creation_task and not self.worker_creation_task.done():
-                self.worker_creation_task.cancel()
+            for task in list(self.worker_creation_tasks):
+                if not task.done():
+                    task.cancel()
 
             # Get all worker nodes
             worker_nodes = self.ray_cluster.status["nodes"]

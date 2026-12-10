@@ -1,0 +1,273 @@
+"""Tests for parallel scale-up and account overflow in ``SlurmWorkers``.
+
+The scaler used to start one worker job at a time and wait for it to JOIN Ray
+before it would submit the next. On a queue-bound site that made eight GPUs
+eight queue waits back to back, and any one long wait held every other pending
+request behind it. It now submits one job per pending request, in parallel, up
+to ``max_pending_workers``.
+
+These drive the real ``_check_scale_up`` and ``_choose_account`` against stubs:
+no Ray, no SLURM.
+"""
+
+import asyncio
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from bioengine.cluster.slurm_workers import SlurmWorkers
+
+logger = logging.getLogger("test")
+
+GPU_REQUEST = {"required_resources": {"CPU": 1.0, "GPU": 1.0}}
+
+
+def _scaler(n_pending, *, n_worker_jobs=0, max_workers=16, max_pending=4):
+    """A real ``SlurmWorkers`` with the state ``_check_scale_up`` reads.
+
+    Built without ``__init__`` (which needs SLURM). It carries both the old
+    single-task field and the new set, so the same object drives the code on
+    a branch without parallel scale-up, where the set is simply ignored.
+    """
+    w = SlurmWorkers.__new__(SlurmWorkers)
+    w.logger = logger
+    w.worker_creation_task = None  # the field main reads
+    w.worker_creation_tasks = set()
+    w.max_pending_workers = max_pending
+    w.slurm_accounts = []
+    w.submitted_accounts = {}
+    w.account_overflow_after = 1800
+    w.last_scale_up_time = 0
+    w.scale_up_cooldown = 60
+    w.max_workers = max_workers
+    w.default_num_cpus = 16
+    w.default_num_gpus = 1
+    w.default_mem_in_gb_per_cpu = 16
+    w.default_time_limit = "08:00:00"
+    w.further_slurm_args = []
+    w.enable_gpu_churn_brake = False
+    w.shape_backoff_until = {}
+    w.shape_unused_releases = {}
+    w.shape_backoff_logged = {}
+    w.ray_cluster = SimpleNamespace(
+        status={
+            "cluster": {
+                "pending_resources": {
+                    "actors": [dict(GPU_REQUEST) for _ in range(n_pending)],
+                    "tasks": [],
+                    "jobs": [],
+                    "total": n_pending,
+                }
+            }
+        }
+    )
+    w.n_worker_jobs = n_worker_jobs
+    w.submitted = []
+    w.release = asyncio.Event()
+
+    async def get_num_worker_jobs():
+        return w.n_worker_jobs
+
+    async def add_worker(**kwargs):
+        # Stands for a job that sits in the queue until the test releases it.
+        w.submitted.append(kwargs)
+        await w.release.wait()
+
+    w.get_num_worker_jobs = get_num_worker_jobs
+    w._add_worker = add_worker
+    return w
+
+
+async def _turn(w):
+    await SlurmWorkers._check_scale_up(w)
+    await asyncio.sleep(0)  # let the created tasks start
+
+
+async def _finish(w):
+    w.release.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+
+async def test_eight_pending_gpu_replicas_get_four_jobs_in_one_turn():
+    """The headline case, and the one that fails on the serial scaler, which
+    submits exactly one job per turn and no more until that job has joined."""
+    w = _scaler(8)
+    await _turn(w)
+    try:
+        assert len(w.submitted) == 4
+    finally:
+        await _finish(w)
+
+
+async def test_no_more_than_max_pending_are_in_flight():
+    w = _scaler(8)
+    await _turn(w)
+    w.last_scale_up_time = 0  # past the cooldown
+    w.n_worker_jobs = 4  # SLURM now lists the four pending jobs
+    await _turn(w)
+    try:
+        assert len(w.submitted) == 4
+    finally:
+        await _finish(w)
+
+
+async def test_a_freed_slot_is_refilled():
+    w = _scaler(8)
+    await _turn(w)
+    await _finish(w)  # all four joined Ray
+    assert not any(not t.done() for t in w.worker_creation_tasks)
+
+    w.release = asyncio.Event()
+    w.last_scale_up_time = 0
+    w.n_worker_jobs = 4
+    # Four requests were satisfied; four are still pending.
+    w.ray_cluster.status["cluster"]["pending_resources"]["actors"] = [
+        dict(GPU_REQUEST) for _ in range(4)
+    ]
+    await _turn(w)
+    try:
+        assert len(w.submitted) == 8
+    finally:
+        await _finish(w)
+
+
+async def test_only_as_many_jobs_as_pending_requests():
+    w = _scaler(2)
+    await _turn(w)
+    try:
+        assert len(w.submitted) == 2
+    finally:
+        await _finish(w)
+
+
+async def test_max_workers_still_bounds_the_total():
+    w = _scaler(8, n_worker_jobs=14, max_workers=16)
+    await _turn(w)
+    try:
+        assert len(w.submitted) == 2
+    finally:
+        await _finish(w)
+
+
+async def test_max_pending_one_keeps_the_serial_behaviour():
+    w = _scaler(8, max_pending=1)
+    await _turn(w)
+    try:
+        assert len(w.submitted) == 1
+    finally:
+        await _finish(w)
+
+
+# --------------------------------------------------------------------------- #
+# Account overflow
+# --------------------------------------------------------------------------- #
+
+
+def _with_queue(w, queued):
+    async def get_job_status():
+        return {"queued": queued, "running": []}
+
+    w.get_job_status = get_job_status
+    return w
+
+
+async def test_jobs_go_to_the_first_account_by_default():
+    w = _with_queue(_scaler(1), [])
+    w.slurm_accounts = ["primary", "overflow"]
+    await _turn(w)
+    try:
+        assert w.submitted[0]["account"] == "primary"
+    finally:
+        await _finish(w)
+
+
+async def test_a_job_stuck_on_the_first_account_sends_the_next_to_the_second():
+    w = _scaler(2, n_worker_jobs=1)
+    w.slurm_accounts = ["primary", "overflow"]
+    w.submitted_accounts = {"101": "primary"}
+    _with_queue(w, [{"job_id": "101", "pending_seconds": 1801}])
+    await _turn(w)
+    try:
+        assert [s["account"] for s in w.submitted] == ["overflow", "overflow"]
+    finally:
+        await _finish(w)
+
+
+async def test_a_short_wait_does_not_overflow():
+    w = _scaler(1, n_worker_jobs=1)
+    w.slurm_accounts = ["primary", "overflow"]
+    w.submitted_accounts = {"101": "primary"}
+    _with_queue(w, [{"job_id": "101", "pending_seconds": 600}])
+    await _turn(w)
+    try:
+        assert w.submitted[0]["account"] == "primary"
+    finally:
+        await _finish(w)
+
+
+async def test_another_users_waiting_job_does_not_decide_the_account():
+    """Only jobs this worker submitted under an account count toward it."""
+    w = _scaler(1, n_worker_jobs=1)
+    w.slurm_accounts = ["primary", "overflow"]
+    _with_queue(w, [{"job_id": "999", "pending_seconds": 99999}])
+    await _turn(w)
+    try:
+        assert w.submitted[0]["account"] == "primary"
+    finally:
+        await _finish(w)
+
+
+async def test_the_account_is_added_to_the_sbatch_arguments(tmp_path):
+    w = SlurmWorkers(
+        ray_cluster=SimpleNamespace(),
+        worker_workspace_dir=tmp_path,
+        image="bioengine-worker.sif",
+        further_slurm_args=["--partition=gpu"],
+        slurm_accounts=["primary", "overflow"],
+    )
+    seen = {}
+
+    def create_sbatch_script(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("stop before submitting")
+
+    w._create_sbatch_script = create_sbatch_script
+    await w._add_worker(account="overflow")
+    assert seen["further_slurm_args"] == ["--partition=gpu", "--account=overflow"]
+
+
+# --------------------------------------------------------------------------- #
+# Configuration
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_pending_workers": 0},
+        {"account_overflow_after_seconds": -1},
+        {"slurm_accounts": ["a"], "further_slurm_args": ["--account=b"]},
+        {"slurm_accounts": ["a"], "further_slurm_args": ["-A", "b"]},
+        {"slurm_accounts": ["a"], "further_slurm_args": ["-Ab"]},
+    ],
+)
+def test_contradictory_or_nonsense_values_are_refused(tmp_path, kwargs):
+    with pytest.raises(ValueError):
+        SlurmWorkers(
+            ray_cluster=SimpleNamespace(),
+            worker_workspace_dir=tmp_path,
+            image="bioengine-worker.sif",
+            **kwargs,
+        )
+
+
+def test_shipped_defaults(tmp_path):
+    w = SlurmWorkers(
+        ray_cluster=SimpleNamespace(),
+        worker_workspace_dir=tmp_path,
+        image="bioengine-worker.sif",
+    )
+    assert w.max_pending_workers == 4
+    assert w.slurm_accounts == []
