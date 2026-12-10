@@ -62,6 +62,15 @@ synth_delete_manifest() {
   git commit-tree "$tree" -p "$base" -m "synthetic: delete $app manifest"
 }
 
+# A commit identical to $1 except that the WHOLE apps/$2/ directory is DELETED.
+synth_delete_app() {
+  local base=$1 app=$2 tree
+  GIT_INDEX_FILE="$WORK/index" git read-tree "$base"
+  GIT_INDEX_FILE="$WORK/index" git rm -r -q --cached "apps/$app"
+  tree=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+  git commit-tree "$tree" -p "$base" -m "synthetic: delete apps/$app"
+}
+
 # A commit identical to $1 except that CLAUDE.md differs — no apps/ change.
 synth_unrelated() {
   local base=$1 blob tree
@@ -235,16 +244,16 @@ expect_absent "listed reference app is never asked to be published first" pass \
   "is not published to" -- \
   --base-ref "$DEMO_BASE" --head-ref "$DEMO_BUMPED" --main-ref "$DEMO_BASE"
 
-# 5e. An UNLISTED app with no published version must go RED. slack-notify is published, so
+# 5e. An UNLISTED app with no published version must go RED. trackmate-tracker is published, so
 #     bumping it to a version nobody uploaded is the unlisted-unpublished case — and it is the
 #     discriminator for 5d: without it, 5d would also pass if the gate exempted everything.
-SN_BASE=$(synth "$HEAD_SHA" slack-notify 90.0.0)
-SN_BUMPED=$(synth "$SN_BASE" slack-notify 90.0.1)
+SN_BASE=$(synth "$HEAD_SHA" trackmate-tracker 90.0.0)
+SN_BUMPED=$(synth "$SN_BASE" trackmate-tracker 90.0.1)
 expect "unlisted app bumped to an unpublished version is rejected" fail \
-  "is not published to bioimage-io/slack-notify" -- \
+  "is not published to bioimage-io/trackmate-tracker" -- \
   --base-ref "$SN_BASE" --head-ref "$SN_BUMPED" --main-ref "$SN_BASE"
 
-# 5f. DELETING a manifest must not make the app invisible. Discovering apps from the head ref
+# 5f. DELETING ONLY a manifest (code left behind) must not make the app invisible. Discovering apps from the head ref
 #     alone removed the app from the list entirely, so the gate printed "No app changed" and
 #     exited 0 while the diff above it removed a published app — green, for a change nobody
 #     could have intended to wave through.
@@ -260,6 +269,20 @@ expect "deleting an app's manifest is refused, not skipped" fail \
 expect_absent "the refusal names a removal, not an unreadable file" fail \
   "is missing at" -- \
   --base-ref "$HEAD_SHA" --head-ref "$MR_DELETED" --main-ref "$HEAD_SHA"
+
+# 5h. Removing an app's WHOLE directory is skipped for that app, and the log says SKIPPED.
+#     Without the skip this failed by design, so every removal PR needed an override.
+MR_GONE=$(synth_delete_app "$HEAD_SHA" model-runner)
+expect "removing a whole app directory is skipped, not refused" pass \
+  "SKIPPED, not passed" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$MR_GONE" --main-ref "$HEAD_SHA"
+
+# 5i. ...and the skip covers ONLY the removed app. Another app changed in the same PR with no
+#     bump is still refused, so a removal cannot carry an ungated change through with it.
+MIX=$(synth_code "$MR_GONE" omezarr-view deployment.py)
+expect "a removal does not wave through another app's unbumped change" fail \
+  "apps/omezarr-view/manifest.yaml version" -- \
+  --base-ref "$HEAD_SHA" --head-ref "$MIX" --main-ref "$HEAD_SHA"
 
 echo
 echo "Stubbed server (the existence leg must not fail toward green):"

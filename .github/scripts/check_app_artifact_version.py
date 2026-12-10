@@ -23,6 +23,9 @@ Two deliberate choices, each with a defect behind it:
 * Not the head ref alone. A PR that DELETES a manifest would otherwise make its app invisible
   here, and the gate would pass -- green, while removing a published app -- with a message
   contradicting the changed-files list printed above it.
+
+A PR that removes an app's WHOLE directory is skipped for that app, with a line in the log saying
+so; a PR that deletes only the manifest and leaves other files behind is refused.
 """
 
 from __future__ import annotations
@@ -99,6 +102,15 @@ def git(*args: str) -> str:
     if result.returncode != 0:
         raise GateError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
     return result.stdout
+
+
+def files_under(ref: str, prefix: str) -> list[str]:
+    """Every file path under ``prefix`` at ``ref`` (empty when the directory is gone)."""
+    return [
+        line
+        for line in git("ls-tree", "-r", "--name-only", ref, prefix).splitlines()
+        if line
+    ]
 
 
 def manifest_version(ref: str, app: str) -> str | None:
@@ -193,15 +205,23 @@ def check_app(
 
     if new_version is None:
         # The manifest is gone at the head. Because apps are discovered from BOTH refs, this is
-        # reachable now, and it is a REMOVAL rather than a mystery: the app existed on the base.
-        # It fails rather than passing quietly. Deleting a published app is a deliberate act and
-        # should need a deliberate override, not a green check whose message contradicts the
-        # changed-files list printed above it.
+        # reachable, and it is a REMOVAL rather than a mystery: the app existed on the base.
         if old_version is not None:
+            # A WHOLE-APP removal -- nothing left under apps/<app>/ at the head -- has no version
+            # to compare and nothing to publish, so it is SKIPPED, and the log says so. It is not
+            # a pass of either leg. Refusing it instead made every removal PR red by design, and
+            # a required check that is expected to fail is one people learn to override.
+            if not files_under(head_ref, f"apps/{app}/"):
+                print(
+                    f"ℹ️  apps/{app}: REMOVED at {head_ref} (it is {old_version} on {main_ref}); "
+                    f"no files remain, so neither leg applies. SKIPPED, not passed."
+                )
+                return []
+            # The manifest alone is gone and code remains: that app would still ship, ungated.
             return [
-                f"apps/{app}/manifest.yaml was REMOVED (it is {old_version} on {main_ref}). "
-                f"Removing a published app is not something this gate can wave through: say so "
-                f"explicitly in the PR and have a maintainer override it."
+                f"apps/{app}/manifest.yaml was REMOVED (it is {old_version} on {main_ref}) "
+                f"but other files under apps/{app}/ remain. Remove the whole app directory, "
+                f"or restore its manifest."
             ]
         raise GateError(
             f"apps/{app}/manifest.yaml is missing at {head_ref} and {main_ref}"
