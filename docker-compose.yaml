@@ -41,7 +41,8 @@ services:
       - ${HOME}/.bioengine:/home/.bioengine
     environment:
       - HOME=/home
-      - HYPHA_TOKEN=${HYPHA_TOKEN}
+      # Passed through by name from your shell or ./.env; never write the value here.
+      - HYPHA_TOKEN
       - TZ=UTC
     command: >
       python -m bioengine.worker
