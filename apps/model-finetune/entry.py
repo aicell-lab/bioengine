@@ -659,6 +659,52 @@ def _is_staged_source(source: str) -> bool:
     return _STAGED_PATH_RE.search(source.split("?", 1)[0]) is not None
 
 
+class _RetryGet(Exception):
+    """A response worth asking for again (``_download_resumable``)."""
+
+
+def _identity_headers(headers: Any = None) -> Dict[str, str]:
+    """*headers* with ``Accept-Encoding: identity`` unless the caller chose one.
+
+    A large GET through the public gateway, offered gzip, comes back gzip-encoded
+    and chunked with no Content-Length, and has been measured ending SHORT without
+    an error: a 1.2 GB checkpoint arrived 0.39 % short and only ``torch.load``
+    noticed. Asking for the identity encoding gets a Content-Length back, which
+    ``_short_body`` can check and httpx itself enforces.
+    """
+    out = dict(headers or {})
+    if not any(k.lower() == "accept-encoding" for k in out):
+        out["Accept-Encoding"] = "identity"
+    return out
+
+
+def _short_body(resp: Any, url: str) -> Optional[str]:
+    """Why *resp*'s body is shorter than its declared Content-Length, or None.
+
+    The message names the URL's host only: a presigned query is a credential.
+    """
+    headers = getattr(resp, "headers", None) or {}
+    declared = headers.get("Content-Length")
+    if declared is None or getattr(resp, "status_code", 200) != 200:
+        return None
+    encoding = (headers.get("Content-Encoding") or "identity").strip().lower()
+    if encoding == "identity":
+        got = len(resp.content)
+    else:
+        # The declared length counts the ENCODED bytes; content is decoded.
+        got = getattr(resp, "num_bytes_downloaded", None)
+        if got is None:
+            return None
+    if got == int(declared):
+        return None
+    from urllib.parse import urlparse
+
+    return (
+        f"GET from {urlparse(url).hostname} returned {got} of {declared} "
+        "declared bytes"
+    )
+
+
 async def _weights_target(
     store: Any,
     file_path: str,
@@ -933,7 +979,9 @@ class EntryApp:
             repeatable=("put_file", "get_file"),
             logger=logger,
         )
-        self._http = httpx.AsyncClient(timeout=60.0)
+        self._http = httpx.AsyncClient(
+            timeout=60.0, headers={"Accept-Encoding": "identity"}
+        )
         self._busy.start()
         # Started here rather than in __init__ because it needs the connection
         # and the HTTP client this method builds. A restart re-runs _connect, so
@@ -1472,6 +1520,9 @@ class EntryApp:
         body_factory = (
             kwargs.pop("content", None) if callable(kwargs.get("content")) else None
         )
+        is_get = method.upper() == "GET"
+        if is_get:
+            kwargs["headers"] = _identity_headers(kwargs.get("headers"))
         for delay in (*self._HTTP_RETRY_BACKOFF, None):
             if body_factory is not None:
                 kwargs["content"] = body_factory()
@@ -1487,7 +1538,134 @@ class EntryApp:
             ):
                 await asyncio.sleep(delay)
                 continue
+            short = _short_body(resp, url) if is_get else None
+            if short is not None:
+                if delay is None:
+                    raise IOError(short)
+                logger.warning(f"⚠️ {short}; retrying...")
+                await asyncio.sleep(delay)
+                continue
             return resp
+
+    _RESUME_ATTEMPTS = 10
+
+    async def _download_resumable(
+        self, url: str, dest: Path, *, timeout: float = 600.0
+    ) -> int:
+        """GET *url* into *dest* whole, resuming a cut body with HTTP Range.
+
+        The public gateway ends a long response after about 90 s, so a 1.2 GB GET
+        from a slow site arrives short on every try (measured twice, cut at random
+        lengths after 69-80 s). Each retry therefore asks only for the bytes still
+        missing (``Range: bytes=<received>-``) and appends them; each piece is then
+        short enough to finish. A server that ignores the Range and answers 200
+        restarts the file from zero, and one whose 206 starts anywhere but the
+        received offset does too, so a resumed file is never stitched wrongly.
+
+        The body is requested with the identity encoding, so the byte offsets are
+        the file's own, and a response encoded anyway is refused rather than
+        written. The file is published only once it holds exactly the declared
+        length, under a temp name that is fsynced and renamed, as
+        ``_write_file_atomic`` does. Errors name the URL's host, never the
+        presigned query. Returns the number of bytes in the file.
+        """
+        from urllib.parse import urlparse
+
+        host = urlparse(url).hostname
+        tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex}.tmp")
+        got, total, last = 0, None, ""
+        backoff = self._HTTP_RETRY_BACKOFF
+        delays = (*backoff, *([backoff[-1]] * self._RESUME_ATTEMPTS))
+        try:
+            for attempt in range(self._RESUME_ATTEMPTS):
+                last = "no response"
+                headers = {"Accept-Encoding": "identity"}
+                if got:
+                    headers["Range"] = f"bytes={got}-"
+                try:
+                    async with self._http.stream(
+                        "GET", url, headers=headers, timeout=timeout
+                    ) as resp:
+                        code = resp.status_code
+                        if code in (403, 404) and not got and total is None:
+                            last = f"HTTP {code}"
+                            if attempt >= len(self._HTTP_RETRY_BACKOFF):
+                                raise FileNotFoundError(
+                                    f"init_checkpoint download failed ({code}) "
+                                    f"from {host}"
+                                )
+                            raise _RetryGet(last)
+                        if code in (408, 429) or code >= 500:
+                            raise _RetryGet(f"HTTP {code}")
+                        encoding = (
+                            resp.headers.get("Content-Encoding") or "identity"
+                        ).lower()
+                        if encoding != "identity":
+                            raise IOError(
+                                f"GET from {host} came back {encoding}-encoded "
+                                "although the identity encoding was asked for"
+                            )
+                        start = 0
+                        if code == 206:
+                            cr = resp.headers.get("Content-Range", "")
+                            try:
+                                span, size = cr.split(" ", 1)[1].split("/")
+                                start = int(span.split("-")[0])
+                                size_n = int(size) if size != "*" else None
+                            except (IndexError, ValueError):
+                                raise IOError(
+                                    f"GET from {host}: unreadable Content-Range {cr!r}"
+                                )
+                            if size_n is not None:
+                                total = size_n
+                            if start != got:
+                                msg = f"206 started at {start}, not at {got}"
+                                got = 0  # misplaced piece: start the file over
+                                raise _RetryGet(msg)
+                        elif code == 200:
+                            declared = resp.headers.get("Content-Length")
+                            total = int(declared) if declared is not None else None
+                            start = 0
+                        else:
+                            raise IOError(f"GET from {host} returned HTTP {code}")
+                        if start == 0:
+                            got = 0
+                        with open(tmp, "ab" if got else "wb") as fh:
+                            async for chunk in resp.aiter_raw():
+                                fh.write(chunk)
+                                got += len(chunk)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                except _RetryGet as e:
+                    last = str(e)
+                except httpx.TransportError as e:
+                    last = f"{type(e).__name__} after {got} bytes"
+                if total is not None and got == total:
+                    break
+                if total is None and last == "no response":
+                    break  # a whole 200 with no declared length: nothing to check
+                if total is not None and got > total:
+                    last = f"{got} bytes exceed the declared {total}"
+                    got = 0
+                logger.warning(
+                    f"⚠️ GET from {host}: {got} of {total} bytes after try "
+                    f"{attempt + 1}/{self._RESUME_ATTEMPTS} ({last}); resuming..."
+                )
+                await asyncio.sleep(delays[attempt])
+            else:
+                raise IOError(
+                    f"GET from {host} returned {got} of {total} declared bytes "
+                    f"after {self._RESUME_ATTEMPTS} tries ({last})"
+                )
+            os.replace(tmp, dest)
+            dir_fd = os.open(dest.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+            return got
+        finally:
+            tmp.unlink(missing_ok=True)
 
     async def _get_verified(self, url: str, **kwargs) -> bytes:
         """GET a body whole, rejecting a short read.
@@ -2431,20 +2609,15 @@ class EntryApp:
                     if init_checkpoint.startswith(("http://", "https://"))
                     else await self._get_download_url(init_checkpoint)
                 )
-                resp = await self._http_retry("GET", url, timeout=600.0)
-                if resp.status_code != 200:
-                    raise FileNotFoundError(
-                        f"init_checkpoint download failed ({resp.status_code}) for {init_checkpoint}"
-                    )
                 dest = training.session_dir(session_id) / "init_checkpoint.pt"
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                # dest reaches a train worker as the params' checkpoint_path, so a
-                # plain write_bytes would publish the name at length zero and let
-                # that worker torch.load a prefix from another node.
-                await asyncio.to_thread(_write_file_atomic, dest, resp.content)
+                # dest reaches a train worker as the params' checkpoint_path, so it
+                # is published only whole (temp name, fsync, rename), and a GET the
+                # gateway cuts short is resumed rather than written as a prefix.
+                n_bytes = await self._download_resumable(url, dest, timeout=600.0)
                 resolved["checkpoint_path"] = str(dest)
                 if params.get("pool_provenance"):
-                    self._bump_transport(bytes_down=len(resp.content))
+                    self._bump_transport(bytes_down=n_bytes)
             training.write_training_params(
                 session_id,
                 {

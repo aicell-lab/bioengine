@@ -99,6 +99,28 @@ class _Stub:
     async def _http_retry(self, *a, **k):
         return _Resp()
 
+    # The init_checkpoint GET streams into a temp file (resuming a cut body),
+    # so the real downloader runs here against a transport that serves NEW whole.
+    _HTTP_RETRY_BACKOFF = (0.0,)
+    _RESUME_ATTEMPTS = 2
+
+    @property
+    def _http(self):
+        import httpx
+
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    headers={"Content-Length": str(len(NEW))},
+                    stream=httpx.ByteStream(NEW),
+                )
+            )
+        )
+
+    async def _download_resumable(self, *a, **k):
+        return await _method_of("_download_resumable", self)(*a, **k)
+
     def _bump_transport(self, **k):
         return None
 

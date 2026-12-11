@@ -1008,10 +1008,24 @@ class RemoteTrainer(Trainer):
         elif res.get("download_url"):
             import httpx
 
+            from urllib.parse import urlparse
+
+            # Identity encoding, so the gateway answers with a Content-Length
+            # instead of a gzip stream that can end short without an error.
             async with httpx.AsyncClient(timeout=600.0) as http:
-                resp = await http.get(res["download_url"])
+                resp = await http.get(
+                    res["download_url"], headers={"Accept-Encoding": "identity"}
+                )
                 resp.raise_for_status()
                 content = resp.content
+            declared = resp.headers.get("Content-Length")
+            encoded = (resp.headers.get("Content-Encoding") or "identity").lower()
+            if declared is not None and encoded == "identity":
+                if len(content) != int(declared):
+                    raise IOError(
+                        f"GET from {urlparse(res['download_url']).hostname} "
+                        f"returned {len(content)} of {declared} declared bytes"
+                    )
         else:
             raise RuntimeError(
                 f"trainer {self.name!r} returned no package (expected "
