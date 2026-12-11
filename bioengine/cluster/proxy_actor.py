@@ -878,6 +878,18 @@ class BioEngineProxyActor:
                     # assignment below for what advertises it.
                     "total_vram_mb": float,
                     "used_vram_mb": float,
+                    # Physical GPU memory, summed over the nodes, in BYTES.
+                    "total_gpu_memory": int,
+                    # A LOWER BOUND, not a total. The rollup skips a node whose
+                    # per-node value is "NA" -- no live GPU replica has pushed a
+                    # fresh sample -- while that node still counts in
+                    # total_gpu_memory, and nothing here says how many were
+                    # skipped. Read the per-node values when the gap matters.
+                    "used_gpu_memory": int,
+                    "total_memory": float,
+                    "used_memory": float,
+                    "total_object_store_memory": float,
+                    "used_object_store_memory": float,
                     "pending_resources": {  # if check_pending_resources=True
                         "actors": List[Dict],
                         "jobs": List[Dict],
