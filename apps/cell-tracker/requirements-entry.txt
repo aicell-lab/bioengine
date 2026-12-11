@@ -1,4 +1,4 @@
-# Runtime deps of the trackmate-tracker replica (Python 3.11).
+# Runtime deps of the cell-tracker replica (Python 3.11).
 # laptrack is the LAP tracker; its own dependencies (scipy, pandas, networkx,
 # scikit-image, scikit-learn, pooch, click) come with it and are pinned below
 # so a deploy is reproducible.

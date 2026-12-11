@@ -1,15 +1,15 @@
 {
   "run": {
     "annotation-broker": 300,
+    "cell-tracker": 18,
     "model-finetune": 90,
-    "model-runner": 22,
-    "trackmate-tracker": 18
+    "model-runner": 22
   },
   "skip": {},
   "max_skipped": {
     "annotation-broker": 0,
+    "cell-tracker": 0,
     "model-finetune": 6,
-    "model-runner": 0,
-    "trackmate-tracker": 0
+    "model-runner": 0
   }
 }
