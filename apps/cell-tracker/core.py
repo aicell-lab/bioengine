@@ -1,0 +1,683 @@
+"""Pure logic for the cell-tracking app. Imports nothing from bioengine.
+
+Everything here is importable and testable locally (numpy + scipy + tifffile):
+model-input preparation, turning a model output into an instance label mask,
+instance F1 scoring, per-cell measurements, Cell Tracking Challenge export,
+and dataset statistics.
+"""
+
+from __future__ import annotations
+
+import io
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+# --------------------------------------------------------------------------
+# Models
+# --------------------------------------------------------------------------
+
+# How each supported BioImage Model Zoo model is fed and how its output becomes
+# instance labels. "labels" = the model already returns an instance mask;
+# "fg_boundary" = a 2-channel (foreground, boundary) probability map that we
+# split into instances ourselves (seeds = fg & ~boundary, grown back into fg).
+MODEL_SPECS: Dict[str, Dict[str, Any]] = {
+    "passionate-bug": {
+        "input": "input",
+        "channels": 3,
+        "step": 8,
+        "min": 64,
+        "output": "labels",
+        "kind": "labels",
+        "label": "CellposeDINO ViT-B (default)",
+    },
+    "famous-sheep": {
+        "input": "input",
+        "channels": 3,
+        "step": 8,
+        "min": 64,
+        "output": "labels",
+        "kind": "labels",
+        "label": "CellposeDINO ViT-L",
+    },
+    "idealistic-eagle": {
+        "input": "input",
+        "channels": 3,
+        "step": 8,
+        "min": 256,
+        "output": "labels",
+        "kind": "labels",
+        "label": "Cellpose-SAM",
+    },
+    "famous-fish": {
+        "input": "input",
+        "channels": 1,
+        "step": 1,
+        "min": 0,
+        "tile": (565, 807),
+        "output": "masks",
+        "kind": "labels",
+        "label": "Cellpose cyto3",
+    },
+    "affable-shark": {
+        "input": "input0",
+        "channels": 1,
+        "step": 16,
+        "min": 64,
+        "output": "output0",
+        "kind": "fg_boundary",
+        "label": "U-Net nuclei (foreground + boundary)",
+    },
+}
+
+DEFAULT_MODEL = "passionate-bug"
+
+
+def _pad_to(n: int, step: int, minimum: int) -> int:
+    n2 = max(n, minimum)
+    if step > 1:
+        n2 = int(math.ceil(n2 / step) * step)
+    return n2
+
+
+def prepare_input(
+    image: np.ndarray, model_id: str
+) -> Tuple[Dict[str, np.ndarray], Tuple[int, int]]:
+    """Return ({input_id: (1, C, Y', X') float32}, (Y, X)) for one 2D frame.
+
+    The frame is reflect-padded up to the model's size grid; the original
+    shape is returned so the output can be cropped back.
+    """
+    spec = MODEL_SPECS[model_id]
+    img = np.asarray(image)
+    if img.ndim != 2:
+        img = np.squeeze(img)
+    if img.ndim != 2:
+        raise ValueError(f"expected a 2D frame, got shape {image.shape}")
+    h, w = img.shape
+    H, W = _pad_to(h, spec["step"], spec["min"]), _pad_to(w, spec["step"], spec["min"])
+    img = img.astype(np.float32)
+    if (H, W) != (h, w):
+        img = np.pad(img, ((0, H - h), (0, W - w)), mode="reflect")
+    arr = np.repeat(img[None, None], spec["channels"], axis=1)
+    return {spec["input"]: np.ascontiguousarray(arr)}, (h, w)
+
+
+def tile_plan(shape: Tuple[int, int], tile: Tuple[int, int]) -> List[Dict[str, Any]]:
+    """Overlapping tiles of a fixed size covering the frame. Each tile OWNS the part of
+    the frame closest to it (split at the middle of each overlap); an object is kept
+    from the tile that owns its centroid, so objects are never cut at a seam as long as
+    the overlap is larger than an object."""
+
+    def starts(n, t):
+        if n <= t:
+            return [0]
+        k = int(math.ceil((n - t) / (t * 0.75))) + 1
+        return [round(i * (n - t) / (k - 1)) for i in range(k)]
+
+    H, W = shape
+    th, tw = min(tile[0], H), min(tile[1], W)
+    ys, xs = starts(H, tile[0]), starts(W, tile[1])
+
+    def owned(st, n, t):
+        out = []
+        for i, a in enumerate(st):
+            lo = 0 if i == 0 else (st[i - 1] + t + a) // 2
+            hi = n if i == len(st) - 1 else (a + t + st[i + 1]) // 2
+            out.append((lo, hi))
+        return out
+
+    oy, ox = owned(ys, H, tile[0]), owned(xs, W, tile[1])
+    return [
+        {"y0": y, "x0": x, "h": th, "w": tw, "own_y": oy[i], "own_x": ox[j]}
+        for i, y in enumerate(ys)
+        for j, x in enumerate(xs)
+    ]
+
+
+def stitch_tiles(
+    parts: List[np.ndarray], plan: List[Dict[str, Any]], shape: Tuple[int, int]
+) -> np.ndarray:
+    from scipy import ndimage as ndi
+
+    out = np.zeros(shape, np.int64)
+    nxt = 1
+    for lab, p in zip(parts, plan):
+        lab = np.asarray(lab).astype(np.int64)
+        ids = np.unique(lab)
+        ids = ids[ids != 0]
+        if not len(ids):
+            continue
+        com = ndi.center_of_mass(np.ones_like(lab), lab, ids)
+        for i, (cy, cx) in zip(ids, com):
+            gy, gx = cy + p["y0"], cx + p["x0"]
+            if not (
+                p["own_y"][0] <= gy < p["own_y"][1]
+                and p["own_x"][0] <= gx < p["own_x"][1]
+            ):
+                continue
+            m = lab == i
+            region = out[p["y0"] : p["y0"] + p["h"], p["x0"] : p["x0"] + p["w"]]
+            region[m & (region == 0)] = nxt
+            nxt += 1
+    return relabel_sequential(out)
+
+
+def relabel_sequential(lab: np.ndarray) -> np.ndarray:
+    lab = np.asarray(lab)
+    ids = np.unique(lab)
+    ids = ids[ids != 0]
+    out = np.zeros(lab.shape, dtype=np.uint16 if len(ids) < 65535 else np.uint32)
+    if len(ids):
+        lut = np.zeros(int(ids.max()) + 1, dtype=out.dtype)
+        lut[ids] = np.arange(1, len(ids) + 1, dtype=out.dtype)
+        out = lut[lab]
+    return out
+
+
+def _fg_boundary_to_labels(out: np.ndarray, min_size: int = 15) -> np.ndarray:
+    from scipy import ndimage as ndi
+
+    fg, bd = out[0], out[1]
+    if fg.min() < 0 or fg.max() > 1:  # logits, not probabilities
+        fg, bd = 1 / (1 + np.exp(-fg)), 1 / (1 + np.exp(-bd))
+    fgm = fg > 0.5
+    seeds, n = ndi.label(fgm & (bd < 0.5))
+    if n == 0:
+        return np.zeros(fg.shape, np.uint16)
+    # grow seeds back into the foreground: every fg pixel takes its nearest seed
+    _, (iy, ix) = ndi.distance_transform_edt(seeds == 0, return_indices=True)
+    lab = seeds[iy, ix]
+    lab[~fgm] = 0
+    sizes = np.bincount(lab.ravel())
+    small = np.where(sizes < min_size)[0]
+    lab[np.isin(lab, small)] = 0
+    return relabel_sequential(lab)
+
+
+def output_to_labels(
+    value: np.ndarray, model_id: str, shape: Tuple[int, int]
+) -> np.ndarray:
+    """Model output (any leading singleton axes) -> 2D uint16 instance mask cropped to shape."""
+    spec = MODEL_SPECS[model_id]
+    a = np.asarray(value)
+    h, w = shape
+    if spec["kind"] == "labels":
+        a = np.squeeze(a)
+        if a.ndim != 2:
+            raise ValueError(
+                f"{model_id}: expected a 2D label image, got {np.asarray(value).shape}"
+            )
+        if a.shape[0] < h or a.shape[1] < w:
+            raise ValueError(
+                f"{model_id}: output {a.shape} is smaller than the frame {shape}"
+            )
+        return relabel_sequential(np.rint(a[:h, :w]).astype(np.int64))
+    # fg_boundary: (1, 2, Y, X)
+    a = a.reshape((-1,) + a.shape[-2:])
+    if a.shape[0] != 2:
+        raise ValueError(f"{model_id}: expected 2 channels, got {a.shape}")
+    if a.shape[1] < h or a.shape[2] < w:
+        raise ValueError(
+            f"{model_id}: output {a.shape} is smaller than the frame {shape}"
+        )
+    return _fg_boundary_to_labels(a[:, :h, :w])
+
+
+# --------------------------------------------------------------------------
+# Scoring
+# --------------------------------------------------------------------------
+
+
+def instance_f1(
+    pred: np.ndarray, gt: np.ndarray, iou_thr: float = 0.5
+) -> Dict[str, Any]:
+    """Instance F1 at an IoU threshold for a PARTIALLY annotated ground truth.
+
+    A predicted object matched to a GT object with IoU > thr is a TP (at
+    thr >= 0.5 a match is unique). An unmatched GT object is a FN. An
+    unmatched predicted object is a FP only if it overlaps some annotated GT
+    object; one that touches no annotation is not counted, because the
+    annotation covers only some cells.
+    """
+    pred = np.asarray(pred).astype(np.int64)
+    gt = np.asarray(gt).astype(np.int64)
+    np_, ng = int(pred.max()), int(gt.max())
+    # contingency table
+    idx = pred.ravel() * (ng + 1) + gt.ravel()
+    cont = np.bincount(idx, minlength=(np_ + 1) * (ng + 1)).reshape(np_ + 1, ng + 1)
+    area_p = cont.sum(1)
+    area_g = cont.sum(0)
+    inter = cont[1:, 1:].astype(np.float64)
+    union = area_p[1:, None] + area_g[None, 1:] - inter
+    iou = np.where(union > 0, inter / np.maximum(union, 1), 0.0)
+    gt_ids = np.unique(gt)
+    gt_ids = gt_ids[gt_ids != 0] - 1  # columns that are real annotations
+    pred_ids = np.unique(pred)
+    pred_ids = pred_ids[pred_ids != 0] - 1
+    match = iou > iou_thr
+    tp = int(match[:, gt_ids].any(axis=0).sum()) if len(gt_ids) else 0
+    fn = len(gt_ids) - tp
+    matched_pred = match.any(axis=1)
+    overlaps_gt = (
+        inter[:, gt_ids].sum(axis=1) > 0 if len(gt_ids) else np.zeros(np_, bool)
+    )
+    fp = int(np.sum(~matched_pred[pred_ids] & overlaps_gt[pred_ids]))
+    ignored = int(np.sum(~matched_pred[pred_ids] & ~overlaps_gt[pred_ids]))
+    denom = 2 * tp + fp + fn
+    f1 = (2 * tp / denom) if denom else 0.0
+    return {
+        "f1": float(f1),
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "n_gt": int(len(gt_ids)),
+        "n_pred": int(len(pred_ids)),
+        "unannotated_pred": ignored,
+    }
+
+
+# --------------------------------------------------------------------------
+# Measurements
+# --------------------------------------------------------------------------
+
+
+def measure_frame(
+    mask: np.ndarray, image: Optional[np.ndarray], frame: int
+) -> List[Dict[str, Any]]:
+    """One row per object: label, area, centroid, intensity stats, bbox, perimeter-free shape."""
+    from scipy import ndimage as ndi
+
+    m = np.asarray(mask).astype(np.int64)
+    n = int(m.max())
+    if n == 0:
+        return []
+    labels = np.arange(1, n + 1)
+    area = np.bincount(m.ravel(), minlength=n + 1)[1:]
+    present = labels[area > 0]
+    yy, xx = np.indices(m.shape)
+    cy = ndi.mean(yy, m, present)
+    cx = ndi.mean(xx, m, present)
+    if image is not None:
+        img = np.asarray(image).astype(np.float64)
+        mean_i = ndi.mean(img, m, present)
+        tot_i = ndi.sum(img, m, present)
+        max_i = ndi.maximum(img, m, present)
+        min_i = ndi.minimum(img, m, present)
+        std_i = ndi.standard_deviation(img, m, present)
+    objs = ndi.find_objects(m)
+    rows = []
+    for k, lab in enumerate(present):
+        sl = objs[lab - 1]
+        a = int(area[lab - 1])
+        # equivalent diameter and a moment-based eccentricity
+        sub = m[sl] == lab
+        ys, xs = np.nonzero(sub)
+        if len(ys) > 2:
+            cov = np.cov(np.vstack([ys, xs]))
+            ev = np.sort(np.linalg.eigvalsh(cov))[::-1]
+            major = 4 * math.sqrt(max(ev[0], 0))
+            minor = 4 * math.sqrt(max(ev[1], 0))
+            ecc = math.sqrt(1 - ev[1] / ev[0]) if ev[0] > 0 else 0.0
+        else:
+            major = minor = ecc = 0.0
+        row = {
+            "frame": int(frame),
+            "label": int(lab),
+            "area": a,
+            "centroid_y": round(float(cy[k]), 2),
+            "centroid_x": round(float(cx[k]), 2),
+            "bbox_y0": int(sl[0].start),
+            "bbox_x0": int(sl[1].start),
+            "bbox_y1": int(sl[0].stop),
+            "bbox_x1": int(sl[1].stop),
+            "equivalent_diameter": round(2 * math.sqrt(a / math.pi), 2),
+            "major_axis_length": round(major, 2),
+            "minor_axis_length": round(minor, 2),
+            "eccentricity": round(ecc, 4),
+        }
+        if image is not None:
+            row.update(
+                {
+                    "mean_intensity": round(float(mean_i[k]), 3),
+                    "total_intensity": round(float(tot_i[k]), 1),
+                    "min_intensity": float(min_i[k]),
+                    "max_intensity": float(max_i[k]),
+                    "std_intensity": round(float(std_i[k]), 3),
+                }
+            )
+        rows.append(row)
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Tracking result -> CTC + tables
+# --------------------------------------------------------------------------
+
+
+def _as_records(table: Any) -> List[Dict[str, Any]]:
+    """The tracker returns a table either as a list of dicts or as {col: [..]}."""
+    if table is None:
+        return []
+    if isinstance(table, list):
+        return [dict(r) for r in table]
+    if isinstance(table, dict):
+        if "columns" in table and "data" in table:
+            cols = list(table["columns"])
+            return [dict(zip(cols, r)) for r in table["data"]]
+        cols = list(table.keys())
+        if cols and isinstance(table[cols[0]], list):
+            n = len(table[cols[0]])
+            return [{c: table[c][i] for c in cols} for i in range(n)]
+    raise ValueError(f"unrecognised table form: {type(table)}")
+
+
+def build_lineage(
+    spots: List[Dict[str, Any]], edges: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """CTC-style branches (one per cell between divisions) from spot/edge tables.
+
+    Returns {"branches": [{id, track_id, start, end, parent, spots: [(frame,label)]}],
+             "spot_branch": {(frame,label): branch_id}}.
+    A branch starts at a spot with no incoming edge or whose predecessor has
+    more than one successor (a division), and continues while the spot has
+    exactly one successor whose predecessor count is one.
+    """
+    sid = {}
+    for s in spots:
+        sid[s["ID"]] = (int(s["FRAME"]), int(s["LABEL_ID"]), s.get("TRACK_ID"))
+    succ: Dict[Any, List[Any]] = {}
+    pred: Dict[Any, List[Any]] = {}
+    for e in edges:
+        a, b = e["SPOT_SOURCE_ID"], e["SPOT_TARGET_ID"]
+        if a not in sid or b not in sid:
+            continue
+        if sid[a][0] > sid[b][0]:
+            a, b = b, a
+        succ.setdefault(a, []).append(b)
+        pred.setdefault(b, []).append(a)
+
+    def starts_branch(s):
+        p = pred.get(s, [])
+        if len(p) != 1:
+            return True
+        return len(succ.get(p[0], [])) != 1
+
+    branches = []
+    spot_branch = {}
+    for s in sorted(sid, key=lambda k: sid[k][0]):
+        if s in spot_branch or not starts_branch(s):
+            continue
+        bid = len(branches) + 1
+        chain = [s]
+        cur = s
+        while True:
+            nx = succ.get(cur, [])
+            if len(nx) != 1 or len(pred.get(nx[0], [])) != 1:
+                break
+            cur = nx[0]
+            chain.append(cur)
+        for c in chain:
+            spot_branch[c] = bid
+        p = pred.get(s, [])
+        branches.append(
+            {
+                "id": bid,
+                "spots": chain,
+                "parent_spot": p[0] if len(p) == 1 else None,
+                "track_id": sid[s][2],
+            }
+        )
+    for b in branches:
+        ps = b.pop("parent_spot")
+        b["parent"] = spot_branch.get(ps, 0) if ps is not None else 0
+        frames = [sid[c][0] for c in b["spots"]]
+        b["start"], b["end"] = min(frames), max(frames)
+        b["spots"] = [(sid[c][0], sid[c][1]) for c in b["spots"]]
+    return {
+        "branches": branches,
+        "spot_branch": {(sid[k][0], sid[k][1]): v for k, v in spot_branch.items()},
+    }
+
+
+def ctc_masks_and_track_file(
+    masks: List[np.ndarray], lineage: Dict[str, Any]
+) -> Tuple[List[np.ndarray], str]:
+    """Relabel each frame so a pixel's value is its CTC branch id; build res_track.txt.
+
+    Objects the tracker did not place in any branch (should not happen) get a
+    fresh single-frame branch so every object in the masks is accounted for.
+    """
+    sb = dict(lineage["spot_branch"])
+    branches = {b["id"]: dict(b) for b in lineage["branches"]}
+    next_id = max(branches) + 1 if branches else 1
+    out = []
+    for t, m in enumerate(masks):
+        m = np.asarray(m)
+        n = int(m.max())
+        lut = np.zeros(n + 1, dtype=np.uint16)
+        for lab in np.unique(m):
+            if lab == 0:
+                continue
+            key = (t, int(lab))
+            if key not in sb:
+                sb[key] = next_id
+                branches[next_id] = {
+                    "id": next_id,
+                    "start": t,
+                    "end": t,
+                    "parent": 0,
+                    "spots": [key],
+                }
+                next_id += 1
+            lut[lab] = sb[key]
+        out.append(lut[m])
+    lines = [
+        f"{b['id']} {b['start']} {b['end']} {b['parent']}"
+        for b in sorted(branches.values(), key=lambda b: b["id"])
+    ]
+    return out, "\n".join(lines) + "\n"
+
+
+def dataset_stats(
+    cells: List[Dict[str, Any]],
+    tracks: List[Dict[str, Any]],
+    n_frames: int,
+    branches: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    per_frame = [0] * n_frames
+    for c in cells:
+        per_frame[c["frame"]] += 1
+    lengths = [int(t.get("NUMBER_SPOTS", 0)) for t in tracks]
+    durations = [int(round(float(t.get("TRACK_DURATION", 0)))) + 1 for t in tracks]
+    divisions = int(sum(int(t.get("NUMBER_SPLITS", 0) or 0) for t in tracks))
+    blen = [b["end"] - b["start"] + 1 for b in branches]
+    return {
+        "n_frames": n_frames,
+        "cells_per_frame": per_frame,
+        "n_cells_total": len(cells),
+        "n_tracks": len(tracks),
+        "n_branches": len(branches),
+        "n_divisions": divisions,
+        "track_lengths_spots": lengths,
+        "track_durations_frames": durations,
+        "branch_lengths_frames": blen,
+        "mean_track_length": float(np.mean(lengths)) if lengths else 0.0,
+        "median_track_length": float(np.median(lengths)) if lengths else 0.0,
+        "full_length_tracks": int(sum(1 for d in durations if d >= n_frames)),
+    }
+
+
+def to_csv(rows: List[Dict[str, Any]], columns: Optional[List[str]] = None) -> str:
+    import csv
+
+    if not rows:
+        return ""
+    if columns is None:
+        columns = []
+        for r in rows:
+            for k in r:
+                if k not in columns:
+                    columns.append(k)
+    buf = io.StringIO()
+    w = csv.DictWriter(
+        buf, fieldnames=columns, extrasaction="ignore", lineterminator="\n"
+    )
+    w.writeheader()
+    for r in rows:
+        w.writerow(r)
+    return buf.getvalue()
+
+
+def read_image_bytes(data: bytes) -> np.ndarray:
+    """Decode a TIFF / NPY / PNG frame (or a T,Y,X stack) from bytes."""
+    if data[:6] == b"\x93NUMPY":
+        return np.load(io.BytesIO(data), allow_pickle=False)
+    if data[:4] in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+        import tifffile
+
+        return tifffile.imread(io.BytesIO(data))
+    from PIL import Image
+
+    return np.asarray(Image.open(io.BytesIO(data)))
+
+
+# --------------------------------------------------------------------------
+# One frame through Model Runner (shared by the app and the screening script)
+# --------------------------------------------------------------------------
+
+
+def fetch_npy(url: str) -> np.ndarray:
+    import urllib.request
+
+    with urllib.request.urlopen(url, timeout=300) as fh:
+        return np.load(io.BytesIO(fh.read()), allow_pickle=False)
+
+
+async def _infer_once(
+    mr, model_id: str, inputs: Dict[str, np.ndarray], timeout: float = 1800
+) -> Dict[str, Any]:
+    import asyncio
+    import time
+
+    rid = await mr.infer(model_id=model_id, inputs=inputs, return_download_url=True)
+    t0, delay = time.time(), 2
+    while True:
+        await asyncio.sleep(delay)
+        delay = min(10, delay * 2)
+        st = await asyncio.wait_for(mr.get_infer_status(request_id=rid), 60)
+        if st.get("completed_at") is not None or st["state"] in (
+            "completed",
+            "failed",
+            "cancelled",
+        ):
+            res = dict(st.get("result") or {})
+            if st["state"] != "completed" or "error" in res:
+                raise RuntimeError(
+                    f"{model_id}: {st['state']}: {str(res.get('error'))[:500]}"
+                )
+            return res
+        if time.time() - t0 > timeout:
+            try:
+                await mr.cancel_request(request_id=rid)
+            except Exception:
+                pass
+            raise TimeoutError(f"{model_id}: no result after {timeout}s")
+
+
+async def segment_frame(mr, model_id: str, image: np.ndarray) -> np.ndarray:
+    """Segment one 2D frame with a Model Runner service handle; returns uint16 labels."""
+    import asyncio
+
+    spec = MODEL_SPECS[model_id]
+    image = np.asarray(image)
+    loop = asyncio.get_running_loop()
+
+    async def run(img):
+        inputs, shape = prepare_input(img, model_id)
+        res = await _infer_once(mr, model_id, inputs)
+        key = spec["output"] if spec["output"] in res else next(iter(res))
+        val = res[key]
+        if isinstance(val, str):
+            val = await loop.run_in_executor(None, fetch_npy, val)
+        return output_to_labels(np.asarray(val), model_id, shape)
+
+    if "tile" not in spec:
+        return await run(image)
+    plan = tile_plan(image.shape, spec["tile"])
+    parts = []
+    for p in plan:
+        parts.append(
+            await run(image[p["y0"] : p["y0"] + p["h"], p["x0"] : p["x0"] + p["w"]])
+        )
+    return stitch_tiles(parts, plan, image.shape)
+
+
+def ctc_export(
+    masks: List[np.ndarray],
+    seg_of: Dict[Tuple[int, int], int],
+    seg_parent: Dict[int, int],
+) -> Tuple[List[np.ndarray], str, Dict[Tuple[int, int], int]]:
+    """Cell Tracking Challenge result from per-object segment ids.
+
+    seg_of maps (frame, mask label) -> tracker SEGMENT_ID (0 = none); seg_parent
+    maps SEGMENT_ID -> parent SEGMENT_ID (0 = none). A segment that skips frames
+    (gap closing) is split at each gap, the later piece taking the earlier one as
+    parent, which is how the CTC format encodes a gap. Objects with no segment
+    become single-frame tracks. Returns (relabelled masks, res_track.txt text,
+    {(frame, label): CTC label}).
+    """
+    frames_of: Dict[int, List[int]] = {}
+    nxt = max([s for s in seg_of.values()] + list(seg_parent) + [0]) + 1
+    seg_of = dict(seg_of)
+    for t, m in enumerate(masks):
+        for lab in np.unique(m):
+            if lab == 0:
+                continue
+            s = seg_of.get((t, int(lab)), 0)
+            if not s:
+                s = nxt
+                nxt += 1
+                seg_of[(t, int(lab))] = s
+            frames_of.setdefault(s, []).append(t)
+    # split each segment into runs of consecutive frames
+    ctc_id: Dict[Tuple[int, int], int] = {}  # (segment, frame) -> ctc label
+    first_id, last_id, rows = {}, {}, {}
+    for s in sorted(frames_of):
+        fr = sorted(set(frames_of[s]))
+        runs = [[fr[0]]]
+        for f in fr[1:]:
+            (runs[-1].append(f) if f == runs[-1][-1] + 1 else runs.append([f]))
+        prev = None
+        for k, run in enumerate(runs):
+            lid = s if k == 0 else nxt
+            if k:
+                nxt += 1
+            for f in run:
+                ctc_id[(s, f)] = lid
+            rows[lid] = [
+                run[0],
+                run[-1],
+                prev,
+            ]  # parent of the first run is filled below
+            prev = lid
+            if k == 0:
+                first_id[s] = lid
+        last_id[s] = prev
+    for s, fid in first_id.items():
+        p = seg_parent.get(s, 0)
+        rows[fid][2] = last_id.get(p, 0) if p else 0
+    out = []
+    label_map = {}
+    for t, m in enumerate(masks):
+        lut = np.zeros(int(m.max()) + 1, dtype=np.uint16)
+        for lab in np.unique(m):
+            if lab == 0:
+                continue
+            L = ctc_id[(seg_of[(t, int(lab))], t)]
+            lut[lab] = L
+            label_map[(t, int(lab))] = L
+        out.append(lut[m])
+    text = "".join(f"{L} {b} {e} {p or 0}\n" for L, (b, e, p) in sorted(rows.items()))
+    return out, text, label_map
