@@ -793,8 +793,9 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
 
 - **Before a training whose model is meant for a pool, call `check_pool_links()`.** It tries
   the store from the app and from the replica that trains, in a few seconds, and says which
-  way the weights will take and what is in the way. An upload of 1.2 GB through the Hypha
-  server has failed with a timeout, and without the check you notice it after the training.
+  way the weights will take and what is in the way.
+- Straight to the store a file goes as one upload. Through the Hypha server it goes in parts
+  of 20 MiB, because its gateway ends a request after about 90 seconds.
 - It concerns the weights only: contributing, starting a run from a pool, scoring and
   merging. The small index and metadata files always go through the server.
 - The replica that moves a file is the one that tries. An answer holds for ten minutes.

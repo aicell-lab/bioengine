@@ -138,13 +138,16 @@ def test_WHICH_files_of_a_pool_do_not_use_the_setting():
     source = Path(pool_links.__file__).with_name("entry.py").read_text()
     chosen, fixed = [], []
     for node in ast.walk(ast.parse(source)):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+        if not isinstance(node, ast.Call):
             continue
         call = ast.unparse(node)
-        if ast.unparse(node.func.value) == "pool_links":
-            if node.func.attr in ("get", "put"):
-                near = {k.arg: ast.unparse(k.value) for k in node.keywords}.get("near")
-                chosen.append((node.func.attr, near))
+        near = {k.arg: ast.unparse(k.value) for k in node.keywords}.get("near")
+        if ast.unparse(node.func) == "_weights_target" and "pool_artifact_id" in call:
+            chosen.append(("put", near))
+        elif ast.unparse(node.func) == "pool_links.get":
+            chosen.append(("get", near))
+        elif not isinstance(node.func, ast.Attribute):
+            continue
         elif node.func.attr in ("get_file", "put_file") and "pool_artifact_id" in call:
             fixed.append(call.split("file_path=")[1].rstrip(")"))
     # Contributing and merging move their files on the runtime, so that is where the store
@@ -872,3 +875,89 @@ def test_a_failure_after_a_good_try_names_the_way_out(auto):
     assert "short try before" in text and "MODEL_FINETUNE_POOL_LINKS=server" in text
     server = f"https://{pool_links.HYPHA}/w.pt"
     assert "short try" not in str(pool_links.failed(server, TIMEOUT, "Sending"))
+
+
+# --- through the server a large file goes in parts, straight to the store as one upload ---
+
+
+class _Both(_Asked):
+    """Hypha with both kinds of upload."""
+
+    async def put_file_start_multipart(self, artifact_id, file_path, part_count, **k):
+        self.asked.append({"parts": part_count})
+        host = pool_links.HYPHA
+        parts = [
+            {"part_number": n, "url": f"https://{host}/{n}?X-Amz-Signature={MARKER}"}
+            for n in range(1, part_count + 1)
+        ]
+        return {"upload_id": "u", "parts": parts}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting,answer,in_parts",
+    [
+        ("auto", None, False),
+        ("auto", "timed out", True),
+        ("server", None, True),
+        ("direct", "timed out", False),
+    ],
+)
+async def test_only_the_way_through_the_server_is_in_PARTS(
+    auto, said, monkeypatch, setting, answer, in_parts
+):
+    import entry
+    import weights_upload
+
+    monkeypatch.setattr(pool_links, "LINKS", setting)
+    hypha, runtime = _Both(), _Runtime(answer)
+    target = await entry._weights_target(
+        hypha, "w.pt", artifact_id="ws/pool", near=runtime
+    )
+    assert weights_upload.is_multipart(target) == in_parts
+    assert any("parts" in a for a in hypha.asked) == in_parts
+    if not in_parts:
+        assert pool_links.way_of(target) == "direct"
+    assert MARKER not in " ".join(said)
+
+
+@pytest.mark.asyncio
+async def test_a_Hypha_without_a_store_of_its_own_gets_PARTS_too(auto, said):
+    import entry
+    import weights_upload
+
+    hypha = _Both(host=pool_links.HYPHA)
+    target = await entry._weights_target(
+        hypha, "w.pt", artifact_id="ws/pool", near=_Runtime()
+    )
+    assert weights_upload.is_multipart(target)
+
+
+def test_a_PART_that_fails_is_named_without_its_signature(
+    runtime_cls, monkeypatch, tmp_path  # noqa: F811
+):
+    import weights_upload
+
+    link = f"https://{pool_links.HYPHA}/1?X-Amz-Signature={MARKER}"
+    target = weights_upload.multipart_target(
+        {"upload_id": "u", "parts": [{"part_number": 1, "url": link}]}
+    )
+
+    def refuse(path, target, log, **k):
+        log(f"part 1/1 attempt 1/4 failed ({link}); retrying")
+        raise OSError(f"no answer from {link}")
+
+    monkeypatch.setattr(weights_upload, "put_parts", refuse)
+    lines = []
+    file = tmp_path / "w.pt"
+    file.write_bytes(b"w")
+    globals_ = runtime_cls._send_weights.__globals__
+
+    class Logger:
+        warning = staticmethod(lines.append)
+
+    monkeypatch.setitem(globals_, "logger", Logger())
+    with pytest.raises(Exception) as e:
+        runtime_cls._send_weights(object(), target, file)
+    assert pool_links.HYPHA in str(e.value) and MARKER not in str(e.value)
+    assert len(lines) == 1 and "attempt 1/4" in lines[0] and MARKER not in lines[0]

@@ -649,11 +649,31 @@ class CellposeRuntime:
         one that moves the weights, and it can be on another node than the app."""
         return await asyncio.to_thread(pool_links.unreachable, host)
 
-    def _send_weights(self, url: str, path: Path) -> None:
+    def _send_weights(self, target: Any, path: Path) -> Optional[Dict[str, Any]]:
+        """Send ``path`` to ``target``: a signed link for one upload, or a multipart
+        target the entry minted (see ``weights_upload``).
+
+        Returns ``None`` for one upload. For a multipart target it returns the
+        ``{"upload_id", "parts"}`` the entry passes to ``put_file_complete_multipart``;
+        the runtime holds no Hypha connection to the pool, so it cannot complete the
+        upload itself. Blocks; callers run it in a thread.
+        """
+        import weights_upload
+
         path.stat()  # a missing file is no fault of the store
+        parts = weights_upload.is_multipart(target)
         try:
-            self._upload_weights(url, path)
+            if not parts:
+                return self._upload_weights(target, path)
+            return weights_upload.put_parts(
+                path,
+                target,
+                log=lambda m: logger.warning(
+                    f"⚠️ Weights upload {pool_links.redact(m)}"
+                ),
+            )
         except Exception as e:
+            url = target["parts"][0]["url"] if parts else target
             raise pool_links.failed(url, e, "Sending the weights") from None
 
     def _member_cache_path(self, key: str) -> Path:
@@ -868,7 +888,7 @@ class CellposeRuntime:
     async def materialize_soup(
         self,
         members: List[Dict[str, str]],
-        put_url: str,
+        put_url: Any,
         base_commitment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build the uniform soup of ``members``, PUT it to the pool's presigned URL,
@@ -930,12 +950,13 @@ class CellposeRuntime:
             n_bytes = path.stat().st_size
 
             try:
-                await asyncio.to_thread(self._send_weights, put_url, path)
+                sent = await asyncio.to_thread(self._send_weights, put_url, path)
             finally:
                 path.unlink()
             return {
                 "sha256": sha,
                 "n_bytes": n_bytes,
+                "weights_upload": sent,
                 "replica": self._replica_id(),
                 "soup_dl_bytes": self._soup_dl_bytes - dl_before,
                 "non_learned_inherited": inherited,
@@ -944,7 +965,7 @@ class CellposeRuntime:
             }
 
     async def prepare_contribution(
-        self, session_id: str, weights_put_url: str, model_type: str = "cpsam"
+        self, session_id: str, weights_put_url: Any, model_type: str = "cpsam"
     ) -> Dict[str, Any]:
         """Inspect a finished session's local cpsam checkpoint (architecture
         signature + L2 drift from the base it started from), PUT its weights to the
@@ -1084,7 +1105,7 @@ class CellposeRuntime:
         weights_sha256 = await asyncio.to_thread(pool.sha256_file, ckpt)
         n_bytes = Path(ckpt).stat().st_size
 
-        await asyncio.to_thread(self._send_weights, weights_put_url, Path(ckpt))
+        sent = await asyncio.to_thread(self._send_weights, weights_put_url, Path(ckpt))
 
         try:
             import importlib.metadata as _im
@@ -1098,6 +1119,7 @@ class CellposeRuntime:
             "weights_sha256": weights_sha256,
             "n_bytes": int(n_bytes),
             "cellpose_version": cellpose_version,
+            "weights_upload": sent,
         }
 
     def _subprocess_env(self) -> Dict[str, str]:

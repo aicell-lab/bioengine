@@ -141,19 +141,24 @@ async def _reason_against(
 #: What a caller is told when the weights go through the server.
 SERVER_NOTE = (
     "The weights go through the Hypha server, not straight to its store {host} "
-    "({reason}). A contribution is about 1.2 GB, and an upload of that size has failed "
-    "there with a timeout. If a firewall is in the way, let this worker open https to "
-    "the store"
+    "({reason}). A contribution is about 1.2 GB; it is sent in small parts and can take "
+    "some minutes longer. If a firewall is in the way, let this worker open https to the "
+    "store"
 )
 
 
-async def _link(ask, near=None) -> str:
+async def _link(ask, near=None, through_server=None) -> Any:
     """A link from *ask* on the way the setting names. *near* is the runtime that moves
-    the file, and it is the one that must reach the store; None: this process does."""
+    the file, and it is the one that must reach the store; None: this process does.
+    *through_server* makes the target for the way through the server, if that is not
+    simply a link from *ask*."""
     import bioengine
 
-    if LINKS != AUTO:
-        return _checked(await ask(**_way()))
+    through_server = through_server or ask
+    if LINKS == SERVER:
+        return await through_server()
+    if LINKS == DIRECT:
+        return _checked(await ask(use_proxy=False))
     try:
         link = await ask(use_proxy=False)
     except Exception as e:
@@ -163,10 +168,10 @@ async def _link(ask, near=None) -> str:
             "Hypha gave no link straight to its store, so the pool weights go through "
             f"the server: {type(e).__name__}: {redact(e)}"
         )
-        return await ask()
+        return await through_server()
     host = _host(link)
     if host == HYPHA:
-        return link
+        return await through_server()
     reason = await _reason_against(
         host,
         "here" if near is None else "runtime",
@@ -176,19 +181,14 @@ async def _link(ask, near=None) -> str:
         bioengine.logger.info(f"Pool weights go straight to the store {host}")
         return link
     bioengine.logger.warning(SERVER_NOTE.format(reason=reason, host=host))
-    return await ask()
-
-
-def _way() -> Dict[str, Any]:
-    # Nothing is passed for the server: the released behaviour, whatever Hypha's default is.
-    return {"use_proxy": False} if LINKS == DIRECT else {}
+    return await through_server()
 
 
 def _checked(link: str) -> str:
     """*link*, if it goes where the setting says. A direct link to the Hypha server would
     send the weights through its memory, which is what the setting is there to avoid."""
     host = _host(link)
-    if LINKS == DIRECT and (host != STORE if STORE else host == HYPHA):
+    if host != STORE if STORE else host == HYPHA:
         raise PoolLinkFailed(
             f"the weights were not sent or fetched: {ENV_VAR} asks for a link straight "
             f"to the store{' ' + STORE if STORE else ''}, and Hypha gave one to {host}"
@@ -200,8 +200,12 @@ async def get(am, artifact_id: str, path: str, near=None) -> str:
     return await _link(partial(am.get_file, artifact_id, file_path=path), near)
 
 
-async def put(am, artifact_id: str, path: str, near=None) -> str:
-    return await _link(partial(am.put_file, artifact_id, file_path=path), near)
+async def put(am, artifact_id: str, path: str, near=None, through_server=None) -> Any:
+    """Where a weights file goes: a link straight to the store for ONE upload, or what
+    *through_server* makes."""
+    return await _link(
+        partial(am.put_file, artifact_id, file_path=path), near, through_server
+    )
 
 
 async def describe(link: str, near) -> Dict[str, Any]:
