@@ -392,6 +392,7 @@ _FEATURE_NEEDS = {
     trainers.FEATURE_AUTOMATIC_SEGMENTATION: (
         "automatic segmentation (a segmentation decoder)"
     ),
+    trainers.FEATURE_TRAINING_SEED: "a seedable training stream",
 }
 
 
@@ -3256,6 +3257,17 @@ class EntryApp:
         label: str = Field(
             "", description="Optional human-readable tag for this session."
         ),
+        seed: int = Field(
+            0,
+            ge=0,
+            le=2**32 - 1,
+            description="cellpose only: training seed, for replicate runs of one "
+            "configuration. Two runs with the same data, settings and seed draw "
+            "the same images, augmentations and stochastic-depth masks; a "
+            "different seed draws different ones. 0, the default, is the "
+            "unseeded behaviour of earlier versions exactly. Recorded in the "
+            "run's config. A nonzero seed is refused for micro-sam.",
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Start a μSAM fine-tuning session (AIS decoder) and return immediately
@@ -3341,6 +3353,13 @@ class EntryApp:
         # Before the session dir exists, so a bad name fails the call outright
         # rather than leaving a PREPARING session behind.
         selected_metrics = training.validate_metrics(metrics)
+
+        # Refused rather than ignored: a seed that changes nothing would make
+        # three "replicates" one run three times, with nothing to say so.
+        if seed:
+            _require_feature(
+                trainer_spec, trainers.FEATURE_TRAINING_SEED, "seed", model_type
+            )
 
         if init_from_pool_version and not init_from_pool:
             raise ValueError(
@@ -3469,6 +3488,7 @@ class EntryApp:
             patch_shape=(patch_size, patch_size),
             num_workers=0,
             metrics=selected_metrics,
+            seed=seed,
         )
         task = asyncio.create_task(
             self._run_training(
