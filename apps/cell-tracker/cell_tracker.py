@@ -41,6 +41,25 @@ def _log(*a):
     print("[cell-tracker]", *a, file=sys.stderr, flush=True)
 
 
+def _caller(context: Optional[Dict[str, Any]]) -> str:
+    """The calling user's id, from the context Hypha injects at the service boundary
+    (a client cannot set it). Anonymous callers are refused, and so is a call that
+    arrives without a usable context: the check fails closed. A run uses shared
+    compute, and every dataset and job belongs to the user who created it."""
+    user = context.get("user") if isinstance(context, dict) else None
+    uid = user.get("id") if isinstance(user, dict) else None
+    if (
+        not isinstance(uid, str)
+        or not uid
+        or uid == "anonymous"
+        or user.get("is_anonymous") is not False
+    ):
+        raise PermissionError(
+            "Log in to use Cell Tracker: anonymous calls are not accepted."
+        )
+    return uid
+
+
 @bioengine.app(
     num_cpus=2,
     memory_mb=4 * 1024,
@@ -97,9 +116,10 @@ class CellTracker:
         assert len(core.measure_frame(m, m, 0)) == 2
 
     # ------------------------------------------------------------------ info
-    @bioengine.method
-    async def ping(self) -> Dict[str, Any]:
+    @bioengine.method(context=True)
+    async def ping(self, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Service status."""
+        _caller(context)
         return {
             "status": "ok",
             "uptime": time.time() - self.start_time,
@@ -107,9 +127,12 @@ class CellTracker:
             "tracker": TRACKER_ID,
         }
 
-    @bioengine.method
-    async def list_models(self) -> Dict[str, Any]:
+    @bioengine.method(context=True)
+    async def list_models(
+        self, context: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         """Segmentation models this app can run, the default, and the screening result."""
+        _caller(context)
         import core
 
         rec = (self._screen or {}).get("winner") or core.DEFAULT_MODEL
@@ -124,13 +147,21 @@ class CellTracker:
         }
 
     # ------------------------------------------------------------------ data
-    @bioengine.method
+    @bioengine.method(context=True)
     async def create_dataset(
-        self, name: str = Field("time-lapse", description="A name for the dataset.")
+        self,
+        name: str = Field("time-lapse", description="A name for the dataset."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Open an empty dataset; then send frames with add_frames."""
+        uid = _caller(context)
         did = "ds-" + uuid.uuid4().hex[:12]
-        self._datasets[did] = {"name": str(name), "frames": {}, "created": time.time()}
+        self._datasets[did] = {
+            "name": str(name),
+            "frames": {},
+            "created": time.time(),
+            "owner": uid,
+        }
         # keep memory bounded: drop datasets older than the newest 4
         for k in sorted(self._datasets, key=lambda k: self._datasets[k]["created"])[
             :-3
@@ -138,7 +169,7 @@ class CellTracker:
             self._datasets.pop(k, None)
         return {"dataset_id": did}
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def add_frames(
         self,
         dataset_id: str = Field(..., description="From create_dataset."),
@@ -146,14 +177,14 @@ class CellTracker:
             ...,
             description="[{name, data}] — data is the raw bytes of a TIFF/PNG/NPY frame, or a (T,Y,X) TIFF stack.",
         ),
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Add frames (files are ordered by name when tracking starts)."""
+        uid = _caller(context)
         import numpy as np
         import core
 
-        ds = self._datasets.get(dataset_id)
-        if ds is None:
-            raise KeyError(f"Unknown dataset_id {dataset_id!r}; create one first.")
+        ds = self._own_dataset(dataset_id, uid)
         added = []
         for f in files:
             name = str(f["name"])
@@ -180,7 +211,7 @@ class CellTracker:
         }
 
     # ------------------------------------------------------------------ jobs
-    @bioengine.method
+    @bioengine.method(context=True)
     async def start_tracking(
         self,
         dataset_id: str = Field(..., description="From create_dataset."),
@@ -195,13 +226,13 @@ class CellTracker:
             2, description="TrackMate Max frame gap (2 bridges one missed frame)."
         ),
         allow_splitting: bool = Field(True, description="Detect divisions (LAP only)."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Segment every frame and link the cells. Returns a job id; poll get_job."""
+        uid = _caller(context)
         import core
 
-        ds = self._datasets.get(dataset_id)
-        if ds is None:
-            raise KeyError(f"Unknown dataset_id {dataset_id!r}.")
+        ds = self._own_dataset(dataset_id, uid)
         if not ds["frames"]:
             raise ValueError("The dataset has no frames.")
         if model_id not in core.MODEL_SPECS:
@@ -219,6 +250,7 @@ class CellTracker:
         job_id = "job-" + uuid.uuid4().hex[:12]
         self._jobs[job_id] = {
             "job_id": job_id,
+            "owner": uid,
             "state": "queued",
             "phase": "queued",
             "error": None,
@@ -247,24 +279,28 @@ class CellTracker:
         task.add_done_callback(self._tasks.discard)
         return {"job_id": job_id, "n_frames": len(names)}
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def get_job(
-        self, job_id: str = Field(..., description="From start_tracking.")
+        self,
+        job_id: str = Field(..., description="From start_tracking."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """State of a job (queued / running / completed / failed) and its progress."""
-        j = self._jobs.get(job_id)
-        if j is None:
-            raise KeyError(
-                f"Unknown job_id {job_id!r} (jobs live in memory; it may have been evicted)."
-            )
+        uid = _caller(context)
+        j = self._own_job(job_id, uid)
         out = {
-            k: v for k, v in j.items() if not k.startswith("_") and k != "frame_names"
+            k: v
+            for k, v in j.items()
+            if not k.startswith("_") and k not in ("frame_names", "owner")
         }
         return out
 
-    @bioengine.method
-    async def list_jobs(self) -> List[Dict[str, Any]]:
-        """All jobs held by this replica."""
+    @bioengine.method(context=True)
+    async def list_jobs(
+        self, context: Optional[Dict[str, Any]] = None
+    ) -> List[Dict[str, Any]]:
+        """The caller's own jobs held by this replica."""
+        uid = _caller(context)
         return [
             {
                 k: j[k]
@@ -278,12 +314,27 @@ class CellTracker:
                 )
             }
             for j in self._jobs.values()
+            if j.get("owner") == uid
         ]
 
-    def _done(self, job_id: str) -> Dict[str, Any]:
+    def _own_dataset(self, dataset_id: str, uid: str) -> Dict[str, Any]:
+        """The caller's dataset. Another user's dataset reads exactly like a missing one."""
+        ds = self._datasets.get(dataset_id)
+        if ds is None or ds.get("owner") != uid:
+            raise KeyError(f"Unknown dataset_id {dataset_id!r}; create one first.")
+        return ds
+
+    def _own_job(self, job_id: str, uid: str) -> Dict[str, Any]:
+        """The caller's job. Another user's job reads exactly like a missing one."""
         j = self._jobs.get(job_id)
-        if j is None:
-            raise KeyError(f"Unknown job_id {job_id!r}.")
+        if j is None or j.get("owner") != uid:
+            raise KeyError(
+                f"Unknown job_id {job_id!r} (jobs live in memory; it may have been evicted)."
+            )
+        return j
+
+    def _done(self, job_id: str, uid: str) -> Dict[str, Any]:
+        j = self._own_job(job_id, uid)
         if j["state"] != "completed":
             raise RuntimeError(f"Job {job_id} is {j['state']}, not completed.")
         return j
@@ -456,36 +507,44 @@ class CellTracker:
         }
 
     # ------------------------------------------------------------------ results
-    @bioengine.method
+    @bioengine.method(context=True)
     async def get_cells(
-        self, job_id: str = Field(..., description="A completed job.")
+        self,
+        job_id: str = Field(..., description="A completed job."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Every cell in every frame, column-oriented: {columns: [...], data: {col: [...]}}."""
-        j = self._done(job_id)
+        uid = _caller(context)
+        j = self._done(job_id, uid)
         rows = j["_cells"]
         cols = list(rows[0].keys()) if rows else []
         return {"columns": cols, "data": {c: [r.get(c) for r in rows] for c in cols}}
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def get_tracks_table(
-        self, job_id: str = Field(..., description="A completed job.")
+        self,
+        job_id: str = Field(..., description="A completed job."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """TrackMate track features (one row per track) and the CTC segments."""
-        j = self._done(job_id)
+        uid = _caller(context)
+        j = self._done(job_id, uid)
         return {
             "tracks": [_plain(r) for r in j["_tracks"]],
             "segments": [_plain(r) for r in j["_segments"]],
         }
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def get_frame(
         self,
         job_id: str = Field(..., description="A completed job."),
         frame: int = Field(0, description="Frame index."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """One frame for display: the image as an 8-bit PNG and the label mask packed into an RGB PNG
         (label = R*65536 + G*256 + B). Map labels to tracks with get_cells."""
-        j = self._done(job_id)
+        uid = _caller(context)
+        j = self._done(job_id, uid)
         t = int(frame)
         if not 0 <= t < j["n_frames"]:
             raise IndexError(f"frame {t} out of range 0..{j['n_frames'] - 1}")
@@ -494,30 +553,35 @@ class CellTracker:
             None, _frame_pngs, j["_images"][t], j["_masks"][t], j["_display"]
         )
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def get_ctc_mask(
         self,
         job_id: str = Field(..., description="A completed job."),
         frame: int = Field(0, description="Frame index."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> bytes:
         """Cell Tracking Challenge result mask for one frame (uint16 TIFF bytes, label = track segment id)."""
+        uid = _caller(context)
         import tifffile
 
-        j = self._done(job_id)
+        j = self._done(job_id, uid)
         buf = io.BytesIO()
         tifffile.imwrite(
             buf, j["_ctc"][int(frame)].astype("uint16"), compression="zlib"
         )
         return buf.getvalue()
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def get_text_results(
-        self, job_id: str = Field(..., description="A completed job.")
+        self,
+        job_id: str = Field(..., description="A completed job."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, str]:
         """res_track.txt, tracks.csv and cells.csv as text."""
+        uid = _caller(context)
         import core
 
-        j = self._done(job_id)
+        j = self._done(job_id, uid)
         return {
             "res_track.txt": j["_res_track"],
             "tracks.csv": core.to_csv([_plain(r) for r in j["_tracks"]]),
@@ -525,12 +589,15 @@ class CellTracker:
             "segments.csv": core.to_csv([_plain(r) for r in j["_segments"]]),
         }
 
-    @bioengine.method
+    @bioengine.method(context=True)
     async def get_results_zip(
-        self, job_id: str = Field(..., description="A completed job.")
+        self,
+        job_id: str = Field(..., description="A completed job."),
+        context: Optional[Dict[str, Any]] = None,
     ) -> bytes:
         """Everything in one zip: CTC folder (maskNNN.tif + res_track.txt), tracks.csv, cells.csv."""
-        j = self._done(job_id)
+        uid = _caller(context)
+        j = self._done(job_id, uid)
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, _zip_results, j)
 
