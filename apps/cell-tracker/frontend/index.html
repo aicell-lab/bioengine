@@ -228,7 +228,7 @@ import { login, connectToServer } from "https://cdn.jsdelivr.net/npm/hypha-rpc@0
 const params = new URLSearchParams(location.search);
 const PAGE_ORIGIN = (location.protocol === "http:" || location.protocol === "https:") ? location.origin : null;
 const SERVER_URL = params.get("server") || PAGE_ORIGIN || "https://hypha.aicell.io";
-const SERVICE_ID = params.get("ws_service_id") || "";
+const SERVICE_ID = params.get("ws_service_id") || "bioimage-io/cell-tracker"; // the published service when the page is opened by its bare URL
 const URL_TOKEN = params.get("token") || "";
 const TOKEN_KEY = "paper-e08-cell-tracker:token", TOKEN_EXP = "paper-e08-cell-tracker:tokenExpiry";
 const TOKEN_TTL_MS = 3 * 3600 * 1000;
