@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Cell Tracker — BioEngine</title>
+<title>Cell Tracker (HeLa time-lapse) — BioEngine</title>
 <style>
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   [hidden] { display: none !important; }
@@ -86,7 +86,7 @@
 <body>
 <header>
   <div>
-    <h1>Cell Tracker</h1>
+    <h1>Cell Tracker (HeLa time-lapse)</h1>
     <div class="sub">Segment with a BioImage Model Zoo model · link with the TrackMate-compatible tracker</div>
   </div>
   <div class="spacer"></div>
@@ -228,7 +228,7 @@ import { login, connectToServer } from "https://cdn.jsdelivr.net/npm/hypha-rpc@0
 const params = new URLSearchParams(location.search);
 const PAGE_ORIGIN = (location.protocol === "http:" || location.protocol === "https:") ? location.origin : null;
 const SERVER_URL = params.get("server") || PAGE_ORIGIN || "https://hypha.aicell.io";
-const SERVICE_ID = params.get("ws_service_id") || "";
+const SERVICE_ID = params.get("ws_service_id") || "bioimage-io/cell-tracker-hela"; // the published service when the page is opened by its bare URL
 const URL_TOKEN = params.get("token") || "";
 const TOKEN_KEY = "paper-e08-cell-tracker:token", TOKEN_EXP = "paper-e08-cell-tracker:tokenExpiry";
 const TOKEN_TTL_MS = 3 * 3600 * 1000;

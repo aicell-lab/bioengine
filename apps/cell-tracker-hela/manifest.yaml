@@ -1,0 +1,14 @@
+name: Cell Tracker (HeLa time-lapse)
+id: cell-tracker-hela
+id_emoji: "🧫"
+description: "Cell tracking for 2D fluorescence time-lapses: segments every frame with a BioImage Model Zoo model through Model Runner (bioimage-io/model-runner), links the cells over time with the TrackMate-compatible tracker (bioimage-io/trackmate-tracker), and shows dataset statistics, per-cell measurements over time, and a clickable time-slider viewer. Exports a Cell Tracking Challenge result folder, tracks.csv and cells.csv. Requires log-in; each user sees only their own datasets and jobs."
+type: ray-serve
+version: 1.0.3
+format_version: 0.6.0
+license: MIT
+tags: [cell-tracking, segmentation, trackmate, time-lapse, bioimage-model-zoo]
+entry: cell_tracker:CellTracker
+frontend_entry: "frontend/index.html"
+authorized_users:
+  "*":
+    - "*"
