@@ -270,7 +270,7 @@ def to_trackmate_xml(
     w('<?xml version="1.0" encoding="UTF-8"?>\n')
     w('<TrackMate version="8.1.6">\n')
     w(
-        f"  <Log>{_esc('Written by the BioEngine trackmate-tracker app (TrackMate-compatible re-implementation). ' + source)}</Log>\n"
+        f"  <Log>{_esc('Written by the BioEngine cell-tracker app (TrackMate-compatible re-implementation). ' + source)}</Log>\n"
     )
     w(f'  <Model spatialunits="{_esc(space_unit)}" timeunits="{_esc(time_unit)}">\n')
     w("    <FeatureDeclarations>\n")

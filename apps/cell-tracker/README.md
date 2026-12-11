@@ -1,7 +1,11 @@
-# TrackMate-compatible Tracker
+# Cell Tracker
 
 Cell tracking over time for smart microscopy, layered on top of any BioEngine
 segmentation service.
+
+Published as `bioimage-io/cell-tracker` from version 1.1.0. Versions up to
+0.1.1 were published as `bioimage-io/trackmate-tracker`; that artifact stays
+in place, so deployments pinned to it keep working.
 
 This app provides **TrackMate-compatible tracking: TrackMate's LAP and Kalman
 trackers re-implemented in Python, with the LAP tracker provided by
@@ -39,7 +43,7 @@ caller skips count as missing frames. `pixel_size` and `frame_interval` only sca
 from hypha_rpc import connect_to_server
 
 server = await connect_to_server({"server_url": "https://hypha.aicell.io", "token": token})
-tracker = await server.get_service("bioimage-io/trackmate-tracker")
+tracker = await server.get_service("bioimage-io/cell-tracker")
 
 s = await tracker.start_session(
     tracker="lap",

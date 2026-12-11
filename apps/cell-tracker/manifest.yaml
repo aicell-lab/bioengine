@@ -1,5 +1,5 @@
-name: TrackMate-compatible Tracker
-id: trackmate-tracker
+name: Cell Tracker
+id: cell-tracker
 id_emoji: "🧭"
 description: TrackMate-compatible cell tracking (TrackMate's LAP and Kalman trackers re-implemented in Python, LAP via laptrack) for smart microscopy. Streams frames one at a time or tracks a whole 2D+t stack, with segmentation from model-runner, model-finetune, another service, or precomputed masks.
 documentation: README.md
@@ -14,7 +14,7 @@ links:
   - https://github.com/yfukai/laptrack
 tags: [tracking, cell-tracking, smart-microscopy, trackmate-compatible]
 type: ray-serve
-version: 0.1.1
+version: 1.1.0
 entry: entry:TrackmateTracker
 authorized_users:
   - "*"

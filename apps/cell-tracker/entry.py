@@ -194,7 +194,7 @@ class TrackmateTracker:
     async def _store_text(self, text: str, suffix: str) -> Optional[str]:
         if self._s3 is None:
             return None
-        path = f"temp/trackmate-tracker/{uuid.uuid4().hex}{suffix}"
+        path = f"temp/cell-tracker/{uuid.uuid4().hex}{suffix}"
         put = await self._s3.put_file(file_path=path, ttl=3600)
         resp = await self._http.put(put, content=text.encode())
         resp.raise_for_status()
@@ -389,7 +389,7 @@ class TrackmateTracker:
     async def _store_npy(self, arr: np.ndarray) -> Optional[str]:
         if self._s3 is None:
             return None
-        path = f"temp/trackmate-tracker/{uuid.uuid4().hex}.npy"
+        path = f"temp/cell-tracker/{uuid.uuid4().hex}.npy"
         put = await self._s3.put_file(file_path=path, ttl=3600)
         buf = io.BytesIO()
         np.save(buf, arr)
@@ -728,7 +728,7 @@ class TrackmateTracker:
             raise RuntimeError(
                 "this deployment has no S3 access (it was deployed without a token)"
             )
-        file_path = f"temp/trackmate-tracker/{uuid.uuid4()}{file_type}"
+        file_path = f"temp/cell-tracker/{uuid.uuid4()}{file_type}"
         return {
             "upload_url": await self._s3.put_file(file_path=file_path, ttl=3600),
             "file_path": file_path,
