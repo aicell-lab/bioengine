@@ -186,6 +186,17 @@ class ModelCache:
         self.per_file_download_timeout = 180.0
         download_timeout = httpx.Timeout(self.per_file_download_timeout)
         self.client = httpx.AsyncClient(timeout=download_timeout, follow_redirects=True)
+        # Artifact reads carry the runner's own token, so a package the app's
+        # identity may read but anonymous users may not (a private artifact)
+        # can be served. Sent per request and only to the Hypha server; httpx
+        # drops it on a redirect to another origin (the presigned file URL).
+        # The value is never logged, only whether there is one.
+        self._auth_headers = (
+            {"Authorization": f"Bearer {os.environ['HYPHA_TOKEN']}"}
+            if os.environ.get("HYPHA_TOKEN")
+            else {}
+        )
+        logger.info(f"🔑 Artifact reads auth: {'yes' if self._auth_headers else 'no'}")
 
         self.timeout_threshold = self.per_file_download_timeout + 60.0  # 60s buffer
 
@@ -267,6 +278,16 @@ class ModelCache:
                     f"⚠️ Failed to clean up stale temporary directory {temp_dir}: {e}"
                 )
 
+    _HYPHA_ORIGIN = ("https", "hypha.aicell.io")
+
+    def _headers_for(self, url: str) -> Dict[str, str]:
+        """The auth header for a URL on the Hypha server, else nothing: the
+        runner's token never goes to any other host."""
+        u = httpx.URL(url)
+        if (u.scheme, u.host) == self._HYPHA_ORIGIN:
+            return getattr(self, "_auth_headers", {})
+        return {}
+
     async def _get_url_with_retry(
         self, url: str, params: Dict[str, str]
     ) -> httpx.Response:
@@ -290,7 +311,9 @@ class ModelCache:
 
         for attempt in range(1, max_attempts + 1):
             try:
-                response = await self.client.get(url, params=params)
+                response = await self.client.get(
+                    url, params=params, headers=self._headers_for(url)
+                )
                 response.raise_for_status()
                 return response
             except Exception as e:
