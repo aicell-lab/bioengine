@@ -271,3 +271,72 @@ def test_shipped_defaults(tmp_path):
     )
     assert w.max_pending_workers == 4
     assert w.slurm_accounts == []
+
+
+# --------------------------------------------------------------------------- #
+# A job stuck on a slow account must not keep covering its request
+# --------------------------------------------------------------------------- #
+
+
+async def _stuck_single_request(pending_seconds):
+    """One GPU request; its job (101) went to "primary" and has waited
+    ``pending_seconds``. Returns the scaler after a second turn."""
+    w = _scaler(1)
+    w.slurm_accounts = ["primary", "overflow"]
+    _with_queue(w, [])
+    await _turn(w)  # first turn: job for the one request goes to "primary"
+    assert [s["account"] for s in w.submitted] == ["primary"]
+    w.submitted_accounts = {"101": "primary"}
+    w.n_worker_jobs = 1
+    _with_queue(w, [{"job_id": "101", "pending_seconds": pending_seconds}])
+    w.last_scale_up_time = 0  # past the cooldown
+    await _turn(w)
+    return w
+
+
+async def test_a_single_request_whose_job_is_stuck_gets_a_job_on_the_next_account():
+    """The measured shape: one 1-GPU replica pending, its only job
+    waiting on a low-priority account. That job's creation task never ends
+    while SLURM lists it, so it used to count as covering the request
+    (``n_submit = 1 - 1 = 0``) and the spill-over was never consulted: the
+    replica waited ~4 h for a job SLURM expected to start a day later."""
+    w = await _stuck_single_request(1801)
+    try:
+        assert [s["account"] for s in w.submitted] == ["primary", "overflow"]
+    finally:
+        await _finish(w)
+
+
+async def test_the_spill_job_is_submitted_once_not_every_turn():
+    w = await _stuck_single_request(1801)
+    w.last_scale_up_time = 0
+    w.n_worker_jobs = 2
+    await _turn(w)
+    w.last_scale_up_time = 0
+    await _turn(w)
+    try:
+        assert [s["account"] for s in w.submitted] == ["primary", "overflow"]
+    finally:
+        await _finish(w)
+
+
+async def test_a_job_waiting_less_than_the_overflow_still_covers_its_request():
+    w = await _stuck_single_request(10)
+    try:
+        assert [s["account"] for s in w.submitted] == ["primary"]
+    finally:
+        await _finish(w)
+
+
+async def test_a_job_on_the_last_account_still_covers_its_request():
+    """There is nowhere further to spill to, so a long wait on the LAST
+    account must not submit a duplicate on that same account."""
+    w = await _stuck_single_request(10)
+    w.submitted_accounts = {"101": "overflow"}
+    _with_queue(w, [{"job_id": "101", "pending_seconds": 99999}])
+    w.last_scale_up_time = 0
+    await _turn(w)
+    try:
+        assert [s["account"] for s in w.submitted] == ["primary"]
+    finally:
+        await _finish(w)

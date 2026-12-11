@@ -1121,11 +1121,24 @@ class SlurmWorkers:
 
         # One job per pending request, in parallel. A request stays pending
         # until the node submitted for it joins Ray, so the jobs already being
-        # started cover the first ``in_flight`` of them; only the rest are new.
+        # started cover the first ``covering`` of them; only the rest are new.
         # Bounded by the free pending slots and by ``max_workers``, which
         # counts the pending jobs too.
+        #
+        # A job that has waited past ``account_overflow_after`` on an account
+        # with another one after it no longer covers its request. Its creation
+        # task never ends while SLURM still lists the job, so counting it meant
+        # that one job stuck on a slow account held its request for as long as
+        # that account's queue did, and the overflow below was never consulted
+        # for it: with one GPU request pending, ``1 - 1 = 0`` jobs were
+        # submitted for four hours while SLURM put the stuck job's start a day
+        # out. The stuck job is left queued, and whichever of the two starts
+        # first serves the request; the other joins idle and is scaled down.
+        covering = in_flight
+        if in_flight and len(self.slurm_accounts) > 1:
+            covering -= min(in_flight, await self._count_jobs_past_overflow())
         n_submit = min(
-            len(chosen) - in_flight,
+            len(chosen) - covering,
             self.max_pending_workers - in_flight,
             self.max_workers - n_worker_jobs,
         )
@@ -1136,7 +1149,7 @@ class SlurmWorkers:
 
         # Update last scale up time
         self.last_scale_up_time = current_time
-        for num_gpus, num_cpus, mem_in_gb_per_cpu in chosen[in_flight:][:n_submit]:
+        for num_gpus, num_cpus, mem_in_gb_per_cpu in chosen[covering:][:n_submit]:
             self.logger.info(
                 f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to "
                 f"pending resources ({in_flight + 1} of at most "
@@ -1156,6 +1169,27 @@ class SlurmWorkers:
             )
             self.worker_creation_tasks.add(task)
             in_flight += 1
+
+    async def _count_jobs_past_overflow(self) -> int:
+        """How many of this worker's queued jobs have waited past
+        ``account_overflow_after`` on an account that is not the last one.
+
+        Those are the jobs ``_choose_account`` spills away from. A job on the
+        last account is never counted: there is nowhere further to spill to, so
+        a long wait there must not trigger a duplicate on the same account.
+        """
+        try:
+            queued = (await self.get_job_status())["queued"]
+        except Exception as e:
+            self.logger.warning(f"Could not read the queue to find stuck jobs: {e}")
+            return 0
+        spillable = set(self.slurm_accounts[:-1])
+        return sum(
+            1
+            for job in queued
+            if self.submitted_accounts.get(job["job_id"]) in spillable
+            and (job.get("pending_seconds") or 0) > self.account_overflow_after
+        )
 
     async def _choose_account(self) -> str:
         """Pick the account for the next worker job from ``slurm_accounts``.
