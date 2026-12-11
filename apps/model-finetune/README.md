@@ -1,4 +1,4 @@
-# BioImageIO Fine-tune (μSAM + Cellpose) 🔬
+# Model Fine-tune (μSAM + Cellpose) 🔬
 
 Serves [micro-sam](https://github.com/computational-cell-analytics/micro-sam)
 (μSAM) for microscopy segmentation and interactive annotation, and adds in-app
