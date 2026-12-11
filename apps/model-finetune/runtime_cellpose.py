@@ -758,16 +758,43 @@ class CellposeRuntime:
         members: List[Dict[str, str]],
         base_commitment: Optional[Dict[str, Any]] = None,
         member_non_learned: Optional[List[Dict[str, float]]] = None,
+        combine: Optional[Dict[str, Any]] = None,
     ):
         """Uniform mean of member state_dicts; None when empty (= stock base).
 
         Learned tensors are averaged; non-learned ones (``diam_labels``) are carried
         from the base unchanged, and a key the base does not declare fails the merge.
+
+        ``combine`` selects another rule. ``{"rule": "ties", "k", "lambda",
+        "incoming"}`` merges by TIES against ``incoming``: a member spec (the pool's
+        current head), or None for the stock cpsam base. None or ``{"rule":
+        "uniform"}`` is the uniform mean, unchanged.
         """
         import pool
 
         if not members:
             return None
+        rule = (combine or {}).get("rule", "uniform")
+        if rule == "ties":
+            inc = combine.get("incoming")
+            incoming = (
+                partial(self._fetch_member, inc["key"], inc["url"], inc.get("sha256"))
+                if inc
+                else partial(self._base_state_dict, "cpsam")
+            )
+            return pool.ties_merge(
+                [
+                    partial(self._fetch_member, m["key"], m["url"], m.get("sha256"))
+                    for m in members
+                ],
+                incoming=incoming,
+                base=base_commitment,
+                k=float(combine.get("k", pool.TIES_DEFAULT_K)),
+                lam=float(combine.get("lambda", pool.TIES_DEFAULT_LAMBDA)),
+                member_non_learned=member_non_learned,
+            )
+        if rule != "uniform":
+            raise ValueError(f"unknown combine rule {rule!r}")
         return pool.uniform_soup(
             [
                 partial(self._fetch_member, m["key"], m["url"], m.get("sha256"))
@@ -784,6 +811,7 @@ class CellposeRuntime:
         labels: List[np.ndarray],
         diam_mean: float = 30.0,
         base_commitment: Optional[Dict[str, Any]] = None,
+        combine: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Mean instance F1 (IoU>=0.5) of the uniform soup of ``members`` on a split,
         the per-image breakdown it is the mean of, and the serving replica plus the
@@ -808,7 +836,7 @@ class CellposeRuntime:
             # dead weight, and the lock wait below can be minutes.
             async with self._soup_sem:
                 soup = await asyncio.to_thread(
-                    partial(self._build_soup, members, base_commitment)
+                    partial(self._build_soup, members, base_commitment, combine=combine)
                 )
                 if soup is not None:
                     import torch
@@ -851,8 +879,10 @@ class CellposeRuntime:
         members: List[Dict[str, str]],
         put_url: str,
         base_commitment: Optional[Dict[str, Any]] = None,
+        combine: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Build the uniform soup of ``members``, PUT it to the pool's presigned URL,
+        """Build the uniform soup of ``members`` (or the ``combine`` rule's merge, see
+        ``_build_soup``), PUT it to the pool's presigned URL,
         and return its sha256 + byte size — so the head weights never traverse the
         CPU entry. ``members`` must be non-empty (a published head always has one).
 
@@ -886,6 +916,7 @@ class CellposeRuntime:
                     members,
                     base_commitment,
                     member_non_learned=collected,
+                    combine=combine,
                 )
             )
             # Read the non-learned values off the published soup while it is resident.

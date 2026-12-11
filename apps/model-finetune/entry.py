@@ -5531,6 +5531,28 @@ class EntryApp:
             gt=0,
             description="Mean object diameter in pixels for auto-segmentation.",
         ),
+        rule: str = Field(
+            "gated",
+            description=(
+                "Merge rule. 'gated' (default, unchanged): greedy admission on split A into a "
+                "soup whose members accumulate across merges. Round rules, whose published "
+                "members are THIS merge's contributions only (the previous head is what they "
+                "trained from): 'fedavg' = uniform mean, no gate; 'ties' = TIES against the "
+                "incoming head (ties_k, ties_lambda); 'gated_round' = greedy admission among "
+                "this merge's contributions, with the incoming head's split-A score as the bar."
+            ),
+        ),
+        ties_k: float = Field(
+            0.2,
+            gt=0.0,
+            le=1.0,
+            description="TIES only: fraction of each tensor's task-vector entries kept by magnitude.",
+        ),
+        ties_lambda: float = Field(
+            1.0,
+            gt=0.0,
+            description="TIES only: scale of the merged task vector added to the incoming head.",
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Coordinator-only greedy merge — grow the community soup by full-weight
@@ -5589,6 +5611,12 @@ class EntryApp:
             _POOL_COORDINATORS,
             pool_artifact_id=pool_artifact_id,
         )
+
+        if rule not in pool.MERGE_RULES:
+            raise ValueError(
+                f"aggregate() rule must be one of {list(pool.MERGE_RULES)}, got {rule!r}"
+            )
+        round_rule = rule in pool.ROUND_RULES
 
         model_type = "cpsam"
         await self._check_runtime_available(model_type)
@@ -5692,7 +5720,12 @@ class EntryApp:
             wit_id = pool.split_identity(witness_split)
             splits = {gate_id: (gate_imgs, gate_gts), wit_id: (wit_imgs, wit_gts)}
 
-            async def _score(member_paths: List[str], split_id: str) -> Dict[str, Any]:
+            async def _score(
+                member_paths: List[str],
+                split_id: str,
+                combine: Optional[Dict[str, Any]] = None,
+                combine_tag: Optional[str] = None,
+            ) -> Dict[str, Any]:
                 """One scoring pass as ``{"f1": scalar, "per_image": vector}``.
 
                 Both halves go through the journal together. Returning only the
@@ -5701,7 +5734,12 @@ class EntryApp:
                 is gone, and the published record would be missing its breakdown on
                 exactly the merges that were interrupted.
                 """
-                key = pool.score_key(split_id, member_paths)
+                # A merge by another rule over the same members is a different
+                # checkpoint, so its tag joins the key; the uniform key is unchanged.
+                key = pool.score_key(
+                    split_id,
+                    list(member_paths) + ([combine_tag] if combine_tag else []),
+                )
                 if key in journal["scores"]:
                     # usable_merge_journal() prunes any entry missing its vector, so a
                     # hit on `scores` is a hit on both maps.
@@ -5719,6 +5757,7 @@ class EntryApp:
                         gts,
                         diam_mean,
                         base_commitment=index.get("base_commitment"),
+                        **({"combine": combine} if combine else {}),
                     )
                 )
                 value, per_image = float(scored["f1"]), list(scored["per_image"])
@@ -5768,6 +5807,15 @@ class EntryApp:
                 )
                 cur_member_ids = list(cur_manifest.get("selected_contribution_ids", []))
             cur_member_paths = [by_id[cid]["weights_path"] for cid in cur_member_ids]
+            # Round rules do not carry the head's members forward: the head is the
+            # model this merge's contributions trained FROM. It is addressed by its
+            # own published weights, as a one-member soup (which is that checkpoint
+            # exactly), so a TIES head, which is not the mean of its members, is
+            # scored and merged against as what it is.
+            head_path = cc.get("path") if (cc and cc.get("path")) else None
+            if round_rule:
+                cur_member_ids = []
+                cur_member_paths = [head_path] if head_path else []
 
             pending = pool.undecided_contributions(index)
             batch = pending[:max_batch]
@@ -5869,7 +5917,10 @@ class EntryApp:
             cur_member_ids = [
                 cid for cid in cur_member_ids if cid not in quarantined_ids
             ]
-            cur_member_paths = [by_id[cid]["weights_path"] for cid in cur_member_ids]
+            if not round_rule:
+                cur_member_paths = [
+                    by_id[cid]["weights_path"] for cid in cur_member_ids
+                ]
             batch = [c for c in batch if c["contribution_id"] not in quarantined_ids]
             cand_path = {c["contribution_id"]: c["weights_path"] for c in batch}
             if quarantined:
@@ -5900,29 +5951,71 @@ class EntryApp:
             )
             cur_a = cur["f1"]
 
-            # Best-first ordering: individual marginal of adding each candidate to the
-            # current soup, on A. Re-scored against the CURRENT head (a stale solo
-            # score misorders once the soup has grown).
-            marg = {}
-            for c in batch:
-                cid = c["contribution_id"]
-                marg[cid] = (
-                    await _score(cur_member_paths + [cand_path[cid]], gate_id)
-                )["f1"]
-            ordered = sorted(
-                batch, key=lambda c: marg[c["contribution_id"]], reverse=True
-            )
+            # TIES is defined against the incoming head (stock cpsam before the first
+            # merge). The spec's URL is resolved per call; the journal is keyed on the
+            # head's PATH and the settings, which is what identifies the checkpoint.
+            combine: Optional[Dict[str, Any]] = None
+            combine_tag: Optional[str] = None
+            if rule == "ties":
+                combine = {
+                    "rule": "ties",
+                    "k": float(ties_k),
+                    "lambda": float(ties_lambda),
+                    "incoming": (await _specs([head_path]))[0] if head_path else None,
+                }
+                combine_tag = (
+                    f"\x1eties k={float(ties_k)!r} lambda={float(ties_lambda)!r} "
+                    f"incoming={head_path or 'stock-cpsam'}"
+                )
 
-            s_paths = list(cur_member_paths)
-            s_ids = list(cur_member_ids)
-            s_a = cur_a
-            # The admitted head's own scoring pass, carried alongside its scalar: the
-            # record published below must breakdown the number the gate actually
-            # decided on, and re-scoring the head afterwards to recover a vector would
-            # be a second pass that is not guaranteed to agree with the first.
-            s_pass = cur
-            members_record: List[Dict[str, Any]] = []
-            admitted: List[str] = []
+            if rule in ("fedavg", "ties"):
+                # No gate: every verified contribution of this merge is a member.
+                s_ids = [c["contribution_id"] for c in batch]
+                s_paths = [cand_path[cid] for cid in s_ids]
+                admitted = list(s_ids)
+                s_pass = (
+                    await _score(s_paths, gate_id, combine, combine_tag)
+                    if s_paths
+                    else cur
+                )
+                s_a = s_pass["f1"]
+                members_record = [
+                    {
+                        "contribution_id": cid,
+                        "marginal_score": None,
+                        "gate_score": None,
+                        "included": True,
+                    }
+                    for cid in s_ids
+                ]
+            else:
+                admitted, members_record = [], []
+                # gated_round weighs this merge's candidates among themselves: the soup
+                # starts EMPTY and the bar is the incoming head's split-A score.
+                loop_base = [] if rule == "gated_round" else list(cur_member_paths)
+                loop_ids = [] if rule == "gated_round" else list(cur_member_ids)
+
+            marg = {}
+            if rule in ("gated", "gated_round"):
+                for c in batch:
+                    cid = c["contribution_id"]
+                    marg[cid] = (await _score(loop_base + [cand_path[cid]], gate_id))[
+                        "f1"
+                    ]
+                ordered = sorted(
+                    batch, key=lambda c: marg[c["contribution_id"]], reverse=True
+                )
+
+                s_paths = list(loop_base)
+                s_ids = list(loop_ids)
+                s_a = cur_a
+                # The admitted head's own scoring pass, carried alongside its scalar:
+                # the record published below must breakdown the number the gate
+                # actually decided on, and re-scoring the head afterwards to recover a
+                # vector would be a second pass that is not guaranteed to agree.
+                s_pass = cur
+            else:
+                ordered = []
             for c in ordered:
                 cid = c["contribution_id"]
                 trial = await _score(s_paths + [cand_path[cid]], gate_id)
@@ -5943,6 +6036,20 @@ class EntryApp:
                     s_pass = trial
                     admitted.append(cid)
 
+            # Which rule ran, in every record it produced: the manifest, the merge
+            # record and the call's return. For a round rule it also names the model
+            # the members trained from, because their soup is not the head's soup.
+            merge_rule_record: Dict[str, Any] = {
+                "rule": rule,
+                "incoming_version": (
+                    (cc or {}).get("version") or "stock-cpsam" if round_rule else None
+                ),
+                "ties": (
+                    {"k": float(ties_k), "lambda": float(ties_lambda)}
+                    if rule == "ties"
+                    else None
+                ),
+            }
             changed = bool(admitted)
             baseline_version = (
                 cc["version"] if (cc and cc.get("path")) else "stock-cpsam"
@@ -5963,7 +6070,7 @@ class EntryApp:
                     am, pool_artifact_id, index
                 )
                 head_a = s_a
-                wit_pass = await _score(s_paths, wit_id)
+                wit_pass = await _score(s_paths, wit_id, combine, combine_tag)
                 head_b = wit_pass["f1"]
                 sel_metric = _metric("selection", s_pass, pool.SELECTION_BASIS)
                 wit_metric = _metric("witness", wit_pass, pool.WITNESS_BASIS)
@@ -5981,6 +6088,7 @@ class EntryApp:
                             await _specs(s_paths),
                             w_url,
                             base_commitment=index.get("base_commitment"),
+                            **({"combine": combine} if combine else {}),
                         )
                     )
                     head_sha = mat["sha256"]
@@ -6027,7 +6135,7 @@ class EntryApp:
                         )
                     manifest = pool.build_community_manifest(
                         community_version=new_version,
-                        combine="uniform",
+                        combine="ties" if rule == "ties" else "uniform",
                         selected_contribution_ids=s_ids,
                         gate_split=gate_split,
                         witness_split=witness_split,
@@ -6041,6 +6149,7 @@ class EntryApp:
                         non_learned=non_learned_block,
                         member_non_learned=member_nl,
                     )
+                    manifest.update(merge_rule_record)
                     m_url = await am.put_file(
                         pool_artifact_id, file_path=paths["manifest"]
                     )
@@ -6114,6 +6223,7 @@ class EntryApp:
                 {
                     "published_version": new_version,
                     "baseline_version": baseline_version,
+                    **merge_rule_record,
                     "members": members_record,
                     # Kept out of "members": a members row reads "evaluated, not
                     # included" and carries the gate scores that decision rests on. A
@@ -6157,6 +6267,7 @@ class EntryApp:
         return {
             "schema_version": pool.SCHEMA_VERSION,
             "published_version": new_version,
+            **merge_rule_record,
             "admitted": admitted,
             "rejected": [
                 m["contribution_id"] for m in members_record if not m["included"]
