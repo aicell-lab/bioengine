@@ -1,6 +1,6 @@
 # BioEngine Worker — Deployment Guide
 
-BioEngine supports three deployment modes. The easiest way to generate deployment commands for your environment is the **[BioEngine Dashboard](https://bioimage.io/#/bioengine)**, which provides an interactive configuration wizard.
+BioEngine supports three deployment modes. The easiest way to generate deployment commands for your environment is the **[deployment wizard](https://bioimage.io/#/bioengine/worker-setup)** on BioImage.IO, which provides an interactive configuration.
 
 ---
 
@@ -58,7 +58,7 @@ spec:
 | non-root (`runAsUser: 65534`) | `0440` | `65534` | root and the worker's group |
 | root | `0400` | — | root only |
 
-The worker image sets no `USER`, so a plain `docker run` is root and `0400` works. Production Kubernetes deployments generally are not root — the KTH chart runs `runAsNonRoot: true, runAsUser: 65534` — which is why `0400` alone is the wrong default to copy.
+The worker image sets no `USER`, so a plain `docker run` is root and `0400` works. Production Kubernetes deployments are commonly not root (e.g. `runAsNonRoot: true, runAsUser: 65534`), which is why `0400` alone is the wrong default to copy.
 
 > **Run as a uid that exists in `/etc/passwd`.** `65534` (`nobody`) does; an arbitrary
 > uid injected by the platform may not. Ray hands `virtualenv` an empty environment, so
@@ -134,7 +134,7 @@ Runs a local Ray cluster on one machine. Good for workstations, development, and
 ### The `bioengine` CLI (recommended)
 
 ```bash
-pip install "bioengine[cli]"
+pip install "bioengine[cli] @ git+https://github.com/aicell-lab/bioengine.git"
 
 bioengine worker start -- \
   --mode single-machine \

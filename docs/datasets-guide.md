@@ -151,9 +151,9 @@ worker, so they keep working through a worker outage.
 > - **No `--client-id` at all.** `hypha_rpc` then generates a fresh random
 >   `shortuuid` per connection, so the id changes every time the worker process
 >   starts — more often than a pod roll, not less.
-> - **A `--client-id` derived from the pod.** The KTH chart maps `POD_NAME`
->   from `metadata.name` into `--client-id`, which is why that worker's id
->   looks like `bioengine-worker-kth-77dc978fcd-49nhd:bioengine-worker` — the
+> - **A `--client-id` derived from the pod.** A Kubernetes chart can map `POD_NAME`
+>   from `metadata.name` into `--client-id`, which makes the worker's id
+>   look like `bioengine-worker-77dc978fcd-49nhd:bioengine-worker` — the
 >   ReplicaSet hash and pod suffix come from the chart, not from BioEngine, and
 >   they change on **every roll**. An explicit client id is not automatically a
 >   stable one.
@@ -231,12 +231,14 @@ docker run --rm \
 
 ### Docker Compose
 
-Set environment variables and start the `data-server` service from the repository root:
+Write the variables into `.env` and start the `data-server` service from the repository root. Compose reads `.env` for the `${...}` values in `docker-compose.yaml`; `UID` is a read-only shell variable in bash, so `export UID=...` fails:
 
 ```bash
-export DATA_DIR=/path/to/datasets
-export UID=$(id -u)
-export GID=$(id -g)
+cat > .env <<EOF
+UID=$(id -u)
+GID=$(id -g)
+DATA_DIR=/path/to/datasets
+EOF
 docker compose up data-server
 ```
 
@@ -456,7 +458,7 @@ Paths are resolved strictly inside the dataset directory — any `..` component 
 ### Installation
 
 ```bash
-pip install "bioengine[datasets]"
+pip install "bioengine[datasets] @ git+https://github.com/aicell-lab/bioengine.git"
 ```
 
 ### Initialisation

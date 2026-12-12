@@ -314,7 +314,7 @@ if __name__ == "__main__":
 
 **Example from model-runner application:**
 
-See [`apps/model-runner/runtime_deployment.py`](model-runner/runtime_deployment.py) for a complete example:
+The model-runner GPU runtime, [`apps/model-runner/runtime.py`](../apps/model-runner/runtime.py), is a complete deployment of this kind. A local test harness for it looks like this:
 
 ```python
 if __name__ == "__main__":
