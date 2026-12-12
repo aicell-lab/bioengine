@@ -558,7 +558,31 @@ def _to_gray(arr: np.ndarray) -> np.ndarray:
     return arr[..., :3].astype(np.float32).mean(-1)
 
 
-def decode_frames(name: str, data: bytes) -> np.ndarray:
+class TooLarge(InputError):
+    """The file would decode to more pixels than there is room for."""
+
+
+def _check_size(name: str, shape, dtype, max_bytes: Optional[int]) -> None:
+    """Refuse BEFORE decoding: a small compressed file can declare gigabytes."""
+    if max_bytes is None:
+        return
+    n = (
+        int(np.prod([int(x) for x in shape], dtype=np.float64))
+        * np.dtype(dtype).itemsize
+    )
+    if len(shape) >= 3 and int(shape[-1]) in (3, 4):
+        n *= 2  # RGB is also turned into a float32 gray copy
+    if n > max_bytes:
+        raise TooLarge(
+            f"{name} decodes to {n / 2**20:.0f} MB of pixels; at most "
+            f"{max(0, max_bytes) / 2**20:.0f} MB fits right now. Upload a shorter "
+            "time-lapse, or start a run with what is already uploaded."
+        )
+
+
+def decode_frames(
+    name: str, data: bytes, max_bytes: Optional[int] = None
+) -> np.ndarray:
     """Decode one uploaded file into a (Y,X) frame or a (T,Y,X) time-lapse.
 
     Refuses what Cell Tracker cannot track correctly instead of guessing: a TIFF whose
@@ -569,6 +593,18 @@ def decode_frames(name: str, data: bytes) -> np.ndarray:
     if len(data) == 0:
         raise InputError(f"{name} is empty.")
     if data[:6] == b"\x93NUMPY":
+        try:
+            f = io.BytesIO(data)
+            version = np.lib.format.read_magic(f)
+            read = (
+                np.lib.format.read_array_header_1_0
+                if version == (1, 0)
+                else np.lib.format.read_array_header_2_0
+            )
+            shape, _, dtype = read(f)
+        except Exception as e:
+            raise InputError(f"{name} is not a readable NPY array ({e}).") from None
+        _check_size(name, shape, dtype, max_bytes)
         try:
             arr = np.squeeze(np.load(io.BytesIO(data), allow_pickle=False))
         except Exception as e:
@@ -587,14 +623,22 @@ def decode_frames(name: str, data: bytes) -> np.ndarray:
             with tifffile.TiffFile(io.BytesIO(data)) as tf:
                 series = tf.series[0]
                 axes = series.axes
+                _check_size(name, series.shape, series.dtype, max_bytes)
                 arr = series.asarray()
+        except TooLarge:
+            raise
         except Exception as e:
             raise InputError(f"{name} is not a readable TIFF ({e}).") from None
         return _check_frame_shape(name, _check_axes(name, arr, axes))
     from PIL import Image, UnidentifiedImageError
 
     try:
-        arr = np.asarray(Image.open(io.BytesIO(data)))
+        im = Image.open(io.BytesIO(data))  # reads the header only
+        bands = len(im.getbands())
+        _check_size(name, (im.size[1], im.size[0], bands), np.float32, max_bytes)
+        arr = np.asarray(im)
+    except TooLarge:
+        raise
     except (UnidentifiedImageError, OSError, ValueError):
         raise InputError(f"{name} is not a TIFF, PNG or NPY image.") from None
     if arr.ndim == 3 and arr.shape[-1] in (3, 4):

@@ -427,7 +427,7 @@ def test_inconsistent_chunk_totals_are_a_clear_error(ct_module):
 
 
 def test_uploads_of_all_users_together_are_capped(ct_module, monkeypatch):
-    monkeypatch.setattr(ct_module, "MAX_UPLOAD_BYTES_TOTAL", 10)
+    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", 10)
     t = ct_module.CellTracker()
     for u in ("user-a", "user-b"):
         d = run(t.create_dataset(name="x", context=_ctx(u)))["dataset_id"]
@@ -442,7 +442,7 @@ def test_uploads_of_all_users_together_are_capped(ct_module, monkeypatch):
                     context=_ctx(u),
                 )
             )
-    with pytest.raises(ValueError, match="too many uploads"):
+    with pytest.raises(ValueError, match="holding too much data"):
         run(
             t.add_file_chunk(
                 dataset_id=d,
@@ -495,3 +495,204 @@ def test_a_heartbeat_write_never_lands_after_the_final_record(ct_module):
 
     run(scenario())
     assert run(t._store.get_meta(oh, jid))["state"] == "completed"
+
+
+# ------------------------------------------------ review round 2: memory (a)
+def _zlib_tiff_declaring(t, y, x) -> bytes:
+    """A few MB on the wire that declares t*y*x uint16 pixels as ONE series. The
+    pages come from a generator, so the test never holds the decoded size itself."""
+    b = io.BytesIO()
+    page = np.zeros((y, x), np.uint16)
+    tifffile.imwrite(
+        b,
+        (page for _ in range(t)),
+        shape=(t, y, x),
+        dtype="uint16",
+        compression="zlib",
+        metadata={"axes": "TYX"},
+    )
+    return b.getvalue()
+
+
+def test_a_small_compressed_tiff_is_refused_before_it_is_decoded():
+    import tracemalloc
+
+    data = _zlib_tiff_declaring(100, 2048, 2048)  # 800 MiB once decoded
+    assert len(data) < 8 * 2**20
+    tracemalloc.start()
+    try:
+        with pytest.raises(core.TooLarge, match="decodes to 800 MB"):
+            core.decode_frames("big.tif", data, max_bytes=300 * 2**20)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 * 2**20  # nothing near 800 MiB was allocated
+
+
+def test_an_npy_header_declaring_gigabytes_is_refused_before_loading():
+    import struct
+
+    header = "{'descr': '<u2', 'fortran_order': False, 'shape': (100, 2048, 2048), }"
+    header += " " * (63 - (10 + len(header)) % 64) + "\n"
+    data = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header.encode()
+    with pytest.raises(core.TooLarge):
+        core.decode_frames("big.npy", data, max_bytes=300 * 2**20)
+
+
+def test_the_upload_path_passes_the_room_left_to_the_decoder(ct_module):
+    t = ct_module.CellTracker()
+    c = _ctx("user-a")
+    d = run(t.create_dataset(name="x", context=c))["dataset_id"]
+    data = _zlib_tiff_declaring(100, 2048, 2048)
+    with pytest.raises(core.TooLarge):
+        run(
+            t.add_frames(
+                dataset_id=d, files=[{"name": "big.tif", "data": data}], context=c
+            )
+        )
+    assert t._mem_total() == 0
+
+
+def _start(t, uid, frames, monkeypatch):
+    import core as _core
+
+    async def no_run(job_id, save_inputs):  # the budget, not the pipeline, is tested
+        return None
+
+    monkeypatch.setattr(t, "_run", no_run)
+    c = _ctx(uid)
+    d = run(t.create_dataset(name="x", context=c))["dataset_id"]
+    run(
+        t.add_frames(
+            dataset_id=d,
+            files=[
+                {"name": f"t{i:03d}.npy", "data": _npy_bytes(f)}
+                for i, f in enumerate(frames)
+            ],
+            context=c,
+        )
+    )
+    return run(
+        t.start_tracking(
+            dataset_id=d,
+            model_id=list(_core.MODEL_SPECS)[0],
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            context=c,
+        )
+    )
+
+
+def _npy_bytes(arr):
+    b = io.BytesIO()
+    np.save(b, arr)
+    return b.getvalue()
+
+
+def test_a_job_reserves_images_plus_two_label_stacks(ct_module, monkeypatch):
+    t = ct_module.CellTracker()
+    frames = [np.zeros((64, 64), np.uint16)] * 4
+    jid = _start(t, "user-a", frames, monkeypatch)["job_id"]
+    assert t._jobs[jid]["mem_bytes"] == 4 * 64 * 64 * 2 * 3
+    assert (
+        t._mem_total() == 4 * 64 * 64 * 2 * 3
+    )  # the upload's bytes moved into the job
+
+
+def test_a_job_larger_than_one_run_may_use_is_refused(ct_module, monkeypatch):
+    monkeypatch.setattr(ct_module, "MAX_JOB_BYTES", 10_000)
+    t = ct_module.CellTracker()
+    with pytest.raises(ValueError, match="one run may use"):
+        _start(t, "user-a", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)
+
+
+def test_active_jobs_fill_the_budget_and_the_next_one_waits(ct_module, monkeypatch):
+    one = 4 * 64 * 64 * 2 * 3
+    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", int(one * 1.5))
+    t = ct_module.CellTracker()
+    _start(t, "user-a", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)
+    with pytest.raises(RuntimeError, match="holding too much data"):
+        _start(t, "user-b", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)
+
+
+def test_cached_finished_jobs_are_dropped_to_make_room(ct_module, monkeypatch):
+    one = 4 * 64 * 64 * 2 * 3
+    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", int(one * 1.5))
+    t = ct_module.CellTracker()
+    jid = _start(t, "user-a", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)[
+        "job_id"
+    ]
+    t._jobs[jid].update(state="completed", _stored=True)  # finished, in storage
+    _start(t, "user-b", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)
+    assert jid not in t._jobs
+
+
+# --------------------------------------- review round 2: one test per F3 layer
+class FakeStore:
+    """Answers every lookup with a record, and remembers what it was asked."""
+
+    def __init__(self, owner_hash=None):
+        self.calls, self.owner_hash = [], owner_hash
+
+    async def get_meta(self, oh, job_id):
+        self.calls.append(("get_meta", oh, job_id))
+        return {
+            "job_id": job_id,
+            "owner_hash": self.owner_hash or oh,
+            "state": "completed",
+            "mem_bytes": 1,
+            "display": [0, 1],
+        }
+
+    async def get_results(self, oh, job_id):
+        self.calls.append(("get_results", oh, job_id))
+        raise LookupError("stop here")
+
+
+def test_layer_own_job_refuses_a_malformed_id_before_storage_is_asked(ct_module):
+    t = ct_module.CellTracker()
+    t._store = FakeStore()
+    with pytest.raises(KeyError):
+        run(t._own_job("../" + "0" * 20 + "/job-aaaaaaaaaaaa", "user-b"))
+    assert t._store.calls == []
+
+
+def test_layer_a_stored_record_naming_another_owner_is_refused(ct_module):
+    t = ct_module.CellTracker()
+    t._store = FakeStore(owner_hash=store.owner_hash("user-a"))
+    with pytest.raises(KeyError):
+        run(t._own_job("job-aaaaaaaaaaaa", "user-b"))
+
+
+def test_layer_results_load_from_the_callers_folder_only(ct_module, monkeypatch):
+    t = ct_module.CellTracker()
+    t._store = FakeStore()
+    forged = {
+        "job_id": "job-aaaaaaaaaaaa",
+        "owner_hash": store.owner_hash("user-a"),  # someone else's folder
+        "state": "completed",
+        "mem_bytes": 1,
+        "display": [0, 1],
+    }
+
+    async def own_job(job_id, uid):
+        return dict(forged)
+
+    monkeypatch.setattr(t, "_own_job", own_job)
+    with pytest.raises(LookupError):
+        run(t._done("job-aaaaaaaaaaaa", "user-b"))
+    assert [c[1] for c in t._store.calls] == [store.owner_hash("user-b")]
+
+
+def test_layer_dataset_ids_must_have_the_apps_shape(ct_module):
+    t = ct_module.CellTracker()
+    t._datasets["ds-../evil"] = {
+        "owner": "user-b",
+        "frames": {},
+        "parts": {},
+        "used": 0,
+    }
+    with pytest.raises(KeyError):
+        t._own_dataset("ds-../evil", "user-b")

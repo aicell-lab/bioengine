@@ -32,13 +32,24 @@ SEG_CONCURRENCY = 2  # frames in flight at Model Runner
 MAX_DATASETS_PER_USER = 8  # open (not yet started) uploads per user; memory is
 # bounded by MAX_UPLOAD_BYTES_PER_USER, so this only stops ids piling up
 MAX_ACTIVE_PER_USER = 2  # queued or running jobs per user
-# Memory budget of the 4 GiB replica, worst case: all open uploads (1 GiB) + one
-# file being joined and decoded (<= 2 x 512 MiB) + 3 active and 2 cached jobs
-# (about 0.3 GB each for a 92-frame 700x1100 time-lapse with its masks) < 3.6 GB.
+# Memory. Every decoded array the replica holds is counted against ARRAY_BUDGET:
+# open uploads (decoded frames and partial files) plus, for each job held in memory
+# (running, or a finished one cached for viewing), its images and its two uint16
+# label stacks (masks and CTC masks). Each check runs BEFORE the allocation: an
+# upload's decoded size is read from its header, a job reserves its full size when
+# it starts, and a stored job reserves it before it is loaded back. Cached finished
+# jobs are dropped (they are in storage) to make room; otherwise the call is refused.
+# The 4096 MiB replica then holds at most, at the caps:
+#   ARRAY_BUDGET                                  1792 MiB
+#   one file being joined: chunks + joined copy    2 x 256 = 512 MiB
+#   building one results zip (<= its label stacks) 600 MiB
+#   interpreter, numpy, laptrack, hypha-rpc       ~800 MiB
+#   total                                        ~3704 MiB < 4096 MiB
+ARRAY_BUDGET = 1792 * 1024 * 1024
+MAX_JOB_BYTES = 900 * 1024 * 1024  # one job: images + 2 uint16 label stacks
 MAX_ACTIVE_TOTAL = 3  # queued or running jobs on this replica
-MAX_UPLOAD_BYTES_PER_USER = 600 * 1024 * 1024  # held for one user's open uploads
-MAX_UPLOAD_BYTES_TOTAL = 1024 * 1024 * 1024  # held for ALL users' open uploads
-MAX_FILE_BYTES = 512 * 1024 * 1024  # one uploaded file (a stack is sent in chunks)
+MAX_UPLOAD_BYTES_PER_USER = 300 * 1024 * 1024  # decoded, one user's open uploads
+MAX_FILE_BYTES = 256 * 1024 * 1024  # one uploaded file (a stack is sent in chunks)
 MEM_CACHE_JOBS = 2  # finished jobs cached in memory (least recently used dropped)
 KEEP_JOBS_PER_USER = 20  # finished jobs kept in storage per user
 KEEP_DAYS = 14  # finished jobs older than this are deleted from storage
@@ -340,7 +351,11 @@ class CellTracker:
                 f"{name} is larger than {MAX_FILE_BYTES // 2**20} MB; split it into "
                 "shorter time-lapses."
             )
-        arr = core.decode_frames(name, data)  # raises InputError naming the file
+        limit = min(
+            MAX_UPLOAD_BYTES_PER_USER - self._held_bytes(uid), self._room_left()
+        )
+        # refused from the header, before any pixel is decoded; InputError names the file
+        arr = core.decode_frames(name, data, max_bytes=limit)
         self._check_room(uid, name, arr.nbytes)
         added = []
         if arr.ndim == 2:
@@ -410,6 +425,19 @@ class CellTracker:
                 "few minutes."
             )
         names = sorted(ds["frames"])
+        images = [ds["frames"][n] for n in names]
+        need = self._job_bytes(images)
+        if need > MAX_JOB_BYTES:
+            raise ValueError(
+                f"This time-lapse needs {need / 2**20:.0f} MB with its results; one run "
+                f"may use {MAX_JOB_BYTES / 2**20:.0f} MB. Split it into shorter parts."
+            )
+        # its images are already counted as an upload; the label stacks are new
+        if not self._make_room(need - sum(im.nbytes for im in images)):
+            raise RuntimeError(
+                "Cell Tracker is holding too much data for other runs right now; try "
+                "again in a few minutes."
+            )
         job_id = "job-" + uuid.uuid4().hex[:12]
         j = {
             "job_id": job_id,
@@ -431,7 +459,8 @@ class CellTracker:
                 "allow_splitting": bool(allow_splitting),
             },
             "frame_names": names,
-            "_images": [ds["frames"][n] for n in names],
+            "mem_bytes": need,
+            "_images": images,
         }
         self._jobs[job_id] = j
         self._datasets.pop(dataset_id, None)  # the job now holds the frames
@@ -519,11 +548,54 @@ class CellTracker:
                 f"{name}: your open uploads would exceed "
                 f"{MAX_UPLOAD_BYTES_PER_USER // 2**20} MB. Start or discard a run first."
             )
-        if self._held_bytes(None) + extra > MAX_UPLOAD_BYTES_TOTAL:
+        if not self._make_room(extra):
             raise ValueError(
-                f"{name}: the service is holding too many uploads right now. "
-                "Try again in a few minutes."
+                f"{name}: Cell Tracker is holding too much data for other uploads and "
+                "runs right now. Try again in a few minutes."
             )
+
+    # ---------------------------------------------------------------- memory
+    @staticmethod
+    def _job_bytes(images: List[Any]) -> int:
+        """A job's arrays: its images plus two uint16 label stacks of the same size."""
+        n = len(images)
+        y, x = images[0].shape[-2:]
+        return int(sum(im.nbytes for im in images) + 2 * n * y * x * 2)
+
+    def _jobs_bytes(self) -> int:
+        return sum(
+            int(j.get("mem_bytes") or 0)
+            for j in self._jobs.values()
+            if "_images" in j or "_masks" in j
+        )
+
+    def _mem_total(self) -> int:
+        return self._held_bytes(None) + self._jobs_bytes()
+
+    def _droppable(self) -> List[str]:
+        """Finished jobs cached in memory whose results are in storage, least
+        recently used first: dropping one loses nothing."""
+        ks = [
+            k
+            for k, j in self._jobs.items()
+            if j["state"] in ("completed", "failed", "cancelled")
+            and j.get("_stored")
+            and ("_images" in j or "_masks" in j)
+        ]
+        return sorted(ks, key=lambda k: self._jobs[k].get("_used", 0))
+
+    def _room_left(self) -> int:
+        """Bytes that could be made free now, counting droppable cached jobs."""
+        free = sum(int(self._jobs[k].get("mem_bytes") or 0) for k in self._droppable())
+        return ARRAY_BUDGET - self._mem_total() + free
+
+    def _make_room(self, extra: int) -> bool:
+        """Drop cached finished jobs until `extra` more bytes fit in ARRAY_BUDGET."""
+        for k in self._droppable():
+            if self._mem_total() + extra <= ARRAY_BUDGET:
+                break
+            self._jobs.pop(k, None)
+        return self._mem_total() + extra <= ARRAY_BUDGET
 
     def _own_dataset(self, dataset_id: str, uid: str) -> Dict[str, Any]:
         """The caller's dataset. Another user's dataset reads exactly like a missing one."""
@@ -577,6 +649,11 @@ class CellTracker:
         async with self._lock:
             if job_id in self._jobs and "_masks" in self._jobs[job_id]:
                 return self._jobs[job_id]
+            if not self._make_room(int(j.get("mem_bytes") or MAX_JOB_BYTES)):
+                raise RuntimeError(
+                    "Cell Tracker is holding too much data for other runs right now; "
+                    "try opening this run again in a few minutes."
+                )
             oh = _ohash(uid)  # the CALLER's folder, never a hash read from storage
             r = await self._store.get_results(oh, job_id)
             images = await self._store.get_inputs(oh, job_id)
@@ -689,6 +766,8 @@ class CellTracker:
             ]
             if len(active) >= MAX_ACTIVE_TOTAL:
                 return
+            if not self._make_room(int(m.get("mem_bytes") or MAX_JOB_BYTES)):
+                return  # no room now; the next scan tries again
             m["heartbeat"] = now  # claim it before the slow input download
             await self._store.put_meta(oh, m)
             try:
