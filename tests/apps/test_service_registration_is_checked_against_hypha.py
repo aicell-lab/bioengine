@@ -411,3 +411,85 @@ async def test_the_proxy_ignores_the_request_while_deregistered_on_purpose() -> 
 
     assert reply["accepted"] is False
     assert proxy._connection_lost is False
+
+
+# ===== round-1 review: the branches the first 16 tests left unpinned =====
+
+
+@pytest.mark.asyncio
+async def test_a_broken_worker_connection_leaves_the_self_report(clock) -> None:
+    # A transport that fails fast (the WORKER's own Hypha connection dropped) is
+    # not an answer about the app. Reading it as "absent" would report every app
+    # unregistered and withhold every service id during a worker-side drop.
+    manager = _make_manager(
+        self_report=True, hypha=ConnectionError("Connection is closed")
+    )
+    nudge = _wire_nudge(manager)
+
+    status = await _status(manager)
+
+    assert status["service_registered"] is True
+    assert status["service_ids"]["websocket_service_id"] is not None
+    assert status["service_registration_check"]["verdict"] == "unreachable"
+    assert status["service_registration_check"]["consecutive_absent"] == 0
+    for _ in range(10):
+        await _tick(manager, clock, manager_module._REGISTRATION_CHECK_INTERVAL_S)
+    nudge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_two_absences_far_apart_do_not_ask_the_proxy(clock) -> None:
+    # The span alone is not enough: it also takes the count.
+    manager = _make_manager(self_report=True, hypha=NOT_FOUND)
+    nudge = _wire_nudge(manager)
+
+    await _tick(manager, clock, manager_module._REGISTRATION_NUDGE_MIN_ABSENT_S + 10)
+    await _tick(manager, clock, 1)
+
+    nudge.assert_not_awaited()
+    assert manager._registration_checks[APP_ID]["consecutive_absent"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_new_service_address_restarts_the_absence_streak(clock) -> None:
+    manager = _make_manager(self_report=True, hypha=NOT_FOUND)
+    interval = manager_module._REGISTRATION_CHECK_INTERVAL_S
+    await _tick(manager, clock, interval)
+    await _tick(manager, clock, interval)
+    assert manager._registration_checks[APP_ID]["consecutive_absent"] == 2
+
+    # The app is now served by a proxy registered under another client id.
+    manager._deployed_applications[APP_ID]["deployed_by_worker_client_id"] = "w2"
+    await _tick(manager, clock, 1)
+
+    record = manager._registration_checks[APP_ID]
+    assert record["consecutive_absent"] == 1
+    assert record["service_id"].split("/")[1].startswith("w2-")
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_that_deregisters_later_drops_the_old_check(clock) -> None:
+    manager = _make_manager(self_report=True, hypha=NOT_FOUND)
+    first = await _status(manager)
+    assert first["service_registration_check"]["verdict"] == "absent"
+
+    manager.ray_cluster.proxy_actor_handle.get_service_registration.remote = AsyncMock(
+        return_value=False
+    )
+    status = await _status(manager)
+
+    assert status["service_registration_check"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_with_no_live_replica_drops_the_old_check(clock) -> None:
+    manager = _make_manager(self_report=True, hypha={"id": "svc"})
+    first = await _status(manager)
+    assert first["service_registration_check"]["verdict"] == "present"
+
+    manager.ray_cluster.proxy_actor_handle.get_deployment_replicas.remote = AsyncMock(
+        return_value={}
+    )
+    status = await _status(manager)
+
+    assert status["service_registration_check"] is None
