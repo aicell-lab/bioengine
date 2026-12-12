@@ -658,6 +658,83 @@ def _is_staged_source(source: str) -> bool:
     return _STAGED_PATH_RE.search(source.split("?", 1)[0]) is not None
 
 
+async def _weights_target(
+    store: Any,
+    file_path: str,
+    *,
+    artifact_id: Optional[str] = None,
+    n_bytes: Optional[int] = None,
+    ttl: Optional[int] = None,
+) -> Any:
+    """Mint where a weights file goes: one presigned PUT URL when it fits in one
+    part, else a multipart target (see ``weights_upload``).
+
+    ``store`` is the artifact manager when ``artifact_id`` is given, else
+    ``public/s3-storage``. A single 1.2 GB PUT through the Hypha gateway got
+    HTTP 504 at about 90 s, so a file of unknown size, which is every
+    runtime-written checkpoint, gets a multipart target with room for
+    ``weights_upload.MAX_UNSIZED_BYTES``. A store that offers no multipart (an
+    older server) keeps the single PUT, and says so.
+    """
+    import weights_upload
+
+    where = {} if artifact_id is None else {"artifact_id": artifact_id}
+    single_ttl = (
+        {}
+        if ttl is None
+        else ({"ttl": ttl} if artifact_id is None else {"expires_in": ttl})
+    )
+    if n_bytes is not None and weights_upload.part_count(n_bytes) == 1:
+        return await store.put_file(file_path=file_path, **where, **single_ttl)
+    start = getattr(store, "put_file_start_multipart", None)
+    if start is None:
+        logger.warning(
+            f"⚠️ {file_path}: this storage service offers no multipart upload, so "
+            f"the weights go as one PUT, which the gateway can time out."
+        )
+        return await store.put_file(file_path=file_path, **where, **single_ttl)
+    count = weights_upload.part_count(
+        weights_upload.MAX_UNSIZED_BYTES if n_bytes is None else n_bytes
+    )
+    started = await start(
+        file_path=file_path,
+        part_count=count,
+        **where,
+        **({} if ttl is None else {"expires_in": ttl}),
+    )
+    return weights_upload.multipart_target(started)
+
+
+async def _complete_weights(
+    store: Any,
+    target: Any,
+    sent: Optional[Dict[str, Any]],
+    *,
+    artifact_id: Optional[str] = None,
+) -> None:
+    """Finish a multipart upload the sender reported; nothing for a single PUT.
+
+    A multipart target with no report means the sender did not know the
+    target (a runtime from before multipart, during a rolling update): its
+    bytes are not in the store, so this raises instead of committing a
+    manifest that names a file which does not exist.
+    """
+    import weights_upload
+
+    if not weights_upload.is_multipart(target):
+        return
+    if not sent or sent.get("upload_id") != target["upload_id"]:
+        raise RuntimeError(
+            "the weights were sent to a multipart upload, but the sender reported "
+            "no parts for it (a runtime older than this entry?), so the upload "
+            "was not completed"
+        )
+    where = {} if artifact_id is None else {"artifact_id": artifact_id}
+    await store.put_file_complete_multipart(
+        upload_id=sent["upload_id"], parts=sent["parts"], **where
+    )
+
+
 @bioengine.app(
     num_cpus=1,
     memory_mb=4 * 1024,
@@ -1443,6 +1520,27 @@ class EntryApp:
                 if not chunk:
                     break
                 yield chunk
+
+    async def _put_weights_file(
+        self, store: Any, file_path: str, fpath: Path, *, ttl: Optional[int] = None
+    ) -> None:
+        """Upload a file this entry holds to ``public/s3-storage``, in parts when it
+        is large."""
+        import weights_upload
+
+        size = await asyncio.to_thread(lambda: fpath.stat().st_size)
+        target = await _weights_target(store, file_path, n_bytes=size, ttl=ttl)
+        if weights_upload.is_multipart(target):
+            sent = await asyncio.to_thread(
+                weights_upload.put_parts,
+                fpath,
+                target,
+                log=lambda m: logger.warning(f"⚠️ Upload {file_path} {m}"),
+            )
+            await _complete_weights(store, target, sent)
+        else:
+            resp = await self._put_file(target, fpath, timeout=600.0)
+            resp.raise_for_status()
 
     async def _put_file(
         self, url: str, fpath: Path, timeout: float = 600.0
@@ -4637,9 +4735,7 @@ class EntryApp:
             )
             zip_path = Path(res["zip"])
             file_path = f"temp/{export_id}/{zip_path.name}"
-            upload_url = await self._s3.put_file(file_path=file_path, ttl=6 * 3600)
-            resp = await self._put_file(upload_url, zip_path, timeout=600.0)
-            resp.raise_for_status()
+            await self._put_weights_file(self._s3, file_path, zip_path, ttl=6 * 3600)
             download_url = await self._get_download_url(file_path)
             training.write_export(
                 export_id,
@@ -5173,13 +5269,21 @@ class EntryApp:
             except FileNotFoundError:
                 index = None  # uninitialized pool: the first contribution bootstraps it
             async with self._staged(am, pool_artifact_id):
-                w_url = await am.put_file(pool_artifact_id, file_path=paths["weights"])
+                w_url = await _weights_target(
+                    am, paths["weights"], artifact_id=pool_artifact_id
+                )
                 # The checkpoint is torch + a runtime-local file, neither reachable from
                 # the torch-free CPU entry; the GPU runtime inspects it, PUTs the weights
                 # to the presigned URL, and returns the signature + hashes, so nothing
                 # large or torch-dependent crosses the entry.
                 info = await runtime.prepare_contribution(
                     session_id, w_url, model_type=model_type
+                )
+                await _complete_weights(
+                    am,
+                    w_url,
+                    info.get("weights_upload"),
+                    artifact_id=pool_artifact_id,
                 )
                 signature = info["architecture_signature"]
                 if index is None:
@@ -5973,8 +6077,8 @@ class EntryApp:
                 # builds the soup and PUTs it straight to the pool, so the head weights
                 # never traverse the CPU entry.
                 async with self._staged(am, pool_artifact_id):
-                    w_url = await am.put_file(
-                        pool_artifact_id, file_path=paths["weights"]
+                    w_url = await _weights_target(
+                        am, paths["weights"], artifact_id=pool_artifact_id
                     )
                     mat = _fold(
                         await runtime.materialize_soup(
@@ -5982,6 +6086,12 @@ class EntryApp:
                             w_url,
                             base_commitment=index.get("base_commitment"),
                         )
+                    )
+                    await _complete_weights(
+                        am,
+                        w_url,
+                        mat.get("weights_upload"),
+                        artifact_id=pool_artifact_id,
                     )
                     head_sha = mat["sha256"]
                     head_bytes_out = int(mat["n_bytes"])
