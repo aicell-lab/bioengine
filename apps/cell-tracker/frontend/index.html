@@ -556,7 +556,7 @@ function barChart(bins, maxL, { w = 520, h = 160, xLabel = "", yLabel = "" } = {
   const bw = (w - m.l - m.r) / nb, Y = v => h - m.b - v / y1 * (h - m.t - m.b);
   let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img">`;
   for (const t of niceTicks(0, y1)) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="#e2e8f0"/><text x="${m.l - 4}" y="${Y(t) + 3}" text-anchor="end">${fmtNum(t)}</text>`;
-  bins.forEach((c, i) => { s += `<rect x="${(m.l + i * bw + 1).toFixed(1)}" y="${Y(c).toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${(h - m.b - Y(c)).toFixed(1)}" rx="1.5" fill="#0284c7"><title>${Math.floor(i * maxL / nb) + 1}–${Math.floor((i + 1) * maxL / nb)} spots: ${c} tracks</title></rect>`; });
+  bins.forEach((c, i) => { s += `<rect x="${(m.l + i * bw + 1).toFixed(1)}" y="${Y(c).toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${(h - m.b - Y(c)).toFixed(1)}" rx="1.5" fill="#0284c7"><title>${Math.floor(i * maxL / nb) + 1}–${Math.floor((i + 1) * maxL / nb)} frames: ${c} tracks</title></rect>`; });
   for (let i = 0; i <= nb; i += Math.max(1, Math.round(nb / 6))) s += `<text x="${m.l + i * bw}" y="${h - m.b + 13}" text-anchor="middle">${Math.round(i * maxL / nb)}</text>`;
   s += `<line x1="${m.l}" x2="${w - m.r}" y1="${h - m.b}" y2="${h - m.b}" stroke="#94a3b8"/>`;
   s += `<text x="${(m.l + w - m.r) / 2}" y="${h - 3}" text-anchor="middle">${xLabel}</text><text x="10" y="${(m.t + h - m.b) / 2}" transform="rotate(-90 10 ${(m.t + h - m.b) / 2})" text-anchor="middle">${yLabel}</text>`;
