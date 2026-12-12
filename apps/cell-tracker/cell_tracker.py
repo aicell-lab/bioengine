@@ -13,6 +13,7 @@ import io
 import json
 import os
 import sys
+import re
 import time
 import uuid
 from pathlib import Path
@@ -31,12 +32,14 @@ SEG_CONCURRENCY = 2  # frames in flight at Model Runner
 MAX_DATASETS_PER_USER = 8  # open (not yet started) uploads per user; memory is
 # bounded by MAX_UPLOAD_BYTES_PER_USER, so this only stops ids piling up
 MAX_ACTIVE_PER_USER = 2  # queued or running jobs per user
-MAX_ACTIVE_TOTAL = 6  # queued or running jobs on this replica
-MAX_UPLOAD_BYTES_PER_USER = (
-    1500 * 1024 * 1024
-)  # frames held for one user's open uploads
-MAX_FILE_BYTES = 1024 * 1024 * 1024  # one uploaded file (a stack is sent in chunks)
-MEM_CACHE_JOBS = 4  # finished jobs cached in memory (least recently used dropped)
+# Memory budget of the 4 GiB replica, worst case: all open uploads (1 GiB) + one
+# file being joined and decoded (<= 2 x 512 MiB) + 3 active and 2 cached jobs
+# (about 0.3 GB each for a 92-frame 700x1100 time-lapse with its masks) < 3.6 GB.
+MAX_ACTIVE_TOTAL = 3  # queued or running jobs on this replica
+MAX_UPLOAD_BYTES_PER_USER = 600 * 1024 * 1024  # held for one user's open uploads
+MAX_UPLOAD_BYTES_TOTAL = 1024 * 1024 * 1024  # held for ALL users' open uploads
+MAX_FILE_BYTES = 512 * 1024 * 1024  # one uploaded file (a stack is sent in chunks)
+MEM_CACHE_JOBS = 2  # finished jobs cached in memory (least recently used dropped)
 KEEP_JOBS_PER_USER = 20  # finished jobs kept in storage per user
 KEEP_DAYS = 14  # finished jobs older than this are deleted from storage
 HEARTBEAT_S = 30  # a running job refreshes its stored record this often
@@ -54,6 +57,38 @@ def _read_pip(name: str) -> List[str]:
 
 def _log(*a):
     print("[cell-tracker]", *a, file=sys.stderr, flush=True)
+
+
+# Errors a user can act on keep their own one-line message; anything else is
+# logged in full under an id, and the caller sees only that id.
+_USER_ERRORS = (ValueError, KeyError, PermissionError, RuntimeError, TimeoutError)
+
+
+def _user_errors(f):
+    import functools
+
+    @functools.wraps(f)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await f(*args, **kwargs)
+        except _USER_ERRORS as e:
+            msg = e.args[0] if isinstance(e, KeyError) and e.args else e
+            try:
+                clean = type(e)(_user_error(Exception(str(msg))))
+            except Exception:  # an exception type that takes other arguments
+                clean = RuntimeError(_user_error(Exception(str(msg))))
+            raise clean from None
+        except Exception:  # noqa: BLE001 — reported by id, logged in full
+            import traceback
+
+            eid = uuid.uuid4().hex[:8]
+            _log(f"error {eid} in {f.__name__}: {traceback.format_exc()}")
+            raise RuntimeError(
+                f"Internal error (id {eid}). Please try again; if it keeps "
+                "happening, report this id."
+            ) from None
+
+    return wrapper
 
 
 def _caller(context: Optional[Dict[str, Any]]) -> str:
@@ -161,6 +196,7 @@ class CellTracker:
 
     # ------------------------------------------------------------------ info
     @bioengine.method(context=True)
+    @_user_errors
     async def ping(self, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Service status."""
         _caller(context)
@@ -175,6 +211,7 @@ class CellTracker:
         }
 
     @bioengine.method(context=True)
+    @_user_errors
     async def list_models(
         self, context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
@@ -195,6 +232,7 @@ class CellTracker:
 
     # ------------------------------------------------------------------ data
     @bioengine.method(context=True)
+    @_user_errors
     async def create_dataset(
         self,
         name: str = Field("time-lapse", description="A name for the dataset."),
@@ -228,6 +266,7 @@ class CellTracker:
         return {"dataset_id": did}
 
     @bioengine.method(context=True)
+    @_user_errors
     async def add_frames(
         self,
         dataset_id: str = Field(..., description="From create_dataset."),
@@ -246,6 +285,7 @@ class CellTracker:
         return self._dataset_summary(ds, len(added))
 
     @bioengine.method(context=True)
+    @_user_errors
     async def add_file_chunk(
         self,
         dataset_id: str = Field(..., description="From create_dataset."),
@@ -263,12 +303,13 @@ class CellTracker:
         if not 0 <= index < total:
             raise ValueError(f"chunk {index} outside 0..{total - 1}")
         old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
-        if self._held_bytes(uid) - old + len(data) > MAX_UPLOAD_BYTES_PER_USER:
-            raise ValueError(
-                f"{name}: your open uploads would exceed "
-                f"{MAX_UPLOAD_BYTES_PER_USER // 2**20} MB. Start or discard a run first."
-            )
+        self._check_room(uid, name, len(data) - old)
         part = ds["parts"].setdefault(name, {"total": total, "chunks": {}})
+        if part["total"] != total:
+            raise ValueError(
+                f"{name}: chunk {index} says the file has {total} chunks, earlier "
+                f"chunks said {part['total']}. Start the upload of this file again."
+            )
         part["chunks"][index] = bytes(data)
         size = sum(len(c) for c in part["chunks"].values())
         if size > MAX_FILE_BYTES:
@@ -279,8 +320,11 @@ class CellTracker:
             )
         if len(part["chunks"]) < part["total"]:
             return {"received": len(part["chunks"]), "total": part["total"]}
-        blob = b"".join(part["chunks"][i] for i in range(part["total"]))
         ds["parts"].pop(name, None)
+        blob = bytearray()
+        for i in range(part["total"]):  # free each chunk as it is copied
+            blob += part["chunks"].pop(i)
+        blob = bytes(blob)
         added = self._add_file(ds, uid, name, blob)
         return {
             "received": total,
@@ -297,12 +341,7 @@ class CellTracker:
                 "shorter time-lapses."
             )
         arr = core.decode_frames(name, data)  # raises InputError naming the file
-        held = self._held_bytes(uid)
-        if held + arr.nbytes > MAX_UPLOAD_BYTES_PER_USER:
-            raise ValueError(
-                f"{name}: your open uploads would exceed "
-                f"{MAX_UPLOAD_BYTES_PER_USER // 2**20} MB. Start or discard a run first."
-            )
+        self._check_room(uid, name, arr.nbytes)
         added = []
         if arr.ndim == 2:
             ds["frames"][name] = arr
@@ -324,6 +363,7 @@ class CellTracker:
 
     # ------------------------------------------------------------------ jobs
     @bioengine.method(context=True)
+    @_user_errors
     async def start_tracking(
         self,
         dataset_id: str = Field(..., description="From create_dataset."),
@@ -399,6 +439,7 @@ class CellTracker:
         return {"job_id": job_id, "n_frames": len(names)}
 
     @bioengine.method(context=True)
+    @_user_errors
     async def cancel_job(
         self,
         job_id: str = Field(..., description="A queued or running job."),
@@ -423,6 +464,7 @@ class CellTracker:
         return {"job_id": job_id, "state": "cancelled"}
 
     @bioengine.method(context=True)
+    @_user_errors
     async def get_job(
         self,
         job_id: str = Field(..., description="From start_tracking."),
@@ -446,6 +488,7 @@ class CellTracker:
         return out
 
     @bioengine.method(context=True)
+    @_user_errors
     async def list_jobs(
         self, context: Optional[Dict[str, Any]] = None
     ) -> List[Dict[str, Any]]:
@@ -459,19 +502,34 @@ class CellTracker:
         keys = ("job_id", "state", "dataset", "model_id", "n_frames", "submitted_at")
         return [{k: j.get(k) for k in keys} for j in jobs.values()]
 
-    def _held_bytes(self, uid: str) -> int:
-        """Bytes held for this user's open uploads: decoded frames plus partial files."""
+    def _held_bytes(self, uid: Optional[str]) -> int:
+        """Bytes held for open uploads, decoded frames plus partial files: one
+        user's, or everyone's when uid is None."""
         n = 0
         for d in self._datasets.values():
-            if d["owner"] != uid:
+            if uid is not None and d["owner"] != uid:
                 continue
             n += sum(v.nbytes for v in d["frames"].values())
             n += sum(len(c) for p in d["parts"].values() for c in p["chunks"].values())
         return n
 
+    def _check_room(self, uid: str, name: str, extra: int) -> None:
+        if self._held_bytes(uid) + extra > MAX_UPLOAD_BYTES_PER_USER:
+            raise ValueError(
+                f"{name}: your open uploads would exceed "
+                f"{MAX_UPLOAD_BYTES_PER_USER // 2**20} MB. Start or discard a run first."
+            )
+        if self._held_bytes(None) + extra > MAX_UPLOAD_BYTES_TOTAL:
+            raise ValueError(
+                f"{name}: the service is holding too many uploads right now. "
+                "Try again in a few minutes."
+            )
+
     def _own_dataset(self, dataset_id: str, uid: str) -> Dict[str, Any]:
         """The caller's dataset. Another user's dataset reads exactly like a missing one."""
-        ds = self._datasets.get(dataset_id)
+        ds = None
+        if isinstance(dataset_id, str) and _DS_RE.match(dataset_id):
+            ds = self._datasets.get(dataset_id)
         if ds is None or ds.get("owner") != uid:
             raise KeyError(
                 f"Unknown dataset_id {dataset_id!r}: it was never created, already "
@@ -484,14 +542,24 @@ class CellTracker:
     async def _own_job(self, job_id: str, uid: str) -> Dict[str, Any]:
         """The caller's job, from memory or from storage. Another user's job reads
         exactly like a missing one: storage is looked up under the caller's own hash."""
+        import store
+
         oh = _ohash(uid)
+        if not isinstance(job_id, str) or not store.JOB_ID_RE.match(job_id):
+            # Only ids exactly as start_tracking makes them: no path can be smuggled
+            # into a storage key (e.g. "../<another user>/job-...").
+            raise KeyError(f"Unknown job_id {str(job_id)[:40]!r}.")
         j = self._jobs.get(job_id)
         if j is not None and j.get("owner_hash") == oh:
             j["_used"] = time.time()
             return j
         m = None
         if self._store is not None and j is None:
-            m = await self._store.get_meta(oh, str(job_id))
+            m = await self._store.get_meta(oh, job_id)
+            if m is not None and (
+                m.get("job_id") != job_id or m.get("owner_hash") != oh
+            ):
+                m = None
         if m is None:
             raise KeyError(
                 f"Unknown job_id {job_id!r}. Finished runs are kept for {KEEP_DAYS} days."
@@ -509,7 +577,7 @@ class CellTracker:
         async with self._lock:
             if job_id in self._jobs and "_masks" in self._jobs[job_id]:
                 return self._jobs[job_id]
-            oh = j["owner_hash"]
+            oh = _ohash(uid)  # the CALLER's folder, never a hash read from storage
             r = await self._store.get_results(oh, job_id)
             images = await self._store.get_inputs(oh, job_id)
             t = r["tables"]
@@ -576,11 +644,17 @@ class CellTracker:
             f"Model Runner failed 3 times: {type(last).__name__}: {last}"
         )
 
-    async def _heartbeat(self, j: Dict[str, Any]) -> None:
-        while j["state"] in ("queued", "running"):
+    async def _heartbeat(self, j: Dict[str, Any], stop: asyncio.Event) -> None:
+        # Stopped by the event, never cancelled: a cancel cannot stop a storage
+        # write already running in its thread, which could then land AFTER the
+        # final record and leave a finished job looking unfinished.
+        while j["state"] in ("queued", "running") and not stop.is_set():
             j["heartbeat"] = time.time()
             await self._save_meta(j)
-            await asyncio.sleep(HEARTBEAT_S)
+            try:
+                await asyncio.wait_for(stop.wait(), HEARTBEAT_S)
+            except asyncio.TimeoutError:
+                pass
 
     async def _resume_loop(self) -> None:
         """Pick up runs that no replica is working on (after a restart or a redeploy):
@@ -601,6 +675,10 @@ class CellTracker:
             if not job_id or not oh or job_id in self._jobs:
                 continue
             m = await self._store.get_meta(oh, job_id)
+            if m is not None and (
+                m.get("job_id") != job_id or m.get("owner_hash") != oh
+            ):
+                m = None
             if m is None or m.get("state") not in ("queued", "running"):
                 await self._store.clear_pending(job_id)
                 continue
@@ -640,6 +718,7 @@ class CellTracker:
 
         j = self._jobs[job_id]
         hb = None
+        hb_stop = asyncio.Event()
         try:
             if self._store is not None:
                 j["phase"] = "saving the frames"
@@ -654,7 +733,7 @@ class CellTracker:
                     await self._store.prune(
                         j["owner_hash"], KEEP_JOBS_PER_USER, KEEP_DAYS * 86400
                     )
-                    hb = self._spawn(self._heartbeat(j))
+                    hb = self._spawn(self._heartbeat(j, hb_stop))
                 except Exception as e:  # run anyway; only a restart could lose it
                     _log(f"could not store the frames of {job_id}: {e}")
             j["state"], j["phase"] = "running", "segmenting"
@@ -764,7 +843,11 @@ class CellTracker:
             j["completed_at"] = time.time()
         finally:
             if hb is not None:
-                hb.cancel()
+                hb_stop.set()
+                try:
+                    await hb  # its last write lands before the final one below
+                except Exception as e:
+                    _log(f"heartbeat of {job_id} ended with {e}")
             self._job_tasks.pop(job_id, None)
             if j["state"] in ("completed", "failed", "cancelled"):
                 await self._save_meta(j)
@@ -846,6 +929,7 @@ class CellTracker:
 
     # ------------------------------------------------------------------ results
     @bioengine.method(context=True)
+    @_user_errors
     async def get_cells(
         self,
         job_id: str = Field(..., description="A completed job."),
@@ -859,6 +943,7 @@ class CellTracker:
         return {"columns": cols, "data": {c: [r.get(c) for r in rows] for c in cols}}
 
     @bioengine.method(context=True)
+    @_user_errors
     async def get_tracks_table(
         self,
         job_id: str = Field(..., description="A completed job."),
@@ -873,6 +958,7 @@ class CellTracker:
         }
 
     @bioengine.method(context=True)
+    @_user_errors
     async def get_frame(
         self,
         job_id: str = Field(..., description="A completed job."),
@@ -892,6 +978,7 @@ class CellTracker:
         )
 
     @bioengine.method(context=True)
+    @_user_errors
     async def get_ctc_mask(
         self,
         job_id: str = Field(..., description="A completed job."),
@@ -910,6 +997,7 @@ class CellTracker:
         return buf.getvalue()
 
     @bioengine.method(context=True)
+    @_user_errors
     async def get_text_results(
         self,
         job_id: str = Field(..., description="A completed job."),
@@ -928,6 +1016,7 @@ class CellTracker:
         }
 
     @bioengine.method(context=True)
+    @_user_errors
     async def get_table(
         self,
         job_id: str = Field(..., description="A completed job."),
@@ -955,6 +1044,7 @@ class CellTracker:
         )
 
     @bioengine.method(context=True)
+    @_user_errors
     async def get_results_zip(
         self,
         job_id: str = Field(..., description="A completed job."),
@@ -968,6 +1058,7 @@ class CellTracker:
 
 
 # ---------------------------------------------------------------------- helpers
+_DS_RE = re.compile(r"^ds-[0-9a-f]{12}$")
 _HIDDEN = ("owner", "owner_hash", "frame_names", "heartbeat")
 
 

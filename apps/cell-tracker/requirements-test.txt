@@ -1,3 +1,4 @@
 # What the in-bundle suite needs beyond the CI image: the replica's own
 # runtime deps. CI installs this into a venv of this app's own.
 -r requirements-cell_tracker.txt
+pydantic>=2  # cell_tracker.py's Field; the suite imports it against a stub bioengine

@@ -103,7 +103,7 @@
       <input type="file" id="fileInput" multiple accept=".tif,.tiff,.png,.npy" hidden />
       <div id="drop" tabindex="0" role="button" aria-label="Choose time-lapse frames">
         <strong>Choose frames</strong> or drop them here<br/>
-        <span class="hint">A 2D time-lapse: one 2D file per frame (t000.tif, t001.tif, …) or one (T,Y,X) TIFF stack, single channel. Frames are ordered by file name. Z-stacks and multichannel images are refused. Up to 1 GB per file.</span>
+        <span class="hint">A 2D time-lapse: one 2D file per frame (t000.tif, t001.tif, …) or one (T,Y,X) TIFF stack, single channel. Frames are ordered by file name. Z-stacks and multichannel images are refused. Up to 512 MB per file.</span>
       </div>
       <div id="fileSummary" class="hint"></div>
       <div id="uploadProg" hidden>
@@ -235,7 +235,7 @@ const SERVICE_ID = params.get("ws_service_id") || "bioimage-io/cell-tracker"; //
 const URL_TOKEN = params.get("token") || "";
 const TOKEN_KEY = "cell-tracker:token", TOKEN_EXP = "cell-tracker:tokenExpiry";
 const CHUNK_BYTES = 8 * 1024 * 1024;     // a file larger than this is sent in chunks
-let MAX_FILE_BYTES = 1024 * 1024 * 1024; // updated from the service's ping
+let MAX_FILE_BYTES = 512 * 1024 * 1024; // updated from the service's ping
 const TOKEN_TTL_MS = 3 * 3600 * 1000;
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -256,7 +256,6 @@ function setStatus(kind, msg) {
   $("statusLine").className = kind === "err" ? "err" : "";
   $("status").textContent = msg;
 }
-function fmtErr(e) { return (e && (e.stack || e.message)) ? String(e.stack || e.message) : String(e); }
 // The one line a user needs from a (possibly remote) error: its last "XxxError: message" line.
 function userMsg(e) {
   const text = String((e && e.message) || e || "");
@@ -271,7 +270,10 @@ function isServiceMissing(e) { return /Service not found|not connected|Target pe
 function showError(title, msg, err) {
   $("modalTitle").textContent = title;
   $("modalMsg").textContent = [msg, err ? userMsg(err) : ""].filter(Boolean).join(" ");
-  $("modalDetail").textContent = err ? fmtErr(err) : "";
+  // Never the remote traceback: only the readable line, with when it happened, for a
+  // report. The full error goes to the browser console for whoever debugs.
+  $("modalDetail").textContent = err ? `${new Date().toISOString()} · ${title} · ${userMsg(err)}` : "";
+  if (err) console.error(title, err);
   $("modal").hidden = false;
 }
 $("modalClose").onclick = () => { $("modal").hidden = true; };

@@ -20,6 +20,7 @@ import gzip
 import hashlib
 import io
 import json
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -30,6 +31,23 @@ CHUNK_BYTES = 16 * 1024 * 1024  # keeps each object well inside one upload reque
 
 def owner_hash(uid: str) -> str:
     return hashlib.sha256(uid.encode("utf-8")).hexdigest()[:20]
+
+
+JOB_ID_RE = re.compile(r"^job-[0-9a-f]{12}$")
+OWNER_HASH_RE = re.compile(r"^[0-9a-f]{20}$")
+
+
+def check_job_id(job_id: Any) -> str:
+    """A job id exactly as start_tracking makes it; anything else is refused."""
+    if not isinstance(job_id, str) or not JOB_ID_RE.match(job_id):
+        raise KeyError(f"Unknown job_id {str(job_id)[:40]!r}.")
+    return job_id
+
+
+def check_owner_hash(oh: Any) -> str:
+    if not isinstance(oh, str) or not OWNER_HASH_RE.match(oh):
+        raise ValueError("bad owner hash")
+    return oh
 
 
 def frames_per_chunk(frame: np.ndarray) -> int:
@@ -55,10 +73,12 @@ class JobStore:
 
     # ---------------------------------------------------------------- paths
     def _dir(self, oh: str, job_id: str) -> str:
-        return f"{self.root}/jobs/{oh}/{job_id}"
+        # Both parts are checked, so no request can climb out of its own folder
+        # (the storage service normalises "a/../b" before it looks anything up).
+        return f"{self.root}/jobs/{check_owner_hash(oh)}/{check_job_id(job_id)}"
 
     def _pending(self, job_id: str) -> str:
-        return f"{self.root}/pending/{job_id}.json"
+        return f"{self.root}/pending/{check_job_id(job_id)}.json"
 
     # ---------------------------------------------------------------- meta
     async def put_meta(self, oh: str, meta: Dict[str, Any]) -> None:
@@ -73,9 +93,12 @@ class JobStore:
 
     async def list_metas(self, oh: str) -> List[Dict[str, Any]]:
         out = []
-        for name in await self.b.list(f"{self.root}/jobs/{oh}"):
+        for name in await self.b.list(f"{self.root}/jobs/{check_owner_hash(oh)}"):
+            name = name.rstrip("/")
+            if not JOB_ID_RE.match(name):
+                continue
             m = await self.get_meta(oh, name)
-            if m is not None:
+            if m is not None and m.get("job_id") == name:
                 out.append(m)
         return out
 
@@ -93,8 +116,13 @@ class JobStore:
         out = []
         for name in await self.b.list(f"{self.root}/pending"):
             raw = await self.b.get(f"{self.root}/pending/{name}")
-            if raw is not None:
-                out.append(json.loads(raw))
+            if raw is None:
+                continue
+            p = json.loads(raw)
+            if JOB_ID_RE.match(str(p.get("job_id"))) and OWNER_HASH_RE.match(
+                str(p.get("owner_hash"))
+            ):
+                out.append(p)
         return out
 
     # ---------------------------------------------------------------- arrays

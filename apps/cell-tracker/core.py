@@ -579,7 +579,7 @@ def decode_frames(name: str, data: bytes) -> np.ndarray:
             raise InputError(
                 f"{name}: expected a 2D frame or a (T,Y,X) array, got shape {list(arr.shape)}."
             )
-        return arr
+        return _check_frame_shape(name, arr)
     if data[:4] in _TIFF_MAGIC:
         import tifffile
 
@@ -590,7 +590,7 @@ def decode_frames(name: str, data: bytes) -> np.ndarray:
                 arr = series.asarray()
         except Exception as e:
             raise InputError(f"{name} is not a readable TIFF ({e}).") from None
-        return _check_axes(name, arr, axes)
+        return _check_frame_shape(name, _check_axes(name, arr, axes))
     from PIL import Image, UnidentifiedImageError
 
     try:
@@ -601,6 +601,25 @@ def decode_frames(name: str, data: bytes) -> np.ndarray:
         arr = _to_gray(arr)
     if arr.ndim != 2:
         raise InputError(f"{name}: expected a 2D image, got shape {list(arr.shape)}.")
+    return _check_frame_shape(name, arr)
+
+
+MIN_SIDE = 16  # px; a "frame" narrower than this is a channel or a mis-read axis
+
+
+def _check_frame_shape(name: str, arr: np.ndarray) -> np.ndarray:
+    """Last guard for layouts no metadata names: a trailing axis of 2-4 is channels
+    (Y,X,C), not image width, and a frame a few pixels wide is never a real one."""
+    if arr.ndim == 3 and arr.shape[-1] <= 4:
+        raise InputError(
+            f"{name} has {arr.shape[-1]} channels (shape {list(arr.shape)}, channels last), "
+            "not time points. Upload a single channel: one 2D frame per time point."
+        )
+    if min(arr.shape[-2:]) < MIN_SIDE:
+        raise InputError(
+            f"{name}: frames of {arr.shape[-2]} x {arr.shape[-1]} px are too small to "
+            "be a microscopy image; check the axis order (expected (T,Y,X) or (Y,X))."
+        )
     return arr
 
 

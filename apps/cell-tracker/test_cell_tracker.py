@@ -87,13 +87,13 @@ def test_rgb_png_becomes_gray():
     from PIL import Image
 
     b = io.BytesIO()
-    Image.fromarray(np.full((10, 12, 3), 90, np.uint8)).save(b, format="PNG")
+    Image.fromarray(np.full((20, 24, 3), 90, np.uint8)).save(b, format="PNG")
     out = core.decode_frames("c.png", b.getvalue())
-    assert out.shape == (10, 12) and float(out.mean()) == pytest.approx(90)
+    assert out.shape == (20, 24) and float(out.mean()) == pytest.approx(90)
 
 
 def test_npy_stack_and_frame():
-    for arr in (np.ones((3, 8, 8), np.float32), np.ones((8, 8), np.uint16)):
+    for arr in (np.ones((3, 32, 32), np.float32), np.ones((32, 32), np.uint16)):
         b = io.BytesIO()
         np.save(b, arr)
         assert core.decode_frames("a.npy", b.getvalue()).shape == arr.shape
@@ -152,14 +152,18 @@ def test_inputs_and_results_round_trip_in_chunks(monkeypatch):
     oh = store.owner_hash("alice")
     imgs = [np.full((16, 16), i, np.uint16) for i in range(7)]
     masks = [np.full((16, 16), i + 1, np.uint16) for i in range(7)]
-    assert run(s.put_inputs(oh, "job-1", imgs)) == 3
+    assert run(s.put_inputs(oh, "job-000000000001", imgs)) == 3
     run(
         s.put_results(
-            oh, "job-1", masks, masks, {"cells": [{"a": 1}], "res_track": "1 0 6 0"}
+            oh,
+            "job-000000000001",
+            masks,
+            masks,
+            {"cells": [{"a": 1}], "res_track": "1 0 6 0"},
         )
     )
-    back = run(s.get_inputs(oh, "job-1"))
-    r = run(s.get_results(oh, "job-1"))
+    back = run(s.get_inputs(oh, "job-000000000001"))
+    r = run(s.get_results(oh, "job-000000000001"))
     assert [int(x[0, 0]) for x in back] == list(range(7))
     assert [int(x[0, 0]) for x in r["masks"]] == list(range(1, 8))
     assert r["tables"]["res_track"] == "1 0 6 0"
@@ -169,10 +173,10 @@ def test_another_users_job_is_invisible():
     b = MemBackend()
     s = store.JobStore(b)
     a, z = store.owner_hash("alice"), store.owner_hash("zoe")
-    run(s.put_meta(a, {"job_id": "job-a", "state": "completed"}))
-    assert run(s.get_meta(z, "job-a")) is None
+    run(s.put_meta(a, {"job_id": "job-00000000000a", "state": "completed"}))
+    assert run(s.get_meta(z, "job-00000000000a")) is None
     assert run(s.list_metas(z)) == []
-    assert [m["job_id"] for m in run(s.list_metas(a))] == ["job-a"]
+    assert [m["job_id"] for m in run(s.list_metas(a))] == ["job-00000000000a"]
 
 
 def test_prune_keeps_newest_by_completion_and_never_unfinished():
@@ -186,7 +190,7 @@ def test_prune_keeps_newest_by_completion_and_never_unfinished():
             s.put_meta(
                 oh,
                 {
-                    "job_id": f"job-{i}",
+                    "job_id": f"job-{i:012d}",
                     "state": "completed",
                     "submitted_at": now - 100 + i,
                     "completed_at": done_at,
@@ -195,28 +199,299 @@ def test_prune_keeps_newest_by_completion_and_never_unfinished():
         )
     run(
         s.put_meta(
-            oh, {"job_id": "job-5", "state": "running", "submitted_at": now - 99}
+            oh,
+            {
+                "job_id": "job-000000000005",
+                "state": "running",
+                "submitted_at": now - 99,
+            },
         )
     )
     dropped = run(s.prune(oh, keep=2, max_age_s=10_000, now=now))
-    assert dropped == ["job-3", "job-4"]  # the two that finished EARLIEST
+    assert dropped == [
+        "job-000000000003",
+        "job-000000000004",
+    ]  # the two that finished EARLIEST
     left = sorted(m["job_id"] for m in run(s.list_metas(oh)))
-    assert left == ["job-1", "job-2", "job-5"]
+    assert left == ["job-000000000001", "job-000000000002", "job-000000000005"]
 
 
 def test_prune_by_age():
     b = MemBackend()
     s = store.JobStore(b)
     oh = store.owner_hash("bob")
-    run(s.put_meta(oh, {"job_id": "old", "state": "failed", "completed_at": 0.0}))
-    run(s.put_meta(oh, {"job_id": "new", "state": "completed", "completed_at": 99.0}))
-    assert run(s.prune(oh, keep=10, max_age_s=50, now=100.0)) == ["old"]
+    run(
+        s.put_meta(
+            oh, {"job_id": "job-0000000000aa", "state": "failed", "completed_at": 0.0}
+        )
+    )
+    run(
+        s.put_meta(
+            oh,
+            {"job_id": "job-0000000000bb", "state": "completed", "completed_at": 99.0},
+        )
+    )
+    assert run(s.prune(oh, keep=10, max_age_s=50, now=100.0)) == ["job-0000000000aa"]
 
 
 def test_pending_marks():
     b = MemBackend()
     s = store.JobStore(b)
-    run(s.mark_pending("h1", "job-x"))
-    assert [p["job_id"] for p in run(s.list_pending())] == ["job-x"]
-    run(s.clear_pending("job-x"))
+    run(s.mark_pending(store.owner_hash("u"), "job-0000000000ff"))
+    assert [p["job_id"] for p in run(s.list_pending())] == ["job-0000000000ff"]
+    run(s.clear_pending("job-0000000000ff"))
     assert run(s.list_pending()) == []
+
+
+# ------------------------------------------------- review round 1, finding 2
+def test_channel_last_tiff_without_metadata_is_refused():
+    raw = io.BytesIO()
+    tifffile.imwrite(raw, np.zeros((64, 64, 2), np.uint16), metadata=None)
+    with pytest.raises(core.InputError, match="2 channels"):
+        core.decode_frames("yxc.tif", raw.getvalue())
+
+
+def test_channel_last_npy_is_refused():
+    b = io.BytesIO()
+    np.save(b, np.zeros((64, 64, 2), np.uint16))
+    with pytest.raises(core.InputError, match="2 channels"):
+        core.decode_frames("yxc.npy", b.getvalue())
+
+
+def test_tiny_frames_are_refused():
+    b = io.BytesIO()
+    np.save(b, np.zeros((5, 64, 8), np.uint16))
+    with pytest.raises(core.InputError, match="too small"):
+        core.decode_frames("thin.npy", b.getvalue())
+
+
+# ------------------------------------------- review round 1, findings 1 and 3
+class NormBackend(MemBackend):
+    """Normalises keys like the storage service does (posixpath.normpath), so
+    "jobs/<mine>/../<theirs>/job-x" really reaches the other user's folder."""
+
+    @staticmethod
+    def _n(path):
+        import posixpath
+
+        return posixpath.normpath(path)
+
+    async def put(self, path, data):
+        await super().put(self._n(path), data)
+
+    async def get(self, path):
+        return await super().get(self._n(path))
+
+    async def list(self, path):
+        return await super().list(self._n(path))
+
+    async def remove(self, path):
+        await super().remove(self._n(path))
+
+
+@pytest.fixture()
+def ct_module(monkeypatch):
+    """cell_tracker imported against a stub bioengine: the decorators only mark."""
+    import importlib
+    import sys
+    import types
+
+    stub = types.ModuleType("bioengine")
+    ident = lambda *a, **k: (a[0] if a and callable(a[0]) and not k else (lambda f: f))
+    stub.app = ident
+    stub.method = ident
+    stub.async_init = lambda f: f
+    stub.smoke_test = lambda f: f
+    monkeypatch.setitem(sys.modules, "bioengine", stub)
+    sys.modules.pop("cell_tracker", None)
+    mod = importlib.import_module("cell_tracker")
+    yield mod
+    sys.modules.pop("cell_tracker", None)
+
+
+def _ctx(uid):
+    return {"user": {"id": uid, "is_anonymous": False}}
+
+
+def _victim(ct_module):
+    """User A's finished job, stored the way _run stores it."""
+    t = ct_module.CellTracker.__new__(ct_module.CellTracker)
+    t.__init__()
+    t._store = store.JobStore(NormBackend(), root="r")
+    ha, jid = store.owner_hash("user-a"), "job-aaaaaaaaaaaa"
+    meta = {
+        "job_id": jid,
+        "owner_hash": ha,
+        "state": "completed",
+        "dataset": "A's private dataset",
+        "display": [0, 1],
+        "n_frames": 1,
+        "model_id": "some-model",
+        "params": {"tracker": "lap"},
+        "frame_names": ["t000.tif"],
+        "stats": {},
+        "submitted_at": 1.0,
+        "completed_at": 2.0,
+    }
+    img = [np.ones((32, 32), np.uint16)]
+    tables = {k: [] for k in ("cells", "tracks", "segments", "ctc_tracks")}
+    tables["res_track"] = ""  # the text of res_track.txt
+    run(t._store.put_meta(ha, meta))
+    run(t._store.put_inputs(ha, jid, img))
+    run(t._store.put_results(ha, jid, img, img, tables))
+    return t, ha, jid
+
+
+TRAVERSALS = [
+    "../{ha}/job-aaaaaaaaaaaa",
+    "job-aaaaaaaaaaaa/../../{ha}/job-aaaaaaaaaaaa",
+    "/../{ha}/job-aaaaaaaaaaaa",
+]
+
+
+@pytest.mark.parametrize("pattern", TRAVERSALS)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda t, j, c: t.get_job(job_id=j, context=c),
+        lambda t, j, c: t.cancel_job(job_id=j, context=c),
+        lambda t, j, c: t.get_cells(job_id=j, context=c),
+        lambda t, j, c: t.get_frame(job_id=j, frame=0, context=c),
+        lambda t, j, c: t.get_results_zip(job_id=j, context=c),
+    ],
+    ids=["get_job", "cancel_job", "get_cells", "get_frame", "get_results_zip"],
+)
+def test_a_path_in_job_id_never_reaches_another_users_job(ct_module, pattern, call):
+    t, ha, jid = _victim(ct_module)
+    with pytest.raises(KeyError):
+        run(call(t, pattern.format(ha=ha), _ctx("user-b")))
+    assert run(t._store.get_meta(ha, jid))["state"] == "completed"  # nothing written
+
+
+def test_the_owner_still_reads_the_job(ct_module):
+    t, ha, jid = _victim(ct_module)
+    assert run(t.get_job(job_id=jid, context=_ctx("user-a")))["state"] == "completed"
+    # the stored job is complete enough that every reader works for its owner, so
+    # a refusal of user B in the test above is about access, not a broken fixture
+    run(t.get_cells(job_id=jid, context=_ctx("user-a")))
+    run(t.get_frame(job_id=jid, frame=0, context=_ctx("user-a")))
+    run(t.get_results_zip(job_id=jid, context=_ctx("user-a")))
+    with pytest.raises(KeyError):
+        run(t.get_job(job_id=jid, context=_ctx("user-b")))
+
+
+def test_store_refuses_a_path_in_ids():
+    s = store.JobStore(NormBackend(), root="r")
+    with pytest.raises(KeyError):
+        run(s.get_meta(store.owner_hash("b"), "../x/job-aaaaaaaaaaaa"))
+    with pytest.raises(ValueError):
+        run(s.get_meta("../" + store.owner_hash("a"), "job-aaaaaaaaaaaa"))
+
+
+def test_unexpected_errors_reach_the_caller_as_an_id_only(ct_module):
+    @ct_module._user_errors
+    async def boom():
+        raise ZeroDivisionError("secret internals")
+
+    with pytest.raises(RuntimeError) as e:
+        run(boom())
+    assert "Internal error (id " in str(e.value)
+    assert "secret" not in str(e.value) and "Traceback" not in str(e.value)
+
+
+def test_user_errors_keep_their_one_line(ct_module):
+    @ct_module._user_errors
+    async def bad():
+        raise KeyError("Unknown job_id 'x'.")
+
+    with pytest.raises(KeyError) as e:
+        run(bad())
+    assert e.value.args[0] == "Unknown job_id 'x'."
+
+
+def test_inconsistent_chunk_totals_are_a_clear_error(ct_module):
+    t = ct_module.CellTracker()
+    c = _ctx("user-a")
+    d = run(t.create_dataset(name="x", context=c))["dataset_id"]
+    run(
+        t.add_file_chunk(
+            dataset_id=d, name="s.tif", index=0, total=3, data=b"ab", context=c
+        )
+    )
+    with pytest.raises(ValueError, match="earlier chunks said 3"):
+        run(
+            t.add_file_chunk(
+                dataset_id=d, name="s.tif", index=1, total=2, data=b"cd", context=c
+            )
+        )
+
+
+def test_uploads_of_all_users_together_are_capped(ct_module, monkeypatch):
+    monkeypatch.setattr(ct_module, "MAX_UPLOAD_BYTES_TOTAL", 10)
+    t = ct_module.CellTracker()
+    for u in ("user-a", "user-b"):
+        d = run(t.create_dataset(name="x", context=_ctx(u)))["dataset_id"]
+        if u == "user-a":
+            run(
+                t.add_file_chunk(
+                    dataset_id=d,
+                    name="s",
+                    index=0,
+                    total=2,
+                    data=b"x" * 8,
+                    context=_ctx(u),
+                )
+            )
+    with pytest.raises(ValueError, match="too many uploads"):
+        run(
+            t.add_file_chunk(
+                dataset_id=d,
+                name="s",
+                index=0,
+                total=2,
+                data=b"x" * 8,
+                context=_ctx("user-b"),
+            )
+        )
+
+
+class SlowThreadBackend(MemBackend):
+    """Writes inside a worker thread after a delay, as the real storage client does,
+    so a write can still land after the coroutine that started it was cancelled.
+    The first write is slow and later ones fast: the heartbeat's write outlives the
+    final one unless the final one waits for it."""
+
+    def __init__(self):
+        super().__init__()
+        self.delays = [1.0]
+
+    async def put(self, path, data):
+        import time as _t
+
+        delay = self.delays.pop(0) if self.delays else 0.05
+
+        def slow():
+            _t.sleep(delay)
+            self.files[path] = bytes(data)
+
+        await asyncio.to_thread(slow)
+
+
+def test_a_heartbeat_write_never_lands_after_the_final_record(ct_module):
+    t = ct_module.CellTracker()
+    t._store = store.JobStore(SlowThreadBackend(), root="r")
+    oh, jid = store.owner_hash("user-a"), "job-0000000000cc"
+    j = {"job_id": jid, "owner_hash": oh, "state": "running"}
+
+    async def scenario():
+        stop = asyncio.Event()
+        hb = asyncio.create_task(t._heartbeat(j, stop))
+        await asyncio.sleep(0.05)  # the heartbeat's write is now in its thread
+        j["state"] = "completed"
+        stop.set()
+        await hb
+        await t._save_meta(j)
+        await asyncio.sleep(1.5)  # anything still in flight lands now
+
+    run(scenario())
+    assert run(t._store.get_meta(oh, jid))["state"] == "completed"
