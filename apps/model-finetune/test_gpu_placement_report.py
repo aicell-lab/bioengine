@@ -489,3 +489,212 @@ def test_the_declaration_this_row_is_about_is_unchanged() -> None:
         src = (here / name).read_text()
         assert "gpu_memory_mb=-1" in src, f"{name}: the -1 declaration is gone"
         assert "min_replicas" in src, f"{name}: control — the autoscaling block moved"
+
+
+# === A trainer that needs no GPU at all ===
+#
+# `reason_code` is published as "the code start_training would refuse with", so a
+# page can grey a model out without attempting a call. For a trainer declaring
+# `min_gpu_memory_mb: 0` that contract was broken in one direction only: the
+# capabilities call refused with `no_gpu` while `start_training` trained the model
+# to COMPLETED. Measured on a shared cluster, then confirmed from source: the
+# `no_gpu` branch never looked at how much memory the model actually asks for.
+#
+# The reason it depended on a shape the author is free to choose is
+# `RemoteTrainer.gpu_memory_info` (trainers.py): a `describe()` that OMITS `gpu`
+# and declares 0 MB is synthesised into `{"available": True, "total_mb": 0}` and
+# fits, while a `describe()` that honestly reports `gpu: {"available": False}` is
+# passed through and hits the refusal. The honest shape was the broken one.
+
+
+def _one_external_trainer(
+    monkeypatch, *, min_gpu_memory_mb, describe, name="toy", model_type="toy-small"
+):
+    """A worker whose ONLY trainer is external, and whose `describe()` is *describe*.
+
+    Deliberately routed through the real registry and the real
+    ``RemoteTrainer.gpu_memory_info`` — only ``ping`` is stubbed. Patching
+    ``_runtime_gpu_memory`` instead would hand the entry a dict of the test's own
+    making and could not see the synthesis step above, which is half of why the
+    two ``describe()`` shapes disagreed.
+
+    Every built-in is left out of ``_enabled_backends``, so the GPU probe and the
+    store probe are asked once, about this trainer, and no case here depends on a
+    built-in's VRAM table.
+    """
+    import json
+
+    import trainers
+
+    monkeypatch.setenv(
+        trainers.ENV_TRAINERS,
+        json.dumps(
+            [
+                {
+                    "name": name,
+                    "service": "ws-test/toy-trainer",
+                    "model_types": [model_type],
+                    "min_gpu_memory_mb": min_gpu_memory_mb,
+                }
+            ]
+        ),
+    )
+    # THE ALLOW-LIST HAS TO NAME IT, and leaving it unset is not neutral: unset
+    # means "built-ins only", so an external trainer is refused
+    # `trainer_not_allowlisted` and that refusal is applied AFTER the GPU arms and
+    # overwrites them. Measured while writing these cases — with the allow-list
+    # unset every record below came back `trainer_not_allowlisted` whatever its
+    # `describe()` said, and the shapes-agree case PASSED because both sides were
+    # equally wrong. `_external_record` asserts against that, since a harness
+    # mistake that makes an equality hold is invisible in the result.
+    monkeypatch.setenv(trainers.ENV_ALLOWLIST, name)
+
+    async def _ping(self):
+        return dict(describe)
+
+    monkeypatch.setattr(trainers.RemoteTrainer, "ping", _ping)
+
+    cls = _entry_class()
+    inst = object.__new__(cls)
+    inst._enabled_backends = set()
+    inst.declared_gpu_memory_mb = None
+    inst.declared_gpu_device = None
+
+    async def _no_store(self, backend):
+        return {}  # "could not ask" — keeps these cases about the GPU arm only
+
+    monkeypatch.setattr(cls, "_backend_store_view", _no_store)
+    monkeypatch.setattr(cls, "_training_parameter_schema", lambda self: [])
+    monkeypatch.setattr(cls, "_training_refusal", lambda self: None)
+    return cls, inst, name
+
+
+def _external_record(monkeypatch, **kw):
+    """The one model record the external trainer contributes."""
+    import asyncio
+
+    cls, inst, name = _one_external_trainer(monkeypatch, **kw)
+    caps = asyncio.run(cls.get_training_capabilities.__get__(inst)())
+    mine = [m for m in caps["models"] if m["backend"] == name]
+    assert len(mine) == 1, f"expected one record for {name!r}, got {mine}"
+    rec = mine[0]
+    # Controls on the harness itself, not on the behaviour under test: each one
+    # names a way every case here could read the same answer for a reason that
+    # has nothing to do with the GPU arms.
+    assert rec["allowlisted"] is True, f"the allow-list refused the trainer: {rec}"
+    assert (
+        rec["reason_code"] != trainers_mod().RefusalCode.TRAINER_NOT_ALLOWLISTED
+    ), f"allow-list refusal reached the verdict: {rec}"
+    assert (
+        rec["reason_code"] != trainers_mod().RefusalCode.TRAINER_NOT_DEPLOYED
+    ), f"the trainer was not registered at all: {rec}"
+    assert rec["source"] == "detected", (
+        "the GPU view did not come from the trainer's own describe(), so these "
+        f"cases would not be about it: {rec}"
+    )
+    return rec
+
+
+def trainers_mod():
+    import trainers
+
+    return trainers
+
+
+_GPU_ABSENT = {"available": False, "total_mb": 0, "device_name": "cpu"}
+"""The honest shape: the trainer says outright that it has no GPU."""
+
+
+def test_a_cpu_only_trainer_reporting_no_gpu_is_trainable(monkeypatch) -> None:
+    """The reported defect. A trainer asking for 0 MB does not need a GPU, so
+    having none cannot be a reason to refuse it."""
+    import trainers
+
+    rec = _external_record(
+        monkeypatch, min_gpu_memory_mb=0, describe={"gpu": dict(_GPU_ABSENT)}
+    )
+    assert rec["min_gpu_memory_mb"] == 0, "control: the 0 MB declaration was read"
+    assert rec["trainable"] is True, f"refused a 0 MB trainer: {rec}"
+    assert rec["reason_code"] is None
+    assert rec["reason_code"] != trainers.RefusalCode.NO_GPU
+
+
+def test_a_cpu_only_trainer_omitting_the_gpu_key_is_trainable_too(monkeypatch) -> None:
+    """The shape that already worked, kept as the other half of the pair.
+
+    On its own this case passes both before and after the change, so it proves
+    nothing about the fix — it is here so the comparison below has a side that is
+    known good, and so a future change that breaks the synthesis in
+    ``gpu_memory_info`` is caught rather than silently making both shapes refuse.
+    """
+    rec = _external_record(monkeypatch, min_gpu_memory_mb=0, describe={})
+    assert rec["trainable"] is True, f"refused a 0 MB trainer: {rec}"
+    assert rec["reason_code"] is None
+
+
+def test_the_two_describe_shapes_give_the_SAME_verdict(monkeypatch) -> None:
+    """The actual contract, stated as the equality it is.
+
+    Whether a CPU-only trainer omits ``gpu`` or reports ``available: false`` is
+    an authoring choice the README leaves open, so the two cannot disagree about
+    whether the model can be trained. Asserting the pair together is what makes
+    this a statement about the contract rather than about one branch.
+    """
+    absent = _external_record(
+        monkeypatch, min_gpu_memory_mb=0, describe={"gpu": dict(_GPU_ABSENT)}
+    )
+    omitted = _external_record(monkeypatch, min_gpu_memory_mb=0, describe={})
+    assert (absent["trainable"], absent["reason_code"]) == (
+        omitted["trainable"],
+        omitted["reason_code"],
+    ), (
+        "the two documented describe() shapes for a CPU-only trainer disagree: "
+        f"reporting no GPU gave {absent['trainable']}/{absent['reason_code']}, "
+        f"omitting the key gave {omitted['trainable']}/{omitted['reason_code']}"
+    )
+
+
+def test_PARTNER_a_trainer_that_DOES_need_memory_still_reads_no_gpu(
+    monkeypatch,
+) -> None:
+    """The half without which the three cases above pass for the wrong reason.
+
+    Deleting the ``no_gpu`` branch outright, or making it unconditional on the
+    requirement, would satisfy every assertion above. ``no_gpu`` still has to be
+    the answer for a model that genuinely asks for video memory on a runtime that
+    has none — and it must be that code, not the insufficient-memory one, because
+    a page tells the user to find a GPU rather than a bigger GPU.
+    """
+    import trainers
+
+    rec = _external_record(
+        monkeypatch, min_gpu_memory_mb=8000, describe={"gpu": dict(_GPU_ABSENT)}
+    )
+    assert rec["trainable"] is False, f"a 8000 MB trainer on no GPU was offered: {rec}"
+    assert rec["reason_code"] == trainers.RefusalCode.NO_GPU, (
+        "a trainer that needs memory on a GPU-less runtime must still read no_gpu, "
+        f"got {rec['reason_code']}"
+    )
+
+
+def test_PARTNER_a_real_gpu_too_small_still_reads_insufficient_memory(
+    monkeypatch,
+) -> None:
+    """And the branch below the one being changed must keep its own answer.
+
+    A present-but-too-small GPU is a different user action (a bigger card) from no
+    GPU at all, so the two codes must not collapse into one. Without this, moving
+    the requirement test into the ``no_gpu`` branch would go unnoticed.
+    """
+    import trainers
+
+    rec = _external_record(
+        monkeypatch,
+        min_gpu_memory_mb=8000,
+        describe={"gpu": {"available": True, "total_mb": 2000, "device_name": "small"}},
+    )
+    assert rec["trainable"] is False
+    assert rec["reason_code"] == trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY, (
+        f"a present 2000 MB GPU must read insufficient_gpu_memory, got "
+        f"{rec['reason_code']}"
+    )
