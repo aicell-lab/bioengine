@@ -173,7 +173,7 @@ def _runtime(cls):
 
 
 def test_the_class_itself_defines_the_stock_base_helper(runtime_cls):
-    """DONE WHEN 2 — on the CLASS, which is what a per-instance stub cannot fake.
+    """The helper is on the CLASS, which is what a per-instance stub cannot fake.
 
     ``hasattr(instance, ...)`` is satisfied by any suite that assigns the attribute, so
     this reads ``vars(cls)``: delete the method again and this fails by name, while every
@@ -201,14 +201,15 @@ def test_the_helper_takes_the_model_type_the_call_site_passes(runtime_cls):
 
 @pytest.mark.asyncio
 async def test_a_stock_initialised_deposit_runs_to_completion(runtime_cls):
-    """DONE WHEN 1 and 3 together, and the arm that is RED before the fix.
+    """The stock path completes AND records its measurement -- the arm that is RED
+    before the fix.
 
     No ``_base_state_dict`` on the instance, a session with no ``init_checkpoint.pt``:
     the branch can only complete if the class supplies the method. Before the fix this
     raises ``AttributeError: 'CellposeRuntime' object has no attribute
     '_base_state_dict'``, which is the production failure verbatim.
 
-    The three field assertions are clause 3: the path must not be closed by skipping the
+    The three field assertions matter too: the path must not pass by skipping the
     measurement it exists to take. A fix that caught the AttributeError and left
     ``l2_from_base`` null would satisfy "runs to completion" and fail here.
     """
