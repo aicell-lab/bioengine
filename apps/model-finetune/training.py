@@ -3084,6 +3084,7 @@ RUN_CONFIG_FIELDS = (
     "n_epochs",
     "batch_size",
     "learning_rate",
+    "freeze_batchnorm",
     "diam_mean",
     "val_fraction",
     "n_samples",

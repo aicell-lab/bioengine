@@ -3190,6 +3190,16 @@ class EntryApp:
         ),
         batch_size: int = Field(1, ge=1, description="Training batch size."),
         learning_rate: float = Field(1e-5, gt=0, description="AdamW learning rate."),
+        freeze_batchnorm: bool = Field(
+            False,
+            description="micro-sam only: keep every BatchNorm layer in eval mode "
+            "while training, so the base model's running mean and variance are "
+            "used and never updated (the layers' affine weights still train). In "
+            "micro-sam only the AIS decoder has BatchNorm. At a small batch size, "
+            "train-mode BatchNorm replaces the base model's statistics with those "
+            "of the few patches it sees. The run's status reports how many layers "
+            "were frozen, and the run fails if their statistics changed anyway.",
+        ),
         val_fraction: float = Field(
             0.2, ge=0.0, le=0.9, description="Val split fraction when val is omitted."
         ),
@@ -3369,6 +3379,20 @@ class EntryApp:
                 code=trainers.RefusalCode.FIXED_TILE_SIZE,
             )
 
+        # A trainer that does not take the option would train with BatchNorm
+        # in train mode while the request asked otherwise, so it is refused
+        # rather than ignored.
+        if freeze_batchnorm and "freeze_batchnorm" not in trainer_spec.training_params:
+            supported = trainers.training_param_trainers(
+                t.spec for t in registry.trainers()
+            ).get("freeze_batchnorm", [])
+            raise trainers.TrainingRequestRefused(
+                f"freeze_batchnorm is not supported by the {trainer_spec.name} "
+                f"trainer that trains {model_type}. Trainers that support it: "
+                f"{', '.join(supported) or 'none'}.",
+                code=trainers.RefusalCode.FEATURE_UNSUPPORTED,
+            )
+
         pool_provenance = None
         if init_from_pool:
             init_checkpoint, pool_provenance = await self._resolve_pool_init(
@@ -3459,6 +3483,7 @@ class EntryApp:
             n_objects_per_batch=n_objects_per_batch,
             batch_size=batch_size,
             learning_rate=learning_rate,
+            freeze_batchnorm=bool(freeze_batchnorm),
             diam_mean=diam_mean,
             val_fraction=val_fraction,
             n_samples=n_samples,

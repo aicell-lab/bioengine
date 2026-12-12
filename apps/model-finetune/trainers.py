@@ -349,7 +349,8 @@ MICROSAM = TrainerSpec(
             FEATURE_AUTOMATIC_SEGMENTATION,
         }
     ),
-    training_params=_COMMON_PARAMS + ("n_objects_per_batch", "patch_size"),
+    training_params=_COMMON_PARAMS
+    + ("n_objects_per_batch", "patch_size", "freeze_batchnorm"),
     # torch_em writes <dir>/checkpoints/<name>/best.pt
     checkpoint_relpath="checkpoints/{session_id}/best.pt",
     local_gpu=True,
