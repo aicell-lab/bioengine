@@ -62,6 +62,32 @@ SHIPPED_BRAKE_DEFAULT = (
 )
 
 
+class _ServeSignalStub:
+    """The Serve-counter signal for a replica that is deployed and never called.
+
+    A parked replica is exactly that: its placement is readable, and its
+    cumulative request counter never moves. So these simulations now assert
+    "no traffic AND no GPU power", which is strictly more than the GPU power
+    alone they asserted before. Set ``serve_requests_total`` to model a call.
+    The counter signal's own behaviour lives in
+    test_slurm_serve_request_busy_signal.py.
+    """
+
+    serve_requests_total = 0.0
+
+    async def _serve_replicas_by_node(self):
+        node = getattr(self, "live_node", None)
+        return {node: {"r1"}} if node else {}
+
+    async def _sample_serve_requests(self, job_id, replica_ids):
+        return self.serve_requests_total
+
+    async def _serve_traffic_rose(self, node_id, job_id, replica_ids):
+        return await SlurmWorkers._serve_traffic_rose(
+            self, node_id, job_id, replica_ids
+        )
+
+
 class _Clock:
     """Stands in for the module's ``time`` so an hour costs no wall-clock."""
 
@@ -101,7 +127,7 @@ class _RayClusterView:
         }
 
 
-class _Loop:
+class _Loop(_ServeSignalStub):
     """A ``SlurmWorkers`` stand-in wired to one simulated parked replica.
 
     Only the attributes the two decision functions actually read are provided,
@@ -145,6 +171,7 @@ class _Loop:
 
         # --- GPU-churn brake state (the subject of this file) ---------------
         self.gpu_observed_busy = set()
+        self.serve_requests_seen = {}
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
         self.shape_backoff_until = {}
@@ -379,7 +406,7 @@ async def test_a_used_app_gets_its_gpu_back_after_a_genuine_idle_release(
 # --------------------------------------------------------------------------- #
 
 
-class _Brake:
+class _Brake(_ServeSignalStub):
     """The minimum surface ``_note_gpu_release`` touches."""
 
     def __init__(
@@ -389,6 +416,7 @@ class _Brake:
         self.enable_gpu_churn_brake = enable_gpu_churn_brake
         self.scale_down_threshold = threshold
         self.gpu_observed_busy = set()
+        self.serve_requests_seen = {}
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
         self.shape_backoff_until = {}
@@ -611,7 +639,7 @@ class _ShapedView:
         }
 
 
-class _Shaped:
+class _Shaped(_ServeSignalStub):
     """A scale-up stand-in whose pending request has a configurable shape."""
 
     def __init__(self, clock, required, enable_gpu_churn_brake=SHIPPED_BRAKE_DEFAULT):
@@ -632,6 +660,7 @@ class _Shaped:
         self.further_slurm_args = ""
 
         self.gpu_observed_busy = set()
+        self.serve_requests_seen = {}
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
         self.shape_backoff_until = {}

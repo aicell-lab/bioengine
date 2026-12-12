@@ -163,10 +163,28 @@ class _Sampler:
         self.shape_unused_releases = {}
         self.shape_backoff_until = {}
         self.shape_backoff_logged = {}
+        # Serve-counter signal. These cases are about the GPU sample, so the
+        # stand-in reports a VALID placement with no replicas anywhere: no
+        # replica can have served a request, the Serve signal reads "no
+        # traffic", and the GPU sample decides alone exactly as it did before
+        # that signal existed. An empty map is deliberately not the same thing
+        # as None, which would make every node unmeasurable and release
+        # nothing. The counter signal has its own file:
+        # test_slurm_serve_request_busy_signal.py.
+        self.serve_requests_seen = {}
+        self.serve_replicas = {}
 
     async def _sample_gpu_is_busy(self, job_id):
         self.probed.append(job_id)
         return self.samples[job_id]
+
+    async def _serve_replicas_by_node(self):
+        return self.serve_replicas
+
+    async def _serve_traffic_rose(self, node_id, job_id, replica_ids):
+        return await SlurmWorkers._serve_traffic_rose(
+            self, node_id, job_id, replica_ids
+        )
 
     _worker_shape = staticmethod(SlurmWorkers._worker_shape)
 
