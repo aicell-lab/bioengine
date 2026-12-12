@@ -124,6 +124,9 @@ class _Loop:
         self.enable_gpu_churn_brake = enable_gpu_churn_brake
         self.logger = logger
         self.clock = clock
+        # The site power policy is opt-in and off in what production ships;
+        # its own behaviour is covered in test_slurm_power_policy.py.
+        self.gpu_min_power_watts = None
 
         # --- scale-up state -------------------------------------------------
         self.worker_creation_task = None

@@ -40,6 +40,135 @@ GPU_PROBE_TIMEOUT_SECONDS = 30
 # an unbounded loop to a handful of submissions.
 GPU_CHURN_BACKOFF_MAX_SECONDS = 3600
 
+# How often the per-job power sampler reads ``nvidia-smi``. A site that reaps on
+# a moving average of power sees every second of a short call, so the sampler
+# has to see it too: one reading per 60 s monitoring turn misses a call that
+# starts and ends between two turns. Five seconds keeps the cost negligible (one
+# ``nvidia-smi`` per GPU job every 5 s) while a call of a few seconds still moves
+# the average.
+GPU_POWER_SAMPLE_INTERVAL_SECONDS = 5.0
+
+# A sampler whose newest reading is older than this is not describing the GPU
+# any more (the thread died, ``nvidia-smi`` hangs), so its node is unmeasurable.
+GPU_POWER_SAMPLE_STALE_SECONDS = 60.0
+
+
+def update_power_ema(
+    ema: Optional[float], sample: float, dt: float, tau: float
+) -> float:
+    """Advance an exponential moving average of power by one reading.
+
+    The weight depends on the time since the previous reading, not on a fixed
+    per-sample factor, so the average decays at the same rate however irregular
+    the sampling is: ``tau`` is the time constant in seconds, and after ``tau``
+    seconds at a new constant power the average has covered 63% of the step.
+    The first reading seeds the average.
+    """
+    if ema is None:
+        return float(sample)
+    alpha = 1.0 - math.exp(-max(dt, 0.0) / tau)
+    return ema + alpha * (float(sample) - ema)
+
+
+def project_power_ema(ema: float, latest: float, horizon: float, tau: float) -> float:
+    """Where the average will be ``horizon`` seconds from now if power stays at ``latest``.
+
+    The worker cannot release a node instantly -- it drains, cancels, and waits
+    for the next monitoring turn first -- so comparing the average as it is NOW
+    against a site's floor answers too late. Projecting over that lead time
+    answers the question that matters: will the average still be above the floor
+    by the time the node is actually gone?
+    """
+    return latest + (ema - latest) * math.exp(-max(horizon, 0.0) / tau)
+
+
+class GpuPowerSampler:
+    """Ray actor that keeps a moving average of the power of the GPUs in one job.
+
+    It runs inside the worker job, pinned there by the job's
+    ``slurm_job_id:<id>`` resource, so ``nvidia-smi`` sees only the devices
+    SLURM's gres cgroup gave this allocation. A daemon thread samples every
+    ``interval`` seconds; ``read`` returns a snapshot. It books no CPU, so a
+    node whose CPUs are fully reserved still gets measured.
+    """
+
+    def __init__(self, interval: float, tau: float):
+        import threading
+
+        self.interval = float(interval)
+        self.tau = float(tau)
+        self.started = time.time()
+        self.ema: Dict[str, float] = {}
+        self.latest: Dict[str, float] = {}
+        self.samples = 0
+        self.last_sample_time: Optional[float] = None
+        self.last_error: Optional[str] = None
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                output = subprocess.run(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=index,power.draw",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=True,
+                ).stdout
+                self.ingest(output, time.time())
+            except Exception as e:  # keep sampling; ``read`` reports the error
+                with self._lock:
+                    self.last_error = f"{type(e).__name__}: {e}"
+            time.sleep(self.interval)
+
+    def ingest(self, output: str, now: float) -> None:
+        """Fold one ``nvidia-smi`` reading into the averages."""
+        readings = {}
+        for line in output.strip().splitlines():
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) != 2:
+                continue
+            try:
+                readings[fields[0]] = float(fields[1])
+            except ValueError:
+                # MIG instances report "[N/A]"; such a GPU is simply not measured.
+                continue
+        with self._lock:
+            if not readings:
+                self.last_error = f"no usable power reading: {output.strip()!r}"
+                return
+            dt = 0.0 if self.last_sample_time is None else now - self.last_sample_time
+            for gpu, watts in readings.items():
+                self.ema[gpu] = update_power_ema(self.ema.get(gpu), watts, dt, self.tau)
+                self.latest[gpu] = watts
+            self.samples += 1
+            self.last_sample_time = now
+            self.last_error = None
+
+    def read(self) -> Dict[str, Any]:
+        with self._lock:
+            # The age is computed here, on the sampler's own clock, so a clock
+            # offset between the head and the worker node cannot make a live
+            # sampler look stale or a dead one look fresh.
+            sample_age = (
+                None
+                if self.last_sample_time is None
+                else time.time() - self.last_sample_time
+            )
+            return {
+                "ema": dict(self.ema),
+                "latest": dict(self.latest),
+                "samples": self.samples,
+                "sample_age": sample_age,
+                "error": self.last_error,
+            }
+
 
 class SlurmWorkers:
     """
@@ -87,6 +216,9 @@ class SlurmWorkers:
         scale_down_threshold_seconds: int = 300,  # 5 minutes of idleness before scale down
         grace_period: int = 60,  # Grace period for job cancellation
         enable_gpu_churn_brake: bool = False,  # OFF: see _note_gpu_release
+        gpu_min_power_watts: Optional[float] = None,  # OFF: no site power policy
+        gpu_power_ema_seconds: float = 300.0,
+        gpu_power_grace_seconds: float = 3600.0,
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -139,6 +271,23 @@ class SlurmWorkers:
                 With this off the scaler's submit decisions are the ones it made
                 before the brake existed; ``test_the_disarmed_brake_changes_no_submit_decision``
                 is what holds that true.
+            gpu_min_power_watts: Opt-in site power policy. Set it on a cluster
+                that cancels GPU jobs whose moving-average power per GPU falls
+                below a floor (NSC Berzelius documents 100 W). When set, a GPU
+                job is released by the worker BEFORE the site would cancel it:
+                each job gets a sampler that averages power every few seconds,
+                and the job is judged by its weakest GPU. Utilization above 0
+                no longer counts as busy, because a site reaping on power does
+                not count it either. Unset (the default) keeps the
+                instantaneous rule and changes nothing.
+            gpu_power_ema_seconds: Time constant of that moving average, in
+                seconds. Sites do not always publish theirs; a SHORTER value
+                makes the worker release earlier, which is the safe direction.
+            gpu_power_grace_seconds: How long after a job starts the site
+                leaves it alone (NSC: one hour). Before this the worker
+                releases a low-power job only after
+                ``scale_down_threshold_seconds``; from shortly before it on,
+                at once, since the site may cancel the job at any check.
             log_file: Optional log file to write logs to
             debug: Enable debug logging
 
@@ -214,6 +363,36 @@ class SlurmWorkers:
         self.scale_down_threshold = scale_down_threshold_seconds
         self.grace_period = grace_period
         self.enable_gpu_churn_brake = bool(enable_gpu_churn_brake)
+
+        # Site power policy (opt-in). See ``_find_power_policy_nodes``.
+        if gpu_min_power_watts is not None and gpu_min_power_watts <= 0:
+            raise ValueError(
+                f"gpu_min_power_watts must be positive (got: {gpu_min_power_watts!r})"
+            )
+        if gpu_power_ema_seconds <= 0:
+            raise ValueError(
+                f"gpu_power_ema_seconds must be positive (got: {gpu_power_ema_seconds!r})"
+            )
+        if gpu_power_grace_seconds < 0:
+            raise ValueError(
+                "gpu_power_grace_seconds must not be negative "
+                f"(got: {gpu_power_grace_seconds!r})"
+            )
+        self.gpu_min_power_watts = (
+            float(gpu_min_power_watts) if gpu_min_power_watts is not None else None
+        )
+        self.gpu_power_ema_seconds = float(gpu_power_ema_seconds)
+        self.gpu_power_grace_seconds = float(gpu_power_grace_seconds)
+        #: node_id -> (slurm job id, sampler actor handle)
+        self.gpu_power_samplers = {}
+        #: node_id -> wall-clock time the power average was first seen low
+        self.gpu_power_low_since = {}
+        #: node_id -> first time the node was seen, the age fallback when
+        #: ``squeue`` cannot report the job's elapsed time
+        self.gpu_node_first_seen = {}
+        #: node_id -> GPUs Ray had reserved on it at the previous check, to see
+        #: a replica newly placed on a node that was idle
+        self.gpu_node_used_gpu = {}
 
         # Initialize state variables
         self.last_scale_up_time = 0
@@ -1195,6 +1374,186 @@ class SlurmWorkers:
         )
         return is_busy
 
+    async def _read_gpu_power(self, node_id: str, job_id: str) -> Optional[Dict]:
+        """Read the power sampler of one GPU job, starting it on first use.
+
+        Returns the sampler's snapshot, or None if it could not be read. A node
+        whose sampler cannot be read is unmeasurable, and callers must not treat
+        that as idle.
+        """
+        entry = self.gpu_power_samplers.get(node_id)
+        if entry is None or entry[0] != job_id:
+            sampler_cls = ray.remote(
+                num_cpus=0, resources={f"slurm_job_id:{job_id}": 0.01}
+            )(GpuPowerSampler)
+            handle = sampler_cls.remote(
+                GPU_POWER_SAMPLE_INTERVAL_SECONDS, self.gpu_power_ema_seconds
+            )
+            self.gpu_power_samplers[node_id] = (job_id, handle)
+        else:
+            handle = entry[1]
+
+        obj_ref = handle.read.remote()
+        try:
+            return await asyncio.wait_for(obj_ref, timeout=GPU_PROBE_TIMEOUT_SECONDS)
+        except Exception as e:
+            self.logger.warning(
+                f"Could not read the GPU power of job '{job_id}': {e}; "
+                "restarting its sampler next turn"
+            )
+            # Drop it so the next turn starts a fresh one, and kill this one so
+            # it does not keep holding its share of the job's resource.
+            self.gpu_power_samplers.pop(node_id, None)
+            try:
+                ray.kill(handle, no_restart=True)
+            except Exception:
+                pass
+            return None
+
+    async def _find_power_policy_nodes(
+        self, worker_nodes: Dict[str, dict], deadline_only: bool
+    ) -> Set[str]:
+        """
+        Find GPU jobs to release before the site's power policy cancels them.
+
+        Used instead of ``_find_gpu_idle_nodes`` when ``gpu_min_power_watts`` is
+        set. The site judges each allocated GPU by an exponential moving average
+        of its power. A single reading per turn cannot reproduce that, so each
+        job has a ``GpuPowerSampler`` averaging every few seconds with the same
+        kind of average, and the job is judged by its weakest GPU.
+
+        A job is low when its average, projected forward over the time a
+        release takes (one monitoring turn plus the cancellation grace period),
+        falls below the floor. A low job is released:
+
+        - at once, if its age plus that lead time reaches the site's grace
+          period, because from then on the site may cancel it at any check;
+        - otherwise, only if it holds no replica, after it has been empty and
+          low for ``scale_down_threshold``: the ordinary idle release. This one
+          is skipped when ``deadline_only`` is set, which the caller does while
+          work is pending: a replica still building its runtime draws idle
+          power, and only the site's deadline is a reason to take its node
+          away mid-build. A node holding a replica is released by the deadline
+          rule alone, since releasing it earlier only moves the replica.
+
+        Neither GPU utilization nor request traffic keeps a low job: the site
+        counts neither, so a node held for them is cancelled by the site anyway.
+        An unmeasurable job is never released by this check.
+
+        Args:
+            worker_nodes: Current per-node resources, keyed by Ray node ID
+            deadline_only: Apply only the site-deadline rule
+
+        Returns:
+            Set of node_ids to release
+        """
+        now = time.time()
+        floor = self.gpu_min_power_watts
+        tau = self.gpu_power_ema_seconds
+        lead_time = self.scale_down_check_interval + self.grace_period
+
+        # Job age as the site counts it: time since the job STARTED, not since
+        # its node joined Ray, which is later by the container's start-up.
+        elapsed_by_job = {}
+        try:
+            job_status = await self.get_job_status()
+            elapsed_by_job = {
+                job["job_id"]: job["elapsed_seconds"] for job in job_status["running"]
+            }
+        except Exception as e:
+            self.logger.warning(f"Could not read worker job ages: {e}")
+
+        nodes_to_release = set()
+        for node_id, node_resources in worker_nodes.items():
+            if not node_resources["total_gpu"] or node_id in self.worker_deletion_tasks:
+                self.gpu_power_low_since.pop(node_id, None)
+                continue
+
+            job_id = node_resources["slurm_job_id"]
+            first_seen = self.gpu_node_first_seen.setdefault(node_id, now)
+            # A node holding a replica is released by the site's deadline only.
+            # The ordinary idle threshold is for EMPTY nodes, and counts from
+            # when the node became empty. Releasing an occupied low node at the
+            # threshold only restarts its replica on another node every few
+            # minutes, long before the site would act -- measured: a replica
+            # serving one call a minute was moved every ~10 min, and a replica
+            # placed on a node already low for the threshold lived 31-43 s.
+            used_gpu = node_resources.get("used_gpu", 0) or 0
+            occupied = used_gpu > 0
+            if occupied:
+                self.gpu_power_low_since.pop(node_id, None)
+            self.gpu_node_used_gpu[node_id] = used_gpu
+            reading = await self._read_gpu_power(node_id, job_id)
+            sample_age = reading.get("sample_age") if reading else None
+            if (
+                not reading
+                or not reading.get("ema")
+                or sample_age is None
+                or sample_age > GPU_POWER_SAMPLE_STALE_SECONDS
+            ):
+                if reading is not None:
+                    self.logger.warning(
+                        f"GPU power of job '{job_id}' is unmeasurable "
+                        f"(sample age: {sample_age}, error: {reading.get('error')}); "
+                        "not releasing it on power"
+                    )
+                self.gpu_power_low_since.pop(node_id, None)
+                continue
+
+            ema_by_gpu = reading["ema"]
+            weakest = min(ema_by_gpu, key=ema_by_gpu.get)
+            ema = ema_by_gpu[weakest]
+            latest = reading["latest"].get(weakest, ema)
+            projected = project_power_ema(ema, latest, lead_time, tau)
+
+            if max(ema, latest) >= floor:
+                # Real work reached this node; evidence for the churn brake.
+                self.gpu_observed_busy.add(node_id)
+            if projected >= floor:
+                self.gpu_power_low_since.pop(node_id, None)
+                continue
+
+            low_since = self.gpu_power_low_since.setdefault(node_id, now)
+            age = elapsed_by_job.get(job_id)
+            if age is None:
+                age = now - first_seen
+            near_deadline = age + lead_time >= self.gpu_power_grace_seconds
+            low_for = now - low_since
+
+            if near_deadline:
+                reason = (
+                    f"job age {age:.0f}s is within {lead_time:.0f}s of the site's "
+                    f"{self.gpu_power_grace_seconds:.0f}s grace period"
+                )
+            elif not deadline_only and low_for > self.scale_down_threshold:
+                reason = (
+                    f"it has held no replica and been below the floor for "
+                    f"{low_for:.1f}s"
+                )
+            else:
+                continue
+
+            self.logger.info(
+                f"Worker '{node_id}' (job_id='{job_id}') releases its GPUs before the "
+                f"site's power policy would cancel it: GPU {weakest} average "
+                f"{ema:.1f}W (latest {latest:.1f}W, projected {projected:.1f}W in "
+                f"{lead_time:.0f}s) is below {floor:.1f}W, and {reason}"
+            )
+            nodes_to_release.add(node_id)
+            self._note_gpu_release(node_id, job_id, now)
+
+        for state in (
+            self.gpu_power_samplers,
+            self.gpu_power_low_since,
+            self.gpu_node_first_seen,
+            self.gpu_node_used_gpu,
+        ):
+            for node_id in set(state) - set(worker_nodes):
+                state.pop(node_id)
+        self.gpu_observed_busy &= set(worker_nodes)
+
+        return nodes_to_release
+
     async def _find_gpu_idle_nodes(self, worker_nodes: Dict[str, dict]) -> Set[str]:
         """
         Find GPU worker nodes whose GPUs have gone unused for longer than the threshold.
@@ -1211,6 +1570,11 @@ class SlurmWorkers:
         Returns:
             Set of node_ids whose GPUs have been idle past the scale down threshold
         """
+        if self.gpu_min_power_watts is not None:
+            return await self._find_power_policy_nodes(
+                worker_nodes, deadline_only=False
+            )
+
         current_time = time.time()
 
         # This probe is skipped while work is pending (see `check_scaling`), so a
@@ -1504,7 +1868,15 @@ class SlurmWorkers:
 
         # Reservations alone keep a node with a parked replica out of the set
         # above forever, so ask the hardware as well.
-        if probe_gpus:
+        #
+        # Under a site power policy the check runs even while work is pending:
+        # the site cancels a low-power job whatever else the cluster is waiting
+        # for, so the deadline rule cannot wait for the queue to clear.
+        if self.gpu_min_power_watts is not None:
+            nodes_to_close |= await self._find_power_policy_nodes(
+                worker_nodes, deadline_only=not probe_gpus
+            )
+        elif probe_gpus:
             nodes_to_close |= await self._find_gpu_idle_nodes(worker_nodes)
 
         for node_id in nodes_to_close:

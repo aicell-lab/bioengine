@@ -158,6 +158,9 @@ class _Sampler:
         # Production ships the brake OFF; that is pinned next door in
         # test_slurm_gpu_churn_backoff.py.
         self.enable_gpu_churn_brake = True
+        # Off: these cases are the instantaneous rule. The opt-in site power
+        # policy is covered in test_slurm_power_policy.py.
+        self.gpu_min_power_watts = None
         self.gpu_observed_busy = set()
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
@@ -278,6 +281,7 @@ class _Scaler:
         self.last_scale_down_check = 0
         self.worker_deletion_tasks = {}
         self.gpu_idle_nodes = set(gpu_idle_nodes)
+        self.gpu_min_power_watts = None  # opt-in policy off, as shipped
         self.closed = []
         self.gpu_probes = 0
         now = time.time()
