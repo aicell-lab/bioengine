@@ -33,6 +33,7 @@ import numpy as np
 import pool_authority
 import trainers
 import training_switch
+import val_select
 import yaml
 from hypha_rpc import connect_to_server
 from pydantic import Field
@@ -3253,6 +3254,19 @@ class EntryApp:
             "inference pass. Results surface in get_training_status. Cellpose backend only; "
             "defaults to ['loss'].",
         ),
+        select_best_by: Optional[str] = Field(
+            None,
+            description="Score the validation split after EVERY epoch and serve the "
+            "epoch that scored best, instead of the last epoch (Cellpose) or the lowest "
+            "validation loss (micro-sam). The only choice is 'instance_f1': F1 at IoU 0.5, "
+            "pooled over the validation images, computed with the same inference infer() "
+            "runs. Needs validation data (val_images/val_labels, or a val_fraction that "
+            "leaves at least one image). get_training_status then reports val_scores (one "
+            "per epoch run), best_epoch and best_val_score, and infer/export use the "
+            "best_epoch weights. Costs one validation inference pass per epoch. With it "
+            "set, micro-sam runs the full n_epochs (its loss-based early stopping is off). "
+            "Unset: unchanged behaviour.",
+        ),
         label: str = Field(
             "", description="Optional human-readable tag for this session."
         ),
@@ -3341,6 +3355,21 @@ class EntryApp:
         # Before the session dir exists, so a bad name fails the call outright
         # rather than leaving a PREPARING session behind.
         selected_metrics = training.validate_metrics(metrics)
+        # Refused here, before a session exists, rather than discovered after a
+        # whole training run that it could not select anything.
+        selected_best_by = val_select.validate_select_best_by(
+            select_best_by,
+            has_validation=bool(val_images)
+            or (val_fraction > 0 and len(train_images) >= 2),
+        )
+        # Only the built-in micro-sam (with its AIS decoder) and cellpose trainers
+        # score per epoch; anything else would accept the option and select nothing.
+        if selected_best_by and trainer_spec.name not in ("microsam", "cellpose"):
+            raise ValueError(
+                f"select_best_by is supported by the built-in 'microsam' (AIS) and "
+                f"'cellpose' trainers; '{model_type}' trains with "
+                f"'{trainer_spec.name}', which has no per-epoch instance score."
+            )
 
         if init_from_pool_version and not init_from_pool:
             raise ValueError(
@@ -3469,6 +3498,7 @@ class EntryApp:
             patch_shape=(patch_size, patch_size),
             num_workers=0,
             metrics=selected_metrics,
+            select_best_by=selected_best_by,
         )
         task = asyncio.create_task(
             self._run_training(
