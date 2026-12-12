@@ -172,6 +172,9 @@ class RayCluster:
         scale_down_check_interval_seconds: int = 60,
         scale_down_threshold_seconds: int = 300,
         enable_gpu_churn_brake: bool = False,
+        max_pending_workers: int = 4,
+        slurm_accounts: Optional[List[str]] = None,
+        account_overflow_after_seconds: int = 1800,
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -244,6 +247,14 @@ class RayCluster:
                 and expected to stay off; see ``SlurmWorkers.__init__`` for why.
                 ``slurm`` mode only -- the other two modes do not provision
                 worker nodes themselves, so there is nothing to brake.
+            max_pending_workers: Most SLURM worker jobs pending at once; the
+                scaler submits one per pending request, in parallel, up to
+                this. Default 4. ``slurm`` mode only.
+            slurm_accounts: Ordered SLURM accounts for worker jobs; a job
+                spills over to the next account when one of the worker's jobs
+                has waited on the previous one longer than
+                ``account_overflow_after_seconds`` (default 1800). Default None:
+                the account comes from ``further_slurm_args``.
             log_file: File path for logging output. Uses console if None.
             debug: Enable debug-level logging. Default False.
 
@@ -465,6 +476,11 @@ class RayCluster:
                             scale_down_threshold_seconds
                         ),
                         "enable_gpu_churn_brake": bool(enable_gpu_churn_brake),
+                        "max_pending_workers": int(max_pending_workers),
+                        "slurm_accounts": list(slurm_accounts or []),
+                        "account_overflow_after_seconds": int(
+                            account_overflow_after_seconds
+                        ),
                         "log_file": log_file,
                         "debug": bool(debug),
                     }

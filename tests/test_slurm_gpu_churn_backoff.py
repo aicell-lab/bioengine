@@ -126,7 +126,9 @@ class _Loop:
         self.clock = clock
 
         # --- scale-up state -------------------------------------------------
-        self.worker_creation_task = None
+        self.worker_creation_tasks = set()
+        self.max_pending_workers = 4  # what production ships
+        self.slurm_accounts = []
         self.last_scale_up_time = 0
         self.scale_up_cooldown = 60
         self.max_workers = max_workers
@@ -228,9 +230,9 @@ async def _turn(loop, monkeypatch):
 
         loop._add_worker = fake_add_worker
         await SlurmWorkers._check_scale_up(loop)
-        if loop.worker_creation_task is not None:
-            await loop.worker_creation_task
-            loop.worker_creation_task = None
+        for task in list(loop.worker_creation_tasks):
+            await task
+        loop.worker_creation_tasks.clear()
         if submitted:
             loop._submit(submitted["kwargs"])
     else:
@@ -621,7 +623,9 @@ class _Shaped:
         self.required = required
         self.submitted = []
 
-        self.worker_creation_task = None
+        self.worker_creation_tasks = set()
+        self.max_pending_workers = 4  # what production ships
+        self.slurm_accounts = []
         self.last_scale_up_time = 0
         self.scale_up_cooldown = 0
         self.max_workers = 4
@@ -686,9 +690,9 @@ async def _ask(worker):
     # is far below every brake window in this file.
     worker.clock.advance(1)
     await SlurmWorkers._check_scale_up(worker)
-    if worker.worker_creation_task is not None:
-        await worker.worker_creation_task
-        worker.worker_creation_task = None
+    for task in list(worker.worker_creation_tasks):
+        await task
+    worker.worker_creation_tasks.clear()
     return worker.last_job
 
 
@@ -813,7 +817,8 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
             self.default_time_limit = "01:00:00"
             self.further_slurm_args = ""
             self.submitted_shapes = {}
-            self.worker_creation_task = None
+            self.worker_creation_tasks = set()
+            self.submitted_accounts = {}
 
         _worker_shape = staticmethod(SlurmWorkers._worker_shape)
 
@@ -997,7 +1002,8 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
             self.default_mem_in_gb_per_cpu = 1
             self.default_time_limit = "01:00:00"
             self.further_slurm_args = ""
-            self.worker_creation_task = None
+            self.worker_creation_tasks = set()
+            self.submitted_accounts = {}
             # Two stale pairings and one that SLURM still lists.
             self.submitted_shapes = {
                 "dead-1": GPU_SHAPE,
