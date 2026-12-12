@@ -28,7 +28,8 @@ SEG_CONCURRENCY = 2  # frames in flight at Model Runner
 # Limits. Every one is per user unless named TOTAL, so one user's activity never
 # removes another user's data. Finished results live in storage (store.py); memory
 # only caches a few of them, so dropping one from memory loses nothing.
-MAX_DATASETS_PER_USER = 3  # open (not yet started) uploads per user
+MAX_DATASETS_PER_USER = 8  # open (not yet started) uploads per user; memory is
+# bounded by MAX_UPLOAD_BYTES_PER_USER, so this only stops ids piling up
 MAX_ACTIVE_PER_USER = 2  # queued or running jobs per user
 MAX_ACTIVE_TOTAL = 6  # queued or running jobs on this replica
 MAX_UPLOAD_BYTES_PER_USER = (
@@ -202,10 +203,17 @@ class CellTracker:
         """Open an empty dataset; then send frames with add_frames."""
         uid = _caller(context)
         did = "ds-" + uuid.uuid4().hex[:12]
-        # Only this user's own oldest open uploads make room; nobody else's.
+        # Only this user's own least recently used open uploads make room; nobody
+        # else's. "Used" moves on every add, so an upload still in progress (in
+        # another tab, or while a refused file is retried) is never the one evicted.
         mine = sorted(
             (k for k, d in self._datasets.items() if d["owner"] == uid),
-            key=lambda k: self._datasets[k]["created"],
+            # Empty ones (e.g. left by a refused file) go first, then the least
+            # recently used.
+            key=lambda k: (
+                bool(self._datasets[k]["frames"] or self._datasets[k]["parts"]),
+                self._datasets[k]["used"],
+            ),
         )
         for k in mine[: max(0, len(mine) - (MAX_DATASETS_PER_USER - 1))]:
             self._datasets.pop(k, None)
@@ -214,6 +222,7 @@ class CellTracker:
             "frames": {},
             "parts": {},
             "created": time.time(),
+            "used": time.time(),
             "owner": uid,
         }
         return {"dataset_id": did}
@@ -253,6 +262,12 @@ class CellTracker:
         name, index, total = str(name), int(index), int(total)
         if not 0 <= index < total:
             raise ValueError(f"chunk {index} outside 0..{total - 1}")
+        old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
+        if self._held_bytes(uid) - old + len(data) > MAX_UPLOAD_BYTES_PER_USER:
+            raise ValueError(
+                f"{name}: your open uploads would exceed "
+                f"{MAX_UPLOAD_BYTES_PER_USER // 2**20} MB. Start or discard a run first."
+            )
         part = ds["parts"].setdefault(name, {"total": total, "chunks": {}})
         part["chunks"][index] = bytes(data)
         size = sum(len(c) for c in part["chunks"].values())
@@ -282,12 +297,7 @@ class CellTracker:
                 "shorter time-lapses."
             )
         arr = core.decode_frames(name, data)  # raises InputError naming the file
-        held = sum(
-            v.nbytes
-            for d in self._datasets.values()
-            if d["owner"] == uid
-            for v in d["frames"].values()
-        )
+        held = self._held_bytes(uid)
         if held + arr.nbytes > MAX_UPLOAD_BYTES_PER_USER:
             raise ValueError(
                 f"{name}: your open uploads would exceed "
@@ -449,11 +459,26 @@ class CellTracker:
         keys = ("job_id", "state", "dataset", "model_id", "n_frames", "submitted_at")
         return [{k: j.get(k) for k in keys} for j in jobs.values()]
 
+    def _held_bytes(self, uid: str) -> int:
+        """Bytes held for this user's open uploads: decoded frames plus partial files."""
+        n = 0
+        for d in self._datasets.values():
+            if d["owner"] != uid:
+                continue
+            n += sum(v.nbytes for v in d["frames"].values())
+            n += sum(len(c) for p in d["parts"].values() for c in p["chunks"].values())
+        return n
+
     def _own_dataset(self, dataset_id: str, uid: str) -> Dict[str, Any]:
         """The caller's dataset. Another user's dataset reads exactly like a missing one."""
         ds = self._datasets.get(dataset_id)
         if ds is None or ds.get("owner") != uid:
-            raise KeyError(f"Unknown dataset_id {dataset_id!r}; create one first.")
+            raise KeyError(
+                f"Unknown dataset_id {dataset_id!r}: it was never created, already "
+                f"started, or replaced by newer uploads of yours (at most "
+                f"{MAX_DATASETS_PER_USER} open at once)."
+            )
+        ds["used"] = time.time()
         return ds
 
     async def _own_job(self, job_id: str, uid: str) -> Dict[str, Any]:
