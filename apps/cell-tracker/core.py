@@ -639,6 +639,10 @@ def decode_frames(
         arr = np.asarray(im)
     except TooLarge:
         raise
+    except Image.DecompressionBombError:  # PIL's own pixel limit, hit at open
+        raise TooLarge(
+            f"{name} has too many pixels to decode safely. Upload smaller frames."
+        ) from None
     except (UnidentifiedImageError, OSError, ValueError):
         raise InputError(f"{name} is not a TIFF, PNG or NPY image.") from None
     if arr.ndim == 3 and arr.shape[-1] in (3, 4):

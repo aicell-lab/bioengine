@@ -37,12 +37,13 @@ MAX_ACTIVE_PER_USER = 2  # queued or running jobs per user
 # (running, or a finished one cached for viewing), its images and its two uint16
 # label stacks (masks and CTC masks). Each check runs BEFORE the allocation: an
 # upload's decoded size is read from its header, a job reserves its full size when
-# it starts, and a stored job reserves it before it is loaded back. Cached finished
+# it starts, and a stored job reserves it (_reserved) from the room check until its
+# arrays are in _jobs, so a concurrent upload cannot take the same room. Cached finished
 # jobs are dropped (they are in storage) to make room; otherwise the call is refused.
 # The 4096 MiB replica then holds at most, at the caps:
 #   ARRAY_BUDGET                                  1792 MiB
 #   one file being joined: chunks + joined copy    2 x 256 = 512 MiB
-#   building one results zip (<= its label stacks) 600 MiB
+#   building one results zip (_zip_lock: one)       600 MiB
 #   interpreter, numpy, laptrack, hypha-rpc       ~800 MiB
 #   total                                        ~3704 MiB < 4096 MiB
 ARRAY_BUDGET = 1792 * 1024 * 1024
@@ -140,6 +141,11 @@ class CellTracker:
         self._tasks: set = set()
         self._store = None  # store.JobStore once storage is reachable
         self._lock = asyncio.Lock()
+        # Bytes promised to arrays still being loaded from storage (_done, resume):
+        # counted in _mem_total from the room check until the arrays are in _jobs,
+        # so an upload during the slow load cannot take the same room.
+        self._reserved = 0
+        self._zip_lock = asyncio.Lock()  # one results zip is built at a time
         here = Path(__file__).parent
         try:
             self._screen = json.loads((here / "screen_ranking.json").read_text())
@@ -570,7 +576,7 @@ class CellTracker:
         )
 
     def _mem_total(self) -> int:
-        return self._held_bytes(None) + self._jobs_bytes()
+        return self._held_bytes(None) + self._jobs_bytes() + self._reserved
 
     def _droppable(self) -> List[str]:
         """Finished jobs cached in memory whose results are in storage, least
@@ -649,28 +655,34 @@ class CellTracker:
         async with self._lock:
             if job_id in self._jobs and "_masks" in self._jobs[job_id]:
                 return self._jobs[job_id]
-            if not self._make_room(int(j.get("mem_bytes") or MAX_JOB_BYTES)):
+            need = int(j.get("mem_bytes") or MAX_JOB_BYTES)
+            if not self._make_room(need):
                 raise RuntimeError(
                     "Cell Tracker is holding too much data for other runs right now; "
                     "try opening this run again in a few minutes."
                 )
-            oh = _ohash(uid)  # the CALLER's folder, never a hash read from storage
-            r = await self._store.get_results(oh, job_id)
-            images = await self._store.get_inputs(oh, job_id)
-            t = r["tables"]
-            j.update(
-                _images=images,
-                _masks=r["masks"],
-                _ctc=r["ctc"],
-                _cells=t["cells"],
-                _tracks=t["tracks"],
-                _segments=t["segments"],
-                _ctc_tracks=t["ctc_tracks"],
-                _res_track=t["res_track"],
-                _display=tuple(j["display"]),
-                _used=time.time(),
-            )
-            self._jobs[job_id] = j
+            self._reserved += need  # same step as the check: nothing else can take it
+            try:
+                oh = _ohash(uid)  # the CALLER's folder, never a hash read from storage
+                r = await self._store.get_results(oh, job_id)
+                images = await self._store.get_inputs(oh, job_id)
+                t = r["tables"]
+                j.update(
+                    _images=images,
+                    _masks=r["masks"],
+                    _ctc=r["ctc"],
+                    _cells=t["cells"],
+                    _tracks=t["tracks"],
+                    _segments=t["segments"],
+                    _ctc_tracks=t["ctc_tracks"],
+                    _res_track=t["res_track"],
+                    _display=tuple(j["display"]),
+                    _used=time.time(),
+                    mem_bytes=self._job_bytes(images),
+                )
+                self._jobs[job_id] = j  # now counted through _jobs_bytes ...
+            finally:
+                self._reserved -= need  # ... so the reservation ends here
             self._trim_cache()
         return j
 
@@ -766,29 +778,36 @@ class CellTracker:
             ]
             if len(active) >= MAX_ACTIVE_TOTAL:
                 return
-            if not self._make_room(int(m.get("mem_bytes") or MAX_JOB_BYTES)):
+            need = int(m.get("mem_bytes") or MAX_JOB_BYTES)
+            if not self._make_room(need):
                 return  # no room now; the next scan tries again
-            m["heartbeat"] = now  # claim it before the slow input download
-            await self._store.put_meta(oh, m)
+            self._reserved += need  # same step as the check: nothing else can take it
             try:
-                images = await self._store.get_inputs(oh, job_id)
-            except Exception as e:
-                m.update(
-                    state="failed", error=f"Could not reload the uploaded frames: {e}"
-                )
+                m["heartbeat"] = now  # claim it before the slow input download
                 await self._store.put_meta(oh, m)
-                await self._store.clear_pending(job_id)
-                continue
-            m.update(
-                _images=images,
-                _stored_inputs=True,
-                state="queued",
-                phase="resumed after a restart",
-                frames_segmented=0,
-                frames_linked=0,
-                resumed=int(m.get("resumed") or 0) + 1,
-            )
-            self._jobs[job_id] = m
+                try:
+                    images = await self._store.get_inputs(oh, job_id)
+                except Exception as e:
+                    m.update(
+                        state="failed",
+                        error=f"Could not reload the uploaded frames: {e}",
+                    )
+                    await self._store.put_meta(oh, m)
+                    await self._store.clear_pending(job_id)
+                    continue
+                m.update(
+                    _images=images,
+                    _stored_inputs=True,
+                    state="queued",
+                    phase="resumed after a restart",
+                    frames_segmented=0,
+                    frames_linked=0,
+                    resumed=int(m.get("resumed") or 0) + 1,
+                    mem_bytes=self._job_bytes(images),
+                )
+                self._jobs[job_id] = m  # now counted through _jobs_bytes ...
+            finally:
+                self._reserved -= need  # ... so the reservation ends here
             _log(f"resuming {job_id} (resume #{m['resumed']})")
             self._job_tasks[job_id] = self._spawn(self._run(job_id, save_inputs=False))
 
@@ -1133,7 +1152,8 @@ class CellTracker:
         uid = _caller(context)
         j = await self._done(job_id, uid)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, _zip_results, j)
+        async with self._zip_lock:  # the memory budget counts ONE zip being built
+            return await loop.run_in_executor(None, _zip_results, j)
 
 
 # ---------------------------------------------------------------------- helpers

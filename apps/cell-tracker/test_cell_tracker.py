@@ -243,7 +243,7 @@ def test_pending_marks():
     assert run(s.list_pending()) == []
 
 
-# ------------------------------------------------- review round 1, finding 2
+# ------------------------------------------------- channel-last and tiny frames
 def test_channel_last_tiff_without_metadata_is_refused():
     raw = io.BytesIO()
     tifffile.imwrite(raw, np.zeros((64, 64, 2), np.uint16), metadata=None)
@@ -265,7 +265,7 @@ def test_tiny_frames_are_refused():
         core.decode_frames("thin.npy", b.getvalue())
 
 
-# ------------------------------------------- review round 1, findings 1 and 3
+# ----------------------------------- ids cannot reach another user; error text
 class NormBackend(MemBackend):
     """Normalises keys like the storage service does (posixpath.normpath), so
     "jobs/<mine>/../<theirs>/job-x" really reaches the other user's folder."""
@@ -497,7 +497,7 @@ def test_a_heartbeat_write_never_lands_after_the_final_record(ct_module):
     assert run(t._store.get_meta(oh, jid))["state"] == "completed"
 
 
-# ------------------------------------------------ review round 2: memory (a)
+# ------------------------------------------------ memory: size before decoding
 def _zlib_tiff_declaring(t, y, x) -> bytes:
     """A few MB on the wire that declares t*y*x uint16 pixels as ONE series. The
     pages come from a generator, so the test never holds the decoded size itself."""
@@ -629,7 +629,7 @@ def test_cached_finished_jobs_are_dropped_to_make_room(ct_module, monkeypatch):
     assert jid not in t._jobs
 
 
-# --------------------------------------- review round 2: one test per F3 layer
+# ------------------------------- job and dataset ids: one test per check layer
 class FakeStore:
     """Answers every lookup with a record, and remembers what it was asked."""
 
@@ -696,3 +696,174 @@ def test_layer_dataset_ids_must_have_the_apps_shape(ct_module):
     }
     with pytest.raises(KeyError):
         t._own_dataset("ds-../evil", "user-b")
+
+
+# ------------------------------------ room is RESERVED while arrays load
+class SlowArrayBackend(MemBackend):
+    """Arrays come back slowly, as from S3; records do not. ``loading`` is set as
+    soon as the first slow array read starts, i.e. after the room check."""
+
+    def __init__(self):
+        super().__init__()
+        self.loading = None
+
+    async def get(self, path):
+        if "/input_" in path or "/result_" in path:
+            if self.loading is not None:
+                self.loading.set()
+            await asyncio.sleep(0.3)
+        return await super().get(path)
+
+
+def _stored_job(t, uid, jid, n, side, state):
+    """A job in storage, as _run leaves it: 'completed' with results, or a
+    'running' one whose replica died (stale heartbeat, pending mark)."""
+    ha = store.owner_hash(uid)
+    imgs = [np.ones((side, side), np.uint16)] * n
+    meta = {
+        "job_id": jid,
+        "owner_hash": ha,
+        "state": state,
+        "dataset": "d",
+        "display": [0, 1],
+        "n_frames": n,
+        "model_id": "some-model",
+        "params": {"tracker": "lap"},
+        "frame_names": [f"t{i:03d}.npy" for i in range(n)],
+        "stats": {},
+        "submitted_at": 1.0,
+        "heartbeat": 1.0,
+        "mem_bytes": t._job_bytes(imgs),
+    }
+    run(t._store.put_meta(ha, meta))
+    run(t._store.put_inputs(ha, jid, imgs))
+    if state == "completed":
+        tables = {k: [] for k in ("cells", "tracks", "segments", "ctc_tracks")}
+        tables["res_track"] = ""
+        run(t._store.put_results(ha, jid, imgs, imgs, tables))
+    else:
+        run(t._store.mark_pending(ha, jid))
+    return meta["mem_bytes"]
+
+
+def _upload_during(t, load, user="user-b"):
+    """Start ``load`` (a coroutine function), and once its arrays are being read,
+    upload 1 MiB of decoded frames as another user. Returns the upload's error."""
+    c = _ctx(user)
+    data = _npy_bytes(np.zeros((8, 256, 256), np.uint16))  # 1 MiB decoded
+
+    async def go():
+        t._store.b.loading = asyncio.Event()
+        d = (await t.create_dataset(name="x", context=c))["dataset_id"]
+        loading = asyncio.ensure_future(load())
+        await t._store.b.loading.wait()
+        err = None
+        try:
+            await t.add_frames(
+                dataset_id=d, files=[{"name": "t.npy", "data": data}], context=c
+            )
+        except Exception as e:  # noqa: BLE001 - the test inspects it
+            err = e
+        await loading
+        return err
+
+    return run(go())
+
+
+def test_a_stored_run_being_opened_keeps_its_room_from_an_upload(
+    ct_module, monkeypatch
+):
+    t = ct_module.CellTracker()
+    t._store = store.JobStore(SlowArrayBackend(), root="r")
+    jid = "job-aaaaaaaaaaaa"
+    need = _stored_job(t, "user-a", jid, n=4, side=256, state="completed")
+    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", need + 2**19)  # room for 0.5 MiB
+    err = _upload_during(t, lambda: t._done(jid, "user-a"))
+    assert isinstance(err, core.TooLarge)  # the upload saw the reserved room
+    assert "_masks" in t._jobs[jid]  # and the run did open
+    assert t._mem_total() <= ct_module.ARRAY_BUDGET
+    assert t._reserved == 0
+
+
+def test_a_run_being_resumed_keeps_its_room_from_an_upload(ct_module, monkeypatch):
+    t = ct_module.CellTracker()
+    t._store = store.JobStore(SlowArrayBackend(), root="r")
+
+    async def no_run(job_id, save_inputs):
+        return None
+
+    monkeypatch.setattr(t, "_run", no_run)
+    jid = "job-bbbbbbbbbbbb"
+    need = _stored_job(t, "user-a", jid, n=4, side=256, state="running")
+    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", need + 2**19)
+    err = _upload_during(t, t._resume_stale)
+    assert isinstance(err, core.TooLarge)
+    assert "_images" in t._jobs[jid]
+    assert t._mem_total() <= ct_module.ARRAY_BUDGET
+    assert t._reserved == 0
+
+
+def test_a_failed_load_gives_its_reservation_back(ct_module, monkeypatch):
+    t = ct_module.CellTracker()
+    t._store = FakeStore()  # its get_results raises
+    with pytest.raises(Exception):
+        run(t._done("job-aaaaaaaaaaaa", "user-a"))
+    assert t._reserved == 0
+
+
+# ------------------------------- PNG size checks and the results zip lock
+def _png(arr) -> bytes:
+    from PIL import Image
+
+    b = io.BytesIO()
+    Image.fromarray(arr).save(b, format="PNG")
+    return b.getvalue()
+
+
+def test_a_png_is_size_checked_before_it_is_decoded():
+    data = _png(np.zeros((600, 600), np.uint8))  # 1.4 MB as float32 gray
+    with pytest.raises(core.TooLarge):
+        core.decode_frames("big.png", data, max_bytes=2**20)
+    assert core.decode_frames("big.png", data).shape[-2:] == (600, 600)
+
+
+def test_a_png_over_pils_own_pixel_limit_is_named_too_large(monkeypatch):
+    from PIL import Image
+
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1000)  # 64x64 is a "bomb" now
+    with pytest.raises(core.TooLarge, match="too many pixels"):
+        core.decode_frames("bomb.png", _png(np.zeros((64, 64), np.uint8)))
+
+
+def test_results_zips_are_built_one_at_a_time(ct_module, monkeypatch):
+    import threading
+    import time
+
+    t = ct_module.CellTracker()
+    live, peak, lk = [0], [0], threading.Lock()
+
+    def fake_zip(j):
+        with lk:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.2)
+        with lk:
+            live[0] -= 1
+        return b"zip"
+
+    async def done(job_id, uid):
+        return {}
+
+    monkeypatch.setattr(ct_module, "_zip_results", fake_zip)
+    monkeypatch.setattr(t, "_done", done)
+
+    async def go():
+        return await asyncio.gather(
+            *(
+                t.get_results_zip(job_id="job-aaaaaaaaaaaa", context=_ctx(u))
+                for u in ("user-a", "user-b")
+            )
+        )
+
+    assert run(go()) == [b"zip", b"zip"]
+    assert peak[0] == 1
