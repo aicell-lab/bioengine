@@ -2934,16 +2934,36 @@ def coerce_label_array(label: np.ndarray) -> np.ndarray:
     )
 
 
+def pad_to_shape(a: np.ndarray, shape: Tuple[int, int]) -> np.ndarray:
+    """Zero-pad ``a`` at the bottom/right so its first two axes are at least
+    ``shape``. Trailing axes (channels) are left alone; an array already that
+    large is returned as it is."""
+    a = np.asarray(a)
+    h, w = a.shape[:2]
+    ph, pw = max(0, int(shape[0]) - h), max(0, int(shape[1]) - w)
+    if not ph and not pw:
+        return a
+    return np.pad(a, [(0, ph), (0, pw)] + [(0, 0)] * (a.ndim - 2))
+
+
 def materialize_pairs(
     session_id: str,
     train: List[Tuple[np.ndarray, np.ndarray]],
     val: Optional[List[Tuple[np.ndarray, np.ndarray]]],
     val_fraction: float,
     patch_shape: Tuple[int, int],
+    pad_to_patch: bool = False,
 ) -> Dict[str, Any]:
     """Write (image, instance-label) arrays to per-split TIFFs, drop empty-label
     pairs, split train/val when val is not supplied, and clamp the patch shape to
     the smallest image so training never requests a crop larger than an image.
+
+    PAD_TO_PATCH. With ``pad_to_patch`` the clamp is replaced by padding: every
+    image (train and val) with a side shorter than ``patch_shape`` is zero-padded
+    at the bottom/right up to it, its label with 0 (background) and its ignore
+    mask, if any, with 0 (annotated), so the run trains at the REQUESTED patch.
+    Without it one small image shrinks every patch of the run to its own size.
+    Off by default, which leaves the clamp exactly as it was.
 
     IGNORE MASKS. A label that carries one (:func:`ignore_mask_of`, set by
     `rasterize_geojson` for a payload with regions) puts the whole run in ignore
@@ -3008,6 +3028,12 @@ def materialize_pairs(
             ign = ignore_mask_of(lb)
             im = _to_hwc_or_hw(np.asarray(im))
             lb = coerce_label_array(np.asarray(lb)).astype(np.uint16)
+            if pad_to_patch:
+                if ign is not None:
+                    ign = validated_ignore_mask(ign, lb.shape, f"{split}[{i}]")
+                    ign = pad_to_shape(ign, patch_shape)
+                im = pad_to_shape(im, patch_shape)
+                lb = pad_to_shape(lb, patch_shape)
             ip = img_dir / f"{i:04d}.tif"
             lp = lbl_dir / f"{i:04d}.tif"
             if with_ignore:
@@ -3033,9 +3059,13 @@ def materialize_pairs(
     elif manifest.exists():
         manifest.unlink()
 
-    min_h = min(np.asarray(im).shape[0] for im, _ in train + val)
-    min_w = min(np.asarray(im).shape[1] for im, _ in train + val)
-    ph = (min(patch_shape[0], min_h), min(patch_shape[1], min_w))
+    if pad_to_patch:
+        # Every written image is at least patch_shape now, so nothing to clamp.
+        ph = (int(patch_shape[0]), int(patch_shape[1]))
+    else:
+        min_h = min(np.asarray(im).shape[0] for im, _ in train + val)
+        min_w = min(np.asarray(im).shape[1] for im, _ in train + val)
+        ph = (min(patch_shape[0], min_h), min(patch_shape[1], min_w))
 
     return {
         "train_images": train_imgs,
@@ -3089,6 +3119,7 @@ RUN_CONFIG_FIELDS = (
     "n_samples",
     "train_tile_size",
     "patch_shape",
+    "pad_to_patch",
     "metrics",
     "resume_session_id",
     "pool_provenance",

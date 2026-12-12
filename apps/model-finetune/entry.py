@@ -3169,7 +3169,16 @@ class EntryApp:
         patch_size: int = Field(
             512,
             ge=16,
-            description="micro-sam only: square training patch side (clamped to the smallest image).",
+            description="micro-sam only: square training patch side (clamped to the "
+            "smallest image unless pad_to_patch is set).",
+        ),
+        pad_to_patch: bool = Field(
+            False,
+            description="micro-sam only: zero-pad (bottom/right) every train and "
+            "val image smaller than patch_size up to it, with label 0 (background) "
+            "in the padding, so the run trains at the requested patch_size. Off "
+            "(default): the patch is shrunk to the smallest image instead, so one "
+            "small image shrinks every patch of the run. Ignored by cellpose.",
         ),
         diam_mean: float = Field(
             30.0,
@@ -3467,6 +3476,9 @@ class EntryApp:
             pool_provenance=pool_provenance,
             train_tile_size=train_tile_size,
             patch_shape=(patch_size, patch_size),
+            # `is True`: a direct call that omits it passes the Field default
+            # object, which is truthy; RPC delivers a real bool.
+            pad_to_patch=pad_to_patch is True,
             num_workers=0,
             metrics=selected_metrics,
         )
