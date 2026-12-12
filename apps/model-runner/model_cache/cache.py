@@ -8,12 +8,21 @@ cache stays under a configured size budget.
 
 Public surface used by ``EntryDeployment``:
 
-* ``ModelCache(cache_size_in_gb, replica_id)`` — constructor
-* ``await cache.get_model_package(model_id, stage, allow_unpublished, cache)``
-  — returns a :class:`BioimageioPackage` ready to use in an ``async with``
+* ``ModelCache(cache_size_in_gb, replica_id, server_url, default_workspace)``
+  — constructor; the entry passes its own server URL so a runner deployed
+  against a non-public Hypha fetches models from that server
+* ``await cache.get_model_package(model_id, stage, allow_unpublished, cache,
+  workspace)`` — returns a :class:`BioimageioPackage` ready to use in an
+  ``async with``. Models live under ``<cache_dir>/.ws-<workspace>/<alias>``,
+  so one alias in two workspaces is two cache entries. The dot is load-
+  bearing: see :attr:`ModelCache.WORKSPACE_DIR_PREFIX`
 * ``cache.client`` — the shared ``httpx.AsyncClient`` for downloads
 * ``cache._get_url_with_retry(url, params)`` — exposed because the entry
   uses the same retry/backoff for RDF and documentation fetches
+* ``await cache.raise_unresolved_model_id(model_id)`` — raises
+  ``UnknownModelError`` or ``UnknownWorkspaceError``, whichever the server's
+  answers support; the entry's RDF path shares it so one mistyped id is
+  reported the same way wherever it is caught
 
 Everything else on the class is private orchestration the entry code
 doesn't talk to directly.
@@ -26,7 +35,8 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, NoReturn, Optional, Union
+from urllib.parse import quote
 
 import httpx
 import yaml
@@ -60,6 +70,18 @@ def is_artifact_absent(response) -> bool:
     existing model legitimately 404s on the first RDF name tried —
     ``affable-shark`` is served from ``rdf.yaml`` and has no
     ``bioimageio.yaml`` — so "any 404" must not be read as "unknown model".
+
+    What this does NOT separate is an unknown ALIAS from an unknown
+    WORKSPACE. Measured against hypha.aicell.io on 2026-12-07, all three
+    endpoints answer both faults with the same body:
+
+        GET /bioimage-io/artifacts/no-such-model        404 Artifact not found
+        GET /no-such-workspace/artifacts/affable-shark  404 Artifact not found
+        (same for .../files/ and .../files/<name>)
+
+    So a qualified id that names a workspace nobody has cannot be told from a
+    typo in the alias by reading this response. The workspace half needs its
+    own probe — see :meth:`ModelCache._workspace_is_reachable`.
     """
     if response is None or getattr(response, "status_code", None) != 404:
         return False
@@ -86,6 +108,35 @@ class UnknownModelError(ValueError):
     """
 
 
+class UnknownWorkspaceError(ValueError):
+    """The WORKSPACE half of a qualified model id does not resolve.
+
+    Separate from :class:`UnknownModelError` because the fix is different: a
+    caller who mistyped the alias should check the model, a caller whose
+    workspace does not resolve should check the workspace (or the runner's
+    identity — see the wording below, which does not claim to know which).
+    Also a ``ValueError`` so the documented contract for a bad model id holds.
+    """
+
+
+def unknown_workspace_error(workspace: str, model_id: str) -> "UnknownWorkspaceError":
+    """One wording for a workspace that does not resolve.
+
+    Deliberately does NOT claim the workspace is absent. The probe behind this
+    is ``GET /<workspace>/services``, whose 404 body is literally "Workspace
+    <ws> does not exist **or is not accessible**" — so a real private
+    workspace this runner has no token for lands here too, and saying "no such
+    workspace" would send its owner looking for a typo that isn't there.
+    """
+    return UnknownWorkspaceError(
+        f"Cannot reach workspace '{workspace}' (from model id '{model_id}'): it "
+        "does not exist, or it is not visible to the identity this model runner "
+        "is connected as. A model id is either a bare alias in the public "
+        "collection ('affable-shark') or '<workspace>/<alias>'. Nothing failed "
+        "to download."
+    )
+
+
 def unknown_model_error(model_id: str) -> "UnknownModelError":
     """One wording for an unknown model id, wherever it is detected."""
     return UnknownModelError(
@@ -97,13 +148,56 @@ def unknown_model_error(model_id: str) -> "UnknownModelError":
 
 
 class ModelCache:
+    #: Workspace assumed for a model id that names none. The three artifact
+    #: URLs below used to write this out as a literal, together with the host.
+    DEFAULT_WORKSPACE = "bioimage-io"
+    #: Host used when the caller does not supply one. ``EntryDeployment``
+    #: always passes its own ``server_url``; this only keeps the module
+    #: importable and unit-testable on its own.
+    DEFAULT_SERVER_URL = "https://hypha.aicell.io"
+    #: Prefix of the per-workspace directory under ``cache_dir``. It starts
+    #: with a dot ON PURPOSE, and the reason is a rolling update, not taste.
+    #:
+    #: Every replica of one ``application_id`` shares ``cache_dir``, and a
+    #: Helm or Ray Serve rolling update runs old-code and new-code replicas
+    #: side by side. Old code keys the cache by bare alias, one level down,
+    #: and BOTH of its directory scans (the LRU accounting and the startup
+    #: validation) skip any entry whose name starts with ``.``. A plain
+    #: ``<cache_dir>/bioimage-io/`` would therefore be read by an old replica
+    #: as ONE model -- with no ``.last_access``, so the least recently used
+    #: -- and evicted whole, taking every migrated model with it. Under
+    #: ``.ws-bioimage-io/`` an old replica sees nothing to evict.
+    #:
+    #: ``test_an_old_code_replica_cannot_see_the_new_layout`` pins this
+    #: against the old scan rule; changing the prefix to anything without a
+    #: leading dot turns it RED.
+    WORKSPACE_DIR_PREFIX = ".ws-"
+    #: Both are set per instance by ``__init__``. The class-level fallbacks
+    #: exist so every id-resolving helper below answers on an instance built
+    #: without the constructor — which is how the unit tests exercise them,
+    #: and which otherwise fails as ``AttributeError`` from inside a path
+    #: helper rather than anywhere near the missing wiring.
+    server_url = DEFAULT_SERVER_URL
+    default_workspace = DEFAULT_WORKSPACE
+
     def __init__(
         self,
         cache_size_in_gb: float,
         replica_id: str,
+        server_url: Optional[str] = None,
+        default_workspace: Optional[str] = None,
     ):
+        # One source for the host. It was written out three times as
+        # "https://hypha.aicell.io", so a runner deployed against another
+        # Hypha server still fetched its models from the public one.
+        self.server_url = (server_url or self.DEFAULT_SERVER_URL).rstrip("/")
+        self.default_workspace = default_workspace or self.DEFAULT_WORKSPACE
         self.cache_dir = Path.home() / "models"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # Legacy caches are keyed by bare alias, one level down. Move them
+        # under the default workspace BEFORE anything reads the tree, or every
+        # already-downloaded model silently re-downloads.
+        self._migrate_flat_cache_layout()
         self.cache_size_bytes = int(
             cache_size_in_gb * 1024 * 1024 * 1024
         )  # Convert GB to bytes
@@ -127,6 +221,326 @@ class ModelCache:
             f"{self.cache_dir}/. {'Starting model validation in the background.' if num_existing_models > 0 else ''}"
         )
         asyncio.create_task(self._scan_cache_dir())
+
+    # ------------------------------------------------------------------
+    # Model ids inside this class
+    #
+    # INVARIANT: every ``model_id`` below is the QUALIFIED ``workspace/alias``
+    # form. ``get_model_package`` qualifies its argument once, on the way in.
+    # Two things follow:
+    #   * ``_package_dir(model_id)`` is ``<cache_dir>/.ws-<workspace>/<alias>``,
+    #     so two models sharing an alias in different workspaces no longer
+    #     share a directory, and
+    #   * the artifact URL carries the workspace that actually holds the model.
+    # What does NOT follow for free is anything that puts an id into a FLAT
+    # filename -- a ``/`` there names a directory that does not exist. Those
+    # use ``_flat_key`` instead.
+    # ------------------------------------------------------------------
+
+    def _qualify(self, model_id: str, workspace: Optional[str] = None) -> str:
+        """Return ``workspace/alias``, filling in the default workspace."""
+        if workspace:
+            return f"{workspace}/{model_id}"
+        return model_id if "/" in model_id else f"{self.default_workspace}/{model_id}"
+
+    def _split(self, model_id: str) -> tuple:
+        """``workspace/alias`` -> ``(workspace, alias)``.
+
+        An id that is NOT qualified gets the default workspace and keeps the
+        whole string as its alias. ``partition`` alone would answer
+        ``("affable-shark", "")`` for a bare alias — a workspace named after
+        the model and no alias at all, which then builds a URL to nowhere and
+        sends the unknown-workspace probe after a workspace nobody named.
+
+        Same rule as ``EntryDeployment._normalize_model_id``, deliberately: a
+        half id (``"/x"``, ``"ws/"``) is passed through untouched rather than
+        guessed at, because the old code passed it through too.
+        """
+        workspace, sep, alias = model_id.partition("/")
+        if not sep or not workspace or not alias:
+            return self.default_workspace, model_id
+        return workspace, alias
+
+    @staticmethod
+    def _flat_key(model_id: str) -> str:
+        """A qualified id as ONE filesystem-safe path component.
+
+        For the marker files that live beside the model directories rather
+        than inside them: ``.downloading_<key>.lock``, ``.temp_<key>_<ts>``,
+        ``.backup_<key>_<ts>``. Interpolating the raw id would produce
+        ``.downloading_my-lab/my-model.lock`` -- a file inside a directory
+        ``.downloading_my-lab`` that nothing creates, so the marker write
+        fails and the download breaks.
+
+        ``quote`` rather than replacing ``/`` with a separator, because any
+        separator can itself occur in a workspace or alias and two different
+        ids must never collide on one marker.
+        """
+        return quote(model_id, safe="")
+
+    def _workspace_dir(self, workspace: str) -> Path:
+        """``<cache_dir>/.ws-<workspace>`` -- see :attr:`WORKSPACE_DIR_PREFIX`."""
+        return self.cache_dir / f"{self.WORKSPACE_DIR_PREFIX}{workspace}"
+
+    def _package_dir(self, model_id: str) -> Path:
+        """Where a qualified id's package lives: ``<cache_dir>/.ws-<ws>/<alias>``.
+
+        The ONE definition. Writing ``self.cache_dir / model_id`` instead gives
+        ``<cache_dir>/<ws>/<alias>``, a directory an old-code replica sharing
+        this cache would evict as a single model.
+        """
+        workspace, alias = self._split(model_id)
+        return self._workspace_dir(workspace) / alias
+
+    def _artifact_base(self, model_id: str) -> str:
+        """``<server>/<workspace>/artifacts/<alias>`` for a qualified id."""
+        workspace, alias = self._split(model_id)
+        return f"{self.server_url}/{workspace}/artifacts/{alias}"
+
+    def _downloading_marker(self, model_id: str) -> Path:
+        """The cross-replica "I am downloading this" lock for a qualified id.
+
+        One definition on purpose. The claiming replica and the WAITING
+        replica used to build this path independently -- the claimer from
+        ``model_id``, the waiter from ``package_dir.parent`` and
+        ``package_dir.name``. Those two agree only while an id is bare: under
+        ``<cache_dir>/.ws-<workspace>/<alias>`` the waiter looks inside the
+        workspace directory while the claimer writes beside it, so the waiter
+        sees no marker and no package and reports the other replica's download
+        as FAILED while it is still running.
+        """
+        return self.cache_dir / f".downloading_{self._flat_key(model_id)}.lock"
+
+    def _temp_download_dir(self, model_id: str, start_time: float) -> Path:
+        """The in-progress download directory for a qualified id.
+
+        Also one definition, for the same reason: the stale-download cleanup
+        in :meth:`_wait_for_download_completion` has to name the very
+        directory :meth:`_create_package` created, and it used to derive the
+        key from a different expression.
+        """
+        return (
+            self.cache_dir
+            / f".temp_{self._flat_key(model_id)}_{int(start_time * 1000000)}"
+        )
+
+    async def _iter_cached_model_dirs(self) -> List[tuple]:
+        """``[(qualified_id, path)]`` for every model directory in the cache.
+
+        The layout is ``<cache_dir>/.ws-<workspace>/<alias>``, so a one-level
+        ``iterdir()`` enumerates WORKSPACES. That is the shape every caller of
+        this used to assume, and it fails silently: a workspace directory
+        carries neither ``.last_access`` nor ``.file_metadata.json``, so the
+        cache reports its models as zero-byte and never evicts anything.
+
+        A one-level directory carrying an RDF is a legacy model that
+        :meth:`_migrate_flat_cache_layout` could not move (a permissions
+        error, say). It is reported under its own bare name so it stays
+        evictable rather than becoming invisible and holding the budget for
+        ever.
+        """
+
+        def _scan() -> List[tuple]:
+            found = []
+            prefix = self.WORKSPACE_DIR_PREFIX
+            for first in sorted(self.cache_dir.iterdir()):
+                if not first.is_dir():
+                    continue
+                if first.name.startswith(prefix) and len(first.name) > len(prefix):
+                    workspace = first.name[len(prefix) :]
+                    for second in sorted(first.iterdir()):
+                        if not second.is_dir() or second.name.startswith("."):
+                            continue
+                        found.append((f"{workspace}/{second.name}", second))
+                    continue
+                if first.name.startswith("."):
+                    # Markers: .temp_*, .backup_*, .removing_*.
+                    continue
+                if any(
+                    (first / rdf).exists() for rdf in ("bioimageio.yaml", "rdf.yaml")
+                ):
+                    # A legacy one-level model the migration could not move.
+                    found.append((first.name, first))
+                # Anything else at the top level is not this class's.
+            return found
+
+        try:
+            return await asyncio.to_thread(_scan)
+        except (OSError, IOError) as e:
+            logger.warning(f"⚠️ Error reading models directory: {e}")
+            return []
+
+    async def _workspace_is_reachable(self, workspace: str) -> Optional[bool]:
+        """Does this workspace resolve for the identity we are connected as?
+
+        ``True``/``False``, or ``None`` when the probe could not answer (a
+        network fault, or a status this does not interpret) — ``None`` means
+        "do not use me", not "no".
+
+        ``GET /<workspace>/services`` is the probe because it is the one
+        read-only endpoint measured to DISCRIMINATE: 200 with a JSON list for
+        a reachable workspace, 404 with "Workspace <ws> does not exist or is
+        not accessible" for one that is not. The artifact endpoints cannot do
+        this (see :func:`is_artifact_absent`), and ``/<workspace>/artifacts/``
+        is worse than useless here — it answers **200 with ``[]``** for a
+        workspace that does not exist, which reads as "a real, empty
+        workspace".
+
+        **This depends on ``self.client`` following redirects.** Measured
+        2026-12-07: the endpoint answers **307** for every workspace, real or
+        not, and only the redirect target carries the discriminating status
+        (200 vs 404). ``__init__`` builds the client with
+        ``follow_redirects=True``, so the status read below is the final one.
+        Drop that flag and this probe returns ``None`` for EVERY workspace --
+        it would stop discriminating silently, degrading every unknown
+        workspace to "unknown model" rather than raising an error, which is
+        the safe direction but is not the behaviour this method claims.
+        """
+        url = f"{self.server_url}/{workspace}/services"
+        try:
+            response = await self.client.get(url)
+        except Exception as e:
+            logger.warning(
+                f"⚠️ Could not probe workspace '{workspace}' at {url}: {e}. "
+                "Reporting the id as an unknown model instead."
+            )
+            return None
+        if response.status_code == 200:
+            return True
+        if response.status_code == 404:
+            return False
+        # 403 and friends: the workspace is real enough to refuse us.
+        return None
+
+    async def raise_unresolved_model_id(self, model_id: str) -> NoReturn:
+        """Raise the narrowest error the server's answers support.
+
+        Called where a whole-artifact request came back "Artifact not found".
+        That body alone cannot say whether the alias or the workspace is at
+        fault, so for a NON-default workspace this spends one extra request to
+        find out. A bare id (or one naming the default workspace) raises
+        exactly the error it raised before workspaces existed, with no extra
+        round-trip — the common error path is unchanged.
+        """
+        workspace, alias = self._split(model_id)
+        if workspace != self.default_workspace:
+            if await self._workspace_is_reachable(workspace) is False:
+                raise unknown_workspace_error(workspace, model_id)
+            # Reachable, or the probe could not say: the alias is the suspect,
+            # and the message names the workspace too because the caller chose
+            # one and needs to see which was used.
+            raise unknown_model_error(model_id)
+        # The default workspace is the one every id had before this change, so
+        # its message is the one it had before this change -- the ALIAS, not
+        # "bioimage-io/<alias>". A bare id behaves identically, error text
+        # included, and that is a requirement rather than a nicety.
+        raise unknown_model_error(alias)
+
+    # A per-use lock older than this is treated as abandoned by a crashed
+    # replica. Same value, and the same reasoning, as the eviction scan's own
+    # staleness limit: one number, so the two cannot drift into disagreeing
+    # about whether a package is in use.
+    IN_USE_LOCK_MAX_AGE_S = 600
+
+    def _has_in_use_lock(self, package_dir: Path) -> bool:
+        """Is another replica holding this package open right now?
+
+        Synchronous on purpose: the only caller is the migration, which runs
+        inside ``__init__`` where there is no event loop to await on.
+
+        A lock whose name does not parse is treated as NOT holding the package.
+        That is the same choice the eviction scan makes, and it is the safe one
+        here for the opposite reason: an unparseable name must not be able to
+        block a migration for ever.
+        """
+        try:
+            lock_files = list(package_dir.glob(".in_use_*"))
+        except (OSError, IOError):
+            return False
+        for lock_file in lock_files:
+            try:
+                # Filename format: .in_use_{replica_id}_{token_microseconds}
+                token_us = int(lock_file.name.rsplit("_", 1)[-1])
+            except (ValueError, IndexError):
+                continue
+            if time.time() - token_us / 1_000_000 < self.IN_USE_LOCK_MAX_AGE_S:
+                return True
+        return False
+
+    def _migrate_flat_cache_layout(self) -> None:
+        """Move legacy ``<cache_dir>/<alias>`` models under the default workspace.
+
+        The layout changed from ``<cache_dir>/<alias>`` to
+        ``<cache_dir>/.ws-<workspace>/<alias>``. Without this, every model already
+        on disk becomes invisible and is downloaded again -- on a cold replica
+        that is exactly the cost this cache exists to avoid.
+
+        A directory is treated as a legacy model only if it carries an RDF
+        (``bioimageio.yaml`` or ``rdf.yaml``), which is the same test the
+        startup count uses. A directory that merely looks like a workspace is
+        left alone, so running this twice is a no-op.
+        """
+        try:
+            entries = list(self.cache_dir.iterdir())
+        except (OSError, IOError):
+            return
+        destination_root = self._workspace_dir(self.default_workspace)
+        for entry in entries:
+            try:
+                if not entry.is_dir() or entry.name.startswith("."):
+                    # Markers, and every .ws-<workspace> directory.
+                    continue
+                if not any(
+                    (entry / rdf).exists() for rdf in ("bioimageio.yaml", "rdf.yaml")
+                ):
+                    # Not a model: something this class did not put here.
+                    continue
+                if self._has_in_use_lock(entry):
+                    # ANOTHER REPLICA IS READING THIS PACKAGE RIGHT NOW.
+                    #
+                    # The cache directory is shared by every replica of one
+                    # application_id -- measured, not assumed: on the de.NBI
+                    # worker it is <apps_workdir>/<ws>-<app_id>/home/models,
+                    # one directory serving all replicas. During a Ray Serve
+                    # rolling update a NEW replica starts while an OLD one is
+                    # still serving, so this migration runs while old-code
+                    # replicas hold packages open -- and the first rolling
+                    # update after this change ships is exactly when it runs.
+                    #
+                    # Renaming the directory out from under such a reader turns
+                    # its in-flight test or inference into a FileNotFoundError
+                    # that surfaces as a failed model, not as a cache event.
+                    # Leaving it is CHEAP, not free, and the difference is
+                    # worth stating: until a later start migrates it, the
+                    # legacy one-level branch of _iter_cached_model_dirs still
+                    # finds it, so it stays evictable rather than holding the
+                    # budget invisibly. But a request for the same model
+                    # arriving under the new layout misses, re-downloads it
+                    # under .ws-<workspace>/, and the deferred copy is then removed
+                    # as the stale one. So the cost is one re-download of one
+                    # model, bounded by the rolling-update window -- paid to
+                    # avoid breaking a request that is in flight right now.
+                    logger.info(
+                        f"⏭️ Not migrating '{entry.name}' yet: another replica "
+                        "is using it. It will migrate on a later start."
+                    )
+                    continue
+                destination_root.mkdir(parents=True, exist_ok=True)
+                target = destination_root / entry.name
+                if target.exists():
+                    # Already migrated and re-downloaded since; the newer copy
+                    # under the workspace wins and the stale one goes.
+                    shutil.rmtree(entry, ignore_errors=True)
+                    continue
+                entry.rename(target)
+                logger.info(
+                    f"📦 Migrated cached model '{entry.name}' to "
+                    f"'{destination_root.name}/{entry.name}'."
+                )
+            except (OSError, IOError) as e:
+                # A model that cannot be moved is left where it is: it will be
+                # re-downloaded, which is slow but correct.
+                logger.warning(f"⚠️ Could not migrate cached model {entry}: {e}")
 
     async def _remove_package(self, package_path: Path) -> None:
         """Safely remove package directory using atomic operations across replicas."""
@@ -256,7 +670,7 @@ class ModelCache:
         - Only raises 'not published' if status == 'request-review'.
         - Raises a RuntimeError if status could not be determined after retries.
         """
-        artifact_url = f"https://hypha.aicell.io/bioimage-io/artifacts/{model_id}"
+        artifact_url = self._artifact_base(model_id)
 
         response = await self._get_url_with_retry(
             url=artifact_url, params={"stage": str(stage).lower()}
@@ -276,7 +690,7 @@ class ModelCache:
             # _fetch_file_list instead, guarded the same way). Reporting it as
             # a failed manifest download sent them to look at the network
             # instead of at their own string.
-            raise unknown_model_error(model_id)
+            await self.raise_unresolved_model_id(model_id)
 
         try:
             response.raise_for_status()
@@ -298,15 +712,19 @@ class ModelCache:
             )
 
     async def _wait_for_download_completion(
-        self, package_dir: Path, max_wait_time: int = 300
+        self, model_id: str, package_dir: Path, max_wait_time: int = 300
     ) -> bool:
-        """Wait for another replica to finish downloading. Returns True if successful."""
+        """Wait for another replica to finish downloading. Returns True if successful.
+
+        ``model_id`` is the QUALIFIED id, and it is a parameter rather than
+        something re-derived from ``package_dir`` so that the marker and temp
+        paths read here are byte-identical to the ones the claiming replica
+        wrote -- see :meth:`_downloading_marker`.
+        """
         import aiofiles
 
         start_time = time.time()
-        downloading_marker = (
-            package_dir.parent / f".downloading_{package_dir.name}.lock"
-        )
+        downloading_marker = self._downloading_marker(model_id)
 
         logger.info(f"⏳ Waiting for download completion: {package_dir.name}")
 
@@ -349,9 +767,8 @@ class ModelCache:
                             )
 
                             # Remove stale downloading directory
-                            temp_download_dir = (
-                                self.cache_dir
-                                / f".temp_{package_dir.name}_{int(download_start_time * 1000000)}"
+                            temp_download_dir = self._temp_download_dir(
+                                model_id, download_start_time
                             )
                             if await asyncio.to_thread(temp_download_dir.exists):
                                 try:
@@ -398,22 +815,11 @@ class ModelCache:
 
         models_info = []
 
-        try:
-            items = await asyncio.to_thread(lambda: list(self.cache_dir.iterdir()))
-        except (OSError, IOError) as e:
-            logger.warning(f"⚠️ Error reading models directory: {e}")
-            return models_info
-
-        for item in items:
+        for model_id, item in await self._iter_cached_model_dirs():
             try:
-                if not await asyncio.to_thread(item.is_dir) or item.name.startswith(
-                    "."
-                ):
-                    continue
-
                 access_file = item / ".last_access"
                 meta_file = item / ".file_metadata.json"
-                downloading_marker = self.cache_dir / f".downloading_{item.name}.lock"
+                downloading_marker = self._downloading_marker(model_id)
 
                 # Check if currently downloading
                 is_downloading = await asyncio.to_thread(downloading_marker.exists)
@@ -431,7 +837,7 @@ class ModelCache:
                 # (created by BioimageioPackage.__aenter__, removed by __aexit__).
                 # Lock files older than 10 minutes are treated as stale (e.g. from
                 # a crashed replica) and ignored to prevent indefinite eviction block.
-                in_use_lock_max_age_s = 600  # 10 minutes
+                in_use_lock_max_age_s = self.IN_USE_LOCK_MAX_AGE_S
                 in_use_files = await asyncio.to_thread(
                     lambda: list(item.glob(".in_use_*"))
                 )
@@ -484,7 +890,9 @@ class ModelCache:
 
                 models_info.append(
                     {
-                        "model_id": item.name,
+                        # The QUALIFIED id, so an eviction log line says which
+                        # workspace's copy of an alias went.
+                        "model_id": model_id,
                         "path": item,
                         "last_access": last_access,
                         "download_time": download_time,
@@ -609,7 +1017,7 @@ class ModelCache:
 
     async def _fetch_file_list(self, model_id: str, stage: bool = False) -> List[dict]:
         """Fetch the list of files for a model from the bioimage.io artifacts API."""
-        files_url = f"https://hypha.aicell.io/bioimage-io/artifacts/{model_id}/files/"
+        files_url = f"{self._artifact_base(model_id)}/files/"
         response = await self._get_url_with_retry(
             url=files_url, params={"stage": str(stage).lower()}
         )
@@ -628,7 +1036,7 @@ class ModelCache:
             # get_model_package with allow_unpublished=True, which SKIPS the
             # published-status check, so it never reaches the guard there and
             # would otherwise still report a mistyped id as a failed fetch.
-            raise unknown_model_error(model_id)
+            await self.raise_unresolved_model_id(model_id)
 
         try:
             response.raise_for_status()
@@ -691,7 +1099,7 @@ class ModelCache:
         """Download a single file for a model."""
         import aiofiles
 
-        file_url = f"https://hypha.aicell.io/bioimage-io/artifacts/{model_id}/files/{file_meta['name']}"
+        file_url = f"{self._artifact_base(model_id)}/files/{file_meta['name']}"
         file_path = model_dir / file_meta["name"]
 
         # Create parent directories if needed
@@ -796,14 +1204,14 @@ class ModelCache:
         """
         import aiofiles
 
-        package_dir = self.cache_dir / model_id
-        downloading_marker = self.cache_dir / f".downloading_{model_id}.lock"
+        package_dir = self._package_dir(model_id)
+        downloading_marker = self._downloading_marker(model_id)
 
         # Fetch file list once at the beginning
         file_list = None
         try:
             file_list = await self._fetch_file_list(model_id, stage=stage)
-        except UnknownModelError:
+        except (UnknownModelError, UnknownWorkspaceError):
             # Pass straight through. Wrapping it produced a self-contradicting
             # message and put the download-type exception back on test()'s path.
             raise
@@ -902,7 +1310,7 @@ class ModelCache:
         except FileExistsError:
             # Another replica is downloading, wait for completion
             logger.info(f"⏳ Another replica is downloading '{model_id}', waiting...")
-            if await self._wait_for_download_completion(package_dir):
+            if await self._wait_for_download_completion(model_id, package_dir):
                 # Update access time
                 access_file = package_dir / ".last_access"
                 try:
@@ -939,12 +1347,18 @@ class ModelCache:
             await self._ensure_cache_space(model_id, model_size_bytes)
 
             # Create temporary download directory
-            temp_download_dir = (
-                self.cache_dir
-                / f".temp_{model_id}_{int(lock_data['start_time'] * 1000000)}"
+            temp_download_dir = self._temp_download_dir(
+                model_id, lock_data["start_time"]
             )
 
             await asyncio.to_thread(temp_download_dir.mkdir)
+            # The final location is <cache_dir>/.ws-<workspace>/<alias>, so the
+            # workspace level has to exist before the rename below. A plain
+            # rename into a missing parent raises FileNotFoundError, which the
+            # wrapper would report as a failed DOWNLOAD.
+            await asyncio.to_thread(
+                package_dir.parent.mkdir, parents=True, exist_ok=True
+            )
             logger.info(
                 f"📁 Starting download of model '{model_id}' to temporary directory."
             )
@@ -1002,7 +1416,8 @@ class ModelCache:
             if await asyncio.to_thread(package_dir.exists):
                 # For updates: move existing dir away, move temp dir to final location, then remove old dir
                 backup_dir = (
-                    self.cache_dir / f".backup_{model_id}_{int(time.time() * 1000000)}"
+                    self.cache_dir
+                    / f".backup_{self._flat_key(model_id)}_{int(time.time() * 1000000)}"
                 )
                 await asyncio.to_thread(package_dir.rename, backup_dir)
                 await asyncio.to_thread(temp_download_dir.rename, package_dir)
@@ -1026,7 +1441,7 @@ class ModelCache:
             except (OSError, IOError) as e:
                 logger.warning(f"⚠️ Failed to create access file for new model: {e}")
 
-        except UnknownModelError:
+        except (UnknownModelError, UnknownWorkspaceError):
             raise
         except Exception as e:
             logger.error(f"❌ Failed to download model '{model_id}': {e}")
@@ -1067,6 +1482,7 @@ class ModelCache:
         stage: bool,
         allow_unpublished: bool,
         cache: str = "check",
+        workspace: Optional[str] = None,
     ) -> "BioimageioPackage":
         """Get a cached model package, honoring the ``cache`` policy.
 
@@ -1074,13 +1490,21 @@ class ModelCache:
         ``"check"`` (verify the cached files against upstream and update the
         stale ones — the default), or ``"reuse"`` (trust an existing local
         package as-is, with no freshness round-trip; download only if absent).
+
+        ``workspace`` names the Hypha workspace holding the model. It is the
+        single place an id is qualified: every ``model_id`` below this line is
+        ``workspace/alias``, which is what makes the cache path, the artifact
+        URL and the marker keys agree. Omit it and a bare ``model_id`` falls
+        back to :attr:`default_workspace`, i.e. the public collection — the
+        behaviour every caller had before workspaces were threaded through.
         """
+        model_id = self._qualify(model_id, workspace)
 
         # Check if model is published
         if not allow_unpublished:
             await self._check_model_published_status(model_id, stage=stage)
 
-        package_path = self.cache_dir / model_id
+        package_path = self._package_dir(model_id)
         if cache == "skip" and await asyncio.to_thread(package_path.exists):
             await self._remove_package(package_path)
 

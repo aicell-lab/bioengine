@@ -43,7 +43,7 @@ from pydantic import Field
 from bioengine import __version__
 
 from model_cache import BioimageioPackage, ModelCache
-from model_cache.cache import is_artifact_absent, unknown_model_error
+from model_cache.cache import is_artifact_absent
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     SINGLE_INPUT_KEY,
@@ -761,9 +761,16 @@ class EntryDeployment:
     # unbounded retry loop.
     _UNTRUSTWORTHY_RETRY_FLOOR_S = 6 * 3600
 
-    # Workspace the model artifacts live in. Artifact URLs hardcode it, so
-    # ``_normalize_model_id`` strips it back off a fully-qualified model_id.
+    # DEFAULT workspace for a model id that names none. No longer hardcoded
+    # into artifact URLs: ``_normalize_model_id`` splits an id into
+    # ``(workspace, alias)`` and falls back to this, so a bare alias keeps
+    # resolving against the zoo while another workspace is reachable.
     _MODELS_WORKSPACE = "bioimage-io"
+    #: Host used only when the worker injected none. ``HYPHA_SERVER_URL`` is
+    #: set by the worker for every deployment that has a Hypha server, so this
+    #: fallback is reached only by a worker running without one -- and it keeps
+    #: the public value, so nothing about a public deployment changes.
+    _DEFAULT_SERVER_URL = "https://hypha.aicell.io"
     _MODELS_COLLECTION = "bioimage-io/bioimage.io"
     # Grants that authorize editing an artifact. '@' (every authenticated user)
     # carries read/list/create/draft only and must never authorize a publish.
@@ -880,6 +887,20 @@ class EntryDeployment:
     # that; recovery just makes the dependency outlive a single request.
     _JOB_FILE_NAME = "job.json"
 
+    @classmethod
+    def _resolve_server_url(cls) -> str:
+        """The Hypha server this runner talks to, host included.
+
+        ``HYPHA_SERVER_URL`` is injected by the worker for every deployment
+        that has a Hypha server (``bioengine/apps/builder.py``), so the
+        fallback is reached only by a worker running without one — and it is
+        the public host, so nothing about a public deployment changes.
+
+        A classmethod rather than two lines inside ``__init__`` so it can be
+        exercised without constructing a Ray deployment.
+        """
+        return (os.getenv("HYPHA_SERVER_URL") or cls._DEFAULT_SERVER_URL).rstrip("/")
+
     def __init__(
         self,
         runtime: RuntimeDeployment,
@@ -887,8 +908,14 @@ class EntryDeployment:
     ) -> None:
         self.runtime = runtime
 
-        # Set Hypha server and workspace
-        self.server_url = "https://hypha.aicell.io"
+        # Set Hypha server and workspace.
+        #
+        # Taken from the worker's own configured server rather than written
+        # out as a literal. The literal appeared here and three more times in
+        # the cache, so a runner deployed against a non-public Hypha connected
+        # to that server for RPC and then fetched its models over HTTP from
+        # the public one -- a split that no status field reports.
+        self.server_url = self._resolve_server_url()
         # No token is allowed: the client then connects anonymously and the
         # app runs in public read-only mode (search / RDF / validate / test /
         # infer on public models via inline ndarray or public-URL inputs). The
@@ -981,6 +1008,11 @@ class EntryDeployment:
         self.model_cache = ModelCache(
             cache_size_in_gb=cache_size_in_gb,
             replica_id=self.replica_id,
+            # The cache wrote this host out three times as a literal, so a
+            # runner pointed at another Hypha server still fetched models
+            # from the public one. One source now.
+            server_url=self.server_url,
+            default_workspace=self._MODELS_WORKSPACE,
         )
 
         logger.info(
@@ -3260,16 +3292,17 @@ class EntryDeployment:
             ValueError: If model_id is invalid or model not found
             RuntimeError: If download fails
         """
-        model_id = self._normalize_model_id(model_id)
-        logger.info(f"📋 Downloading RDF for model '{model_id}' (stage={stage}).")
+        workspace, model_id = self._normalize_model_id(model_id)
+        logger.info(
+            f"📋 Downloading RDF for model '{model_id}' in workspace "
+            f"'{workspace}' (stage={stage})."
+        )
 
         # Prefer the new ``bioimageio.yaml`` name; fall back to legacy ``rdf.yaml``.
         response = None
         rdf_url = None
         for rdf_name in ("bioimageio.yaml", "rdf.yaml"):
-            rdf_url = (
-                f"{self.server_url}/bioimage-io/artifacts/{model_id}/files/{rdf_name}"
-            )
+            rdf_url = self._artifact_file_url(workspace, model_id, rdf_name)
             response = await self.model_cache._get_url_with_retry(
                 rdf_url, params={"stage": str(stage).lower()}
             )
@@ -3288,7 +3321,15 @@ class EntryDeployment:
             # The docstring has always promised ValueError for a model that is
             # not found; reporting it as a download failure sent readers to
             # look at the network instead of at their own model id.
-            raise unknown_model_error(model_id)
+            #
+            # Delegated so a mistyped id reads the same here as on the two
+            # paths through the cache, and so a qualified id whose WORKSPACE
+            # is the unreachable half says that instead of blaming the model.
+            # The id given back is the qualified one the caller typed, not the
+            # alias this method split out of it.
+            await self.model_cache.raise_unresolved_model_id(
+                self._qualified_model_id(workspace, model_id)
+            )
 
         try:
             response.raise_for_status()
@@ -3334,15 +3375,20 @@ class EntryDeployment:
             The documentation file content as a string, or None if the
             'documentation' field is absent/None or the file does not exist.
         """
-        model_id = self._normalize_model_id(model_id)
-        rdf = await self.get_model_rdf(model_id=model_id, stage=stage)
+        workspace, model_id = self._normalize_model_id(model_id)
+        # QUALIFIED on purpose: get_model_rdf is public and re-normalises its
+        # argument, so handing it the bare alias would default the workspace
+        # back to the zoo and quietly read a different model.
+        rdf = await self.get_model_rdf(
+            model_id=self._qualified_model_id(workspace, model_id), stage=stage
+        )
 
         doc_path = self._rdf_file_source(rdf.get("documentation"))
         if not doc_path:
             logger.info(f"📄 No documentation field in RDF for model '{model_id}'.")
             return None
 
-        doc_url = f"{self.server_url}/bioimage-io/artifacts/{model_id}/files/{doc_path}"
+        doc_url = self._artifact_file_url(workspace, model_id, doc_path)
         logger.info(
             f"📄 Downloading documentation '{doc_path}' for model '{model_id}'."
         )
@@ -3408,14 +3454,74 @@ class EntryDeployment:
         logger.info(f"✅ RDF validation {'passed' if result['success'] else 'failed'}.")
         return result
 
-    def _normalize_model_id(self, model_id: str) -> str:
-        """Accept both ``affable-shark`` and ``bioimage-io/affable-shark``.
+    def _normalize_model_id(self, model_id: str) -> Tuple[str, str]:
+        """Split a model id into ``(workspace, alias)``.
 
-        Artifact URLs built downstream already carry the workspace, so a
-        fully-qualified id would repeat it and 404 as a bare "File not found".
+        Accepts a bare alias (``affable-shark``), the zoo's own qualified form
+        (``bioimage-io/affable-shark``), and a model in any other workspace
+        (``my-lab/my-model``). A bare alias defaults to
+        ``_MODELS_WORKSPACE``, so every existing caller is unaffected.
+
+        **This used to return the alias alone**, stripping a
+        ``bioimage-io/`` prefix because the URLs downstream hardcoded that
+        workspace. It stripped only that one value, so any other workspace fell
+        through into the URL as an extra path segment and 404'd as a bare
+        ``File not found: artifacts/<ws>/<alias>/files/...`` — the very failure
+        the old docstring predicted, reached by every workspace it did not
+        name. The workspace is now carried instead of dropped.
+
+        The split is on the FIRST ``/``: a Hypha artifact id is
+        ``workspace/alias`` and an alias cannot contain a slash, so a value
+        with more than one is a caller error that belongs in the 404, not in a
+        silently-truncated workspace.
         """
-        prefix = f"{self._MODELS_WORKSPACE}/"
-        return model_id[len(prefix) :] if model_id.startswith(prefix) else model_id
+        if "/" in model_id:
+            workspace, alias = model_id.split("/", 1)
+            # An empty half is never a valid id; hand it on unchanged so the
+            # artifact lookup reports it rather than inventing a default.
+            if workspace and alias:
+                return workspace, alias
+        return self._MODELS_WORKSPACE, model_id
+
+    def _qualified_model_id(self, workspace: str, alias: str) -> str:
+        """The canonical ``workspace/alias`` form.
+
+        Used when handing a model id to one of this class's own PUBLIC methods
+        from inside another. Those re-normalise their argument, so passing the
+        bare alias across such a hop would default the workspace back to
+        ``_MODELS_WORKSPACE`` and silently lose a foreign one.
+        """
+        return f"{workspace}/{alias}"
+
+    def _reports_belong_to_the_zoo(self, workspace: Optional[str]) -> bool:
+        """Whether this workspace's test reports are the PUBLIC zoo verdict.
+
+        The whole report layer -- the report's ``id``, the
+        ``test-report-<alias>`` artifact it is published to, the publish
+        authorization, the prior-report lookups -- is keyed on the bare ALIAS
+        in ``_MODELS_WORKSPACE``. That is correct and unchanged for a model
+        that really is in the zoo, and WRONG for a model of the same alias in
+        any other workspace: it would read, and overwrite, a different model's
+        public verdict.
+
+        So every one of those sites asks this question first, and there is one
+        definition of it rather than six copies of ``workspace ==
+        _MODELS_WORKSPACE`` that can drift apart. ``None`` means "no workspace
+        was carried", which is how a bare id arrives, so it answers True --
+        a bare id must behave exactly as it did before ids could name a
+        workspace.
+        """
+        return (workspace or self._MODELS_WORKSPACE) == self._MODELS_WORKSPACE
+
+    def _artifact_file_url(self, workspace: str, alias: str, filename: str) -> str:
+        """URL of one file in a model artifact, in the workspace that holds it.
+
+        One place builds these now. Both the workspace and the host come from
+        state rather than from a literal: the host used to be written out three
+        times in ``model_cache/cache.py`` as well, so a runner pointed at
+        another Hypha server still fetched models from the public one.
+        """
+        return f"{self.server_url}/{workspace}/artifacts/{alias}/files/{filename}"
 
     @staticmethod
     def _rdf_file_source(field: Any) -> Optional[str]:
@@ -3544,7 +3650,12 @@ class EntryDeployment:
             publishing is skipped — the report is still cached locally and
             returned via ``get_test_status``.
         """
-        model_id = self._normalize_model_id(model_id)
+        # ``model_id`` keeps holding the ALIAS, exactly as it did when this
+        # call stripped a ``bioimage-io/`` prefix, so every line below -- job
+        # records, logs, the report alias, what ``get_test_status`` hands back
+        # -- is unchanged for an id that names no workspace. The workspace
+        # travels beside it instead of being discarded.
+        workspace, model_id = self._normalize_model_id(model_id)
 
         # Resolve the default (None) env from the model's prior report for the
         # matching slot: a model last tested in its custom env re-tests custom,
@@ -3552,11 +3663,19 @@ class EntryDeployment:
         # versa. No prior report → standard (False).
 
         if custom_environment is None:
-            model_alias = model_id.rsplit("/", 1)[-1]
-            prior_report = await self._read_published_report(model_alias, stage)
-            custom_environment = (prior_report or {}).get(
-                "test_environment"
-            ) == "custom"
+            if self._reports_belong_to_the_zoo(workspace):
+                model_alias = model_id.rsplit("/", 1)[-1]
+                prior_report = await self._read_published_report(model_alias, stage)
+                custom_environment = (prior_report or {}).get(
+                    "test_environment"
+                ) == "custom"
+            else:
+                # A foreign model must not inherit the ENVIRONMENT CHOICE of
+                # the zoo model that happens to share its alias -- that would
+                # silently test it in a custom env it never asked for, or
+                # standard when it needs custom. No prior report of its own is
+                # reachable, so this is the same answer as "no prior report".
+                custom_environment = False
 
         # Publishing is authorized by the CALLER's identity; the write itself
         # still uses the app's own bioimage-io token. Authorization and
@@ -3575,6 +3694,10 @@ class EntryDeployment:
                     custom_environment=custom_environment,
                     cache=cache,
                     caller=caller,
+                    # ``model_id`` above is the ALIAS; the workspace it came
+                    # from has to travel beside it or the cache looks the
+                    # model up in the public collection.
+                    workspace=workspace,
                 )
                 self._update_test_job(job, state="completed", result=report)
             except Exception as exc:
@@ -3597,6 +3720,7 @@ class EntryDeployment:
         custom_environment: bool,
         cache: str,
         caller: Optional[Dict[str, Any]] = None,
+        workspace: Optional[str] = None,
     ) -> dict:
         """Run the full test pipeline for a scheduled run and return the report.
 
@@ -3617,6 +3741,22 @@ class EntryDeployment:
         # (published) test requires a committed version and a public status —
         # draft/in-review/in-revision never yield a published report even if a
         # committed version somehow exists.
+        if not stage and not self._reports_belong_to_the_zoo(workspace):
+            # stage=False means "produce the model's PUBLISHED verdict", and a
+            # model outside the zoo has no published verdict here to produce --
+            # publishing for a foreign workspace is refused further down. Left
+            # unguarded, this check would read the ZOO artifact of the same
+            # alias and gate a foreign model on an unrelated model's status:
+            # absent from the zoo it fails with a wrong reason, present in the
+            # zoo it passes for the wrong one. Refuse it by name instead.
+            raise RuntimeError(
+                f"Cannot test '{self._qualified_model_id(workspace, model_id)}' "
+                f"as published (stage=False): a published test report is the "
+                f"'{self._MODELS_WORKSPACE}' collection's public verdict, and "
+                f"this model is in '{workspace}'. Use stage=True; the report is "
+                f"returned to you and cached, but not published."
+            )
+
         if not stage:
             model_alias = model_id.rsplit("/", 1)[-1]
             model_artifact = await self.artifact_manager.read(
@@ -3639,6 +3779,7 @@ class EntryDeployment:
         # Get model package with access tracking
         package = await self.model_cache.get_model_package(
             model_id=model_id,
+            workspace=workspace,
             stage=stage,
             allow_unpublished=True,
             cache=cache,
@@ -3762,7 +3903,16 @@ class EntryDeployment:
 
             # Fall back to the published report in the collection when the
             # local cache is absent (evicted / fresh package download).
-            if should_run_test and cache != "skip" and not local_report_stale:
+            if (
+                should_run_test
+                and cache != "skip"
+                and not local_report_stale
+                # A foreign model must never be handed the ZOO model's report
+                # as its own: that would return a verdict about somebody
+                # else's weights, and skip running the test that would have
+                # found out.
+                and self._reports_belong_to_the_zoo(workspace)
+            ):
                 model_alias = model_id.rsplit("/", 1)[-1]
                 published = await self._read_published_report(model_alias, stage)
                 if published and self._report_is_current(
@@ -3823,7 +3973,14 @@ class EntryDeployment:
                     # to be real. If the second run fails too we publish it, but
                     # do not trust it as the cached answer: a wedged GPU node
                     # fails both attempts identically.
-                    if self._compute_report_score(test_report) == 0.0:
+                    # Gated on the workspace for the same reason as every other
+                    # prior-report read: for a foreign model the zoo's passing
+                    # verdict is about a different model, so comparing against
+                    # it would trigger a pointless second full test run on
+                    # every genuinely failing foreign model.
+                    if self._compute_report_score(
+                        test_report
+                    ) == 0.0 and self._reports_belong_to_the_zoo(workspace):
                         prior = await self._read_published_report(
                             model_id.rsplit("/", 1)[-1], stage
                         )
@@ -3940,7 +4097,17 @@ class EntryDeployment:
             # omit it and consumers keyed on the field drop the whole report.
             # Stamp it from the identity we were called with; the bare alias is
             # what core writes when the RDF does carry one.
-            test_report["id"] = model_id.rsplit("/", 1)[-1]
+            # For a zoo model this is the bare alias, exactly as core writes it
+            # and exactly as before this change. For a model in any other
+            # workspace the alias alone would label the report as the ZOO
+            # model's -- "affable-shark" for a report about
+            # "some-lab/affable-shark" -- which is the confusion this whole
+            # change exists to remove, so that one carries the workspace.
+            test_report["id"] = (
+                model_id.rsplit("/", 1)[-1]
+                if self._reports_belong_to_the_zoo(workspace)
+                else self._qualified_model_id(workspace, model_id.rsplit("/", 1)[-1])
+            )
 
             # Persist to disk for fresh successful runs and for reports
             # reused from the collection, so the next run loads from disk
@@ -3968,6 +4135,31 @@ class EntryDeployment:
                 logger.warning(
                     f"⚠️ Not publishing the fallback report for '{model_id}': "
                     "the test did not run, so it is not a verdict on the model."
+                )
+            elif not self._reports_belong_to_the_zoo(workspace):
+                # THE one that would do real damage. _upload_test_report writes
+                # to '<_MODELS_WORKSPACE>/test-report-<alias>' and
+                # _caller_may_publish authorizes against
+                # '<_MODELS_WORKSPACE>/<alias>' -- both keyed on the bare alias.
+                # So a caller holding a write grant on the models collection,
+                # testing 'some-ws/affable-shark', would overwrite the PUBLIC
+                # zoo verdict of 'bioimage-io/affable-shark' with a report
+                # about a different model's weights. Before ids could name a
+                # workspace this was unreachable: a foreign id 404'd long
+                # before here. It is reachable now, so it is refused here.
+                #
+                # Refusing is not a reduction in service: this is the same
+                # "returned and cached but not published" path the docstring
+                # already documents for a token that cannot write reports.
+                # Whether a foreign model should get a report artifact of its
+                # own, under a workspace-qualified alias, is a separate design
+                # question and is NOT silently decided here.
+                logger.info(
+                    f"🔒 Not publishing the report for "
+                    f"'{self._qualified_model_id(workspace, model_id)}': a "
+                    f"published report is the '{self._MODELS_WORKSPACE}' "
+                    f"collection's public verdict and this model is not in it. "
+                    f"The report is returned to the caller regardless."
                 )
             elif not await self._caller_may_publish(model_id, caller):
                 logger.info(
@@ -4924,8 +5116,11 @@ class EntryDeployment:
             FileNotFoundError: if a URL / temporary file path is
                 provided but the resource does not exist or has expired.
         """
-        model_id = self._normalize_model_id(model_id)
-        logger.info(f"🤖 Queuing inference for model '{model_id}'...")
+        workspace, model_id = self._normalize_model_id(model_id)
+        logger.info(
+            f"🤖 Queuing inference for model '{model_id}' in workspace "
+            f"'{workspace}'..."
+        )
 
         # Resolve any URL or temporary file path strings to numpy
         # arrays BEFORE handing off — matches the user's spec ("save
@@ -4986,7 +5181,9 @@ class EntryDeployment:
         # (1,2,256,256) crop, all three inside one ~5-minute window. So the read is
         # retried once, and when BOTH attempts fail the fact is recorded on the job
         # and surfaced by ``get_infer_status`` as ``checks_skipped``.
-        model_rdf, checks_skipped = await self._read_rdf_for_preflight(model_id)
+        model_rdf, checks_skipped = await self._read_rdf_for_preflight(
+            self._qualified_model_id(workspace, model_id)
+        )
         if isinstance(model_rdf, dict) and not (
             default_blocksize_parameter is not None or _rdf_is_cellpose(model_rdf)
         ):
@@ -5064,6 +5261,9 @@ class EntryDeployment:
                 default_blocksize_parameter=default_blocksize_parameter,
                 sample_id=sample_id,
                 cache=cache,
+                # As in ``test``: ``model_id`` is the alias, so the workspace
+                # has to be handed over separately.
+                workspace=workspace,
                 overrides={
                     "preprocessing": preprocessing or {},
                     "postprocessing": postprocessing or {},
@@ -5253,6 +5453,7 @@ class EntryDeployment:
         sample_id: Optional[str],
         cache: str,
         overrides: Dict[str, Dict[str, Optional[dict]]],
+        workspace: Optional[str] = None,
     ) -> None:
         """Background inference driver — model download → runtime dispatch.
 
@@ -5280,6 +5481,7 @@ class EntryDeployment:
             await self._persist_infer_job(job)
             package = await self.model_cache.get_model_package(
                 model_id=model_id,
+                workspace=workspace,
                 stage=False,
                 allow_unpublished=False,
                 cache=cache,

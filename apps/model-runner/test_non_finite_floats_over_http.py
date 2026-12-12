@@ -126,7 +126,19 @@ class _Entry:
         self.model_cache = _ModelCache(rdf_text)
 
     def _normalize_model_id(self, model_id):
-        return model_id
+        """``(workspace, alias)`` since ids grew a workspace half.
+
+        Delegates to the real splitter so this stand-in cannot drift from the
+        rule the app applies.
+        """
+        cls = _ENTRY_CLS
+        return cls._normalize_model_id(cls, model_id)
+
+    def _qualified_model_id(self, workspace, alias):
+        return f"{workspace}/{alias}"
+
+    def _artifact_file_url(self, workspace, alias, filename):
+        return f"{self.server_url}/{workspace}/artifacts/{alias}/files/{filename}"
 
     @staticmethod
     def _is_artifact_absent(response):

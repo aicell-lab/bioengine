@@ -118,6 +118,23 @@ class _Cache:
                 return response
         return _Response(404, BODY_ARTIFACT_ABSENT)
 
+    async def raise_unresolved_model_id(self, model_id: str):
+        """The REAL one, so these arms keep asserting the real wording.
+
+        Bound from ``ModelCache`` rather than reimplemented: the thing under
+        test is which error the app raises for an id that does not resolve,
+        and a stub would assert the stub. The workspace probe is forced to
+        "cannot answer", which is what keeps this offline — a unit test must
+        not depend on whether some workspace exists today.
+        """
+        cache = cache_module.ModelCache.__new__(cache_module.ModelCache)
+
+        async def _no_answer(_workspace):
+            return None
+
+        cache._workspace_is_reachable = _no_answer
+        return await cache_module.ModelCache.raise_unresolved_model_id(cache, model_id)
+
 
 class _Entry:
     """An EntryDeployment stand-in carrying only what these methods read."""
@@ -135,10 +152,22 @@ class _Entry:
         # supposed to describe behaviour that already works. A control that
         # cannot run is not a control, and it reported RED for a reason that
         # had nothing to do with what it tests.
+        # NOTE the two groups are bound DIFFERENTLY and must stay apart.
+        # ``_is_artifact_absent`` and ``_rdf_file_source`` are staticmethods,
+        # so the plain attribute IS callable. The URL helpers are instance
+        # methods: assigning them unbound drops ``self`` and every call fails
+        # with "missing 1 required positional argument", which looks like a
+        # signature change in the app rather than a mis-wired stand-in.
         for name in ("_is_artifact_absent", "_rdf_file_source"):
             impl = getattr(_ENTRY_CLS, name, None)
             if impl is not None:
                 setattr(self, name, impl)
+        # Added when model ids grew a workspace half: ``get_model_rdf`` builds
+        # its URL through these rather than interpolating the public
+        # workspace.
+        for name in ("_artifact_file_url", "_qualified_model_id"):
+            if getattr(_ENTRY_CLS, name, None) is not None:
+                setattr(self, name, _method_of(_ENTRY_CLS, name, self))
 
     def get_model_rdf(self, **kwargs):
         return _method_of(_ENTRY_CLS, "get_model_rdf", self)(**kwargs)
