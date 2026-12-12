@@ -783,16 +783,16 @@ PYTHONPATH="$(pwd -P)" python scripts/upload_app.py \
 - **Workspace access**: Create/update artifacts in the worker's workspace (e.g., `bioimage-io`) if you're an authorized user
 - **Permission-based**: No need for direct workspace credentials - your user permissions determine access
 
-**Authentication**: You need to authenticate with Hypha to upload applications. You have three options:
-- **Environment variable**: Export your Hypha authentication token:
+**Authentication**: You need to authenticate with Hypha to upload applications. A Hypha token is a secret, so keep it in a `.env` file or your process environment and never type it into a command:
+- **Environment variable (recommended)**: Put the token in a `.env` file at the repository root (`HYPHA_TOKEN=...`, one line, kept out of version control) and load it into your shell before running the script:
     ```bash
-    export HYPHA_TOKEN="your-hypha-token-here"
+    set -a; . ./.env; set +a
+    PYTHONPATH="$(pwd -P)" python scripts/upload_app.py --directory <path-to-your-app>
     ```
-- **`--token` command-line argument**: You can also pass the token directly as an argument to the script:
-    ```bash
-    PYTHONPATH="$(pwd -P)" python scripts/upload_app.py --directory <path-to-your-app> --token "your-hypha-token-here"
-    ```
-- **Interactive login**: If no token is provided, you'll be prompted to log in interactively when running the script.
+    When `--token` is omitted, the script reads `HYPHA_TOKEN` from the environment (`token = token or os.environ.get("HYPHA_TOKEN")` in `scripts/upload_app.py`).
+- **Interactive login**: If neither `--token` nor `HYPHA_TOKEN` is set, you'll be prompted to log in interactively when running the script.
+
+The script also accepts `--token`, but do not use it: a value passed on the command line is visible to other users through `ps` and `/proc/<pid>/cmdline`, and it is saved in your shell history.
 
 A token can be obtained from the Hypha server web interface at [hypha.aicell.io](https://hypha.aicell.io/).
 
@@ -806,9 +806,10 @@ In addition to authentication, you can specify the Hypha server URL and workspac
 PYTHONPATH="$(pwd -P)" python scripts/upload_app.py \
     --directory "apps/model-runner" \
     --server-url "https://hypha.aicell.io" \
-    --workspace "bioimage-io" \
-    --token "$HYPHA_TOKEN"
+    --workspace "bioimage-io"
 ```
+
+The token comes from `HYPHA_TOKEN` in the environment, as above.
 
 **Example with BioEngine Worker:**
 ```bash
