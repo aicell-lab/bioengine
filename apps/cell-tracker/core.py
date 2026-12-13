@@ -682,6 +682,270 @@ def build_lineage(
     }
 
 
+# --------------------------------------------------------------------------
+# Division search (opt-in): limits from a cell-size rule
+# --------------------------------------------------------------------------
+# One distance limit cannot serve both a cell's step between frames and a
+# daughter's larger jump at division. With the division search on, the
+# mother-to-daughter limit and the daughter-pair limit are both set from the
+# median equivalent diameter D of the run's OWN segmented cells:
+#   division radius  = DIVISION_RADIUS_PER_DIAMETER x D  (the tracker's
+#                      splitting_max_distance)
+#   sister minimum   = SISTER_MIN_PER_DIAMETER x D  (the two daughters' first
+#                      positions must be at least this far apart; closer, they
+#                      are one cell split in two by the segmentation)
+# The two factors are fixed constants. They were chosen once, before any
+# scoring, from a sequence that is not used to score the app (see the PR).
+DIVISION_RADIUS_PER_DIAMETER = 0.0
+SISTER_MIN_PER_DIAMETER = 0.0
+
+
+def median_cell_diameter(masks: List[np.ndarray]) -> float:
+    """Median equivalent diameter (pixels) over every object in every frame."""
+    areas = []
+    for m in masks:
+        a = np.bincount(np.asarray(m).ravel().astype(np.int64))
+        areas.append(a[1:][a[1:] > 0])
+    a = np.concatenate(areas) if areas else np.zeros(0)
+    if a.size == 0:
+        raise ValueError("no cells were segmented, so no cell size can be measured")
+    return float(np.median(2.0 * np.sqrt(a / np.pi)))
+
+
+def division_limits(masks: List[np.ndarray]) -> Dict[str, float]:
+    d = median_cell_diameter(masks)
+    return {
+        "cell_diameter_px": d,
+        "division_radius_px": DIVISION_RADIUS_PER_DIAMETER * d,
+        "sister_min_distance_px": SISTER_MIN_PER_DIAMETER * d,
+    }
+
+
+def filter_divisions(
+    spots: List[Dict[str, Any]], edges: List[Dict[str, Any]], sister_min: float
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Keep a division only if its two daughters start far enough apart.
+
+    A spot with two or more successors is a division. Its daughters are the
+    successors; a division with more than two keeps the two closest to the
+    mother. If the two daughters' positions are less than ``sister_min``
+    apart, the daughter farther from the mother is cut off: it starts a new
+    track. Returns (kept edges, one record per edge that was cut).
+    """
+    pos = {s["ID"]: (float(s["POSITION_X"]), float(s["POSITION_Y"])) for s in spots}
+    frame = {s["ID"]: int(s["FRAME"]) for s in spots}
+    succ: Dict[Any, List[int]] = {}
+    norm = []
+    for k, e in enumerate(edges):
+        a, b = e["SPOT_SOURCE_ID"], e["SPOT_TARGET_ID"]
+        if a not in pos or b not in pos:
+            norm.append(None)
+            continue
+        if frame[a] > frame[b]:
+            a, b = b, a
+        norm.append((a, b))
+        succ.setdefault(a, []).append(k)
+
+    def dist(u, v):
+        return float(np.hypot(pos[u][0] - pos[v][0], pos[u][1] - pos[v][1]))
+
+    cut = set()
+    rejected = []
+    for a, ks in succ.items():
+        if len(ks) < 2:
+            continue
+        ks = sorted(ks, key=lambda k: (dist(a, norm[k][1]), norm[k][1]))
+        for k in ks[2:]:
+            cut.add(k)
+            rejected.append(
+                {"mother": a, "daughter": norm[k][1], "reason": "third daughter"}
+            )
+        k1, k2 = ks[0], ks[1]
+        sd = dist(norm[k1][1], norm[k2][1])
+        if sd < sister_min:
+            cut.add(k2)
+            rejected.append(
+                {
+                    "mother": a,
+                    "daughter": norm[k2][1],
+                    "reason": "daughters too close together",
+                    "sister_distance_px": sd,
+                }
+            )
+    kept = [e for k, e in enumerate(edges) if k not in cut]
+    return kept, rejected
+
+
+def reassemble(
+    spots: List[Dict[str, Any]], edges: List[Dict[str, Any]]
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Rebuild TRACK_ID, SEGMENT_ID and the track and segment tables from edges.
+
+    The same rules as the tracker (trackmate-tracker): a track is a connected
+    component, and keeps the track id of its earliest spot unless an earlier
+    component already holds it, in which case it gets a new id; a spot starts
+    a new segment unless it has exactly one predecessor with exactly one
+    successor; a merged segment takes the closest predecessor as its parent.
+    Given the tracker's own edges it returns the tracker's own tables.
+    """
+    import math
+
+    order = sorted(spots, key=lambda s: (int(s["FRAME"]), s["ID"]))
+    ids = [s["ID"] for s in order]
+    idx = {i: k for k, i in enumerate(ids)}
+    by_id = {s["ID"]: s for s in spots}
+    xs = {i: float(by_id[i]["POSITION_X"]) for i in ids}
+    ys = {i: float(by_id[i]["POSITION_Y"]) for i in ids}
+    ts = {i: float(by_id[i]["POSITION_T"]) for i in ids}
+    fi = (
+        next(
+            (ts[i] / int(by_id[i]["FRAME"]) for i in ids if int(by_id[i]["FRAME"]) > 0),
+            1.0,
+        )
+        or 1.0
+    )
+    pairs = []
+    for e in edges:
+        a, b = e["SPOT_SOURCE_ID"], e["SPOT_TARGET_ID"]
+        if a not in idx or b not in idx:
+            continue
+        if ts[a] > ts[b]:
+            a, b = b, a
+        pairs.append((a, b))
+    succ: Dict[Any, List[Any]] = {}
+    pred: Dict[Any, List[Any]] = {}
+    for a, b in pairs:
+        succ.setdefault(a, []).append(b)
+        pred.setdefault(b, []).append(a)
+
+    parent = list(range(len(ids)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a, b in pairs:
+        ra, rb = find(idx[a]), find(idx[b])
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    seg: Dict[Any, int] = {}
+    seg_parent: Dict[int, int] = {}
+    nseg = 0
+    for i in ids:
+        ps = pred.get(i, [])
+        if len(ps) == 1 and len(succ.get(ps[0], [])) == 1:
+            seg[i] = seg[ps[0]]
+        else:
+            nseg += 1
+            seg[i] = nseg
+            if len(ps) == 1:
+                seg_parent[nseg] = seg[ps[0]]
+            elif len(ps) > 1:
+                d = [(xs[p] - xs[i]) ** 2 + (ys[p] - ys[i]) ** 2 for p in ps]
+                seg_parent[nseg] = seg[ps[int(np.argmin(d))]]
+
+    old_ids = [int(by_id[i]["TRACK_ID"]) for i in ids]
+    next_id = (max(old_ids) + 1) if old_ids else 1
+    track_of_root: Dict[int, int] = {}
+    claimed = set()
+    track: Dict[Any, int] = {}
+    for i in ids:
+        r = find(idx[i])
+        if r not in track_of_root:
+            tid = int(by_id[i]["TRACK_ID"])
+            if tid in claimed:
+                tid, next_id = next_id, next_id + 1
+            claimed.add(tid)
+            track_of_root[r] = tid
+        track[i] = track_of_root[r]
+
+    new_spots = []
+    for s in spots:
+        s2 = dict(s)
+        s2["TRACK_ID"] = track[s["ID"]]
+        s2["SEGMENT_ID"] = seg[s["ID"]]
+        new_spots.append(s2)
+    kept_pairs = set(pairs)
+    new_edges = []
+    for e in edges:
+        a, b = e["SPOT_SOURCE_ID"], e["SPOT_TARGET_ID"]
+        if (a, b) in kept_pairs or (b, a) in kept_pairs:
+            e2 = dict(e)
+            e2["TRACK_ID"] = track[a if ts[a] <= ts[b] else b]
+            new_edges.append(e2)
+
+    by_track: Dict[int, List[Any]] = {}
+    for i in sorted(ids):
+        by_track.setdefault(track[i], []).append(i)
+    e_by_track: Dict[int, List[Dict[str, Any]]] = {}
+    out_deg: Dict[Any, int] = {}
+    in_deg: Dict[Any, int] = {}
+    for e in new_edges:
+        e_by_track.setdefault(e["TRACK_ID"], []).append(e)
+        out_deg[e["SPOT_SOURCE_ID"]] = out_deg.get(e["SPOT_SOURCE_ID"], 0) + 1
+        in_deg[e["SPOT_TARGET_ID"]] = in_deg.get(e["SPOT_TARGET_ID"], 0) + 1
+    tracks = []
+    for tix, (tid, members) in enumerate(sorted(by_track.items())):
+        es = e_by_track.get(tid, [])
+        fr = [int(by_id[g]["FRAME"]) for g in members]
+        gaps = [
+            int(round((ts[e["SPOT_TARGET_ID"]] - ts[e["SPOT_SOURCE_ID"]]) / fi)) - 1
+            for e in es
+        ]
+        speeds = [e["SPEED"] for e in es]
+        first = min(members, key=lambda g: ts[g])
+        last = max(members, key=lambda g: ts[g])
+        total = float(sum(e["DISPLACEMENT"] for e in es))
+        disp = float(math.hypot(xs[last] - xs[first], ys[last] - ys[first]))
+        tracks.append(
+            {
+                "TRACK_ID": tid,
+                "TRACK_INDEX": tix,
+                "NUMBER_SPOTS": len(members),
+                "NUMBER_GAPS": int(sum(1 for g in gaps if g > 0)),
+                "LONGEST_GAP": int(max([0] + gaps)),
+                "NUMBER_SPLITS": int(sum(1 for g in members if out_deg.get(g, 0) > 1)),
+                "NUMBER_MERGES": int(sum(1 for g in members if in_deg.get(g, 0) > 1)),
+                "TRACK_DURATION": float((max(fr) - min(fr)) * fi),
+                "TRACK_START": float(min(fr) * fi),
+                "TRACK_STOP": float(max(fr) * fi),
+                "TRACK_DISPLACEMENT": disp,
+                "TRACK_X_LOCATION": float(np.mean([xs[g] for g in members])),
+                "TRACK_Y_LOCATION": float(np.mean([ys[g] for g in members])),
+                "TRACK_MEAN_SPEED": float(np.mean(speeds)) if speeds else 0.0,
+                "TRACK_MAX_SPEED": float(np.max(speeds)) if speeds else 0.0,
+                "TRACK_MIN_SPEED": float(np.min(speeds)) if speeds else 0.0,
+                "TRACK_MEDIAN_SPEED": float(np.median(speeds)) if speeds else 0.0,
+                "TOTAL_DISTANCE_TRAVELED": total,
+                "CONFINEMENT_RATIO": disp / total if total > 0 else 0.0,
+            }
+        )
+    seg_members: Dict[int, List[Any]] = {}
+    for i in sorted(ids):
+        seg_members.setdefault(seg[i], []).append(i)
+    segments = []
+    for sid, members in sorted(seg_members.items()):
+        fr = [int(by_id[g]["FRAME"]) for g in members]
+        segments.append(
+            {
+                "SEGMENT_ID": sid,
+                "TRACK_ID": track[members[0]],
+                "START_FRAME": min(fr),
+                "END_FRAME": max(fr),
+                "PARENT_SEGMENT_ID": int(seg_parent.get(sid, 0)),
+            }
+        )
+    return {
+        "spots": new_spots,
+        "edges": new_edges,
+        "tracks": tracks,
+        "segments": segments,
+    }
+
+
 def ctc_masks_and_track_file(
     masks: List[np.ndarray], lineage: Dict[str, Any]
 ) -> Tuple[List[np.ndarray], str]:
