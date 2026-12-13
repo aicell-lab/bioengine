@@ -1848,4 +1848,174 @@ def test_the_page_sends_the_division_search_only_when_it_is_ticked():
 def test_the_division_search_constants_are_the_fixed_ones():
     # Fixed before any scoring; changing them changes every division-search result.
     assert core.DIVISION_RADIUS_PER_DIAMETER == 1.0
-    assert core.SISTER_MIN_PER_DIAMETER == 0.5
+    assert core.SISTER_MIN_PER_DIAMETER == 0.8
+
+
+def _start_and_finish(ct_module, monkeypatch, **kw):
+    # Through the public method: start_tracking -> the job's own task -> tracker.
+    masks = _fixture_masks()
+    trk = _FakeTrackerSvc(_fixture("link12_div40"))
+
+    class H:
+        async def get_service(self, sid):
+            return trk if sid == ct_module.TRACKER_ID else object()
+
+    t = ct_module.CellTracker()
+    t._hypha, t._store = H(), None
+    it = iter(masks)
+
+    async def seg(*a, **k):
+        return next(it)
+
+    monkeypatch.setattr(t, "_segment_frame", seg)
+    c = _ctx("user-a")
+    stack = np.zeros((len(masks),) + masks[0].shape, np.uint16)
+
+    async def go():
+        d = (await t.create_dataset(name="x", context=c))["dataset_id"]
+        await t.add_frames(
+            dataset_id=d,
+            files=[{"name": "t.npy", "data": _npy_bytes(stack)}],
+            context=c,
+        )
+        r = await t.start_tracking(
+            dataset_id=d,
+            model_id="famous-fish",
+            tracker="lap",
+            max_link_distance=12.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            context=c,
+            **kw,
+        )
+        await t._job_tasks[r["job_id"]]
+        return t._jobs[r["job_id"]]
+
+    j = run(go())
+    assert j["state"] == "completed", j.get("error")
+    return j, trk
+
+
+def test_start_tracking_with_the_division_search_reaches_the_tracker(
+    ct_module, monkeypatch
+):
+    j, trk = _start_and_finish(ct_module, monkeypatch, division_search=True)
+    d = j["division_search"]["cell_diameter_px"]
+    assert trk.kw["splitting_max_distance"] == pytest.approx(
+        core.DIVISION_RADIUS_PER_DIAMETER * d
+    )
+    assert j["params"]["division_search"] is True
+
+
+def test_start_tracking_without_it_sends_the_1_3_0_call_and_record(
+    ct_module, monkeypatch
+):
+    j, trk = _start_and_finish(ct_module, monkeypatch)
+    assert trk.kw == {
+        "tracker": "lap",
+        "max_link_distance": 12.0,
+        "max_frame_gap": 2,
+        "allow_splitting": True,
+    }
+    assert j["params"] == {
+        "tracker": "lap",
+        "max_link_distance": 12.0,
+        "max_frame_gap": 2,
+        "allow_splitting": True,
+    }
+    assert "division_search" not in j
+
+
+def test_the_farther_daughter_is_cut_and_the_nearer_one_keeps_the_mothers_track():
+    tb = _fixture("link12_div40")
+    pos = {s["ID"]: (s["POSITION_X"], s["POSITION_Y"]) for s in tb["spots"]}
+    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=5.0)
+    m = cut[0]["mother"]
+    kids = [e["SPOT_TARGET_ID"] for e in tb["edges"] if e["SPOT_SOURCE_ID"] == m]
+    assert len(kids) == 2
+
+    def dist(k):
+        return float(np.hypot(pos[k][0] - pos[m][0], pos[k][1] - pos[m][1]))
+
+    near, far = sorted(kids, key=dist)
+    assert dist(near) < dist(far)
+    assert cut[0]["daughter"] == far
+    left = [e["SPOT_TARGET_ID"] for e in kept if e["SPOT_SOURCE_ID"] == m]
+    assert left == [near]
+
+
+def _division(sister_half_gap, reverse=False):
+    def sp(i, f, x, y):
+        return {"ID": i, "FRAME": f, "POSITION_X": x, "POSITION_Y": y}
+
+    spots = [sp(0, 0, 0.0, 0.0), sp(1, 1, sister_half_gap, 0.0)]
+    spots.append(sp(2, 1, -sister_half_gap, 0.0))
+    pairs = [(1, 0), (2, 0)] if reverse else [(0, 1), (0, 2)]
+    edges = [{"SPOT_SOURCE_ID": a, "SPOT_TARGET_ID": b} for a, b in pairs]
+    return spots, edges
+
+
+def test_a_sister_distance_exactly_at_the_minimum_is_kept():
+    spots, edges = _division(5.0)  # sisters 10 px apart
+    assert core.filter_divisions(spots, edges, sister_min=10.0)[1] == []
+    assert len(core.filter_divisions(spots, edges, sister_min=10.000001)[1]) == 1
+
+
+def test_a_division_is_found_whichever_way_its_edges_point():
+    spots, edges = _division(2.0, reverse=True)  # target listed first
+    kept, cut = core.filter_divisions(spots, edges, sister_min=10.0)
+    assert len(cut) == 1 and cut[0]["mother"] == 0 and len(kept) == 1
+
+
+def test_the_results_zip_carries_the_division_search_record_only_when_on(
+    ct_module, monkeypatch
+):
+    import io
+    import json
+    import zipfile
+
+    def run_json(j):
+        z = zipfile.ZipFile(io.BytesIO(ct_module._zip_results(j)))
+        return json.loads(z.read("run.json"))
+
+    off, _ = _start_and_finish(ct_module, monkeypatch)
+    r = run_json(off)
+    assert "division_search" not in r and "division_search" not in r["params"]
+    on, _ = _start_and_finish(ct_module, monkeypatch, division_search=True)
+    r = run_json(on)
+    assert r["params"]["division_search"] is True
+    assert r["division_search"] == on["division_search"]
+    for k in ("cell_diameter_px", "division_radius_px", "sister_min_distance_px"):
+        assert r["division_search"][k] > 0
+    assert set(r["division_search"]) >= {"divisions_found", "divisions_cut"}
+
+
+@pytest.mark.parametrize("bad", ["no", 1, None])
+def test_division_search_takes_only_true_or_false(ct_module, bad):
+    t = _tracker(ct_module, FakeHypha(missing=True))
+    c = _ctx("user-a")
+    d = run(t.create_dataset(name="x", context=c))["dataset_id"]
+    run(
+        t.add_frames(
+            dataset_id=d,
+            files=[
+                {"name": "t.npy", "data": _npy_bytes(np.zeros((3, 64, 64), np.uint16))}
+            ],
+            context=c,
+        )
+    )
+    with pytest.raises(ValueError, match="division_search must be true or false"):
+        run(
+            t.start_tracking(
+                dataset_id=d,
+                model_id="m",
+                tracker="lap",
+                max_link_distance=25.0,
+                max_frame_gap=2,
+                allow_splitting=True,
+                division_search=bad,
+                context=c,
+            )
+        )
+    assert t._jobs == {} and t._hypha.calls == []

@@ -447,6 +447,14 @@ class CellTracker:
             raise ValueError("The dataset has no frames.")
         if tracker not in ("lap", "simple_lap", "kalman"):
             raise ValueError("tracker must be lap, simple_lap or kalman")
+        if not isinstance(division_search, bool):
+            # Off unless a real True arrives: an unresolved Field(False) default
+            # (a caller without the app decorator) is truthy, and so is "no".
+            from pydantic.fields import FieldInfo
+
+            if not isinstance(division_search, FieldInfo):
+                raise ValueError("division_search must be true or false")
+            division_search = False
         if division_search and (tracker != "lap" or not allow_splitting):
             raise ValueError(
                 "division_search needs tracker 'lap' with allow_splitting on"
@@ -509,12 +517,13 @@ class CellTracker:
                 "max_link_distance": float(max_link_distance),
                 "max_frame_gap": int(max_frame_gap),
                 "allow_splitting": bool(allow_splitting),
-                "division_search": bool(division_search),
             },
             "frame_names": names,
             "mem_bytes": need,
             "_images": images,
         }
+        if division_search:  # only when on, so an off run's record is 1.3.0's
+            j["params"]["division_search"] = True
         self._jobs[job_id] = j
         self._datasets.pop(dataset_id, None)  # the job now holds the frames
         self._job_tasks[job_id] = self._spawn(self._run(job_id, save_inputs=True))
@@ -1445,6 +1454,12 @@ def _zip_results(j) -> bytes:
                     "params": j["params"],
                     "frames": j["frame_names"],
                     "stats": j["stats"],
+                    # D, both limits and the found/cut counts of an "on" run
+                    **(
+                        {"division_search": j["division_search"]}
+                        if j.get("division_search")
+                        else {}
+                    ),
                 },
                 indent=1,
             ),
