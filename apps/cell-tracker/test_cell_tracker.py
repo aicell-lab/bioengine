@@ -1572,3 +1572,537 @@ def test_a_redirecting_result_url_is_refused():
         assert hits == ["/x.npy"]  # the redirect target was never requested
     finally:
         srv.shutdown()
+
+
+# --------------------------------------------- the division search (1.4.0)
+def _fixture(case):
+    import json
+    import os
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "testdata", "division_tables.json")) as fh:
+        return json.load(fh)["cases"][case]["tables"]
+
+
+@pytest.mark.parametrize("case", ["link12_div40", "link12"])
+def test_reassembling_the_trackers_own_edges_gives_the_trackers_own_tables(case):
+    # The fixture is the real tracker's output (trackmate-tracker, laptrack) on
+    # synthetic discs: four divisions whose second daughter starts 20 px away, one
+    # cell split into two pieces 4 px apart, a one-frame gap and a lone cell.
+    tb = _fixture(case)
+    r = core.reassemble(tb["spots"], tb["edges"])
+    for k in ("spots", "edges", "tracks", "segments"):
+        assert r[k] == tb[k], k
+
+
+def test_a_separate_division_radius_finds_divisions_the_link_limit_misses():
+    # Same frames, same 12 px link limit: only the 40 px division radius differs.
+    def splits(tb):
+        return sum(t["NUMBER_SPLITS"] for t in tb["tracks"])
+
+    assert splits(_fixture("link12")) == 0
+    assert splits(_fixture("link12_div40")) == 5
+
+
+def test_daughters_closer_than_the_sister_minimum_are_cut():
+    tb = _fixture("link12_div40")
+    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=5.0)
+    # only the cell split into two pieces 4 px apart (mother at y = 100)
+    assert [c["reason"] for c in cut] == ["daughters too close together"]
+    # drawn 4 px apart; the overlap goes to the second piece, so ~4.6 px
+    assert 4.0 <= cut[0]["sister_distance_px"] < 5.0
+    mother = {s["ID"]: s for s in tb["spots"]}[cut[0]["mother"]]
+    assert round(mother["POSITION_Y"]) == 100
+    r = core.reassemble(tb["spots"], kept)
+    assert sum(t["NUMBER_SPLITS"] for t in r["tracks"]) == 4
+    assert len(r["tracks"]) == len(tb["tracks"]) + 1  # the cut piece is a track
+    assert len(r["edges"]) == len(tb["edges"]) - 1
+    # each cut piece starts a track of its own, with a new id
+    ids = [t["TRACK_ID"] for t in r["tracks"]]
+    assert len(set(ids)) == len(ids)
+    # and the lineage the job builds counts four divisions
+    branches = [
+        {"parent": s["PARENT_SEGMENT_ID"], "start": s["START_FRAME"]}
+        for s in r["segments"]
+    ]
+    kids = {}
+    for b in branches:
+        if b["parent"]:
+            kids.setdefault(b["parent"], []).append(b)
+    assert sum(1 for v in kids.values() if len(v) >= 2) == 4
+    assert all(len(v) != 1 for v in kids.values())  # no one-daughter "division"
+
+
+def test_daughters_far_enough_apart_are_kept_and_a_larger_minimum_cuts_them_all():
+    tb = _fixture("link12_div40")
+    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=3.9)
+    assert cut == [] and kept == tb["edges"]
+    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=20.5)
+    assert len(cut) == 5
+    r = core.reassemble(tb["spots"], kept)
+    assert sum(t["NUMBER_SPLITS"] for t in r["tracks"]) == 0
+
+
+def test_a_division_into_three_keeps_the_two_daughters_nearest_the_mother():
+    def sp(i, f, x, y):
+        return {"ID": i, "FRAME": f, "POSITION_X": x, "POSITION_Y": y}
+
+    spots = [sp(0, 0, 0, 0), sp(1, 1, 10, 0), sp(2, 1, -12, 0), sp(3, 1, 0, 30)]
+    edges = [{"SPOT_SOURCE_ID": 0, "SPOT_TARGET_ID": k} for k in (1, 2, 3)]
+    kept, cut = core.filter_divisions(spots, edges, sister_min=5.0)
+    assert [e["SPOT_TARGET_ID"] for e in kept] == [1, 2]
+    assert cut == [{"mother": 0, "daughter": 3, "reason": "third daughter"}]
+
+
+def test_the_cell_diameter_is_the_median_equivalent_diameter():
+    import numpy as np
+
+    m = np.zeros((60, 60), np.uint16)
+    m[0:10, 0:10] = 1  # 100 px
+    m[20:30, 20:30] = 2  # 100 px
+    m[40:44, 40:44] = 3  # 16 px
+    d = core.median_cell_diameter([m, np.zeros_like(m)])
+    assert abs(d - 2 * np.sqrt(100 / np.pi)) < 1e-9
+    with pytest.raises(ValueError, match="no cells"):
+        core.median_cell_diameter([np.zeros((5, 5), np.uint16)])
+
+
+class _FakeTrackerSvc:
+    def __init__(self, tables):
+        self.tables, self.kw = tables, None
+
+    async def start_session(self, **kw):
+        self.kw = kw
+        return {"session_id": "s1"}
+
+    async def add_frame(self, **kw):
+        return {}
+
+    async def get_tracks(self, **kw):
+        return dict(self.tables)
+
+    async def end_session(self, **kw):
+        return {}
+
+
+def _run_job(ct_module, monkeypatch, masks, tables, **params):
+    import numpy as np
+
+    trk = _FakeTrackerSvc(tables)
+
+    class H:
+        async def get_service(self, sid):
+            return trk if sid == ct_module.TRACKER_ID else object()
+
+    t = ct_module.CellTracker()
+    t._hypha, t._store = H(), None
+    it = iter(masks)
+
+    async def seg(*a, **k):
+        return next(it)
+
+    monkeypatch.setattr(t, "_segment_frame", seg)
+    p = {"tracker": "lap", "max_link_distance": 12.0, "max_frame_gap": 2}
+    p.update(allow_splitting=True)
+    p.update(params)
+    j = {
+        "job_id": "job-x",
+        "owner": "u",
+        "owner_hash": "h",
+        "state": "queued",
+        "phase": "queued",
+        "model_id": "m",
+        "model_runner": ct_module.MODEL_RUNNER_ID,
+        "model_spec": None,
+        "n_frames": len(masks),
+        "frames_segmented": 0,
+        "frames_linked": 0,
+        "params": p,
+        "_images": [np.full(m.shape, 10, np.uint16) for m in masks],
+    }
+    t._jobs["job-x"] = j
+    run(t._run("job-x", save_inputs=False))
+    assert j["state"] == "completed", j.get("error")
+    return j, trk
+
+
+def _fixture_masks():
+    # disc masks matching the fixture's spots: one label per spot, at its position
+    import numpy as np
+
+    tb = _fixture("link12_div40")
+    nf = 1 + max(int(s["FRAME"]) for s in tb["spots"])
+    masks = [np.zeros((220, 220), np.uint16) for _ in range(nf)]
+    yy, xx = np.indices((220, 220))
+    for s in tb["spots"]:
+        y, x = s["POSITION_Y"], s["POSITION_X"]
+        masks[int(s["FRAME"])][(yy - y) ** 2 + (xx - x) ** 2 <= 9] = s["LABEL_ID"]
+    return masks
+
+
+def test_with_the_division_search_off_the_tracker_is_called_as_before(
+    ct_module, monkeypatch
+):
+    j, trk = _run_job(
+        ct_module,
+        monkeypatch,
+        _fixture_masks(),
+        _fixture("link12_div40"),
+        division_search=False,
+    )
+    assert trk.kw == {
+        "tracker": "lap",
+        "max_link_distance": 12.0,
+        "max_frame_gap": 2,
+        "allow_splitting": True,
+    }
+    assert "division_search" not in j
+    assert j["summary"]["n_divisions"] == 5  # the tracker's tables, untouched
+
+
+def test_a_run_from_before_1_4_0_has_no_division_search(ct_module, monkeypatch):
+    # a resumed job saved by 1.3.0 has no division_search key in its params
+    j, trk = _run_job(
+        ct_module, monkeypatch, _fixture_masks(), _fixture("link12_div40")
+    )
+    assert "splitting_max_distance" not in trk.kw and "division_search" not in j
+
+
+def test_with_the_division_search_on_both_limits_come_from_the_cell_size(
+    ct_module, monkeypatch
+):
+    monkeypatch.setattr(core, "DIVISION_RADIUS_PER_DIAMETER", 4.0)
+    monkeypatch.setattr(core, "SISTER_MIN_PER_DIAMETER", 0.8)
+    masks = _fixture_masks()
+    d = core.median_cell_diameter(masks)
+    j, trk = _run_job(
+        ct_module,
+        monkeypatch,
+        masks,
+        _fixture("link12_div40"),
+        division_search=True,
+    )
+    assert trk.kw["splitting_max_distance"] == pytest.approx(4.0 * d)
+    ds = j["division_search"]
+    assert ds["cell_diameter_px"] == pytest.approx(d)
+    assert ds["sister_min_distance_px"] == pytest.approx(0.8 * d)
+    assert (ds["division_factor"], ds["sister_min_factor"]) == (4.0, 0.8)
+    # d is about 6 px (discs of radius 3), so the minimum is about 5 px: only the
+    # two pieces 4 px apart are cut; the four 20 px divisions stay
+    assert 4.0 < 0.8 * d < 20.0
+    assert (ds["divisions_found"], ds["divisions_cut"]) == (5, 1)
+    assert j["summary"]["n_divisions"] == 4
+    assert sum(j["stats"]["divisions_per_frame"]) == 4
+
+
+@pytest.mark.parametrize(
+    "tracker,split", [("kalman", True), ("simple_lap", True), ("lap", False)]
+)
+def test_the_division_search_needs_lap_with_divisions(ct_module, tracker, split):
+    import numpy as np
+
+    t = _tracker(ct_module, FakeHypha(missing=True))  # refused before any call
+    c = _ctx("user-a")
+    d = run(t.create_dataset(name="x", context=c))["dataset_id"]
+    run(
+        t.add_frames(
+            dataset_id=d,
+            files=[
+                {"name": "t.npy", "data": _npy_bytes(np.zeros((3, 64, 64), np.uint16))}
+            ],
+            context=c,
+        )
+    )
+    with pytest.raises(ValueError, match="division_search needs tracker 'lap'"):
+        run(
+            t.start_tracking(
+                dataset_id=d,
+                model_id="m",
+                tracker=tracker,
+                max_link_distance=25.0,
+                max_frame_gap=2,
+                allow_splitting=split,
+                division_search=True,
+                context=c,
+            )
+        )
+    assert t._jobs == {} and t._hypha.calls == []
+
+
+def test_the_page_sends_the_division_search_only_when_it_is_ticked():
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    box = re.search(r'<input type="checkbox" id="divSearchChk"[^>]*>', page).group(0)
+    assert "checked" not in box  # off unless the user ticks it
+    sends = re.findall(r"args\.division_search\s*=", page)
+    assert sends == ["args.division_search ="]
+    assert 'if ($("divSearchChk").checked) args.division_search = true;' in page
+    # the args object itself does not name it, so an unticked run sends 1.3.0's call
+    args = re.search(r"const args = \{(.*?)\};", page, re.S).group(1)
+    assert "division_search" not in args
+
+
+def test_the_division_search_constants_are_the_fixed_ones():
+    # Fixed before any scoring; changing them changes every division-search result.
+    assert core.DIVISION_RADIUS_PER_DIAMETER == 1.0
+    assert core.SISTER_MIN_PER_DIAMETER == 0.8
+
+
+def _start_and_finish(ct_module, monkeypatch, **kw):
+    # Through the public method: start_tracking -> the job's own task -> tracker.
+    masks = _fixture_masks()
+    trk = _FakeTrackerSvc(_fixture("link12_div40"))
+
+    class H:
+        async def get_service(self, sid):
+            return trk if sid == ct_module.TRACKER_ID else object()
+
+    t = ct_module.CellTracker()
+    t._hypha, t._store = H(), None
+    it = iter(masks)
+
+    async def seg(*a, **k):
+        return next(it)
+
+    monkeypatch.setattr(t, "_segment_frame", seg)
+    c = _ctx("user-a")
+    stack = np.zeros((len(masks),) + masks[0].shape, np.uint16)
+
+    async def go():
+        d = (await t.create_dataset(name="x", context=c))["dataset_id"]
+        await t.add_frames(
+            dataset_id=d,
+            files=[{"name": "t.npy", "data": _npy_bytes(stack)}],
+            context=c,
+        )
+        r = await t.start_tracking(
+            dataset_id=d,
+            model_id="famous-fish",
+            tracker="lap",
+            max_link_distance=12.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            context=c,
+            **kw,
+        )
+        await t._job_tasks[r["job_id"]]
+        return t._jobs[r["job_id"]]
+
+    j = run(go())
+    assert j["state"] == "completed", j.get("error")
+    return j, trk
+
+
+def test_start_tracking_with_the_division_search_reaches_the_tracker(
+    ct_module, monkeypatch
+):
+    j, trk = _start_and_finish(ct_module, monkeypatch, division_search=True)
+    d = j["division_search"]["cell_diameter_px"]
+    assert trk.kw["splitting_max_distance"] == pytest.approx(
+        core.DIVISION_RADIUS_PER_DIAMETER * d
+    )
+    assert j["params"]["division_search"] is True
+
+
+def test_start_tracking_without_it_sends_the_1_3_0_call_and_record(
+    ct_module, monkeypatch
+):
+    j, trk = _start_and_finish(ct_module, monkeypatch)
+    assert trk.kw == {
+        "tracker": "lap",
+        "max_link_distance": 12.0,
+        "max_frame_gap": 2,
+        "allow_splitting": True,
+    }
+    assert j["params"] == {
+        "tracker": "lap",
+        "max_link_distance": 12.0,
+        "max_frame_gap": 2,
+        "allow_splitting": True,
+    }
+    assert "division_search" not in j
+
+
+def test_the_farther_daughter_is_cut_and_the_nearer_one_keeps_the_mothers_track():
+    tb = _fixture("link12_div40")
+    pos = {s["ID"]: (s["POSITION_X"], s["POSITION_Y"]) for s in tb["spots"]}
+    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=5.0)
+    m = cut[0]["mother"]
+    kids = [e["SPOT_TARGET_ID"] for e in tb["edges"] if e["SPOT_SOURCE_ID"] == m]
+    assert len(kids) == 2
+
+    def dist(k):
+        return float(np.hypot(pos[k][0] - pos[m][0], pos[k][1] - pos[m][1]))
+
+    near, far = sorted(kids, key=dist)
+    assert dist(near) < dist(far)
+    assert cut[0]["daughter"] == far
+    left = [e["SPOT_TARGET_ID"] for e in kept if e["SPOT_SOURCE_ID"] == m]
+    assert left == [near]
+
+
+def _division(sister_half_gap, reverse=False):
+    def sp(i, f, x, y):
+        return {"ID": i, "FRAME": f, "POSITION_X": x, "POSITION_Y": y}
+
+    spots = [sp(0, 0, 0.0, 0.0), sp(1, 1, sister_half_gap, 0.0)]
+    spots.append(sp(2, 1, -sister_half_gap, 0.0))
+    pairs = [(1, 0), (2, 0)] if reverse else [(0, 1), (0, 2)]
+    edges = [{"SPOT_SOURCE_ID": a, "SPOT_TARGET_ID": b} for a, b in pairs]
+    return spots, edges
+
+
+def test_a_sister_distance_exactly_at_the_minimum_is_kept():
+    spots, edges = _division(5.0)  # sisters 10 px apart
+    assert core.filter_divisions(spots, edges, sister_min=10.0)[1] == []
+    assert len(core.filter_divisions(spots, edges, sister_min=10.000001)[1]) == 1
+
+
+def test_a_division_is_found_whichever_way_its_edges_point():
+    spots, edges = _division(2.0, reverse=True)  # target listed first
+    kept, cut = core.filter_divisions(spots, edges, sister_min=10.0)
+    assert len(cut) == 1 and cut[0]["mother"] == 0 and len(kept) == 1
+
+
+def test_the_results_zip_carries_the_division_search_record_only_when_on(
+    ct_module, monkeypatch
+):
+    import io
+    import json
+    import zipfile
+
+    def run_json(j):
+        z = zipfile.ZipFile(io.BytesIO(ct_module._zip_results(j)))
+        return json.loads(z.read("run.json"))
+
+    off, _ = _start_and_finish(ct_module, monkeypatch)
+    r = run_json(off)
+    assert "division_search" not in r and "division_search" not in r["params"]
+    on, _ = _start_and_finish(ct_module, monkeypatch, division_search=True)
+    r = run_json(on)
+    assert r["params"]["division_search"] is True
+    assert r["division_search"] == on["division_search"]
+    for k in ("cell_diameter_px", "division_radius_px", "sister_min_distance_px"):
+        assert r["division_search"][k] > 0
+    assert set(r["division_search"]) >= {"divisions_found", "divisions_cut"}
+
+
+@pytest.mark.parametrize("bad", ["no", 1, None])
+def test_division_search_takes_only_true_or_false(ct_module, bad):
+    t = _tracker(ct_module, FakeHypha(missing=True))
+    c = _ctx("user-a")
+    d = run(t.create_dataset(name="x", context=c))["dataset_id"]
+    run(
+        t.add_frames(
+            dataset_id=d,
+            files=[
+                {"name": "t.npy", "data": _npy_bytes(np.zeros((3, 64, 64), np.uint16))}
+            ],
+            context=c,
+        )
+    )
+    with pytest.raises(ValueError, match="division_search must be true or false"):
+        run(
+            t.start_tracking(
+                dataset_id=d,
+                model_id="m",
+                tracker="lap",
+                max_link_distance=25.0,
+                max_frame_gap=2,
+                allow_splitting=True,
+                division_search=bad,
+                context=c,
+            )
+        )
+    assert t._jobs == {} and t._hypha.calls == []
+
+
+def test_no_interpunct_anywhere_in_the_app():
+    # The UI separates with commas and line breaks; U+00B7 reads as noise in figures.
+    import os
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    hits = []
+    for root, _, names in os.walk(here):
+        for n in names:
+            path = os.path.join(root, n)
+            try:
+                text = open(path, encoding="utf-8").read()
+            except (UnicodeDecodeError, OSError):
+                continue
+            # built from parts, so this file does not match itself
+            needles = (
+                chr(0xB7),
+                "\\" + "u00b7",
+                "&" + "middot;",
+                "&#" + "183;",
+                "&#" + "xb7;",
+            )
+            for needle in needles:
+                if needle in text:
+                    hits.append((os.path.relpath(path, here), needle))
+    assert hits == []
+
+
+def test_an_opened_run_puts_its_own_settings_in_the_panel():
+    # Opening a past run shows that run's settings, never the page defaults.
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    open_job = re.search(r"async function openJob\(jobId\) \{(.*?)\n\}", page, re.S)
+    assert open_job and "showRunSettings(job);" in open_job.group(1)
+    fn = re.search(r"function showRunSettings\(j\) \{(.*?)\n\}", page, re.S)
+    assert fn
+    body = fn.group(1)
+    for needle in (
+        '$("trackerSel").value = p.tracker',
+        '$("linkDist").value = p.max_link_distance',
+        '$("frameGap").value = p.max_frame_gap',
+        '$("splitChk").checked = !!p.allow_splitting',
+        '$("divSearchChk").checked = !!p.division_search',
+        '$("runnerSvc").value = j.model_runner',
+        "sel.value = j.model_id",
+        "ds.division_radius_px",
+        "ds.sister_min_distance_px",
+    ):
+        assert needle in body, needle
+    assert 'id="runSettingsNote"' in page
+    # the model is chosen from the run's model alone: a check of the live selection would keep
+    # "Other" (and its old id) when a run made with a listed model is opened after an unlisted one
+    assert "if (sel.value" not in body
+    assert "if (listed) { sel.value = j.model_id;" in body
+
+
+def test_the_opened_run_note_goes_away_on_an_edit_or_a_new_run():
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    ids = re.search(r"const SETTING_IDS = \[(.*?)\];", page).group(1)
+    for i in (
+        "modelSel",
+        "otherModel",
+        "runnerSvc",
+        "trackerSel",
+        "linkDist",
+        "frameGap",
+        "splitChk",
+        "divSearchChk",
+    ):
+        assert f'"{i}"' in ids, i
+        assert f'id="{i}"' in page, i
+    assert (
+        'for (const ev of ["input", "change"]) $(id).addEventListener(ev, hideRunSettingsNote);'
+        in page
+    )
+    run = re.search(
+        r'\$\("runBtn"\).onclick = async \(\) => \{(.*?)\n\};', page, re.S
+    ).group(1)
+    assert "hideRunSettingsNote();" in run

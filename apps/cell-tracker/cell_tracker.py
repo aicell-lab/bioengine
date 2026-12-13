@@ -428,6 +428,16 @@ class CellTracker:
             2, description="TrackMate Max frame gap (2 bridges one missed frame)."
         ),
         allow_splitting: bool = Field(True, description="Detect divisions (LAP only)."),
+        division_search: bool = Field(
+            False,
+            description="Search divisions separately from frame-to-frame links "
+            "(LAP with allow_splitting only). The app measures the median cell "
+            "diameter D on its own masks; a daughter may start up to a fixed factor "
+            "x D from its mother, and the two daughters must start at least a "
+            "second fixed factor x D apart. The run's record "
+            "(get_job: division_search) gives D, both factors and both limits. "
+            "Off: linking is exactly as without this option.",
+        ),
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Segment every frame and link the cells. Returns a job id; poll get_job."""
@@ -437,6 +447,18 @@ class CellTracker:
             raise ValueError("The dataset has no frames.")
         if tracker not in ("lap", "simple_lap", "kalman"):
             raise ValueError("tracker must be lap, simple_lap or kalman")
+        if not isinstance(division_search, bool):
+            # Off unless a real True arrives: an unresolved Field(False) default
+            # (a caller without the app decorator) is truthy, and so is "no".
+            from pydantic.fields import FieldInfo
+
+            if not isinstance(division_search, FieldInfo):
+                raise ValueError("division_search must be true or false")
+            division_search = False
+        if division_search and (tracker != "lap" or not allow_splitting):
+            raise ValueError(
+                "division_search needs tracker 'lap' with allow_splitting on"
+            )
         # The only await before the job is inserted: everything after it, from the
         # dataset look-up to self._jobs[job_id] = j, runs without yielding, so the
         # memory checks below still hold when the job is counted.
@@ -500,6 +522,8 @@ class CellTracker:
             "mem_bytes": need,
             "_images": images,
         }
+        if division_search:  # only when on, so an off run's record is 1.3.0's
+            j["params"]["division_search"] = True
         self._jobs[job_id] = j
         self._datasets.pop(dataset_id, None)  # the job now holds the frames
         self._job_tasks[job_id] = self._spawn(self._run(job_id, save_inputs=True))
@@ -970,12 +994,19 @@ class CellTracker:
             j["phase"] = "linking"
             trk = await self._svc(TRACKER_ID)
             p = j["params"]
-            s = await trk.start_session(
+            session_kw = dict(
                 tracker=p["tracker"],
                 max_link_distance=p["max_link_distance"],
                 max_frame_gap=p["max_frame_gap"],
                 allow_splitting=p["allow_splitting"],
             )
+            div = None
+            if p.get("division_search"):
+                import core
+
+                div = core.division_limits(masks)
+                session_kw["splitting_max_distance"] = div["division_radius_px"]
+            s = await trk.start_session(**session_kw)
             sid = s["session_id"]
             try:
                 for t in range(n):
@@ -1018,6 +1049,24 @@ class CellTracker:
                 if res_track is None and hasattr(rt, "get") and rt.get("url"):
                     res_track = await loop.run_in_executor(None, _fetch_text, rt["url"])
 
+            if div is not None:
+                import core
+
+                found = int(
+                    sum(int(t.get("NUMBER_SPLITS", 0) or 0) for t in tables["tracks"])
+                )
+                kept, cut = core.filter_divisions(
+                    tables["spots"], tables["edges"], div["sister_min_distance_px"]
+                )
+                if cut:
+                    tables = core.reassemble(tables["spots"], kept)
+                div.update(
+                    divisions_found=found,
+                    divisions_cut=len(cut),
+                    division_factor=core.DIVISION_RADIUS_PER_DIAMETER,
+                    sister_min_factor=core.SISTER_MIN_PER_DIAMETER,
+                )
+                j["division_search"] = div
             j["phase"] = "measuring"
             await loop.run_in_executor(None, self._finish, j, masks, tables, res_track)
             if self._store is not None:
@@ -1405,6 +1454,12 @@ def _zip_results(j) -> bytes:
                     "params": j["params"],
                     "frames": j["frame_names"],
                     "stats": j["stats"],
+                    # D, both limits and the found/cut counts of an "on" run
+                    **(
+                        {"division_search": j["division_search"]}
+                        if j.get("division_search")
+                        else {}
+                    ),
                 },
                 indent=1,
             ),
