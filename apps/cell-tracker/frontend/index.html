@@ -87,19 +87,19 @@
 <header>
   <div>
     <h1>Cell Tracker</h1>
-    <div class="sub">Segment with a BioImage Model Zoo model · link with the TrackMate-compatible tracker · <span id="versions">page 1.4.0</span></div>
+    <div class="sub">Segment with a BioImage Model Zoo model, then link with the TrackMate-compatible tracker.<br><span id="versions">page 1.4.0</span></div>
   </div>
   <div class="spacer"></div>
   <div id="statusLine"><span class="dot" id="statusDot"></span><span id="status">Starting…</span></div>
   <button id="retryBtn" hidden>Retry</button>
   <button id="loginBtn" hidden>Log in</button>
-  <span id="userWrap" hidden class="muted" style="font-size:.82rem"><span id="userEmail"></span> · <a href="#" id="logoutBtn">log out</a></span>
+  <span id="userWrap" hidden class="muted" style="font-size:.82rem"><span id="userEmail"></span>, <a href="#" id="logoutBtn">log out</a></span>
 </header>
 
 <main>
   <aside>
     <section class="card">
-      <h2>1 · Load a time-lapse</h2>
+      <h2>1. Load a time-lapse</h2>
       <input type="file" id="fileInput" multiple accept=".tif,.tiff,.png,.npy" hidden />
       <div id="drop" tabindex="0" role="button" aria-label="Choose time-lapse frames">
         <strong>Choose frames</strong> or drop them here<br/>
@@ -113,7 +113,7 @@
     </section>
 
     <section class="card">
-      <h2>2 · Segment &amp; track</h2>
+      <h2>2. Segment &amp; track</h2>
       <label class="f" for="modelSel">Segmentation model (Model Runner)</label>
       <select id="modelSel"></select>
       <div id="otherModelRow" hidden>
@@ -142,6 +142,7 @@
         <div><label class="f" for="divSearchChk">Division search</label>
           <label style="display:flex;gap:.4rem;align-items:center;padding:.4rem 0;font-size:.85rem" title="Search divisions with their own limits, set from the cell size the app measures (LAP with divisions only)"><input type="checkbox" id="divSearchChk" /> separate, from cell size</label></div>
       </div>
+      <div id="runSettingsNote" class="hint" hidden></div>
       <div style="margin-top:.8rem;display:flex;gap:.5rem">
         <button class="primary" id="runBtn" disabled>Run tracking</button>
         <button id="cancelBtn" hidden>Cancel run</button>
@@ -198,7 +199,7 @@
             <label><input type="checkbox" id="showTrail" checked /> trajectory</label>
             <label><input type="checkbox" id="dimOthers" /> dim other cells</label>
             <label><input type="checkbox" id="zoomCell" /> zoom to selected cell</label>
-            <span class="muted">← / → step frames · space plays</span>
+            <span class="muted">← / → step frames, space plays</span>
           </div>
         </div>
         <div>
@@ -285,7 +286,7 @@ function showError(title, msg, err) {
   $("modalMsg").textContent = [msg, err ? userMsg(err) : ""].filter(Boolean).join(" ");
   // Never the remote traceback: only the readable line, with when it happened, for a
   // report. The full error goes to the browser console for whoever debugs.
-  $("modalDetail").textContent = err ? `${new Date().toISOString()} · ${title} · ${userMsg(err)}` : "";
+  $("modalDetail").textContent = err ? `${new Date().toISOString()}\n${title}\n${userMsg(err)}` : "";
   if (err) console.error(title, err);
   $("modal").hidden = false;
 }
@@ -331,7 +332,7 @@ async function resolveService() {
     return;
   }
   $("retryBtn").hidden = true;
-  try { const p = await svc.ping({ _rkwargs: true }); $("versions").textContent = `page ${PAGE_VERSION} · service ${p && p.version ? p.version : "before 1.3.0"}`; if (p && p.max_file_bytes) MAX_FILE_BYTES = p.max_file_bytes; if (p && p.keep_days) $("keepNote").textContent = `Your runs are visible only to you and are kept for ${p.keep_days} days.`; } catch (_) {}
+  try { const p = await svc.ping({ _rkwargs: true }); $("versions").textContent = `page ${PAGE_VERSION}, service ${p && p.version ? p.version : "before 1.3.0"}`; if (p && p.max_file_bytes) MAX_FILE_BYTES = p.max_file_bytes; if (p && p.keep_days) $("keepNote").textContent = `Your runs are visible only to you and are kept for ${p.keep_days} days.`; } catch (_) {}
   setStatus("busy", "Loading models…");
   await loadModels();
   await refreshJobs();
@@ -441,7 +442,7 @@ $("runBtn").onclick = async () => {
       const r = await svc.add_frames({ dataset_id, files: batch, _rkwargs: true });
       nFrames = r.n_frames;
       sent += bytes;
-      progress(`${i} / ${files.length} files · ${(sent / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
+      progress(`${i} / ${files.length} files, ${(sent / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
     }
     $("uploadLbl").textContent = `Uploaded ${nFrames} frame(s)`;
     const model_id = chosenModel();
@@ -479,7 +480,7 @@ async function pollJobInner(jobId) {
     const n = st.n_frames || 1;
     $("segBar").style.width = (100 * st.frames_segmented / n) + "%"; $("segPct").textContent = `${st.frames_segmented} / ${n}`;
     $("linkBar").style.width = (100 * st.frames_linked / n) + "%"; $("linkPct").textContent = `${st.frames_linked} / ${n}`;
-    $("jobPhase").textContent = `${st.model_id} · ${st.phase}`;
+    $("jobPhase").textContent = `${st.model_id}, ${st.phase}`;
     setStatus("busy", `Run ${jobId}: ${st.phase}…`);
     if (st.state === "completed") { setStatus("ok", `Run finished: ${st.summary.n_tracks} tracks, ${st.summary.n_divisions} divisions.`); await openJob(jobId); return; }
     if (st.state === "failed") throw new Error(st.error || "The job failed.");
@@ -494,7 +495,7 @@ async function refreshJobs() {
   const jobs = await svc.list_jobs({ _rkwargs: true });
   if (!jobs.length) { $("jobsList").innerHTML = '<div class="empty">No runs yet.</div>'; return; }
   $("jobsList").innerHTML = `<table class="mini">` + jobs.sort((a, b) => b.submitted_at - a.submitted_at).map(j =>
-    `<tr><td>${esc(j.dataset)}<br><span class="muted">${esc(j.model_id)} · ${j.n_frames} frames</span></td><td>${esc(j.state)}</td>
+    `<tr><td>${esc(j.dataset)}<br><span class="muted">${esc(j.model_id)}, ${j.n_frames} frames</span></td><td>${esc(j.state)}</td>
      <td>${j.state === "completed" ? `<button data-job="${esc(j.job_id)}">Open</button>` : (j.state === "running" || j.state === "queued") ? `<button data-poll="${esc(j.job_id)}">Watch</button> <button data-cancel="${esc(j.job_id)}">Cancel</button>` : ""}</td></tr>`).join("") + `</table>`;
   $("jobsList").querySelectorAll("button[data-job]").forEach(b => b.onclick = () => openJob(b.dataset.job).catch(e => showError("Could not open run", "", e)));
   $("jobsList").querySelectorAll("button[data-poll]").forEach(b => b.onclick = () => pollJob(b.dataset.poll).catch(e => showError("Run failed", "", e)));
@@ -506,6 +507,30 @@ async function refreshJobs() {
 }
 
 /* ---------------- results ---------------- */
+// Put an opened run's own settings into the panel, so it never shows the defaults for a run made with others.
+function showRunSettings(j) {
+  const p = j.params || {};
+  const sel = $("modelSel");
+  if (j.model_id) {
+    if (![...sel.options].some(o => o.value === j.model_id)) {
+      if (anyZoo) { sel.value = "__other__"; $("otherModel").value = j.model_id; }
+      else sel.insertAdjacentHTML("beforeend", `<option value="${esc(j.model_id)}">${esc(j.model_id)} (this run)</option>`);
+    }
+    if (sel.value !== "__other__") sel.value = j.model_id;
+    $("otherModelRow").hidden = sel.value !== "__other__";
+  }
+  if (j.model_runner) $("runnerSvc").value = j.model_runner;
+  if (p.tracker) $("trackerSel").value = p.tracker;
+  if (p.max_link_distance != null) $("linkDist").value = p.max_link_distance;
+  if (p.max_frame_gap != null) $("frameGap").value = p.max_frame_gap;
+  if (p.allow_splitting != null) $("splitChk").checked = !!p.allow_splitting;
+  $("divSearchChk").checked = !!p.division_search;
+  const ds = j.division_search;
+  $("runSettingsNote").hidden = false;
+  $("runSettingsNote").textContent = "These are the settings of the opened run." + (ds
+    ? ` Its division search limits: cell diameter ${ds.cell_diameter_px.toFixed(1)} px, daughters within ${ds.division_radius_px.toFixed(1)} px of the mother, sisters at least ${ds.sister_min_distance_px.toFixed(1)} px apart.`
+    : "") + " Change them to start a new run.";
+}
 async function openJob(jobId) {
   setStatus("busy", "Loading results…");
   job = await svc.get_job({ job_id: jobId, _rkwargs: true });
@@ -522,6 +547,7 @@ async function openJob(jobId) {
   }
   frameCache.clear(); selTrack = null; selSeg = null;
   renderStats(job.stats);
+  showRunSettings(job);
   const ds = job.division_search;
   $("divNote").hidden = !ds;
   if (ds) $("divNote").textContent = `Division search: cell diameter ${ds.cell_diameter_px.toFixed(1)} px; daughters within ${ds.division_radius_px.toFixed(1)} px of the mother and at least ${ds.sister_min_distance_px.toFixed(1)} px apart; ${ds.divisions_cut} of ${ds.divisions_found} divisions found by the tracker were cut.`;

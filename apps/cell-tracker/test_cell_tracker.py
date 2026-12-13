@@ -2019,3 +2019,57 @@ def test_division_search_takes_only_true_or_false(ct_module, bad):
             )
         )
     assert t._jobs == {} and t._hypha.calls == []
+
+
+def test_no_interpunct_anywhere_in_the_app():
+    # The UI separates with commas and line breaks; U+00B7 reads as noise in figures.
+    import os
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    hits = []
+    for root, _, names in os.walk(here):
+        for n in names:
+            path = os.path.join(root, n)
+            try:
+                text = open(path, encoding="utf-8").read()
+            except (UnicodeDecodeError, OSError):
+                continue
+            # built from parts, so this file does not match itself
+            needles = (
+                chr(0xB7),
+                "\\" + "u00b7",
+                "&" + "middot;",
+                "&#" + "183;",
+                "&#" + "xb7;",
+            )
+            for needle in needles:
+                if needle in text:
+                    hits.append((os.path.relpath(path, here), needle))
+    assert hits == []
+
+
+def test_an_opened_run_puts_its_own_settings_in_the_panel():
+    # Opening a past run shows that run's settings, never the page defaults.
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    open_job = re.search(r"async function openJob\(jobId\) \{(.*?)\n\}", page, re.S)
+    assert open_job and "showRunSettings(job);" in open_job.group(1)
+    fn = re.search(r"function showRunSettings\(j\) \{(.*?)\n\}", page, re.S)
+    assert fn
+    body = fn.group(1)
+    for needle in (
+        '$("trackerSel").value = p.tracker',
+        '$("linkDist").value = p.max_link_distance',
+        '$("frameGap").value = p.max_frame_gap',
+        '$("splitChk").checked = !!p.allow_splitting',
+        '$("divSearchChk").checked = !!p.division_search',
+        '$("runnerSvc").value = j.model_runner',
+        "sel.value = j.model_id",
+        "ds.division_radius_px",
+        "ds.sister_min_distance_px",
+    ):
+        assert needle in body, needle
+    assert 'id="runSettingsNote"' in page
