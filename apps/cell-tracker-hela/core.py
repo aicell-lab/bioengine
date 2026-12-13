@@ -74,6 +74,183 @@ MODEL_SPECS: Dict[str, Dict[str, Any]] = {
 DEFAULT_MODEL = "passionate-bug"
 
 
+class UnsupportedModel(ValueError):
+    """A zoo model whose inputs or outputs Cell Tracker cannot feed or read."""
+
+
+_AXIS_04 = {"b": "batch", "c": "channel", "y": "y", "x": "x"}
+_DTYPES = ("float32", "float64", "uint8", "uint16", "int16", "int32")
+
+
+def _axes(
+    t: Dict[str, Any], ref: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
+    """A tensor's axes as [{"name": batch|channel|y|x|<other>, "size": ..., "channels": n}],
+    from an RDF in format 0.5 (list of axis dicts) or 0.4 (an axes string + shape).
+    `ref` is the axes of the tensor a 0.4 output's shape refers to."""
+    axes = t.get("axes")
+    out: List[Dict[str, Any]] = []
+    if isinstance(
+        axes, str
+    ):  # format 0.4: "bcyx" with a shape list, {min, step} or a reference
+        shape = t.get("shape")
+        for i, a in enumerate(axes):
+            name = _AXIS_04.get(a, a)
+            size: Any = None
+            if isinstance(shape, list):
+                size = shape[i]
+            elif isinstance(shape, dict) and "min" in shape:
+                mn = int(shape["min"][i])
+                st = int((shape.get("step") or [0] * len(axes))[i] or 0)
+                size = mn if st == 0 else {"min": mn, "step": st}  # step 0 = fixed
+            elif isinstance(shape, dict) and "scale" in shape:
+                # output size = reference size * scale + 2 * offset
+                sc = float(shape["scale"][i] or 0)
+                off = float((shape.get("offset") or [0] * len(axes))[i] or 0)
+                r = ref[i]["size"] if ref and i < len(ref) else None
+                if sc == 0:
+                    size = int(round(2 * off))
+                elif isinstance(r, int):
+                    size = int(round(r * sc + 2 * off))
+            n = None
+            if name == "channel":
+                n = size if isinstance(size, int) else (size or {}).get("min")
+            out.append({"name": name, "size": size, "channels": n})
+        return out
+    for a in axes or []:
+        typ = a.get("type")
+        if typ == "space":
+            name = a.get("id") or "?"
+        elif typ in ("batch", "channel"):
+            name = typ
+        else:
+            name = typ or a.get("id") or "?"
+        n = (
+            len(a["channel_names"])
+            if typ == "channel" and a.get("channel_names")
+            else None
+        )
+        out.append({"name": name, "size": a.get("size"), "channels": n})
+    return out
+
+
+def spec_from_rdf(model_id: str, rdf: Dict[str, Any]) -> Dict[str, Any]:
+    """How to feed one 2D frame to a zoo model and read its output, from the model's own
+    RDF. Raises UnsupportedModel, naming what does not fit, for anything else."""
+    if rdf.get("type") not in (None, "model"):
+        raise UnsupportedModel(f"{model_id} is a {rdf.get('type')}, not a model.")
+    ins, outs = rdf.get("inputs") or [], rdf.get("outputs") or []
+    if len(ins) != 1 or not outs:
+        raise UnsupportedModel(
+            f"{model_id} has {len(ins)} inputs and {len(outs)} outputs; Cell Tracker "
+            "runs models with one image input."
+        )
+    tin, tout = ins[0], outs[0]
+    ia = _axes(tin)
+    oa = _axes(tout, ia)
+    for side, axes in (("input", ia), ("output", oa)):
+        extra = [
+            a["name"] for a in axes if a["name"] not in ("batch", "channel", "y", "x")
+        ]
+        if extra:
+            raise UnsupportedModel(
+                f"{model_id}: its {side} has a {extra[0]!r} axis; Cell Tracker needs "
+                "a 2D (y, x) image model."
+            )
+        if not {"y", "x"} <= {a["name"] for a in axes}:
+            raise UnsupportedModel(f"{model_id}: its {side} has no y and x axes.")
+    ch = next((a for a in ia if a["name"] == "channel"), None)
+    channels = (ch["channels"] or 1) if ch else 1
+    if channels > 3:
+        raise UnsupportedModel(
+            f"{model_id} expects {channels} input channels; Cell Tracker feeds one "
+            "grayscale channel (copied to at most 3)."
+        )
+    size = {a["name"]: a["size"] for a in ia}
+    step, mins, tile = [], [], None
+    fixed = all(isinstance(size[k], int) for k in ("y", "x"))
+    for k in ("y", "x"):
+        v = size[k]
+        if isinstance(v, int):
+            step.append(1)
+            mins.append(v)
+        elif isinstance(v, dict) and ("min" in v or "step" in v):
+            step.append(int(v.get("step") or 1))
+            mins.append(int(v.get("min") or 1))
+        elif v is None:
+            step.append(1)
+            mins.append(1)
+        else:
+            raise UnsupportedModel(f"{model_id}: input axis {k} has size {v!r}.")
+    if fixed:
+        tile = (mins[0], mins[1])  # a fixed-size model sees the frame in tiles
+    och = next((a for a in oa if a["name"] == "channel"), None)
+    if och and not och["channels"]:
+        raise UnsupportedModel(
+            f"{model_id}: the number of output channels could not be read from its "
+            "description."
+        )
+    out_ch = och["channels"] if och else 1
+    data = tout.get("data") if isinstance(tout.get("data"), dict) else {}
+    odtype = str(data.get("type") or tout.get("data_type") or "float32")
+    words = " ".join(
+        str(x)
+        for x in [tout.get("id"), tout.get("name"), tout.get("description")]
+        + [
+            n
+            for a in (tout.get("axes") or [])
+            if isinstance(a, dict)
+            for n in (a.get("channel_names") or [])
+        ]
+        + [
+            a.get("description")
+            for a in (tout.get("axes") or [])
+            if isinstance(a, dict)
+        ]
+    ).lower()
+    if out_ch == 2:
+        kind = "fg_boundary"
+    elif out_ch == 1 and (
+        "int" in odtype or "label" in words or "mask" in words or "instance" in words
+    ):
+        kind = "labels"
+    elif out_ch == 1:
+        kind = "probability"
+    else:
+        raise UnsupportedModel(
+            f"{model_id} returns {out_ch} output channels; Cell Tracker reads instance "
+            "labels, one probability map, or foreground + boundary."
+        )
+    data_in = tin.get("data") if isinstance(tin.get("data"), dict) else {}
+    idtype = str(data_in.get("type") or tin.get("data_type") or "float32")
+    if idtype not in _DTYPES:
+        raise UnsupportedModel(f"{model_id} expects {idtype} input.")
+    spec: Dict[str, Any] = {
+        "input": tin.get("id") or tin.get("name") or "input",
+        "channels": channels,
+        "step": step,
+        "min": mins,
+        "output": tout.get("id") or tout.get("name") or "output",
+        "kind": kind,
+        "label": str(rdf.get("name") or model_id)[:80],
+        "axes": [a["name"] for a in ia],
+        "dtype": idtype,
+        "derived": True,
+    }
+    if tile:
+        spec["tile"] = list(tile)
+    return spec
+
+
+def _pair(v: Any) -> Tuple[int, int]:
+    return (int(v[0]), int(v[1])) if isinstance(v, (list, tuple)) else (int(v), int(v))
+
+
+def _spec(model: Any) -> Dict[str, Any]:
+    """A model spec, given either the spec itself or a curated model id."""
+    return model if isinstance(model, dict) else MODEL_SPECS[model]
+
+
 def _pad_to(n: int, step: int, minimum: int) -> int:
     n2 = max(n, minimum)
     if step > 1:
@@ -89,19 +266,32 @@ def prepare_input(
     The frame is reflect-padded up to the model's size grid; the original
     shape is returned so the output can be cropped back.
     """
-    spec = MODEL_SPECS[model_id]
+    spec = _spec(model_id)
     img = np.asarray(image)
     if img.ndim != 2:
         img = np.squeeze(img)
     if img.ndim != 2:
         raise ValueError(f"expected a 2D frame, got shape {image.shape}")
     h, w = img.shape
-    H, W = _pad_to(h, spec["step"], spec["min"]), _pad_to(w, spec["step"], spec["min"])
+    (sy, sx), (my, mx) = _pair(spec["step"]), _pair(spec["min"])
+    H, W = _pad_to(h, sy, my), _pad_to(w, sx, mx)
     img = img.astype(np.float32)
     if (H, W) != (h, w):
         img = np.pad(img, ((0, H - h), (0, W - w)), mode="reflect")
-    arr = np.repeat(img[None, None], spec["channels"], axis=1)
-    return {spec["input"]: np.ascontiguousarray(arr)}, (h, w)
+    arr = np.repeat(img[None, None], spec["channels"], axis=1)  # (b, c, y, x)
+    axes = spec.get("axes")
+    if axes and list(axes) != ["batch", "channel", "y", "x"]:
+        have = ["batch", "channel", "y", "x"]
+        for a in ("batch", "channel"):
+            if a not in axes:
+                arr = arr[(slice(None),) * have.index(a) + (0,)]
+                have.remove(a)
+        arr = np.transpose(arr, [have.index(a) for a in axes])
+    dt = np.dtype(spec.get("dtype", "float32"))
+    if dt.kind in "iu":
+        info = np.iinfo(dt)
+        arr = np.clip(np.rint(arr), info.min, info.max)
+    return {spec["input"]: np.ascontiguousarray(arr.astype(dt))}, (h, w)
 
 
 def tile_plan(shape: Tuple[int, int], tile: Tuple[int, int]) -> List[Dict[str, Any]]:
@@ -196,13 +386,59 @@ def _fg_boundary_to_labels(out: np.ndarray, min_size: int = 15) -> np.ndarray:
     return relabel_sequential(lab)
 
 
+def _probability_to_labels(p: np.ndarray, min_size: int = 15) -> np.ndarray:
+    """One probability (or logit) map -> instances: threshold at 0.5, connected
+    components. Touching cells can merge; a model that returns labels is better."""
+    from scipy import ndimage as ndi
+
+    if p.min() < 0 or p.max() > 1:
+        p = 1 / (1 + np.exp(-p))
+    lab, n = ndi.label(p > 0.5)
+    if n == 0:
+        return np.zeros(p.shape, np.uint16)
+    sizes = np.bincount(lab.ravel())
+    lab[np.isin(lab, np.where(sizes < min_size)[0])] = 0
+    return relabel_sequential(lab)
+
+
+def _derived_labels(a: np.ndarray, model_id: str) -> Optional[np.ndarray]:
+    """Checks for a "labels" output of a model that is not in the tested list.
+    Non-integer values are refused (a probability map under a label-like name would
+    be counted wrongly); exactly two values are a binary mask, split into cells by
+    connected components. None means: a real instance image, relabel it as usual."""
+    from scipy import ndimage as ndi
+
+    if not np.issubdtype(a.dtype, np.integer) and not np.all(np.mod(a, 1) == 0):
+        raise ResultRefused(
+            f"{model_id} returns a non-integer output named as labels; not supported."
+        )
+    vals = np.unique(a)
+    if len(vals) == 2:
+        lab, _ = ndi.label(a == vals[1])
+        return relabel_sequential(lab)
+    return None
+
+
 def output_to_labels(
     value: np.ndarray, model_id: str, shape: Tuple[int, int]
 ) -> np.ndarray:
     """Model output (any leading singleton axes) -> 2D uint16 instance mask cropped to shape."""
-    spec = MODEL_SPECS[model_id]
+    spec = _spec(model_id)
+    if isinstance(model_id, dict):
+        model_id = spec.get("name") or spec.get("label") or "model"
     a = np.asarray(value)
     h, w = shape
+    if spec["kind"] == "probability":
+        a = np.squeeze(a)
+        if a.ndim != 2:
+            raise ValueError(
+                f"{model_id}: expected a 2D probability map, got {np.asarray(value).shape}"
+            )
+        if a.shape[0] < h or a.shape[1] < w:
+            raise ValueError(
+                f"{model_id}: output {a.shape} is smaller than the frame {shape}"
+            )
+        return _probability_to_labels(a[:h, :w].astype(np.float32))
     if spec["kind"] == "labels":
         a = np.squeeze(a)
         if a.ndim != 2:
@@ -213,7 +449,12 @@ def output_to_labels(
             raise ValueError(
                 f"{model_id}: output {a.shape} is smaller than the frame {shape}"
             )
-        return relabel_sequential(np.rint(a[:h, :w]).astype(np.int64))
+        a = a[:h, :w]
+        if spec.get("derived"):  # read from the model's RDF, not tested with this app
+            lab = _derived_labels(a, model_id)
+            if lab is not None:
+                return lab
+        return relabel_sequential(np.rint(a).astype(np.int64))
     # fg_boundary: (1, 2, Y, X)
     a = a.reshape((-1,) + a.shape[-2:])
     if a.shape[0] != 2:
@@ -441,6 +682,282 @@ def build_lineage(
     }
 
 
+# --------------------------------------------------------------------------
+# Division search (opt-in): limits from a cell-size rule
+# --------------------------------------------------------------------------
+# One distance limit cannot serve both a cell's step between frames and a
+# daughter's larger jump at division. With the division search on, the
+# mother-to-daughter limit and the daughter-pair limit are both set from the
+# median equivalent diameter D of the run's OWN segmented cells:
+#   division radius  = DIVISION_RADIUS_PER_DIAMETER x D  (the tracker's
+#                      splitting_max_distance)
+#   sister minimum   = SISTER_MIN_PER_DIAMETER x D  (the two daughters' first
+#                      positions must be at least this far apart; closer, they
+#                      are one cell split in two by the segmentation)
+# The two factors are fixed constants, set by one rule: keep every division of
+# a tuning sequence that is never used to score the app (the pcnaDeep MCF10A
+# demo time-lapse and its corrected track table), measured the way this app
+# measures. A tracker split links consecutive frames, so only one-frame
+# mother-to-daughter jumps (16 of 19 daughters) and sister pairs that first
+# appear in the same frame (7 of 8) count. Excluded: mother 6, whose daughters
+# first appear 2 and 4 frames after its last position, and mother 14's
+# daughter, 3 frames after. D there, measured by this app on its own masks
+# (model famous-fish, 6 evenly spaced frames), is 89.3 px. The largest
+# one-frame jump is 86.1 px = 0.96 D, rounded up to 0.1; the smallest
+# same-frame sister distance is 76.4 px = 0.86 D, rounded down to 0.1.
+# History: the rule's form was settled after reading the table's geometry and
+# before this app's D was measured; a first sister factor of 0.5 came from
+# mother 6's cross-frame pair and was corrected to 0.8 after review.
+DIVISION_RADIUS_PER_DIAMETER = 1.0
+SISTER_MIN_PER_DIAMETER = 0.8
+
+
+def median_cell_diameter(masks: List[np.ndarray]) -> float:
+    """Median equivalent diameter (pixels) over every object in every frame."""
+    areas = []
+    for m in masks:
+        a = np.bincount(np.asarray(m).ravel().astype(np.int64))
+        areas.append(a[1:][a[1:] > 0])
+    a = np.concatenate(areas) if areas else np.zeros(0)
+    if a.size == 0:
+        raise ValueError("no cells were segmented, so no cell size can be measured")
+    return float(np.median(2.0 * np.sqrt(a / np.pi)))
+
+
+def division_limits(masks: List[np.ndarray]) -> Dict[str, float]:
+    d = median_cell_diameter(masks)
+    return {
+        "cell_diameter_px": d,
+        "division_radius_px": DIVISION_RADIUS_PER_DIAMETER * d,
+        "sister_min_distance_px": SISTER_MIN_PER_DIAMETER * d,
+    }
+
+
+def filter_divisions(
+    spots: List[Dict[str, Any]], edges: List[Dict[str, Any]], sister_min: float
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Keep a division only if its two daughters start far enough apart.
+
+    A spot with two or more successors is a division. Its daughters are the
+    successors; a division with more than two keeps the two closest to the
+    mother. If the two daughters' positions are less than ``sister_min``
+    apart, the daughter farther from the mother is cut off: it starts a new
+    track. Returns (kept edges, one record per edge that was cut).
+    """
+    pos = {s["ID"]: (float(s["POSITION_X"]), float(s["POSITION_Y"])) for s in spots}
+    frame = {s["ID"]: int(s["FRAME"]) for s in spots}
+    succ: Dict[Any, List[int]] = {}
+    norm = []
+    for k, e in enumerate(edges):
+        a, b = e["SPOT_SOURCE_ID"], e["SPOT_TARGET_ID"]
+        if a not in pos or b not in pos:
+            norm.append(None)
+            continue
+        if frame[a] > frame[b]:
+            a, b = b, a
+        norm.append((a, b))
+        succ.setdefault(a, []).append(k)
+
+    def dist(u, v):
+        return float(np.hypot(pos[u][0] - pos[v][0], pos[u][1] - pos[v][1]))
+
+    cut = set()
+    rejected = []
+    for a, ks in succ.items():
+        if len(ks) < 2:
+            continue
+        ks = sorted(ks, key=lambda k: (dist(a, norm[k][1]), norm[k][1]))
+        for k in ks[2:]:
+            cut.add(k)
+            rejected.append(
+                {"mother": a, "daughter": norm[k][1], "reason": "third daughter"}
+            )
+        k1, k2 = ks[0], ks[1]
+        sd = dist(norm[k1][1], norm[k2][1])
+        if sd < sister_min:
+            cut.add(k2)
+            rejected.append(
+                {
+                    "mother": a,
+                    "daughter": norm[k2][1],
+                    "reason": "daughters too close together",
+                    "sister_distance_px": sd,
+                }
+            )
+    kept = [e for k, e in enumerate(edges) if k not in cut]
+    return kept, rejected
+
+
+def reassemble(
+    spots: List[Dict[str, Any]], edges: List[Dict[str, Any]]
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Rebuild TRACK_ID, SEGMENT_ID and the track and segment tables from edges.
+
+    The same rules as the tracker (trackmate-tracker): a track is a connected
+    component, and keeps the track id of its earliest spot unless an earlier
+    component already holds it, in which case it gets a new id; a spot starts
+    a new segment unless it has exactly one predecessor with exactly one
+    successor; a merged segment takes the closest predecessor as its parent.
+    Given the tracker's own edges it returns the tracker's own tables.
+    """
+    import math
+
+    order = sorted(spots, key=lambda s: (int(s["FRAME"]), s["ID"]))
+    ids = [s["ID"] for s in order]
+    idx = {i: k for k, i in enumerate(ids)}
+    by_id = {s["ID"]: s for s in spots}
+    xs = {i: float(by_id[i]["POSITION_X"]) for i in ids}
+    ys = {i: float(by_id[i]["POSITION_Y"]) for i in ids}
+    ts = {i: float(by_id[i]["POSITION_T"]) for i in ids}
+    fi = (
+        next(
+            (ts[i] / int(by_id[i]["FRAME"]) for i in ids if int(by_id[i]["FRAME"]) > 0),
+            1.0,
+        )
+        or 1.0
+    )
+    pairs = []
+    for e in edges:
+        a, b = e["SPOT_SOURCE_ID"], e["SPOT_TARGET_ID"]
+        if a not in idx or b not in idx:
+            continue
+        if ts[a] > ts[b]:
+            a, b = b, a
+        pairs.append((a, b))
+    succ: Dict[Any, List[Any]] = {}
+    pred: Dict[Any, List[Any]] = {}
+    for a, b in pairs:
+        succ.setdefault(a, []).append(b)
+        pred.setdefault(b, []).append(a)
+
+    parent = list(range(len(ids)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a, b in pairs:
+        ra, rb = find(idx[a]), find(idx[b])
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+
+    seg: Dict[Any, int] = {}
+    seg_parent: Dict[int, int] = {}
+    nseg = 0
+    for i in ids:
+        ps = pred.get(i, [])
+        if len(ps) == 1 and len(succ.get(ps[0], [])) == 1:
+            seg[i] = seg[ps[0]]
+        else:
+            nseg += 1
+            seg[i] = nseg
+            if len(ps) == 1:
+                seg_parent[nseg] = seg[ps[0]]
+            elif len(ps) > 1:
+                d = [(xs[p] - xs[i]) ** 2 + (ys[p] - ys[i]) ** 2 for p in ps]
+                seg_parent[nseg] = seg[ps[int(np.argmin(d))]]
+
+    old_ids = [int(by_id[i]["TRACK_ID"]) for i in ids]
+    next_id = (max(old_ids) + 1) if old_ids else 1
+    track_of_root: Dict[int, int] = {}
+    claimed = set()
+    track: Dict[Any, int] = {}
+    for i in ids:
+        r = find(idx[i])
+        if r not in track_of_root:
+            tid = int(by_id[i]["TRACK_ID"])
+            if tid in claimed:
+                tid, next_id = next_id, next_id + 1
+            claimed.add(tid)
+            track_of_root[r] = tid
+        track[i] = track_of_root[r]
+
+    new_spots = []
+    for s in spots:
+        s2 = dict(s)
+        s2["TRACK_ID"] = track[s["ID"]]
+        s2["SEGMENT_ID"] = seg[s["ID"]]
+        new_spots.append(s2)
+    kept_pairs = set(pairs)
+    new_edges = []
+    for e in edges:
+        a, b = e["SPOT_SOURCE_ID"], e["SPOT_TARGET_ID"]
+        if (a, b) in kept_pairs or (b, a) in kept_pairs:
+            e2 = dict(e)
+            e2["TRACK_ID"] = track[a if ts[a] <= ts[b] else b]
+            new_edges.append(e2)
+
+    by_track: Dict[int, List[Any]] = {}
+    for i in sorted(ids):
+        by_track.setdefault(track[i], []).append(i)
+    e_by_track: Dict[int, List[Dict[str, Any]]] = {}
+    out_deg: Dict[Any, int] = {}
+    in_deg: Dict[Any, int] = {}
+    for e in new_edges:
+        e_by_track.setdefault(e["TRACK_ID"], []).append(e)
+        out_deg[e["SPOT_SOURCE_ID"]] = out_deg.get(e["SPOT_SOURCE_ID"], 0) + 1
+        in_deg[e["SPOT_TARGET_ID"]] = in_deg.get(e["SPOT_TARGET_ID"], 0) + 1
+    tracks = []
+    for tix, (tid, members) in enumerate(sorted(by_track.items())):
+        es = e_by_track.get(tid, [])
+        fr = [int(by_id[g]["FRAME"]) for g in members]
+        gaps = [
+            int(round((ts[e["SPOT_TARGET_ID"]] - ts[e["SPOT_SOURCE_ID"]]) / fi)) - 1
+            for e in es
+        ]
+        speeds = [e["SPEED"] for e in es]
+        first = min(members, key=lambda g: ts[g])
+        last = max(members, key=lambda g: ts[g])
+        total = float(sum(e["DISPLACEMENT"] for e in es))
+        disp = float(math.hypot(xs[last] - xs[first], ys[last] - ys[first]))
+        tracks.append(
+            {
+                "TRACK_ID": tid,
+                "TRACK_INDEX": tix,
+                "NUMBER_SPOTS": len(members),
+                "NUMBER_GAPS": int(sum(1 for g in gaps if g > 0)),
+                "LONGEST_GAP": int(max([0] + gaps)),
+                "NUMBER_SPLITS": int(sum(1 for g in members if out_deg.get(g, 0) > 1)),
+                "NUMBER_MERGES": int(sum(1 for g in members if in_deg.get(g, 0) > 1)),
+                "TRACK_DURATION": float((max(fr) - min(fr)) * fi),
+                "TRACK_START": float(min(fr) * fi),
+                "TRACK_STOP": float(max(fr) * fi),
+                "TRACK_DISPLACEMENT": disp,
+                "TRACK_X_LOCATION": float(np.mean([xs[g] for g in members])),
+                "TRACK_Y_LOCATION": float(np.mean([ys[g] for g in members])),
+                "TRACK_MEAN_SPEED": float(np.mean(speeds)) if speeds else 0.0,
+                "TRACK_MAX_SPEED": float(np.max(speeds)) if speeds else 0.0,
+                "TRACK_MIN_SPEED": float(np.min(speeds)) if speeds else 0.0,
+                "TRACK_MEDIAN_SPEED": float(np.median(speeds)) if speeds else 0.0,
+                "TOTAL_DISTANCE_TRAVELED": total,
+                "CONFINEMENT_RATIO": disp / total if total > 0 else 0.0,
+            }
+        )
+    seg_members: Dict[int, List[Any]] = {}
+    for i in sorted(ids):
+        seg_members.setdefault(seg[i], []).append(i)
+    segments = []
+    for sid, members in sorted(seg_members.items()):
+        fr = [int(by_id[g]["FRAME"]) for g in members]
+        segments.append(
+            {
+                "SEGMENT_ID": sid,
+                "TRACK_ID": track[members[0]],
+                "START_FRAME": min(fr),
+                "END_FRAME": max(fr),
+                "PARENT_SEGMENT_ID": int(seg_parent.get(sid, 0)),
+            }
+        )
+    return {
+        "spots": new_spots,
+        "edges": new_edges,
+        "tracks": tracks,
+        "segments": segments,
+    }
+
+
 def ctc_masks_and_track_file(
     masks: List[np.ndarray], lineage: Dict[str, Any]
 ) -> Tuple[List[np.ndarray], str]:
@@ -493,9 +1010,21 @@ def dataset_stats(
     durations = [int(round(float(t.get("TRACK_DURATION", 0)))) + 1 for t in tracks]
     divisions = int(sum(int(t.get("NUMBER_SPLITS", 0) or 0) for t in tracks))
     blen = [b["end"] - b["start"] + 1 for b in branches]
+    # A division is a branch with two or more daughter branches; it is counted in the
+    # frame where its daughters first appear. (A gap or a merge never gives one
+    # branch two daughters, so those are not counted.)
+    daughters: Dict[Any, List[int]] = {}
+    for b in branches:
+        if b.get("parent"):
+            daughters.setdefault(b["parent"], []).append(int(b["start"]))
+    div_per_frame = [0] * n_frames
+    for starts in daughters.values():
+        if len(starts) >= 2 and 0 <= min(starts) < n_frames:
+            div_per_frame[min(starts)] += 1
     return {
         "n_frames": n_frames,
         "cells_per_frame": per_frame,
+        "divisions_per_frame": div_per_frame,
         "n_cells_total": len(cells),
         "n_tracks": len(tracks),
         "n_branches": len(branches),
@@ -530,17 +1059,188 @@ def to_csv(rows: List[Dict[str, Any]], columns: Optional[List[str]] = None) -> s
     return buf.getvalue()
 
 
-def read_image_bytes(data: bytes) -> np.ndarray:
-    """Decode a TIFF / NPY / PNG frame (or a T,Y,X stack) from bytes."""
+def user_error(e: BaseException) -> str:
+    """One readable line for the user; the full traceback goes to the replica log."""
+    text = str(e).strip()
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    for l in reversed(lines):  # a remote traceback ends with "SomeError: message"
+        head = l.split(":", 1)[0]
+        if head.endswith(("Error", "Exception")) and ":" in l:
+            text = l
+            break
+    else:
+        text = lines[-1] if lines else type(e).__name__
+    return text[:500]
+
+
+class InputError(ValueError):
+    """A user's file cannot be used; the message is written for the user."""
+
+
+_TIFF_MAGIC = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
+# TIFF series axes that can stand for time. Q and I are what tifffile reports for a
+# plain 3D stack without ImageJ/OME metadata; such a stack is taken as (T,Y,X).
+_TIME_AXES = ("T", "Q", "I")
+
+
+def _to_gray(arr: np.ndarray) -> np.ndarray:
+    return arr[..., :3].astype(np.float32).mean(-1)
+
+
+class TooLarge(InputError):
+    """The file would decode to more pixels than there is room for."""
+
+
+def _check_size(name: str, shape, dtype, max_bytes: Optional[int]) -> None:
+    """Refuse BEFORE decoding: a small compressed file can declare gigabytes."""
+    if max_bytes is None:
+        return
+    n = (
+        int(np.prod([int(x) for x in shape], dtype=np.float64))
+        * np.dtype(dtype).itemsize
+    )
+    if len(shape) >= 3 and int(shape[-1]) in (3, 4):
+        n *= 2  # RGB is also turned into a float32 gray copy
+    if n > max_bytes:
+        raise TooLarge(
+            f"{name} decodes to {n / 2**20:.0f} MB of pixels; at most "
+            f"{max(0, max_bytes) / 2**20:.0f} MB fits right now. Upload a shorter "
+            "time-lapse, or start a run with what is already uploaded."
+        )
+
+
+def decode_frames(
+    name: str, data: bytes, max_bytes: Optional[int] = None
+) -> np.ndarray:
+    """Decode one uploaded file into a (Y,X) frame or a (T,Y,X) time-lapse.
+
+    Refuses what Cell Tracker cannot track correctly instead of guessing: a TIFF whose
+    axes say Z (a z-stack) or C (several channels), anything with more than one
+    non-spatial axis, and a file that is not a TIFF, PNG or NPY image. Raises
+    InputError with a message that names the file.
+    """
+    if len(data) == 0:
+        raise InputError(f"{name} is empty.")
     if data[:6] == b"\x93NUMPY":
-        return np.load(io.BytesIO(data), allow_pickle=False)
-    if data[:4] in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+        try:
+            f = io.BytesIO(data)
+            version = np.lib.format.read_magic(f)
+            read = (
+                np.lib.format.read_array_header_1_0
+                if version == (1, 0)
+                else np.lib.format.read_array_header_2_0
+            )
+            shape, _, dtype = read(f)
+        except Exception as e:
+            raise InputError(f"{name} is not a readable NPY array ({e}).") from None
+        _check_size(name, shape, dtype, max_bytes)
+        try:
+            arr = np.squeeze(np.load(io.BytesIO(data), allow_pickle=False))
+        except Exception as e:
+            raise InputError(f"{name} is not a readable NPY array ({e}).") from None
+        if arr.ndim == 3 and arr.shape[-1] in (3, 4) and arr.shape[0] > 4:
+            arr = _to_gray(arr)
+        if arr.ndim not in (2, 3):
+            raise InputError(
+                f"{name}: expected a 2D frame or a (T,Y,X) array, got shape {list(arr.shape)}."
+            )
+        return _check_frame_shape(name, arr)
+    if data[:4] in _TIFF_MAGIC:
         import tifffile
 
-        return tifffile.imread(io.BytesIO(data))
-    from PIL import Image
+        try:
+            with tifffile.TiffFile(io.BytesIO(data)) as tf:
+                series = tf.series[0]
+                axes = series.axes
+                _check_size(name, series.shape, series.dtype, max_bytes)
+                arr = series.asarray()
+        except TooLarge:
+            raise
+        except Exception as e:
+            raise InputError(f"{name} is not a readable TIFF ({e}).") from None
+        return _check_frame_shape(name, _check_axes(name, arr, axes))
+    from PIL import Image, UnidentifiedImageError
 
-    return np.asarray(Image.open(io.BytesIO(data)))
+    try:
+        im = Image.open(io.BytesIO(data))  # reads the header only
+        bands = len(im.getbands())
+        _check_size(name, (im.size[1], im.size[0], bands), np.float32, max_bytes)
+        arr = np.asarray(im)
+    except TooLarge:
+        raise
+    except Image.DecompressionBombError:  # PIL's own pixel limit, hit at open
+        raise TooLarge(
+            f"{name} has too many pixels to decode safely. Upload smaller frames."
+        ) from None
+    except (UnidentifiedImageError, OSError, ValueError):
+        raise InputError(f"{name} is not a TIFF, PNG or NPY image.") from None
+    if arr.ndim == 3 and arr.shape[-1] in (3, 4):
+        arr = _to_gray(arr)
+    if arr.ndim != 2:
+        raise InputError(f"{name}: expected a 2D image, got shape {list(arr.shape)}.")
+    return _check_frame_shape(name, arr)
+
+
+MIN_SIDE = 16  # px; a "frame" narrower than this is a channel or a mis-read axis
+
+
+def _check_frame_shape(name: str, arr: np.ndarray) -> np.ndarray:
+    """Last guard for layouts no metadata names: a trailing axis of 2-4 is channels
+    (Y,X,C), not image width, and a frame a few pixels wide is never a real one."""
+    if arr.ndim == 3 and arr.shape[-1] <= 4:
+        raise InputError(
+            f"{name} has {arr.shape[-1]} channels (shape {list(arr.shape)}, channels last), "
+            "not time points. Upload a single channel: one 2D frame per time point."
+        )
+    if min(arr.shape[-2:]) < MIN_SIDE:
+        raise InputError(
+            f"{name}: frames of {arr.shape[-2]} x {arr.shape[-1]} px are too small to "
+            "be a microscopy image; check the axis order (expected (T,Y,X) or (Y,X))."
+        )
+    return arr
+
+
+def _check_axes(name: str, arr: np.ndarray, axes: str) -> np.ndarray:
+    axes = str(axes).upper()
+    if len(axes) != arr.ndim:  # unknown layout: fall back to the plain shape rules
+        axes = ("Q" * (arr.ndim - 2)) + "YX"
+    # samples (RGB) collapse to gray first; then singleton axes are dropped
+    if "S" in axes and arr.shape[axes.index("S")] in (3, 4):
+        arr = np.moveaxis(arr, axes.index("S"), -1)
+        axes = axes.replace("S", "") + "S"
+        arr = _to_gray(arr)
+        axes = axes[:-1]
+    keep = [i for i, a in enumerate(axes) if arr.shape[i] > 1 or a in "YX"]
+    arr = arr.reshape([arr.shape[i] for i in keep])
+    axes = "".join(axes[i] for i in keep)
+    extra = axes.replace("Y", "").replace("X", "")
+    if axes[-2:] != "YX" or len(extra) > 1:
+        raise InputError(
+            f"{name} has axes {axes} (shape {list(arr.shape)}). Cell Tracker needs a 2D "
+            "time-lapse: one 2D frame per file, or one (T,Y,X) stack."
+        )
+    if extra == "Z":
+        raise InputError(
+            f"{name} is a 3D z-stack ({arr.shape[0]} slices, axes ZYX), not a time-lapse. "
+            "Cell Tracker tracks 2D images over time; save one 2D frame per time point "
+            "(for example a maximum projection) and upload those."
+        )
+    if extra == "C":
+        raise InputError(
+            f"{name} has {arr.shape[0]} channels (axes CYX), not time points. "
+            "Upload a single channel: one 2D frame per time point."
+        )
+    if extra and extra not in _TIME_AXES:
+        raise InputError(
+            f"{name} has a {extra} axis of length {arr.shape[0]} (axes {axes}); "
+            "Cell Tracker reads only a time axis. Upload a (T,Y,X) stack or 2D frames."
+        )
+    return arr
+
+
+def read_image_bytes(data: bytes) -> np.ndarray:
+    """Decode a TIFF / NPY / PNG frame (or a T,Y,X stack) from bytes."""
+    return decode_frames("image", data)
 
 
 # --------------------------------------------------------------------------
@@ -548,11 +1248,45 @@ def read_image_bytes(data: bytes) -> np.ndarray:
 # --------------------------------------------------------------------------
 
 
-def fetch_npy(url: str) -> np.ndarray:
+class ResultRefused(ValueError):
+    """A Model Runner result Cell Tracker will not read (wrong host, redirect, inline
+    from a non-default service, too large). Not transient, so it is never retried."""
+
+
+class _NoRedirect(ResultRefused):
+    pass
+
+
+def fetch_npy(
+    url: str, allowed_host: Optional[str] = None, max_bytes: Optional[int] = None
+) -> np.ndarray:
+    """Download one result array. With ``allowed_host``, only https on exactly that
+    host is fetched and redirects are refused, so a Model Runner service chosen by
+    a user cannot make the app read local files or internal addresses. With
+    ``max_bytes``, a longer body is refused instead of read."""
+    import urllib.parse
     import urllib.request
 
-    with urllib.request.urlopen(url, timeout=300) as fh:
-        return np.load(io.BytesIO(fh.read()), allow_pickle=False)
+    if allowed_host is not None:
+        u = urllib.parse.urlsplit(str(url))
+        if u.scheme != "https" or u.netloc != allowed_host:
+            raise ResultRefused(
+                f"Model Runner returned a result URL on {u.scheme}://{u.netloc}; only "
+                f"https://{allowed_host} is accepted."
+            )
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            raise _NoRedirect("the result URL redirected; refused")
+
+    opener = urllib.request.build_opener(NoRedirect)
+    with opener.open(url, timeout=300) as fh:
+        data = fh.read() if max_bytes is None else fh.read(max_bytes + 1)
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ResultRefused(
+            f"Model Runner's result is larger than {max_bytes / 2**20:.0f} MB; refused."
+        )
+    return np.load(io.BytesIO(data), allow_pickle=False)
 
 
 async def _infer_once(
@@ -586,26 +1320,57 @@ async def _infer_once(
             raise TimeoutError(f"{model_id}: no result after {timeout}s")
 
 
-async def segment_frame(mr, model_id: str, image: np.ndarray) -> np.ndarray:
-    """Segment one 2D frame with a Model Runner service handle; returns uint16 labels."""
+async def segment_frame(
+    mr,
+    model_id: str,
+    image: np.ndarray,
+    spec: Optional[Dict[str, Any]] = None,
+    allowed_host: Optional[str] = None,
+    runner: Optional[str] = None,
+) -> np.ndarray:
+    """Segment one 2D frame with a Model Runner service handle; returns uint16 labels.
+    ``spec`` defaults to the curated one for ``model_id``; ``allowed_host`` restricts
+    which result URLs are downloaded (see fetch_npy). ``runner`` names a non-default
+    Model Runner service: its results are accepted only as URLs. Either way a result
+    larger than the frame can need is refused before it is converted."""
     import asyncio
 
-    spec = MODEL_SPECS[model_id]
+    spec = dict(spec or MODEL_SPECS[model_id])
+    spec.setdefault("name", model_id)
     image = np.asarray(image)
     loop = asyncio.get_running_loop()
 
     async def run(img):
-        inputs, shape = prepare_input(img, model_id)
+        inputs, shape = prepare_input(img, spec)
         res = await _infer_once(mr, model_id, inputs)
+        if not res:
+            raise ValueError(f"{model_id}: Model Runner returned no output.")
         key = spec["output"] if spec["output"] in res else next(iter(res))
         val = res[key]
+        res = None
+        n = int(np.prod(next(iter(inputs.values())).shape[-2:]))
+        cap = 2 * n * 8 + 2**20  # two float64 channels of the padded frame + header
         if isinstance(val, str):
-            val = await loop.run_in_executor(None, fetch_npy, val)
-        return output_to_labels(np.asarray(val), model_id, shape)
+            val = await loop.run_in_executor(None, fetch_npy, val, allowed_host, cap)
+        elif runner is not None:
+            raise ResultRefused(
+                f"{runner} returned an inline result; only URL results are accepted "
+                "from a non-default Model Runner."
+            )
+        elif not isinstance(val, np.ndarray):
+            raise ResultRefused(
+                f"{model_id}: Model Runner returned a {type(val).__name__}, not an array."
+            )
+        elif val.nbytes > cap:
+            raise ResultRefused(
+                f"{model_id}: the result is {val.nbytes} bytes, larger than the "
+                f"{cap} bytes one frame can need; refused."
+            )
+        return output_to_labels(val, spec, shape)
 
     if "tile" not in spec:
         return await run(image)
-    plan = tile_plan(image.shape, spec["tile"])
+    plan = tile_plan(image.shape, tuple(spec["tile"]))
     parts = []
     for p in plan:
         parts.append(
