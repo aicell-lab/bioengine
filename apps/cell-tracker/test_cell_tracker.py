@@ -1054,6 +1054,15 @@ def test_format_04_fixed_and_referenced_sizes_are_read():
         core.spec_from_rdf("m", _stardist04(1.0, 0.0))  # follows the 3 input channels
 
 
+def test_a_format_04_fixed_output_channel_needs_no_fixed_input_channel():
+    # scale 0: the output channel count is 2 * offset whatever the input's is, even
+    # when the input's channel axis is variable (min 1, step 1).
+    rdf = _stardist04(0.0, 0.5)
+    rdf["inputs"][0]["shape"] = {"min": [1, 208, 208, 1], "step": [0, 16, 16, 1]}
+    s = core.spec_from_rdf("m", rdf)
+    assert (s["channels"], s["kind"]) == (1, "probability")
+
+
 def test_an_output_whose_channels_cannot_be_read_is_refused():
     rdf = _stardist04(0.0, 0.5)
     rdf["outputs"][0]["shape"] = {"reference_tensor": "input"}
