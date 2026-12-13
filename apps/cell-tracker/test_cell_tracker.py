@@ -1380,7 +1380,7 @@ def test_a_finished_run_counts_its_divisions_per_frame(ct_module):
     assert j["summary"]["n_divisions"] == 1
 
 
-def test_page_and_service_report_the_manifest_version(ct_module):
+def test_page_and_service_report_the_manifest_version(ct_module, monkeypatch):
     # The public page can be newer than the deployed service, so both show a version.
     import os
     import re
@@ -1391,9 +1391,14 @@ def test_page_and_service_report_the_manifest_version(ct_module):
     page = open(os.path.join(here, "frontend", "index.html")).read()
     assert f'const PAGE_VERSION = "{v}";' in page
     assert f'<span id="versions">page {v}</span>' in page
+    monkeypatch.delenv("BIOENGINE_ARTIFACT_VERSION", raising=False)
     t = ct_module.CellTracker.__new__(ct_module.CellTracker)
     t.__init__()
     assert t._version == v
+    # in a replica the worker sets the deployed version, which the manifest may lack
+    monkeypatch.setenv("BIOENGINE_ARTIFACT_VERSION", "9.9.9-dev1")
+    t.__init__()
+    assert t._version == "9.9.9-dev1"
 
 
 def test_a_redirecting_result_url_is_refused():

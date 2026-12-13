@@ -149,13 +149,17 @@ class CellTracker:
         self._reserved = 0
         self._zip_lock = asyncio.Lock()  # one results zip is built at a time
         here = Path(__file__).parent
-        try:  # reported by ping, so a page can show which service version it talks to
+        # reported by ping, so a page can show which service version it talks to: the
+        # worker sets the deployed version; the manifest is the fallback outside a worker
+        self._version = os.environ.get("BIOENGINE_ARTIFACT_VERSION") or None
+        try:
             m = re.search(
                 r"^version:\s*(\S+)", (here / "manifest.yaml").read_text(), re.M
             )
-            self._version = m.group(1).strip("'\"") if m else None
+            if not self._version and m:
+                self._version = m.group(1).strip("'\"")
         except Exception:
-            self._version = None
+            pass
         try:
             self._screen = json.loads((here / "screen_ranking.json").read_text())
         except Exception:
