@@ -87,7 +87,7 @@
 <header>
   <div>
     <h1>Cell Tracker</h1>
-    <div class="sub">Segment with a BioImage Model Zoo model · link with the TrackMate-compatible tracker</div>
+    <div class="sub">Segment with a BioImage Model Zoo model · link with the TrackMate-compatible tracker · <span id="versions">page 1.3.0</span></div>
   </div>
   <div class="spacer"></div>
   <div id="statusLine"><span class="dot" id="statusDot"></span><span id="status">Starting…</span></div>
@@ -160,9 +160,9 @@
     </section>
 
     <section class="card" id="screenCard" hidden>
-      <h2>Model screening on Fluo-N2DL-HeLa 01 (F1 @ IoU 0.5)</h2>
+      <h2>Models screened on a public test time-lapse (F1 @ IoU 0.5)</h2>
       <div id="screenTable"></div>
-      <div class="hint">Scored on the 3 annotated frames (t013, t052, t076) of Fluo-N2DL-HeLa/01. Predicted cells that touch no annotated cell are not counted as errors.</div>
+      <div class="hint">Evidence for the default model, not a mode of the app: scored on the 3 annotated frames (t013, t052, t076) of a public test time-lapse (HeLa nuclei, Cell Tracking Challenge Fluo-N2DL-HeLa/01). Predicted cells that touch no annotated cell are not counted as errors. Any other model can be used on any 2D time-lapse.</div>
     </section>
   </aside>
 
@@ -250,6 +250,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 let server = null, svc = null;
+const PAGE_VERSION = "1.3.0"; // equals manifest.yaml version (tested)
 let anyZoo = false;           // the service takes any zoo model and a Model Runner service id (1.3.0+)
 let files = [];               // File objects, sorted by name
 let job = null;               // current completed job record
@@ -328,7 +329,7 @@ async function resolveService() {
     return;
   }
   $("retryBtn").hidden = true;
-  try { const p = await svc.ping({ _rkwargs: true }); if (p && p.max_file_bytes) MAX_FILE_BYTES = p.max_file_bytes; if (p && p.keep_days) $("keepNote").textContent = `Your runs are visible only to you and are kept for ${p.keep_days} days.`; } catch (_) {}
+  try { const p = await svc.ping({ _rkwargs: true }); $("versions").textContent = `page ${PAGE_VERSION} · service ${p && p.version ? p.version : "before 1.3.0"}`; if (p && p.max_file_bytes) MAX_FILE_BYTES = p.max_file_bytes; if (p && p.keep_days) $("keepNote").textContent = `Your runs are visible only to you and are kept for ${p.keep_days} days.`; } catch (_) {}
   setStatus("busy", "Loading models…");
   await loadModels();
   await refreshJobs();
@@ -368,7 +369,7 @@ async function loadModels() {
   if (r.model_runner) $("runnerSvc").value = r.model_runner;
   $("runnerRow").hidden = !anyZoo;
   $("otherModelRow").hidden = true;
-  $("modelNote").textContent = `★ = best when screened on Fluo-N2DL-HeLa 01 (three annotated frames); F1 values are from that screen, not from your data${r.recommended === r.default ? "" : `; default model is ${r.default}`}.`;
+  $("modelNote").textContent = `★ = best on a public test time-lapse (HeLa nuclei, Cell Tracking Challenge; three annotated frames); F1 values are from that test, not from your data${r.recommended === r.default ? "" : `; default model is ${r.default}`}.`;
   if (scr && scr.ranking) {
     $("screenCard").hidden = false;
     $("screenTable").innerHTML = `<table class="mini"><tr><th>#</th><th>model</th><th>t013</th><th>t052</th><th>t076</th><th>mean</th></tr>` +

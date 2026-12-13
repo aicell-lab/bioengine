@@ -1282,6 +1282,55 @@ def test_divisions_are_counted_in_the_frame_the_daughters_appear():
     assert sum(st["divisions_per_frame"]) == st["n_divisions"]
 
 
+def test_a_finished_run_counts_its_divisions_per_frame(ct_module):
+    # Through the job's own path: tracker tables -> CTC lineage -> stats. One cell
+    # in frames 0-1 divides into two daughters that appear in frame 2.
+    import numpy as np
+
+    masks = [np.zeros((40, 40), np.uint16) for _ in range(4)]
+    for t in range(2):
+        masks[t][5:15, 5:15] = 1
+    for t in range(2, 4):
+        masks[t][5:15, 5:15] = 1
+        masks[t][25:35, 25:35] = 2
+    spots = [
+        {"FRAME": t, "LABEL_ID": 1, "TRACK_ID": 0, "SEGMENT_ID": 1} for t in (0, 1)
+    ]
+    for t in (2, 3):
+        spots += [
+            {"FRAME": t, "LABEL_ID": 1, "TRACK_ID": 0, "SEGMENT_ID": 2},
+            {"FRAME": t, "LABEL_ID": 2, "TRACK_ID": 0, "SEGMENT_ID": 3},
+        ]
+    segments = [
+        {"SEGMENT_ID": 1, "PARENT_SEGMENT_ID": None},
+        {"SEGMENT_ID": 2, "PARENT_SEGMENT_ID": 1},
+        {"SEGMENT_ID": 3, "PARENT_SEGMENT_ID": 1},
+    ]
+    tables = {"spots": spots, "segments": segments, "tracks": [{"NUMBER_SPLITS": 1}]}
+    j = {"_images": [np.full((40, 40), 10, np.uint16) for _ in masks]}
+    t = ct_module.CellTracker.__new__(ct_module.CellTracker)
+    t._finish(j, masks, tables, None)
+    assert j["stats"]["divisions_per_frame"] == [0, 0, 1, 0]
+    assert j["stats"]["cells_per_frame"] == [1, 1, 2, 2]
+    assert j["summary"]["n_divisions"] == 1
+
+
+def test_page_and_service_report_the_manifest_version(ct_module):
+    # The public page can be newer than the deployed service, so both show a version.
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    man = open(os.path.join(here, "manifest.yaml")).read()
+    v = re.search(r"^version:\s*(\S+)", man, re.M).group(1)
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    assert f'const PAGE_VERSION = "{v}";' in page
+    assert f'<span id="versions">page {v}</span>' in page
+    t = ct_module.CellTracker.__new__(ct_module.CellTracker)
+    t.__init__()
+    assert t._version == v
+
+
 def test_a_redirecting_result_url_is_refused():
     import http.server
     import threading

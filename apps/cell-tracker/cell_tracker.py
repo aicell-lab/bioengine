@@ -149,6 +149,13 @@ class CellTracker:
         self._reserved = 0
         self._zip_lock = asyncio.Lock()  # one results zip is built at a time
         here = Path(__file__).parent
+        try:  # reported by ping, so a page can show which service version it talks to
+            m = re.search(
+                r"^version:\s*(\S+)", (here / "manifest.yaml").read_text(), re.M
+            )
+            self._version = m.group(1).strip("'\"") if m else None
+        except Exception:
+            self._version = None
         try:
             self._screen = json.loads((here / "screen_ranking.json").read_text())
         except Exception:
@@ -221,6 +228,7 @@ class CellTracker:
         _caller(context)
         return {
             "status": "ok",
+            "version": getattr(self, "_version", None),
             "uptime": time.time() - self.start_time,
             "model_runner": MODEL_RUNNER_ID,
             "tracker": TRACKER_ID,
@@ -1095,7 +1103,13 @@ class CellTracker:
                 cells.append(r)
         tracks = tables["tracks"]
         branches = [
-            {"start": int(s["START_FRAME"]), "end": int(s["END_FRAME"])} for s in allseg
+            {
+                "id": s["CTC_LABEL"],
+                "start": s["START_FRAME"],
+                "end": s["END_FRAME"],
+                "parent": s["PARENT"],
+            }
+            for s in allseg
         ]
         stats = core.dataset_stats(cells, tracks, len(masks), branches)
         # intensity display range from the whole stack
