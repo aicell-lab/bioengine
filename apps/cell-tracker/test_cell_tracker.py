@@ -1827,3 +1827,25 @@ def test_the_division_search_needs_lap_with_divisions(ct_module, tracker, split)
             )
         )
     assert t._jobs == {} and t._hypha.calls == []
+
+
+def test_the_page_sends_the_division_search_only_when_it_is_ticked():
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    box = re.search(r'<input type="checkbox" id="divSearchChk"[^>]*>', page).group(0)
+    assert "checked" not in box  # off unless the user ticks it
+    sends = re.findall(r"args\.division_search\s*=", page)
+    assert sends == ["args.division_search ="]
+    assert 'if ($("divSearchChk").checked) args.division_search = true;' in page
+    # the args object itself does not name it, so an unticked run sends 1.3.0's call
+    args = re.search(r"const args = \{(.*?)\};", page, re.S).group(1)
+    assert "division_search" not in args
+
+
+def test_the_division_search_constants_are_the_fixed_ones():
+    # Fixed before any scoring; changing them changes every division-search result.
+    assert core.DIVISION_RADIUS_PER_DIAMETER == 1.0
+    assert core.SISTER_MIN_PER_DIAMETER == 0.5

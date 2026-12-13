@@ -694,10 +694,16 @@ def build_lineage(
 #   sister minimum   = SISTER_MIN_PER_DIAMETER x D  (the two daughters' first
 #                      positions must be at least this far apart; closer, they
 #                      are one cell split in two by the segmentation)
-# The two factors are fixed constants. They were chosen once, before any
-# scoring, from a sequence that is not used to score the app (see the PR).
-DIVISION_RADIUS_PER_DIAMETER = 0.0
-SISTER_MIN_PER_DIAMETER = 0.0
+# The two factors are fixed constants, chosen once by a rule written down
+# before they were measured: keep every division of a tuning sequence that is
+# never used to score the app (the pcnaDeep MCF10A demo time-lapse and its
+# corrected track table). D there, measured by this app on its own masks
+# (model famous-fish, 6 evenly spaced frames), is 89.3 px. The largest
+# mother-to-daughter jump is 87.8 px = 0.98 D, rounded up to 0.1; the smallest
+# distance between two sisters' first positions is 44.7 px = 0.50 D, rounded
+# down to 0.1.
+DIVISION_RADIUS_PER_DIAMETER = 1.0
+SISTER_MIN_PER_DIAMETER = 0.5
 
 
 def median_cell_diameter(masks: List[np.ndarray]) -> float:
