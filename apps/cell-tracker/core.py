@@ -82,25 +82,39 @@ _AXIS_04 = {"b": "batch", "c": "channel", "y": "y", "x": "x"}
 _DTYPES = ("float32", "float64", "uint8", "uint16", "int16", "int32")
 
 
-def _axes(t: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _axes(
+    t: Dict[str, Any], ref: Optional[List[Dict[str, Any]]] = None
+) -> List[Dict[str, Any]]:
     """A tensor's axes as [{"name": batch|channel|y|x|<other>, "size": ..., "channels": n}],
-    from an RDF in format 0.5 (list of axis dicts) or 0.4 (an axes string + shape)."""
+    from an RDF in format 0.5 (list of axis dicts) or 0.4 (an axes string + shape).
+    `ref` is the axes of the tensor a 0.4 output's shape refers to."""
     axes = t.get("axes")
     out: List[Dict[str, Any]] = []
-    if isinstance(axes, str):  # format 0.4: "bcyx" with a shape list or {min, step}
+    if isinstance(
+        axes, str
+    ):  # format 0.4: "bcyx" with a shape list, {min, step} or a reference
         shape = t.get("shape")
         for i, a in enumerate(axes):
             name = _AXIS_04.get(a, a)
+            size: Any = None
             if isinstance(shape, list):
-                size: Any = shape[i]
+                size = shape[i]
             elif isinstance(shape, dict) and "min" in shape:
-                size = {
-                    "min": shape["min"][i],
-                    "step": shape.get("step", [0] * len(axes))[i],
-                }
-            else:
-                size = None
-            n = size if name == "channel" and isinstance(size, int) else None
+                mn = int(shape["min"][i])
+                st = int((shape.get("step") or [0] * len(axes))[i] or 0)
+                size = mn if st == 0 else {"min": mn, "step": st}  # step 0 = fixed
+            elif isinstance(shape, dict) and "scale" in shape:
+                # output size = reference size * scale + 2 * offset
+                sc = float(shape["scale"][i] or 0)
+                off = float((shape.get("offset") or [0] * len(axes))[i] or 0)
+                r = ref[i]["size"] if ref and i < len(ref) else None
+                if sc == 0:
+                    size = int(round(2 * off))
+                elif isinstance(r, int):
+                    size = int(round(r * sc + 2 * off))
+            n = None
+            if name == "channel":
+                n = size if isinstance(size, int) else (size or {}).get("min")
             out.append({"name": name, "size": size, "channels": n})
         return out
     for a in axes or []:
@@ -132,7 +146,8 @@ def spec_from_rdf(model_id: str, rdf: Dict[str, Any]) -> Dict[str, Any]:
             "runs models with one image input."
         )
     tin, tout = ins[0], outs[0]
-    ia, oa = _axes(tin), _axes(tout)
+    ia = _axes(tin)
+    oa = _axes(tout, ia)
     for side, axes in (("input", ia), ("output", oa)):
         extra = [
             a["name"] for a in axes if a["name"] not in ("batch", "channel", "y", "x")
@@ -170,7 +185,12 @@ def spec_from_rdf(model_id: str, rdf: Dict[str, Any]) -> Dict[str, Any]:
     if fixed:
         tile = (mins[0], mins[1])  # a fixed-size model sees the frame in tiles
     och = next((a for a in oa if a["name"] == "channel"), None)
-    out_ch = (och["channels"] or 1) if och else 1
+    if och and not och["channels"]:
+        raise UnsupportedModel(
+            f"{model_id}: the number of output channels could not be read from its "
+            "description."
+        )
+    out_ch = och["channels"] if och else 1
     data = tout.get("data") if isinstance(tout.get("data"), dict) else {}
     odtype = str(data.get("type") or tout.get("data_type") or "float32")
     words = " ".join(

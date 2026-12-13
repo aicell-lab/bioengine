@@ -951,7 +951,18 @@ def test_a_format_04_rdf_is_read():
                 "shape": {"min": [1, 1, 32, 32], "step": [0, 0, 8, 8]},
             }
         ],
-        "outputs": [{"name": "mask", "axes": "bcyx", "data_type": "uint16"}],
+        "outputs": [
+            {
+                "name": "mask",
+                "axes": "bcyx",
+                "data_type": "uint16",
+                "shape": {
+                    "reference_tensor": "raw",
+                    "scale": [1, 1, 1, 1],
+                    "offset": [0, 0, 0, 0],
+                },
+            }
+        ],
     }
     s = core.spec_from_rdf("m", rdf)
     assert (s["input"], s["output"], s["kind"], s["step"], s["min"]) == (
@@ -993,6 +1004,60 @@ def test_a_format_04_rdf_is_read():
 )
 def test_a_model_cell_tracker_cannot_run_is_refused_by_name(rdf, words):
     with pytest.raises(core.UnsupportedModel, match=words):
+        core.spec_from_rdf("m", rdf)
+
+
+def _stardist04(out_scale_c, out_offset_c):
+    # The shape of a real StarDist model description (format 0.4, "byxc").
+    return {
+        "type": "model",
+        "format_version": "0.4.10",
+        "inputs": [
+            {
+                "name": "input",
+                "axes": "byxc",
+                "data_type": "float32",
+                "shape": {"min": [1, 208, 208, 3], "step": [0, 16, 16, 0]},
+            }
+        ],
+        "outputs": [
+            {
+                "name": "output",
+                "axes": "byxc",
+                "data_type": "float32",
+                "shape": {
+                    "reference_tensor": "input",
+                    "scale": [1.0, 1.0, 1.0, out_scale_c],
+                    "offset": [0, 0, 0, out_offset_c],
+                },
+            }
+        ],
+    }
+
+
+def test_a_format_04_model_with_many_output_channels_is_refused():
+    # 0 * 3 + 2 * 16.5 = 33 channels (probability + 32 rays): refused before any run.
+    with pytest.raises(core.UnsupportedModel, match="33 output channels"):
+        core.spec_from_rdf("m", _stardist04(0.0, 16.5))
+
+
+def test_format_04_fixed_and_referenced_sizes_are_read():
+    s = core.spec_from_rdf("m", _stardist04(0.0, 0.5))  # one output channel
+    assert (s["channels"], s["step"], s["min"], s["kind"]) == (
+        3,
+        [16, 16],
+        [208, 208],
+        "probability",
+    )
+    assert s["axes"] == ["batch", "y", "x", "channel"]
+    with pytest.raises(core.UnsupportedModel, match="3 output channels"):
+        core.spec_from_rdf("m", _stardist04(1.0, 0.0))  # follows the 3 input channels
+
+
+def test_an_output_whose_channels_cannot_be_read_is_refused():
+    rdf = _stardist04(0.0, 0.5)
+    rdf["outputs"][0]["shape"] = {"reference_tensor": "input"}
+    with pytest.raises(core.UnsupportedModel, match="could not be read"):
         core.spec_from_rdf("m", rdf)
 
 
