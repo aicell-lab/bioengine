@@ -2073,3 +2073,36 @@ def test_an_opened_run_puts_its_own_settings_in_the_panel():
     ):
         assert needle in body, needle
     assert 'id="runSettingsNote"' in page
+    # the model is chosen from the run's model alone: a check of the live selection would keep
+    # "Other" (and its old id) when a run made with a listed model is opened after an unlisted one
+    assert "if (sel.value" not in body
+    assert "if (listed) { sel.value = j.model_id;" in body
+
+
+def test_the_opened_run_note_goes_away_on_an_edit_or_a_new_run():
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    ids = re.search(r"const SETTING_IDS = \[(.*?)\];", page).group(1)
+    for i in (
+        "modelSel",
+        "otherModel",
+        "runnerSvc",
+        "trackerSel",
+        "linkDist",
+        "frameGap",
+        "splitChk",
+        "divSearchChk",
+    ):
+        assert f'"{i}"' in ids, i
+        assert f'id="{i}"' in page, i
+    assert (
+        'for (const ev of ["input", "change"]) $(id).addEventListener(ev, hideRunSettingsNote);'
+        in page
+    )
+    run = re.search(
+        r'\$\("runBtn"\).onclick = async \(\) => \{(.*?)\n\};', page, re.S
+    ).group(1)
+    assert "hideRunSettingsNote();" in run

@@ -401,7 +401,7 @@ function refreshRun() { $("runBtn").disabled = running || !svc || !files.length;
 
 /* ---------------- run ---------------- */
 $("runBtn").onclick = async () => {
-  running = true; refreshRun();
+  running = true; refreshRun(); hideRunSettingsNote();
   try {
     const big = files.find(f => f.size > MAX_FILE_BYTES);
     if (big) throw new Error(`ValueError: ${big.name} is ${(big.size / 2 ** 20).toFixed(0)} MB; the limit is ${(MAX_FILE_BYTES / 2 ** 20).toFixed(0)} MB per file. Split it into shorter time-lapses.`);
@@ -508,15 +508,22 @@ async function refreshJobs() {
 
 /* ---------------- results ---------------- */
 // Put an opened run's own settings into the panel, so it never shows the defaults for a run made with others.
+// The note saying so goes away as soon as the user edits a setting or starts a run.
+const SETTING_IDS = ["modelSel", "otherModel", "runnerSvc", "trackerSel", "linkDist", "frameGap", "splitChk", "divSearchChk"];
+function hideRunSettingsNote() { $("runSettingsNote").hidden = true; }
+for (const id of SETTING_IDS) for (const ev of ["input", "change"]) $(id).addEventListener(ev, hideRunSettingsNote);
 function showRunSettings(j) {
   const p = j.params || {};
   const sel = $("modelSel");
   if (j.model_id) {
-    if (![...sel.options].some(o => o.value === j.model_id)) {
-      if (anyZoo) { sel.value = "__other__"; $("otherModel").value = j.model_id; }
-      else sel.insertAdjacentHTML("beforeend", `<option value="${esc(j.model_id)}">${esc(j.model_id)} (this run)</option>`);
+    // decided by the run's model alone, never by what the panel showed before
+    const listed = [...sel.options].some(o => o.value === j.model_id && o.value !== "__other__");
+    if (listed) { sel.value = j.model_id; $("otherModel").value = ""; }
+    else if (anyZoo) { sel.value = "__other__"; $("otherModel").value = j.model_id; }
+    else {
+      sel.insertAdjacentHTML("beforeend", `<option value="${esc(j.model_id)}">${esc(j.model_id)} (this run)</option>`);
+      sel.value = j.model_id;
     }
-    if (sel.value !== "__other__") sel.value = j.model_id;
     $("otherModelRow").hidden = sel.value !== "__other__";
   }
   if (j.model_runner) $("runnerSvc").value = j.model_runner;
