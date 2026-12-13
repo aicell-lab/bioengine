@@ -818,15 +818,24 @@ class CellTracker:
             raise ValueError(f"Model {model_id!r}: {model_runner!r} returned no RDF.")
         return dict(core.spec_from_rdf(model_id, rdf), name=model_id)
 
-    async def _segment_frame(self, mr, model_id: str, image, spec=None) -> Any:
+    async def _segment_frame(
+        self, mr, model_id: str, image, spec=None, runner: Optional[str] = None
+    ) -> Any:
         import core
 
         last = None
         for attempt in range(3):
             try:
                 return await core.segment_frame(
-                    mr, model_id, image, spec=spec, allowed_host=_SERVER_HOST
+                    mr,
+                    model_id,
+                    image,
+                    spec=spec,
+                    allowed_host=_SERVER_HOST,
+                    runner=runner if runner and runner != MODEL_RUNNER_ID else None,
                 )
+            except core.ResultRefused:
+                raise  # a refused result (host, redirect, inline, size) is not transient
             except Exception as e:  # transient transport/queue failures: retry
                 last = e
                 _log(
@@ -942,7 +951,8 @@ class CellTracker:
             j["started_at"] = time.time()
             imgs = j["_images"]
             n = len(imgs)
-            mr = await self._svc(j.get("model_runner") or MODEL_RUNNER_ID)
+            runner = j.get("model_runner") or MODEL_RUNNER_ID
+            mr = await self._svc(runner)
             spec = j.get("model_spec")  # absent on runs from before 1.3.0: curated
             masks: List[Optional[Any]] = [None] * n
             sem = asyncio.Semaphore(SEG_CONCURRENCY)
@@ -950,7 +960,7 @@ class CellTracker:
             async def one(i):
                 async with sem:
                     masks[i] = await self._segment_frame(
-                        mr, j["model_id"], imgs[i], spec
+                        mr, j["model_id"], imgs[i], spec, runner
                     )
                     j["frames_segmented"] += 1
 

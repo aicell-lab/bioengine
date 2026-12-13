@@ -401,6 +401,24 @@ def _probability_to_labels(p: np.ndarray, min_size: int = 15) -> np.ndarray:
     return relabel_sequential(lab)
 
 
+def _derived_labels(a: np.ndarray, model_id: str) -> Optional[np.ndarray]:
+    """Checks for a "labels" output of a model that is not in the tested list.
+    Non-integer values are refused (a probability map under a label-like name would
+    be counted wrongly); exactly two values are a binary mask, split into cells by
+    connected components. None means: a real instance image, relabel it as usual."""
+    from scipy import ndimage as ndi
+
+    if not np.issubdtype(a.dtype, np.integer) and not np.all(np.mod(a, 1) == 0):
+        raise ResultRefused(
+            f"{model_id} returns a non-integer output named as labels; not supported."
+        )
+    vals = np.unique(a)
+    if len(vals) == 2:
+        lab, _ = ndi.label(a == vals[1])
+        return relabel_sequential(lab)
+    return None
+
+
 def output_to_labels(
     value: np.ndarray, model_id: str, shape: Tuple[int, int]
 ) -> np.ndarray:
@@ -431,7 +449,12 @@ def output_to_labels(
             raise ValueError(
                 f"{model_id}: output {a.shape} is smaller than the frame {shape}"
             )
-        return relabel_sequential(np.rint(a[:h, :w]).astype(np.int64))
+        a = a[:h, :w]
+        if spec.get("derived"):  # read from the model's RDF, not tested with this app
+            lab = _derived_labels(a, model_id)
+            if lab is not None:
+                return lab
+        return relabel_sequential(np.rint(a).astype(np.int64))
     # fg_boundary: (1, 2, Y, X)
     a = a.reshape((-1,) + a.shape[-2:])
     if a.shape[0] != 2:
@@ -949,7 +972,12 @@ def read_image_bytes(data: bytes) -> np.ndarray:
 # --------------------------------------------------------------------------
 
 
-class _NoRedirect(Exception):
+class ResultRefused(ValueError):
+    """A Model Runner result Cell Tracker will not read (wrong host, redirect, inline
+    from a non-default service, too large). Not transient, so it is never retried."""
+
+
+class _NoRedirect(ResultRefused):
     pass
 
 
@@ -966,7 +994,7 @@ def fetch_npy(
     if allowed_host is not None:
         u = urllib.parse.urlsplit(str(url))
         if u.scheme != "https" or u.netloc != allowed_host:
-            raise ValueError(
+            raise ResultRefused(
                 f"Model Runner returned a result URL on {u.scheme}://{u.netloc}; only "
                 f"https://{allowed_host} is accepted."
             )
@@ -979,7 +1007,7 @@ def fetch_npy(
     with opener.open(url, timeout=300) as fh:
         data = fh.read() if max_bytes is None else fh.read(max_bytes + 1)
     if max_bytes is not None and len(data) > max_bytes:
-        raise ValueError(
+        raise ResultRefused(
             f"Model Runner's result is larger than {max_bytes / 2**20:.0f} MB; refused."
         )
     return np.load(io.BytesIO(data), allow_pickle=False)
@@ -1022,10 +1050,13 @@ async def segment_frame(
     image: np.ndarray,
     spec: Optional[Dict[str, Any]] = None,
     allowed_host: Optional[str] = None,
+    runner: Optional[str] = None,
 ) -> np.ndarray:
     """Segment one 2D frame with a Model Runner service handle; returns uint16 labels.
     ``spec`` defaults to the curated one for ``model_id``; ``allowed_host`` restricts
-    which result URLs are downloaded (see fetch_npy)."""
+    which result URLs are downloaded (see fetch_npy). ``runner`` names a non-default
+    Model Runner service: its results are accepted only as URLs. Either way a result
+    larger than the frame can need is refused before it is converted."""
     import asyncio
 
     spec = dict(spec or MODEL_SPECS[model_id])
@@ -1040,11 +1071,26 @@ async def segment_frame(
             raise ValueError(f"{model_id}: Model Runner returned no output.")
         key = spec["output"] if spec["output"] in res else next(iter(res))
         val = res[key]
+        res = None
+        n = int(np.prod(next(iter(inputs.values())).shape[-2:]))
+        cap = 2 * n * 8 + 2**20  # two float64 channels of the padded frame + header
         if isinstance(val, str):
-            n = int(np.prod(next(iter(inputs.values())).shape[-2:]))
-            cap = 2 * n * 8 + 2**20  # two float64 channels of the padded frame + header
             val = await loop.run_in_executor(None, fetch_npy, val, allowed_host, cap)
-        return output_to_labels(np.asarray(val), spec, shape)
+        elif runner is not None:
+            raise ResultRefused(
+                f"{runner} returned an inline result; only URL results are accepted "
+                "from a non-default Model Runner."
+            )
+        elif not isinstance(val, np.ndarray):
+            raise ResultRefused(
+                f"{model_id}: Model Runner returned a {type(val).__name__}, not an array."
+            )
+        elif val.nbytes > cap:
+            raise ResultRefused(
+                f"{model_id}: the result is {val.nbytes} bytes, larger than the "
+                f"{cap} bytes one frame can need; refused."
+            )
+        return output_to_labels(val, spec, shape)
 
     if "tile" not in spec:
         return await run(image)

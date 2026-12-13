@@ -1061,6 +1061,47 @@ def test_an_output_whose_channels_cannot_be_read_is_refused():
         core.spec_from_rdf("m", rdf)
 
 
+def _blobs(n, fg=1.0, dtype=np.float32):
+    a = np.zeros((40, 40 * n), dtype)
+    for i in range(n):
+        a[10:20, 40 * i + 10 : 40 * i + 20] = fg
+    return a
+
+
+def test_a_derived_float_output_named_mask_is_refused():
+    # A probability map whose output is called "mask" would be read as one label.
+    s = core.spec_from_rdf("m", _rdf(YX_MINSTEP, YX_OUT, out_id="mask"))
+    assert s["kind"] == "labels"
+    with pytest.raises(core.ResultRefused, match="non-integer output named as labels"):
+        core.output_to_labels(_blobs(4, 0.9), s, (40, 160))
+
+
+@pytest.mark.parametrize("fg", [1, 255])
+def test_a_derived_binary_mask_is_split_into_cells(fg):
+    s = core.spec_from_rdf("m", _rdf(YX_MINSTEP, YX_OUT, out_type="uint8"))
+    assert s["kind"] == "labels"
+    lab = core.output_to_labels(_blobs(4, fg, np.uint8), s, (40, 160))
+    assert lab.max() == 4 and len(np.unique(lab)) == 5
+
+
+def test_a_derived_instance_label_output_is_unchanged():
+    s = core.spec_from_rdf("m", _rdf(YX_MINSTEP, YX_OUT, out_type="uint16"))
+    a = _blobs(3, 1, np.uint16)
+    a[10:20, 50:60], a[10:20, 90:100] = 7, 3  # three ids; two touch nothing
+    a[10:20, 20:30] = 5  # touches id 1: stays a separate cell
+    lab = core.output_to_labels(a, s, (40, 120))
+    assert lab.max() == 4
+    assert np.array_equal(lab, core.relabel_sequential(a))
+
+
+def test_a_curated_label_spec_reads_a_binary_output_as_before():
+    # Curated models keep 1.2.3 behaviour exactly (the HeLa numbers must not move).
+    curated = dict(core.MODEL_SPECS["famous-fish"])
+    assert curated["kind"] == "labels" and not curated.get("derived")
+    lab = core.output_to_labels(_blobs(4, 1, np.uint8), curated, (40, 160))
+    assert lab.max() == 1
+
+
 def test_a_derived_input_follows_the_models_axes_and_dtype():
     spec = {
         "input": "in",
@@ -1305,8 +1346,12 @@ def test_a_refused_model_starts_nothing_and_keeps_the_dataset(ct_module, monkeyp
 def test_a_run_uses_its_own_runner_spec_and_the_server_host(ct_module, monkeypatch):
     seen = {}
 
-    async def fake_segment(mr, model_id, image, spec=None, allowed_host=None):
-        seen.update(mr=mr, model_id=model_id, spec=spec, host=allowed_host)
+    async def fake_segment(
+        mr, model_id, image, spec=None, allowed_host=None, runner=None
+    ):
+        seen.update(
+            mr=mr, model_id=model_id, spec=spec, host=allowed_host, runner=runner
+        )
         return np.zeros((4, 4), np.uint16)
 
     monkeypatch.setattr(core, "segment_frame", fake_segment)
@@ -1317,7 +1362,92 @@ def test_a_run_uses_its_own_runner_spec_and_the_server_host(ct_module, monkeypat
         "model_id": "m",
         "spec": {"kind": "labels"},
         "host": ct_module._SERVER_HOST,
+        "runner": None,
     }
+    # the default service is "no runner" (inline allowed, capped); any other is named
+    run(t._segment_frame("MR", "m", np.zeros((4, 4)), None, ct_module.MODEL_RUNNER_ID))
+    assert seen["runner"] is None
+    run(t._segment_frame("MR", "m", np.zeros((4, 4)), None, "someone/runner"))
+    assert seen["runner"] == "someone/runner"
+
+
+async def _no_sleep(*a, **k):
+    return None
+
+
+def _inline_runner(value):
+    class MR:
+        async def infer(self, **k):
+            return "r1"
+
+        async def get_infer_status(self, **k):
+            return {
+                "state": "completed",
+                "completed_at": 1,
+                "result": {"labels": value},
+            }
+
+    return MR()
+
+
+_LABELS_SPEC = {
+    "input": "input",
+    "channels": 1,
+    "step": 1,
+    "min": 0,
+    "output": "labels",
+    "kind": "labels",
+}
+
+
+def test_an_inline_result_from_a_non_default_runner_is_refused(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    mr = _inline_runner(np.ones((8, 8), np.uint16))
+    with pytest.raises(core.ResultRefused, match="someone/runner returned an inline"):
+        run(
+            core.segment_frame(
+                mr,
+                "m",
+                np.zeros((8, 8)),
+                _LABELS_SPEC,
+                "hypha.example",
+                "someone/runner",
+            )
+        )
+    # the default runner may answer inline, within the cap
+    out = run(
+        core.segment_frame(mr, "m", np.zeros((8, 8)), _LABELS_SPEC, "hypha.example")
+    )
+    assert out.shape == (8, 8) and out.max() == 1
+
+
+def test_an_oversized_inline_result_from_the_default_runner_is_refused(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    big = np.zeros((1, 3, 256, 256), np.float64)  # 1.5 MB for an 8x8 frame (cap ~1 MB)
+    with pytest.raises(core.ResultRefused, match="larger than"):
+        run(
+            core.segment_frame(
+                _inline_runner(big),
+                "m",
+                np.zeros((8, 8)),
+                _LABELS_SPEC,
+                "hypha.example",
+            )
+        )
+
+
+def test_a_refused_result_is_not_asked_for_again(ct_module, monkeypatch):
+    calls = []
+
+    async def refusing(*a, **k):
+        calls.append(1)
+        raise core.ResultRefused("refused")
+
+    monkeypatch.setattr(core, "segment_frame", refusing)
+    t = ct_module.CellTracker()
+    with pytest.raises(core.ResultRefused):
+        run(t._segment_frame("MR", "m", np.zeros((4, 4)), None, "someone/runner"))
+    assert calls == [1]
     assert ct_module._SERVER_HOST == "hypha.aicell.io"
 
 
