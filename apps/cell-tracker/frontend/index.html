@@ -39,7 +39,7 @@
   .card { background: var(--bg-2); border: 1px solid var(--border); border-radius: .8rem; padding: 1rem; margin-bottom: 1rem; }
   .card h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: var(--fg-dim); margin-bottom: .7rem; font-weight: 650; }
   label.f { display: block; font-size: .82rem; color: var(--fg-dim); margin: .55rem 0 .2rem; }
-  select, input[type=number] { width: 100%; font: inherit; padding: .38rem .5rem; border: 1px solid var(--border-strong); border-radius: var(--r); background: var(--bg-1); color: var(--fg); }
+  select, input[type=number], input[type=text] { width: 100%; font: inherit; padding: .38rem .5rem; border: 1px solid var(--border-strong); border-radius: var(--r); background: var(--bg-1); color: var(--fg); }
   .row { display: flex; gap: .6rem; } .row > * { flex: 1; }
   #drop { border: 1.5px dashed var(--border-strong); border-radius: .7rem; padding: 1.1rem .8rem; text-align: center; color: var(--fg-dim); cursor: pointer; transition: background .15s, border-color .15s; }
   #drop.over { background: var(--accent-soft); border-color: var(--accent); }
@@ -116,6 +116,13 @@
       <h2>2 · Segment &amp; track</h2>
       <label class="f" for="modelSel">Segmentation model (Model Runner)</label>
       <select id="modelSel"></select>
+      <div id="otherModelRow" hidden>
+        <label class="f" for="otherModel">BioImage Model Zoo model id</label>
+        <input type="text" id="otherModel" placeholder="e.g. affable-shark" autocomplete="off" spellcheck="false" />
+        <div class="hint">Any 2D model the Model Runner service can run. Its input and output are read from the model's description; a model with a z axis or several inputs is refused.</div>
+      </div>
+      <label class="f" for="runnerSvc">Model Runner service</label>
+      <input type="text" id="runnerSvc" value="bioimage-io/model-runner" autocomplete="off" spellcheck="false" />
       <div id="modelNote" class="hint"></div>
       <div class="row">
         <div><label class="f" for="trackerSel">Tracker</label>
@@ -163,7 +170,7 @@
       <div class="stats" id="statsTiles"></div>
       <div class="charts">
         <div class="chart"><h3>Cells per frame</h3><div id="cpfChart"></div></div>
-        <div class="chart"><h3>Track durations (frames per track)</h3><div id="lenChart"></div></div>
+        <div class="chart"><h3>Divisions per frame</h3><div id="divChart"></div></div>
       </div>
       <div style="margin-top:.8rem;display:flex;gap:.5rem;flex-wrap:wrap">
         <button id="dlZip">Download results (.zip)</button>
@@ -341,13 +348,19 @@ $("retryBtn").onclick = () => resolveService().catch(e => deferError("Service un
 $("logoutBtn").onclick = async (ev) => { ev.preventDefault(); clearToken(); try { await server?.disconnect(); } catch (_) {} loggedOut(); };
 
 /* ---------------- models ---------------- */
+function chosenModel() {
+  return $("modelSel").value === "__other__" ? $("otherModel").value.trim() : $("modelSel").value;
+}
+$("modelSel").addEventListener("change", () => { $("otherModelRow").hidden = $("modelSel").value !== "__other__"; });
 async function loadModels() {
   const r = await svc.list_models({ _rkwargs: true });
   const scr = r.screening;
   const f1 = {};
   if (scr && scr.ranking) for (const row of scr.ranking) f1[row.model] = row.mean;
   $("modelSel").innerHTML = r.models.map(m =>
-    `<option value="${esc(m.model_id)}" ${m.model_id === r.recommended ? "selected" : ""}>${esc(m.model_id)} — ${esc(m.label)}${f1[m.model_id] != null && f1[m.model_id] !== "" ? ` (F1 ${Number(f1[m.model_id]).toFixed(3)})` : ""}${m.model_id === r.recommended ? " ★" : ""}</option>`).join("");
+    `<option value="${esc(m.model_id)}" ${m.model_id === r.recommended ? "selected" : ""}>${esc(m.model_id)} — ${esc(m.label)}${f1[m.model_id] != null && f1[m.model_id] !== "" ? ` (F1 ${Number(f1[m.model_id]).toFixed(3)})` : ""}${m.model_id === r.recommended ? " ★" : ""}</option>`).join("")
+    + `<option value="__other__">Other BioImage Model Zoo model…</option>`;
+  if (r.model_runner) $("runnerSvc").value = r.model_runner;
   $("modelNote").textContent = `★ = best when screened on Fluo-N2DL-HeLa 01 (three annotated frames); F1 values are from that screen, not from your data${r.recommended === r.default ? "" : `; default model is ${r.default}`}.`;
   if (scr && scr.ranking) {
     $("screenCard").hidden = false;
@@ -421,8 +434,11 @@ $("runBtn").onclick = async () => {
       progress(`${i} / ${files.length} files · ${(sent / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
     }
     $("uploadLbl").textContent = `Uploaded ${nFrames} frame(s)`;
+    const model_id = chosenModel();
+    if (!model_id) throw new Error("Enter a BioImage Model Zoo model id, or pick one of the listed models.");
     const r = await svc.start_tracking({
-      dataset_id, model_id: $("modelSel").value, tracker: $("trackerSel").value,
+      dataset_id, model_id, model_runner: $("runnerSvc").value.trim() || "bioimage-io/model-runner",
+      tracker: $("trackerSel").value,
       max_link_distance: Number($("linkDist").value), max_frame_gap: Number($("frameGap").value),
       allow_splitting: $("splitChk").checked, _rkwargs: true });
     await pollJob(r.job_id);
@@ -514,12 +530,22 @@ function renderStats(s) {
   ];
   $("statsTiles").innerHTML = tiles.map(([k, v]) => `<div class="stat"><div class="v">${v}</div><div class="k">${k}</div></div>`).join("");
   $("cpfChart").innerHTML = lineChart([{ xs: s.cells_per_frame.map((_, i) => i), ys: s.cells_per_frame, color: "#0284c7" }], { xLabel: "frame", yLabel: "cells", h: 170 });
-  // TRACK_DURATION + 1 = the number of frames a track spans (a lineage's daughters are
-  // not added up, unlike NUMBER_SPOTS, which can exceed the movie's length).
-  const L = s.track_durations_frames || [], maxL = Math.max(1, ...L), nb = Math.min(30, maxL);
-  const bins = new Array(nb).fill(0);
-  for (const l of L) bins[Math.min(nb - 1, Math.floor((l - 1) / maxL * nb))]++;
-  $("lenChart").innerHTML = barChart(bins, maxL, { xLabel: "frames per track", yLabel: "tracks", h: 170 });
+  // a division is counted in the frame its daughters first appear
+  $("divChart").innerHTML = s.divisions_per_frame
+    ? frameBars(s.divisions_per_frame, { xLabel: "frame", yLabel: "divisions", h: 170 })
+    : '<div class="empty">Not recorded for runs made before version 1.3.0.</div>';
+}
+
+function frameBars(vals, { w = 520, h = 160, xLabel = "", yLabel = "" } = {}) {
+  const m = { l: 46, r: 10, t: 8, b: 28 }, n = Math.max(1, vals.length), y1 = Math.max(1, ...vals) * 1.08;
+  const bw = (w - m.l - m.r) / n, Y = v => h - m.b - v / y1 * (h - m.t - m.b);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img">`;
+  for (const t of niceTicks(0, y1)) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="#e2e8f0"/><text x="${m.l - 4}" y="${Y(t) + 3}" text-anchor="end">${fmtNum(t)}</text>`;
+  vals.forEach((c, i) => { if (c) s += `<rect x="${(m.l + i * bw + 0.5).toFixed(1)}" y="${Y(c).toFixed(1)}" width="${Math.max(1, bw - 1).toFixed(1)}" height="${(h - m.b - Y(c)).toFixed(1)}" rx="1" fill="#0284c7"><title>frame ${i}: ${c} division${c === 1 ? "" : "s"}</title></rect>`; });
+  for (let i = 0; i < n; i += Math.max(1, Math.round(n / 6))) s += `<text x="${m.l + (i + 0.5) * bw}" y="${h - m.b + 13}" text-anchor="middle">${i}</text>`;
+  s += `<line x1="${m.l}" x2="${w - m.r}" y1="${h - m.b}" y2="${h - m.b}" stroke="#94a3b8"/>`;
+  s += `<text x="${(m.l + w - m.r) / 2}" y="${h - 3}" text-anchor="middle">${xLabel}</text><text x="10" y="${(m.t + h - m.b) / 2}" transform="rotate(-90 10 ${(m.t + h - m.b) / 2})" text-anchor="middle">${yLabel}</text>`;
+  return s + "</svg>";
 }
 
 /* ---------------- tiny SVG charts ---------------- */
@@ -553,18 +579,6 @@ function lineChart(series, { w = 520, h = 160, xLabel = "", yLabel = "", vline =
   }
   return s + "</svg>";
 }
-function barChart(bins, maxL, { w = 520, h = 160, xLabel = "", yLabel = "" } = {}) {
-  const m = { l: 46, r: 10, t: 8, b: 28 }, nb = bins.length, y1 = Math.max(1, ...bins) * 1.08;
-  const bw = (w - m.l - m.r) / nb, Y = v => h - m.b - v / y1 * (h - m.t - m.b);
-  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img">`;
-  for (const t of niceTicks(0, y1)) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="#e2e8f0"/><text x="${m.l - 4}" y="${Y(t) + 3}" text-anchor="end">${fmtNum(t)}</text>`;
-  bins.forEach((c, i) => { s += `<rect x="${(m.l + i * bw + 1).toFixed(1)}" y="${Y(c).toFixed(1)}" width="${Math.max(1, bw - 2).toFixed(1)}" height="${(h - m.b - Y(c)).toFixed(1)}" rx="1.5" fill="#0284c7"><title>${Math.floor(i * maxL / nb) + 1}–${Math.floor((i + 1) * maxL / nb)} frames: ${c} tracks</title></rect>`; });
-  for (let i = 0; i <= nb; i += Math.max(1, Math.round(nb / 6))) s += `<text x="${m.l + i * bw}" y="${h - m.b + 13}" text-anchor="middle">${Math.round(i * maxL / nb)}</text>`;
-  s += `<line x1="${m.l}" x2="${w - m.r}" y1="${h - m.b}" y2="${h - m.b}" stroke="#94a3b8"/>`;
-  s += `<text x="${(m.l + w - m.r) / 2}" y="${h - 3}" text-anchor="middle">${xLabel}</text><text x="10" y="${(m.t + h - m.b) / 2}" transform="rotate(-90 10 ${(m.t + h - m.b) / 2})" text-anchor="middle">${yLabel}</text>`;
-  return s + "</svg>";
-}
-
 /* ---------------- viewer ---------------- */
 const SEG_COLORS = ["#f43f5e", "#22c55e", "#eab308", "#a855f7", "#06b6d4", "#f97316", "#ec4899", "#84cc16"];
 function trackColor(id) { const h = (id * 137.508) % 360; return [h, 75, 60]; }
@@ -738,7 +752,7 @@ function setPlaying(p) {
 }
 $("playBtn").onclick = () => job && setPlaying(!playing);
 document.addEventListener("keydown", e => {
-  if (!job || e.target.matches("input[type=number], select")) return;
+  if (!job || e.target.matches("input[type=number], input[type=text], select")) return;
   if (e.key === "ArrowRight") { e.preventDefault(); showFrame(Math.min(job.n_frames - 1, cur + 1)); }
   else if (e.key === "ArrowLeft") { e.preventDefault(); showFrame(Math.max(0, cur - 1)); }
   else if (e.key === " " && !e.target.matches("button")) { e.preventDefault(); setPlaying(!playing); }

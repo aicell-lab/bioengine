@@ -580,9 +580,16 @@ def _start(t, uid, frames, monkeypatch):
             max_link_distance=25.0,
             max_frame_gap=2,
             allow_splitting=True,
+            model_runner=t_module_runner(t),
             context=c,
         )
     )
+
+
+def t_module_runner(t):
+    import sys
+
+    return sys.modules[type(t).__module__].MODEL_RUNNER_ID
 
 
 def _npy_bytes(arr):
@@ -867,3 +874,443 @@ def test_results_zips_are_built_one_at_a_time(ct_module, monkeypatch):
 
     assert run(go()) == [b"zip", b"zip"]
     assert peak[0] == 1
+
+
+# --------------------------------------- any zoo model: spec read from its RDF
+def _ax(t, **k):
+    return dict(type=t, **k)
+
+
+def _rdf(inp_axes, out_axes, out_id="output0", in_type="float32", out_type="float32"):
+    return {
+        "type": "model",
+        "name": "Some model",
+        "inputs": [{"id": "input0", "axes": inp_axes, "data": {"type": in_type}}],
+        "outputs": [{"id": out_id, "axes": out_axes, "data": {"type": out_type}}],
+    }
+
+
+YX_MINSTEP = [
+    _ax("space", id="y", size={"min": 64, "step": 16}),
+    _ax("space", id="x", size={"min": 64, "step": 16}),
+]
+YX_OUT = [_ax("space", id="y"), _ax("space", id="x")]
+
+
+def test_a_foreground_boundary_model_is_read_from_its_rdf():
+    rdf = _rdf(
+        [_ax("batch"), _ax("channel", channel_names=["c0"])] + YX_MINSTEP,
+        [_ax("batch"), _ax("channel", channel_names=["fg", "bd"])] + YX_OUT,
+    )
+    s = core.spec_from_rdf("some-model", rdf)
+    assert (s["kind"], s["channels"], s["step"], s["min"]) == (
+        "fg_boundary",
+        1,
+        [16, 16],
+        [64, 64],
+    )
+    assert "tile" not in s and s["input"] == "input0" and s["output"] == "output0"
+
+
+def test_a_labels_model_with_a_fixed_size_is_tiled():
+    rdf = _rdf(
+        [
+            _ax("batch"),
+            _ax("channel", channel_names=["a", "b", "c"]),
+            _ax("space", id="y", size=256),
+            _ax("space", id="x", size=300),
+        ],
+        [_ax("batch"), _ax("channel", channel_names=["labels"])] + YX_OUT,
+        out_id="labels",
+    )
+    s = core.spec_from_rdf("m", rdf)
+    assert (s["kind"], s["channels"], s["tile"], s["min"]) == (
+        "labels",
+        3,
+        [256, 300],
+        [256, 300],
+    )
+
+
+def test_a_single_float_output_is_a_probability_map():
+    rdf = _rdf(
+        [_ax("batch"), _ax("channel", channel_names=["c"])] + YX_MINSTEP,
+        [_ax("batch"), _ax("channel", channel_names=["prob"])] + YX_OUT,
+    )
+    assert core.spec_from_rdf("m", rdf)["kind"] == "probability"
+
+
+def test_a_format_04_rdf_is_read():
+    rdf = {
+        "type": "model",
+        "inputs": [
+            {
+                "name": "raw",
+                "axes": "bcyx",
+                "data_type": "float32",
+                "shape": {"min": [1, 1, 32, 32], "step": [0, 0, 8, 8]},
+            }
+        ],
+        "outputs": [{"name": "mask", "axes": "bcyx", "data_type": "uint16"}],
+    }
+    s = core.spec_from_rdf("m", rdf)
+    assert (s["input"], s["output"], s["kind"], s["step"], s["min"]) == (
+        "raw",
+        "mask",
+        "labels",
+        [8, 8],
+        [32, 32],
+    )
+
+
+@pytest.mark.parametrize(
+    "rdf, words",
+    [
+        (
+            _rdf([_ax("batch"), _ax("space", id="z", size=8)] + YX_MINSTEP, YX_OUT),
+            "'z' axis",
+        ),
+        (
+            _rdf(
+                [_ax("batch")] + YX_MINSTEP,
+                [_ax("channel", channel_names=["a", "b", "c", "d"])] + YX_OUT,
+            ),
+            "4 output channels",
+        ),
+        (
+            _rdf([_ax("channel", channel_names=list("abcd"))] + YX_MINSTEP, YX_OUT),
+            "4 input channels",
+        ),
+        (
+            dict(
+                _rdf(YX_MINSTEP, YX_OUT), inputs=[{"id": "a", "axes": YX_MINSTEP}] * 2
+            ),
+            "2 inputs",
+        ),
+        (dict(_rdf(YX_MINSTEP, YX_OUT), type="dataset"), "not a model"),
+        (_rdf(YX_MINSTEP, YX_OUT, in_type="bool"), "expects bool input"),
+    ],
+)
+def test_a_model_cell_tracker_cannot_run_is_refused_by_name(rdf, words):
+    with pytest.raises(core.UnsupportedModel, match=words):
+        core.spec_from_rdf("m", rdf)
+
+
+def test_a_derived_input_follows_the_models_axes_and_dtype():
+    spec = {
+        "input": "in",
+        "channels": 1,
+        "step": [8, 8],
+        "min": [32, 32],
+        "axes": ["channel", "y", "x"],
+        "dtype": "uint8",
+    }
+    img = np.full((20, 21), 300.0)
+    inputs, shape = core.prepare_input(img, spec)
+    a = inputs["in"]
+    assert shape == (20, 21) and a.shape == (1, 32, 32) and a.dtype == np.uint8
+    assert a.max() == 255  # clipped to the declared type, not wrapped
+
+
+def test_curated_models_are_fed_exactly_as_before():
+    img = np.arange(100 * 90, dtype=np.uint16).reshape(100, 90)
+    for mid in core.MODEL_SPECS:
+        a, _ = core.prepare_input(img, mid)
+        b, _ = core.prepare_input(img, dict(core.MODEL_SPECS[mid]))
+        k = core.MODEL_SPECS[mid]["input"]
+        assert a[k].dtype == np.float32 and a[k].shape[:2] == (
+            1,
+            core.MODEL_SPECS[mid]["channels"],
+        )
+        assert np.array_equal(a[k], b[k])
+
+
+def test_a_probability_map_becomes_instances():
+    p = np.zeros((40, 40), np.float32)
+    p[2:10, 2:10] = 0.9
+    p[20:30, 20:30] = 0.8
+    p[35, 35] = 0.99  # below the minimum size
+    lab = core.output_to_labels(
+        p[None, None], {"kind": "probability", "name": "m"}, (40, 40)
+    )
+    assert int(lab.max()) == 2
+
+
+# ------------------------------------- results are fetched only from the server
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://hypha.example/s3/x.npy",
+        "https://evil.example/x.npy",
+        "file:///etc/passwd",
+        "https://hypha.example.evil.example/x.npy",
+    ],
+)
+def test_a_result_url_off_the_server_is_refused(url):
+    with pytest.raises(ValueError, match="only https://hypha.example"):
+        core.fetch_npy(url, allowed_host="hypha.example")
+
+
+def test_a_result_larger_than_the_cap_is_refused(tmp_path):
+    p = tmp_path / "big.npy"
+    np.save(p, np.zeros(10_000, np.float64))
+    with pytest.raises(ValueError, match="larger than"):
+        core.fetch_npy(p.as_uri(), max_bytes=1000)
+    assert core.fetch_npy(p.as_uri(), max_bytes=10**6).shape == (10_000,)
+
+
+def test_a_model_runner_returning_a_foreign_url_fails_the_frame():
+    class MR:
+        async def infer(self, **k):
+            return "r1"
+
+        async def get_infer_status(self, **k):
+            return {
+                "state": "completed",
+                "completed_at": 1,
+                "result": {"labels": "https://evil.example/a.npy"},
+            }
+
+    spec = {
+        "input": "input",
+        "channels": 1,
+        "step": 1,
+        "min": 0,
+        "output": "labels",
+        "kind": "labels",
+    }
+    with pytest.raises(ValueError, match="only https://hypha.example"):
+        run(
+            core.segment_frame(
+                MR(), "m", np.zeros((20, 20)), spec=spec, allowed_host="hypha.example"
+            )
+        )
+
+
+# --------------------------------------------- the model_runner parameter
+class FakeHypha:
+    def __init__(
+        self,
+        visibility="public",
+        methods=("infer", "get_infer_status", "get_model_rdf"),
+        rdf=None,
+        missing=False,
+        authorized=None,
+    ):
+        self.visibility, self.methods, self.rdf = visibility, methods, rdf
+        self.missing, self.authorized, self.calls = missing, authorized, []
+
+    async def get_service_info(self, sid):
+        self.calls.append(("info", sid))
+        if self.missing:
+            raise KeyError(sid)
+        return {
+            "config": {
+                "visibility": self.visibility,
+                "authorized_workspaces": self.authorized,
+            }
+        }
+
+    async def get_service(self, sid):
+        self.calls.append(("get", sid))
+        if self.missing:
+            raise KeyError(sid)
+        rdf = self.rdf
+
+        class Svc:
+            pass
+
+        svc = Svc()
+        for m in self.methods:
+            setattr(svc, m, None)
+        if "get_model_rdf" in self.methods:
+
+            async def get_model_rdf(model_id):
+                if rdf is None:
+                    raise ValueError(
+                        f"Model {model_id} not found\nValueError: not found"
+                    )
+                return rdf
+
+            svc.get_model_rdf = get_model_rdf
+        return svc
+
+
+def _tracker(ct_module, hypha):
+    t = ct_module.CellTracker()
+    t._hypha = hypha
+    return t
+
+
+@pytest.mark.parametrize(
+    "runner, model, words",
+    [
+        ("not a service", "affable-shark", "model_runner must be a service id"),
+        ("../x", "affable-shark", "model_runner must be a service id"),
+        (
+            "bioimage-io/model-runner",
+            "../../etc",
+            "model_id must be a BioImage Model Zoo id",
+        ),
+        ("bioimage-io/model-runner", "", "model_id must be a BioImage Model Zoo id"),
+    ],
+)
+def test_malformed_service_and_model_ids_are_refused(ct_module, runner, model, words):
+    t = _tracker(ct_module, FakeHypha())
+    with pytest.raises(ValueError, match=words):
+        run(t._resolve_model(runner, model))
+    assert t._hypha.calls == []  # refused before anything is called
+
+
+def test_an_unknown_service_is_refused(ct_module):
+    t = _tracker(ct_module, FakeHypha(missing=True))
+    with pytest.raises(ValueError, match="was not found or is not running"):
+        run(t._resolve_model("someone/model-runner", "affable-shark"))
+
+
+@pytest.mark.parametrize("vis, auth", [("protected", None), ("public", ["ws-a"])])
+def test_a_service_only_some_can_call_is_refused(ct_module, vis, auth):
+    t = _tracker(ct_module, FakeHypha(visibility=vis, authorized=auth))
+    with pytest.raises(ValueError, match="is not public"):
+        run(t._resolve_model("someone/model-runner", "affable-shark"))
+    assert [c[0] for c in t._hypha.calls] == ["info"]  # never fetched, never called
+
+
+def test_a_service_that_is_not_a_model_runner_is_refused(ct_module):
+    t = _tracker(ct_module, FakeHypha(methods=("echo",)))
+    with pytest.raises(ValueError, match="is not a Model Runner service"):
+        run(t._resolve_model("someone/echo", "affable-shark"))
+
+
+def test_an_unknown_model_is_refused_with_the_runners_reason(ct_module):
+    t = _tracker(ct_module, FakeHypha(rdf=None))
+    with pytest.raises(
+        ValueError,
+        match="could not be read from 'bioimage-io/model-runner': ValueError: not found",
+    ):
+        run(t._resolve_model("bioimage-io/model-runner", "no-such-model"))
+
+
+def test_any_zoo_model_gets_a_spec_from_its_rdf(ct_module):
+    rdf = _rdf(
+        [_ax("batch"), _ax("channel", channel_names=["c"])] + YX_MINSTEP,
+        [_ax("batch"), _ax("channel", channel_names=["fg", "bd"])] + YX_OUT,
+    )
+    t = _tracker(ct_module, FakeHypha(rdf=rdf))
+    s = run(t._resolve_model("someone/model-runner", "some-new-model"))
+    assert s["derived"] and s["kind"] == "fg_boundary" and s["name"] == "some-new-model"
+
+
+def test_a_curated_model_on_the_default_runner_needs_no_call(ct_module):
+    t = _tracker(ct_module, FakeHypha(missing=True))  # any call would fail
+    s = run(t._resolve_model(ct_module.MODEL_RUNNER_ID, "famous-fish"))
+    assert s["tile"] == core.MODEL_SPECS["famous-fish"]["tile"] and t._hypha.calls == []
+
+
+def test_a_refused_model_starts_nothing_and_keeps_the_dataset(ct_module, monkeypatch):
+    t = _tracker(ct_module, FakeHypha(rdf=None))
+    c = _ctx("user-a")
+    d = run(t.create_dataset(name="x", context=c))["dataset_id"]
+    run(
+        t.add_frames(
+            dataset_id=d,
+            files=[
+                {"name": "t.npy", "data": _npy_bytes(np.zeros((3, 64, 64), np.uint16))}
+            ],
+            context=c,
+        )
+    )
+    before = t._mem_total()
+    with pytest.raises(Exception, match="could not be read"):
+        run(
+            t.start_tracking(
+                dataset_id=d,
+                model_id="no-such-model",
+                tracker="lap",
+                max_link_distance=25.0,
+                max_frame_gap=2,
+                allow_splitting=True,
+                model_runner=ct_module.MODEL_RUNNER_ID,
+                context=c,
+            )
+        )
+    assert t._jobs == {} and d in t._datasets and t._mem_total() == before
+
+
+def test_a_run_uses_its_own_runner_spec_and_the_server_host(ct_module, monkeypatch):
+    seen = {}
+
+    async def fake_segment(mr, model_id, image, spec=None, allowed_host=None):
+        seen.update(mr=mr, model_id=model_id, spec=spec, host=allowed_host)
+        return np.zeros((4, 4), np.uint16)
+
+    monkeypatch.setattr(core, "segment_frame", fake_segment)
+    t = ct_module.CellTracker()
+    run(t._segment_frame("MR", "m", np.zeros((4, 4)), {"kind": "labels"}))
+    assert seen == {
+        "mr": "MR",
+        "model_id": "m",
+        "spec": {"kind": "labels"},
+        "host": ct_module._SERVER_HOST,
+    }
+    assert ct_module._SERVER_HOST == "hypha.aicell.io"
+
+
+# ------------------------------------------------------- divisions per frame
+def test_divisions_are_counted_in_the_frame_the_daughters_appear():
+    br = [
+        {"id": 1, "parent": 0, "start": 0, "end": 4},
+        {"id": 2, "parent": 1, "start": 5, "end": 9},  # daughters of 1
+        {"id": 3, "parent": 1, "start": 5, "end": 7},
+        {"id": 4, "parent": 0, "start": 0, "end": 2},
+        {
+            "id": 5,
+            "parent": 4,
+            "start": 4,
+            "end": 9,
+        },  # gap piece: one child, no division
+        {
+            "id": 6,
+            "parent": 3,
+            "start": 8,
+            "end": 9,
+        },  # 3 divides; one daughter seen a frame late
+        {"id": 7, "parent": 3, "start": 9, "end": 9},
+    ]
+    st = core.dataset_stats([], [{"NUMBER_SPLITS": 1}, {"NUMBER_SPLITS": 1}], 10, br)
+    assert st["divisions_per_frame"] == [0, 0, 0, 0, 0, 1, 0, 0, 1, 0]
+    assert sum(st["divisions_per_frame"]) == st["n_divisions"]
+
+
+def test_a_redirecting_result_url_is_refused():
+    import http.server
+    import threading
+
+    body = io.BytesIO()
+    np.save(body, np.zeros(3))
+    hits = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path == "/x.npy":  # an http redirect urllib WOULD follow
+                self.send_response(302)
+                self.send_header("Location", "/elsewhere.npy")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body.getvalue())
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with pytest.raises(Exception, match="redirected"):
+            core.fetch_npy(f"http://127.0.0.1:{srv.server_port}/x.npy")
+        assert hits == ["/x.npy"]  # the redirect target was never requested
+    finally:
+        srv.shutdown()

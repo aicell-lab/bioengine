@@ -74,6 +74,163 @@ MODEL_SPECS: Dict[str, Dict[str, Any]] = {
 DEFAULT_MODEL = "passionate-bug"
 
 
+class UnsupportedModel(ValueError):
+    """A zoo model whose inputs or outputs Cell Tracker cannot feed or read."""
+
+
+_AXIS_04 = {"b": "batch", "c": "channel", "y": "y", "x": "x"}
+_DTYPES = ("float32", "float64", "uint8", "uint16", "int16", "int32")
+
+
+def _axes(t: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """A tensor's axes as [{"name": batch|channel|y|x|<other>, "size": ..., "channels": n}],
+    from an RDF in format 0.5 (list of axis dicts) or 0.4 (an axes string + shape)."""
+    axes = t.get("axes")
+    out: List[Dict[str, Any]] = []
+    if isinstance(axes, str):  # format 0.4: "bcyx" with a shape list or {min, step}
+        shape = t.get("shape")
+        for i, a in enumerate(axes):
+            name = _AXIS_04.get(a, a)
+            if isinstance(shape, list):
+                size: Any = shape[i]
+            elif isinstance(shape, dict) and "min" in shape:
+                size = {
+                    "min": shape["min"][i],
+                    "step": shape.get("step", [0] * len(axes))[i],
+                }
+            else:
+                size = None
+            n = size if name == "channel" and isinstance(size, int) else None
+            out.append({"name": name, "size": size, "channels": n})
+        return out
+    for a in axes or []:
+        typ = a.get("type")
+        if typ == "space":
+            name = a.get("id") or "?"
+        elif typ in ("batch", "channel"):
+            name = typ
+        else:
+            name = typ or a.get("id") or "?"
+        n = (
+            len(a["channel_names"])
+            if typ == "channel" and a.get("channel_names")
+            else None
+        )
+        out.append({"name": name, "size": a.get("size"), "channels": n})
+    return out
+
+
+def spec_from_rdf(model_id: str, rdf: Dict[str, Any]) -> Dict[str, Any]:
+    """How to feed one 2D frame to a zoo model and read its output, from the model's own
+    RDF. Raises UnsupportedModel, naming what does not fit, for anything else."""
+    if rdf.get("type") not in (None, "model"):
+        raise UnsupportedModel(f"{model_id} is a {rdf.get('type')}, not a model.")
+    ins, outs = rdf.get("inputs") or [], rdf.get("outputs") or []
+    if len(ins) != 1 or not outs:
+        raise UnsupportedModel(
+            f"{model_id} has {len(ins)} inputs and {len(outs)} outputs; Cell Tracker "
+            "runs models with one image input."
+        )
+    tin, tout = ins[0], outs[0]
+    ia, oa = _axes(tin), _axes(tout)
+    for side, axes in (("input", ia), ("output", oa)):
+        extra = [
+            a["name"] for a in axes if a["name"] not in ("batch", "channel", "y", "x")
+        ]
+        if extra:
+            raise UnsupportedModel(
+                f"{model_id}: its {side} has a {extra[0]!r} axis; Cell Tracker needs "
+                "a 2D (y, x) image model."
+            )
+        if not {"y", "x"} <= {a["name"] for a in axes}:
+            raise UnsupportedModel(f"{model_id}: its {side} has no y and x axes.")
+    ch = next((a for a in ia if a["name"] == "channel"), None)
+    channels = (ch["channels"] or 1) if ch else 1
+    if channels > 3:
+        raise UnsupportedModel(
+            f"{model_id} expects {channels} input channels; Cell Tracker feeds one "
+            "grayscale channel (copied to at most 3)."
+        )
+    size = {a["name"]: a["size"] for a in ia}
+    step, mins, tile = [], [], None
+    fixed = all(isinstance(size[k], int) for k in ("y", "x"))
+    for k in ("y", "x"):
+        v = size[k]
+        if isinstance(v, int):
+            step.append(1)
+            mins.append(v)
+        elif isinstance(v, dict) and ("min" in v or "step" in v):
+            step.append(int(v.get("step") or 1))
+            mins.append(int(v.get("min") or 1))
+        elif v is None:
+            step.append(1)
+            mins.append(1)
+        else:
+            raise UnsupportedModel(f"{model_id}: input axis {k} has size {v!r}.")
+    if fixed:
+        tile = (mins[0], mins[1])  # a fixed-size model sees the frame in tiles
+    och = next((a for a in oa if a["name"] == "channel"), None)
+    out_ch = (och["channels"] or 1) if och else 1
+    data = tout.get("data") if isinstance(tout.get("data"), dict) else {}
+    odtype = str(data.get("type") or tout.get("data_type") or "float32")
+    words = " ".join(
+        str(x)
+        for x in [tout.get("id"), tout.get("name"), tout.get("description")]
+        + [
+            n
+            for a in (tout.get("axes") or [])
+            if isinstance(a, dict)
+            for n in (a.get("channel_names") or [])
+        ]
+        + [
+            a.get("description")
+            for a in (tout.get("axes") or [])
+            if isinstance(a, dict)
+        ]
+    ).lower()
+    if out_ch == 2:
+        kind = "fg_boundary"
+    elif out_ch == 1 and (
+        "int" in odtype or "label" in words or "mask" in words or "instance" in words
+    ):
+        kind = "labels"
+    elif out_ch == 1:
+        kind = "probability"
+    else:
+        raise UnsupportedModel(
+            f"{model_id} returns {out_ch} output channels; Cell Tracker reads instance "
+            "labels, one probability map, or foreground + boundary."
+        )
+    data_in = tin.get("data") if isinstance(tin.get("data"), dict) else {}
+    idtype = str(data_in.get("type") or tin.get("data_type") or "float32")
+    if idtype not in _DTYPES:
+        raise UnsupportedModel(f"{model_id} expects {idtype} input.")
+    spec: Dict[str, Any] = {
+        "input": tin.get("id") or tin.get("name") or "input",
+        "channels": channels,
+        "step": step,
+        "min": mins,
+        "output": tout.get("id") or tout.get("name") or "output",
+        "kind": kind,
+        "label": str(rdf.get("name") or model_id)[:80],
+        "axes": [a["name"] for a in ia],
+        "dtype": idtype,
+        "derived": True,
+    }
+    if tile:
+        spec["tile"] = list(tile)
+    return spec
+
+
+def _pair(v: Any) -> Tuple[int, int]:
+    return (int(v[0]), int(v[1])) if isinstance(v, (list, tuple)) else (int(v), int(v))
+
+
+def _spec(model: Any) -> Dict[str, Any]:
+    """A model spec, given either the spec itself or a curated model id."""
+    return model if isinstance(model, dict) else MODEL_SPECS[model]
+
+
 def _pad_to(n: int, step: int, minimum: int) -> int:
     n2 = max(n, minimum)
     if step > 1:
@@ -89,19 +246,32 @@ def prepare_input(
     The frame is reflect-padded up to the model's size grid; the original
     shape is returned so the output can be cropped back.
     """
-    spec = MODEL_SPECS[model_id]
+    spec = _spec(model_id)
     img = np.asarray(image)
     if img.ndim != 2:
         img = np.squeeze(img)
     if img.ndim != 2:
         raise ValueError(f"expected a 2D frame, got shape {image.shape}")
     h, w = img.shape
-    H, W = _pad_to(h, spec["step"], spec["min"]), _pad_to(w, spec["step"], spec["min"])
+    (sy, sx), (my, mx) = _pair(spec["step"]), _pair(spec["min"])
+    H, W = _pad_to(h, sy, my), _pad_to(w, sx, mx)
     img = img.astype(np.float32)
     if (H, W) != (h, w):
         img = np.pad(img, ((0, H - h), (0, W - w)), mode="reflect")
-    arr = np.repeat(img[None, None], spec["channels"], axis=1)
-    return {spec["input"]: np.ascontiguousarray(arr)}, (h, w)
+    arr = np.repeat(img[None, None], spec["channels"], axis=1)  # (b, c, y, x)
+    axes = spec.get("axes")
+    if axes and list(axes) != ["batch", "channel", "y", "x"]:
+        have = ["batch", "channel", "y", "x"]
+        for a in ("batch", "channel"):
+            if a not in axes:
+                arr = arr[(slice(None),) * have.index(a) + (0,)]
+                have.remove(a)
+        arr = np.transpose(arr, [have.index(a) for a in axes])
+    dt = np.dtype(spec.get("dtype", "float32"))
+    if dt.kind in "iu":
+        info = np.iinfo(dt)
+        arr = np.clip(np.rint(arr), info.min, info.max)
+    return {spec["input"]: np.ascontiguousarray(arr.astype(dt))}, (h, w)
 
 
 def tile_plan(shape: Tuple[int, int], tile: Tuple[int, int]) -> List[Dict[str, Any]]:
@@ -196,13 +366,41 @@ def _fg_boundary_to_labels(out: np.ndarray, min_size: int = 15) -> np.ndarray:
     return relabel_sequential(lab)
 
 
+def _probability_to_labels(p: np.ndarray, min_size: int = 15) -> np.ndarray:
+    """One probability (or logit) map -> instances: threshold at 0.5, connected
+    components. Touching cells can merge; a model that returns labels is better."""
+    from scipy import ndimage as ndi
+
+    if p.min() < 0 or p.max() > 1:
+        p = 1 / (1 + np.exp(-p))
+    lab, n = ndi.label(p > 0.5)
+    if n == 0:
+        return np.zeros(p.shape, np.uint16)
+    sizes = np.bincount(lab.ravel())
+    lab[np.isin(lab, np.where(sizes < min_size)[0])] = 0
+    return relabel_sequential(lab)
+
+
 def output_to_labels(
     value: np.ndarray, model_id: str, shape: Tuple[int, int]
 ) -> np.ndarray:
     """Model output (any leading singleton axes) -> 2D uint16 instance mask cropped to shape."""
-    spec = MODEL_SPECS[model_id]
+    spec = _spec(model_id)
+    if isinstance(model_id, dict):
+        model_id = spec.get("name") or spec.get("label") or "model"
     a = np.asarray(value)
     h, w = shape
+    if spec["kind"] == "probability":
+        a = np.squeeze(a)
+        if a.ndim != 2:
+            raise ValueError(
+                f"{model_id}: expected a 2D probability map, got {np.asarray(value).shape}"
+            )
+        if a.shape[0] < h or a.shape[1] < w:
+            raise ValueError(
+                f"{model_id}: output {a.shape} is smaller than the frame {shape}"
+            )
+        return _probability_to_labels(a[:h, :w].astype(np.float32))
     if spec["kind"] == "labels":
         a = np.squeeze(a)
         if a.ndim != 2:
@@ -493,9 +691,21 @@ def dataset_stats(
     durations = [int(round(float(t.get("TRACK_DURATION", 0)))) + 1 for t in tracks]
     divisions = int(sum(int(t.get("NUMBER_SPLITS", 0) or 0) for t in tracks))
     blen = [b["end"] - b["start"] + 1 for b in branches]
+    # A division is a branch with two or more daughter branches; it is counted in the
+    # frame where its daughters first appear. (A gap or a merge never gives one
+    # branch two daughters, so those are not counted.)
+    daughters: Dict[Any, List[int]] = {}
+    for b in branches:
+        if b.get("parent"):
+            daughters.setdefault(b["parent"], []).append(int(b["start"]))
+    div_per_frame = [0] * n_frames
+    for starts in daughters.values():
+        if len(starts) >= 2 and 0 <= min(starts) < n_frames:
+            div_per_frame[min(starts)] += 1
     return {
         "n_frames": n_frames,
         "cells_per_frame": per_frame,
+        "divisions_per_frame": div_per_frame,
         "n_cells_total": len(cells),
         "n_tracks": len(tracks),
         "n_branches": len(branches),
@@ -719,11 +929,40 @@ def read_image_bytes(data: bytes) -> np.ndarray:
 # --------------------------------------------------------------------------
 
 
-def fetch_npy(url: str) -> np.ndarray:
+class _NoRedirect(Exception):
+    pass
+
+
+def fetch_npy(
+    url: str, allowed_host: Optional[str] = None, max_bytes: Optional[int] = None
+) -> np.ndarray:
+    """Download one result array. With ``allowed_host``, only https on exactly that
+    host is fetched and redirects are refused, so a Model Runner service chosen by
+    a user cannot make the app read local files or internal addresses. With
+    ``max_bytes``, a longer body is refused instead of read."""
+    import urllib.parse
     import urllib.request
 
-    with urllib.request.urlopen(url, timeout=300) as fh:
-        return np.load(io.BytesIO(fh.read()), allow_pickle=False)
+    if allowed_host is not None:
+        u = urllib.parse.urlsplit(str(url))
+        if u.scheme != "https" or u.netloc != allowed_host:
+            raise ValueError(
+                f"Model Runner returned a result URL on {u.scheme}://{u.netloc}; only "
+                f"https://{allowed_host} is accepted."
+            )
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            raise _NoRedirect("the result URL redirected; refused")
+
+    opener = urllib.request.build_opener(NoRedirect)
+    with opener.open(url, timeout=300) as fh:
+        data = fh.read() if max_bytes is None else fh.read(max_bytes + 1)
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError(
+            f"Model Runner's result is larger than {max_bytes / 2**20:.0f} MB; refused."
+        )
+    return np.load(io.BytesIO(data), allow_pickle=False)
 
 
 async def _infer_once(
@@ -757,26 +996,39 @@ async def _infer_once(
             raise TimeoutError(f"{model_id}: no result after {timeout}s")
 
 
-async def segment_frame(mr, model_id: str, image: np.ndarray) -> np.ndarray:
-    """Segment one 2D frame with a Model Runner service handle; returns uint16 labels."""
+async def segment_frame(
+    mr,
+    model_id: str,
+    image: np.ndarray,
+    spec: Optional[Dict[str, Any]] = None,
+    allowed_host: Optional[str] = None,
+) -> np.ndarray:
+    """Segment one 2D frame with a Model Runner service handle; returns uint16 labels.
+    ``spec`` defaults to the curated one for ``model_id``; ``allowed_host`` restricts
+    which result URLs are downloaded (see fetch_npy)."""
     import asyncio
 
-    spec = MODEL_SPECS[model_id]
+    spec = dict(spec or MODEL_SPECS[model_id])
+    spec.setdefault("name", model_id)
     image = np.asarray(image)
     loop = asyncio.get_running_loop()
 
     async def run(img):
-        inputs, shape = prepare_input(img, model_id)
+        inputs, shape = prepare_input(img, spec)
         res = await _infer_once(mr, model_id, inputs)
+        if not res:
+            raise ValueError(f"{model_id}: Model Runner returned no output.")
         key = spec["output"] if spec["output"] in res else next(iter(res))
         val = res[key]
         if isinstance(val, str):
-            val = await loop.run_in_executor(None, fetch_npy, val)
-        return output_to_labels(np.asarray(val), model_id, shape)
+            n = int(np.prod(next(iter(inputs.values())).shape[-2:]))
+            cap = 2 * n * 8 + 2**20  # two float64 channels of the padded frame + header
+            val = await loop.run_in_executor(None, fetch_npy, val, allowed_host, cap)
+        return output_to_labels(np.asarray(val), spec, shape)
 
     if "tile" not in spec:
         return await run(image)
-    plan = tile_plan(image.shape, spec["tile"])
+    plan = tile_plan(image.shape, tuple(spec["tile"]))
     parts = []
     for p in plan:
         parts.append(

@@ -25,6 +25,8 @@ from pydantic import Field
 SERVER_URL = "https://hypha.aicell.io"
 MODEL_RUNNER_ID = "bioimage-io/model-runner"
 TRACKER_ID = "bioimage-io/trackmate-tracker"
+# Result URLs are only downloaded from the server this app is connected to.
+_SERVER_HOST = SERVER_URL.split("://", 1)[1].split("/", 1)[0]
 SEG_CONCURRENCY = 2  # frames in flight at Model Runner
 # Limits. Every one is per user unless named TOTAL, so one user's activity never
 # removes another user's data. Finished results live in storage (store.py); memory
@@ -242,6 +244,13 @@ class CellTracker:
                 {"model_id": k, "label": v["label"], "kind": v["kind"]}
                 for k, v in core.MODEL_SPECS.items()
             ],
+            "any_zoo_model": True,
+            "note": (
+                "These models are tested with Cell Tracker. start_tracking also takes "
+                "any other BioImage Model Zoo model id that a Model Runner service can "
+                "run on 2D images; its input and output are read from the model's RDF."
+            ),
+            "model_runner": MODEL_RUNNER_ID,
             "default": core.DEFAULT_MODEL,
             "recommended": rec,
             "screening": self._screen,
@@ -389,7 +398,15 @@ class CellTracker:
         self,
         dataset_id: str = Field(..., description="From create_dataset."),
         model_id: str = Field(
-            "passionate-bug", description="Segmentation model (see list_models)."
+            "passionate-bug",
+            description="Segmentation model: a BioImage Model Zoo model id, e.g. "
+            "'passionate-bug' (see list_models for the tested ones; any 2D zoo model "
+            "the Model Runner service can run is accepted).",
+        ),
+        model_runner: str = Field(
+            MODEL_RUNNER_ID,
+            description="Service id of the Model Runner that runs the model, "
+            "'<workspace>/<service>'. It must be a public service.",
         ),
         tracker: str = Field("lap", description="'lap', 'simple_lap' or 'kalman'."),
         max_link_distance: float = Field(
@@ -403,17 +420,18 @@ class CellTracker:
     ) -> Dict[str, Any]:
         """Segment every frame and link the cells. Returns a job id; poll get_job."""
         uid = _caller(context)
-        import core
-
         ds = self._own_dataset(dataset_id, uid)
         if not ds["frames"]:
             raise ValueError("The dataset has no frames.")
-        if model_id not in core.MODEL_SPECS:
-            raise ValueError(
-                f"Unsupported model {model_id!r}; choose one of {list(core.MODEL_SPECS)}"
-            )
         if tracker not in ("lap", "simple_lap", "kalman"):
             raise ValueError("tracker must be lap, simple_lap or kalman")
+        # The only await before the job is inserted: everything after it, from the
+        # dataset look-up to self._jobs[job_id] = j, runs without yielding, so the
+        # memory checks below still hold when the job is counted.
+        spec = await self._resolve_model(model_runner, model_id)
+        ds = self._own_dataset(dataset_id, uid)  # it may have changed meanwhile
+        if not ds["frames"]:
+            raise ValueError("The dataset has no frames.")
         shapes = {tuple(v.shape) for v in ds["frames"].values()}
         if len(shapes) != 1:
             raise ValueError(
@@ -454,6 +472,8 @@ class CellTracker:
             "error": None,
             "dataset": ds["name"],
             "model_id": model_id,
+            "model_runner": model_runner,
+            "model_spec": spec,
             "n_frames": len(names),
             "frames_segmented": 0,
             "frames_linked": 0,
@@ -716,13 +736,85 @@ class CellTracker:
         except Exception as e:
             _log(f"could not save the record of {j['job_id']}: {e}")
 
-    async def _segment_frame(self, mr, model_id: str, image) -> Any:
+    async def _resolve_model(self, model_runner: str, model_id: str) -> Dict[str, Any]:
+        """The spec for running ``model_id`` on ``model_runner``, or a one-line refusal.
+
+        A service other than the default must be PUBLIC and unrestricted: the app
+        calls it with its own credential, so a restricted service would let a user
+        reach what they could not call themselves. Curated models keep their tested
+        specs; any other model's spec is read from its RDF on that service."""
+        import core
+
+        if not isinstance(model_runner, str) or not _SVC_RE.match(model_runner):
+            raise ValueError(
+                f"model_runner must be a service id like 'bioimage-io/model-runner', "
+                f"not {str(model_runner)[:60]!r}."
+            )
+        if not isinstance(model_id, str) or not _MODEL_RE.match(model_id):
+            raise ValueError(
+                f"model_id must be a BioImage Model Zoo id like 'passionate-bug', "
+                f"not {str(model_id)[:60]!r}."
+            )
+        if model_runner != MODEL_RUNNER_ID:
+            try:
+                info = await asyncio.wait_for(
+                    self._hypha.get_service_info(model_runner), 30
+                )
+            except Exception:
+                raise ValueError(
+                    f"Model Runner service {model_runner!r} was not found or is not "
+                    "running."
+                ) from None
+            cfg = (info or {}).get("config") or {}
+            if cfg.get("visibility") != "public" or cfg.get("authorized_workspaces"):
+                raise ValueError(
+                    f"Model Runner service {model_runner!r} is not public; Cell Tracker "
+                    "only calls public Model Runner services."
+                )
+        if model_id in core.MODEL_SPECS and model_runner == MODEL_RUNNER_ID:
+            return dict(core.MODEL_SPECS[model_id], name=model_id)
+        try:
+            mr = await self._svc(model_runner)
+        except Exception:
+            raise ValueError(
+                f"Model Runner service {model_runner!r} was not found or is not running."
+            ) from None
+        missing = [
+            m
+            for m in ("infer", "get_infer_status", "get_model_rdf")
+            if not hasattr(mr, m)
+        ]
+        if missing:
+            raise ValueError(
+                f"{model_runner!r} is not a Model Runner service (it has no "
+                f"{', '.join(missing)})."
+            )
+        if model_id in core.MODEL_SPECS:
+            return dict(core.MODEL_SPECS[model_id], name=model_id)
+        try:
+            rdf = await asyncio.wait_for(mr.get_model_rdf(model_id=model_id), 60)
+        except Exception as e:
+            msg = (
+                str(e).strip().splitlines()[-1][:200]
+                if str(e).strip()
+                else type(e).__name__
+            )
+            raise ValueError(
+                f"Model {model_id!r} could not be read from {model_runner!r}: {msg}"
+            ) from None
+        if not isinstance(rdf, dict):
+            raise ValueError(f"Model {model_id!r}: {model_runner!r} returned no RDF.")
+        return dict(core.spec_from_rdf(model_id, rdf), name=model_id)
+
+    async def _segment_frame(self, mr, model_id: str, image, spec=None) -> Any:
         import core
 
         last = None
         for attempt in range(3):
             try:
-                return await core.segment_frame(mr, model_id, image)
+                return await core.segment_frame(
+                    mr, model_id, image, spec=spec, allowed_host=_SERVER_HOST
+                )
             except Exception as e:  # transient transport/queue failures: retry
                 last = e
                 _log(
@@ -838,13 +930,16 @@ class CellTracker:
             j["started_at"] = time.time()
             imgs = j["_images"]
             n = len(imgs)
-            mr = await self._svc(MODEL_RUNNER_ID)
+            mr = await self._svc(j.get("model_runner") or MODEL_RUNNER_ID)
+            spec = j.get("model_spec")  # absent on runs from before 1.3.0: curated
             masks: List[Optional[Any]] = [None] * n
             sem = asyncio.Semaphore(SEG_CONCURRENCY)
 
             async def one(i):
                 async with sem:
-                    masks[i] = await self._segment_frame(mr, j["model_id"], imgs[i])
+                    masks[i] = await self._segment_frame(
+                        mr, j["model_id"], imgs[i], spec
+                    )
                     j["frames_segmented"] += 1
 
             await asyncio.gather(*(one(i) for i in range(n)))
@@ -1158,6 +1253,12 @@ class CellTracker:
 
 # ---------------------------------------------------------------------- helpers
 _DS_RE = re.compile(r"^ds-[0-9a-f]{12}$")
+# "<workspace>/<service>" or "<workspace>/<client>:<service>"
+_SVC_RE = re.compile(
+    r"^[a-z0-9][a-z0-9-]*/(?:[A-Za-z0-9_-]+:)?[A-Za-z0-9][A-Za-z0-9_.-]*$"
+)
+# a zoo id, bare ("affable-shark") or with its collection ("bioimage-io/affable-shark")
+_MODEL_RE = re.compile(r"^(?:[a-z0-9][a-z0-9-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _HIDDEN = ("owner", "owner_hash", "frame_names", "heartbeat")
 
 
