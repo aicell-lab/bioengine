@@ -1,9 +1,9 @@
 name: Cell Tracker
 id: cell-tracker
 id_emoji: "🧫"
-description: "Cell tracking for 2D fluorescence time-lapses: segments every frame with a BioImage Model Zoo model through Model Runner (bioimage-io/model-runner), links the cells over time with the TrackMate-compatible tracker (bioimage-io/trackmate-tracker), and shows dataset statistics, per-cell measurements over time, and a clickable time-slider viewer. Exports a Cell Tracking Challenge result folder, tracks.csv and cells.csv. Accepts 2D time-lapses only: z-stacks and multichannel images are refused. Requires log-in; each user sees only their own runs, which are kept for 14 days and survive restarts. A 3D .npy array is read as (T,Y,X)."
+description: "Cell tracking for 2D fluorescence time-lapses: segments every frame with any 2D BioImage Model Zoo model through a Model Runner service (by default bioimage-io/model-runner; the model and the service are parameters), links the cells over time with the TrackMate-compatible tracker (bioimage-io/trackmate-tracker), and shows dataset statistics (cells per frame, divisions per frame), per-cell measurements over time, and a clickable time-slider viewer. Exports a Cell Tracking Challenge result folder, tracks.csv and cells.csv. Accepts 2D time-lapses only: z-stacks and multichannel images are refused. Requires log-in; each user sees only their own runs, which are kept for 14 days and survive restarts. A 3D .npy array is read as (T,Y,X)."
 type: ray-serve
-version: 1.2.3
+version: 1.3.0
 format_version: 0.6.0
 license: MIT
 tags: [cell-tracking, segmentation, trackmate, time-lapse, bioimage-model-zoo]
