@@ -1513,7 +1513,7 @@ def test_a_finished_run_counts_its_divisions_per_frame(ct_module):
     tables = {"spots": spots, "segments": segments, "tracks": [{"NUMBER_SPLITS": 1}]}
     j = {"_images": [np.full((40, 40), 10, np.uint16) for _ in masks]}
     t = ct_module.CellTracker.__new__(ct_module.CellTracker)
-    t._finish(j, masks, tables, None)
+    t._finish(j, masks, tables)
     assert j["stats"]["divisions_per_frame"] == [0, 0, 1, 0]
     assert j["stats"]["cells_per_frame"] == [1, 1, 2, 2]
     assert j["summary"]["n_divisions"] == 1
@@ -1586,7 +1586,7 @@ def _fixture(case):
 
 @pytest.mark.parametrize("case", ["link12_div40", "link12"])
 def test_reassembling_the_trackers_own_edges_gives_the_trackers_own_tables(case):
-    # The fixture is the real tracker's output (trackmate-tracker, laptrack) on
+    # The fixture is the real tracker's output (tracking.py, laptrack) on
     # synthetic discs: four divisions whose second daughter starts 20 px away, one
     # cell split into two pieces 4 px apart, a one-frame gap and a lone cell.
     tb = _fixture(case)
@@ -1667,32 +1667,30 @@ def test_the_cell_diameter_is_the_median_equivalent_diameter():
         core.median_cell_diameter([np.zeros((5, 5), np.uint16)])
 
 
-class _FakeTrackerSvc:
+class _FakeLinker:
+    """Stands in for _link_tables: records the tracker settings, returns fixed tables."""
+
     def __init__(self, tables):
         self.tables, self.kw = tables, None
 
-    async def start_session(self, **kw):
-        self.kw = kw
-        return {"session_id": "s1"}
+    def __call__(self, masks, imgs, session_kw, j=None):
+        import copy
 
-    async def add_frame(self, **kw):
-        return {}
-
-    async def get_tracks(self, **kw):
-        return dict(self.tables)
-
-    async def end_session(self, **kw):
-        return {}
+        self.kw = dict(session_kw)
+        if j is not None:
+            j["frames_linked"] = len(masks)
+        return copy.deepcopy(self.tables)
 
 
 def _run_job(ct_module, monkeypatch, masks, tables, **params):
     import numpy as np
 
-    trk = _FakeTrackerSvc(tables)
+    trk = _FakeLinker(tables)
+    monkeypatch.setattr(ct_module, "_link_tables", trk)
 
     class H:
         async def get_service(self, sid):
-            return trk if sid == ct_module.TRACKER_ID else object()
+            return object()
 
     t = ct_module.CellTracker()
     t._hypha, t._store = H(), None
@@ -1854,11 +1852,12 @@ def test_the_division_search_constants_are_the_fixed_ones():
 def _start_and_finish(ct_module, monkeypatch, **kw):
     # Through the public method: start_tracking -> the job's own task -> tracker.
     masks = _fixture_masks()
-    trk = _FakeTrackerSvc(_fixture("link12_div40"))
+    trk = _FakeLinker(_fixture("link12_div40"))
+    monkeypatch.setattr(ct_module, "_link_tables", trk)
 
     class H:
         async def get_service(self, sid):
-            return trk if sid == ct_module.TRACKER_ID else object()
+            return object()
 
     t = ct_module.CellTracker()
     t._hypha, t._store = H(), None
@@ -2106,3 +2105,387 @@ def test_the_opened_run_note_goes_away_on_an_edit_or_a_new_run():
         r'\$\("runBtn"\).onclick = async \(\) => \{(.*?)\n\};', page, re.S
     ).group(1)
     assert "hideRunSettingsNote();" in run
+
+
+# ------------------------------------- linking inside this app (1.5.0)
+def test_the_app_links_in_its_own_replica_and_calls_no_tracker_service(ct_module):
+    # 1.4.0 linked through a second app; this one must not look any service up
+    # for the linking, so a run needs only the Model Runner service.
+    import inspect
+
+    src = inspect.getsource(ct_module.CellTracker._run)
+    assert "get_service" not in src and "_svc(" in src
+    assert src.count("self._svc(") == 1  # the Model Runner only
+    assert not hasattr(ct_module, "TRACKER_ID")
+
+
+def test_the_in_app_linker_gives_the_trackers_own_tables(ct_module):
+    # _link_tables against the tracker code driven directly: the same tables,
+    # value for value, after the JSON round trip the tables took back from the
+    # separate app.
+    import json
+    import export
+    from tracking import TrackerParams, TrackingSession
+
+    masks = _fixture_masks()
+    imgs = [np.full(m.shape, 10, np.uint16) for m in masks]
+    kw = {
+        "tracker": "lap",
+        "max_link_distance": 12.0,
+        "max_frame_gap": 2,
+        "allow_splitting": True,
+        "splitting_max_distance": 40.0,
+    }
+    j = {"frames_linked": 0}
+    got = ct_module._link_tables(masks, imgs, kw, j)
+    s = TrackingSession(TrackerParams(**kw))
+    for t, m in enumerate(masks):
+        s.add_frame(m, t, imgs[t])
+    want = json.loads(json.dumps(export.tables(s, 1.0, 1.0)))
+    for k in ("spots", "edges", "tracks", "segments"):
+        assert got[k] == want[k], k
+    assert j["frames_linked"] == len(masks) and j["phase"] == "solving tracks"
+    assert sum(t["NUMBER_SPLITS"] for t in got["tracks"]) == 5
+
+
+def test_a_run_links_for_real_without_a_tracker_service(ct_module, monkeypatch):
+    # The whole job path with the real linker: segment (stubbed) -> link -> finish.
+    masks = _fixture_masks()
+    t = ct_module.CellTracker()
+
+    class H:
+        async def get_service(self, sid):
+            assert sid == ct_module.MODEL_RUNNER_ID, sid
+            return object()
+
+    t._hypha, t._store = H(), None
+    it = iter(masks)
+
+    async def seg(*a, **k):
+        return next(it)
+
+    monkeypatch.setattr(t, "_segment_frame", seg)
+    j = {
+        "job_id": "job-x",
+        "owner": "u",
+        "owner_hash": "h",
+        "state": "queued",
+        "phase": "queued",
+        "model_id": "m",
+        "model_runner": ct_module.MODEL_RUNNER_ID,
+        "model_spec": None,
+        "n_frames": len(masks),
+        "frames_segmented": 0,
+        "frames_linked": 0,
+        "params": {
+            "tracker": "lap",
+            "max_link_distance": 12.0,
+            "max_frame_gap": 2,
+            "allow_splitting": True,
+            "division_search": True,
+        },
+        "_images": [np.full(m.shape, 10, np.uint16) for m in masks],
+    }
+    t._jobs["job-x"] = j
+    run(t._run("job-x", save_inputs=False))
+    assert j["state"] == "completed", j.get("error")
+    assert j["frames_linked"] == len(masks)
+    assert j["summary"]["n_tracks"] >= 1 and j["_res_track"]
+
+
+# ------------------------------------------------ optional calibration (1.5.0)
+def test_a_calibration_is_only_what_was_given_and_must_be_positive():
+    assert core.check_calibration(None, None) is None
+    assert core.check_calibration("", None) is None
+    assert core.check_calibration(0.65, None) == {"pixel_size_um": 0.65}
+    assert core.check_calibration(None, 5) == {"frame_interval_min": 5.0}
+    for bad in (0, -1, float("nan"), float("inf"), "x", True):
+        with pytest.raises(ValueError, match="positive number"):
+            core.check_calibration(bad, None)
+        with pytest.raises(ValueError, match="positive number"):
+            core.check_calibration(None, bad)
+
+
+def test_calibrated_tracks_convert_each_feature_by_what_it_measures():
+    row = {
+        "TRACK_ID": 3,
+        "NUMBER_SPOTS": 5,
+        "NUMBER_SPLITS": 1,
+        "TRACK_DURATION": 4.0,
+        "TRACK_START": 2.0,
+        "TRACK_STOP": 6.0,
+        "TRACK_DISPLACEMENT": 10.0,
+        "TRACK_X_LOCATION": 100.0,
+        "TRACK_Y_LOCATION": 50.0,
+        "TOTAL_DISTANCE_TRAVELED": 20.0,
+        "TRACK_MEAN_SPEED": 5.0,
+        "TRACK_MAX_SPEED": 8.0,
+        "TRACK_MIN_SPEED": 1.0,
+        "TRACK_MEDIAN_SPEED": 4.0,
+        "CONFINEMENT_RATIO": 0.5,
+    }
+    both = core.calibrate_rows(
+        [row], "tracks", {"pixel_size_um": 0.5, "frame_interval_min": 10.0}
+    )[0]
+    assert both["TRACK_DISPLACEMENT_um"] == 5.0
+    assert both["TOTAL_DISTANCE_TRAVELED_um"] == 10.0
+    assert both["TRACK_X_LOCATION_um"] == 50.0
+    assert both["TRACK_DURATION_min"] == 40.0 and both["TRACK_START_min"] == 20.0
+    assert both["TRACK_MEAN_SPEED_um_per_min"] == pytest.approx(0.25)
+    assert both["TRACK_MAX_SPEED_um_per_min"] == pytest.approx(0.4)
+    # counts, ids and ratios keep their names and values
+    for k in ("TRACK_ID", "NUMBER_SPOTS", "NUMBER_SPLITS", "CONFINEMENT_RATIO"):
+        assert both[k] == row[k]
+    assert "TRACK_DISPLACEMENT" not in both and "TRACK_MEAN_SPEED" not in both
+    # only a pixel size: distances in um, times stay in frames, speed in um per frame
+    px = core.calibrate_rows([row], "tracks", {"pixel_size_um": 0.5})[0]
+    assert px["TRACK_MEAN_SPEED_um_per_frame"] == 2.5 and px["TRACK_DURATION"] == 4.0
+    # only a frame interval: speed in px per min
+    dt = core.calibrate_rows([row], "tracks", {"frame_interval_min": 10.0})[0]
+    assert dt["TRACK_MEAN_SPEED_px_per_min"] == 0.5 and dt["TRACK_DISPLACEMENT"] == 10.0
+    assert row["TRACK_DISPLACEMENT"] == 10.0  # the pixel row itself is untouched
+
+
+def test_calibrated_cells_convert_lengths_and_area_and_add_the_time():
+    row = {
+        "frame": 3,
+        "label": 7,
+        "area": 100,
+        "centroid_y": 10.0,
+        "centroid_x": 20.0,
+        "bbox_y0": 5,
+        "equivalent_diameter": 11.28,
+        "eccentricity": 0.5,
+        "mean_intensity": 42.0,
+    }
+    c = core.calibrate_rows(
+        [row], "cells", {"pixel_size_um": 0.5, "frame_interval_min": 2.0}
+    )[0]
+    assert c["area_um2"] == 25.0 and c["centroid_x_um"] == 10.0
+    assert c["equivalent_diameter_um"] == pytest.approx(5.64)
+    assert c["time_min"] == 6.0 and c["frame"] == 3
+    # pixel indices, shape ratios and intensities are not lengths
+    assert (
+        c["bbox_y0"] == 5 and c["eccentricity"] == 0.5 and c["mean_intensity"] == 42.0
+    )
+    assert list(c)[:3] == ["frame", "time_min", "label"]
+
+
+def _finished_job(t, calibration=None):
+    j = {
+        "job_id": "job-c",
+        "owner": "user-a",
+        "state": "completed",
+        "model_id": "m",
+        "params": {"tracker": "lap"},
+        "frame_names": ["t0"],
+        "stats": {},
+        "_tracks": [
+            {
+                "TRACK_ID": 1,
+                "NUMBER_SPOTS": 2,
+                "TRACK_MEAN_SPEED": 4.0,
+                "TRACK_DURATION": 1.0,
+            }
+        ],
+        "_cells": [
+            {"frame": 0, "label": 1, "area": 4, "centroid_y": 1.0, "centroid_x": 2.0}
+        ],
+        "_segments": [],
+        "_ctc": [np.zeros((2, 2), np.uint16)],
+        "_res_track": "1 0 0 0\n",
+    }
+    if calibration:
+        j["calibration"] = calibration
+    t._jobs["job-c"] = j
+    return j
+
+
+def test_get_table_gives_calibrated_tables_only_for_a_calibrated_run(
+    ct_module, monkeypatch
+):
+    t = ct_module.CellTracker()
+    j = _finished_job(t)
+
+    async def done(job_id, uid):
+        return j
+
+    monkeypatch.setattr(t, "_done", done)
+    c = _ctx("user-a")
+    px = run(t.get_table(job_id="job-c", name="tracks.csv", units="px", context=c))
+    assert px.splitlines()[0] == "TRACK_ID,NUMBER_SPOTS,TRACK_MEAN_SPEED,TRACK_DURATION"
+    with pytest.raises(ValueError, match="no calibration"):
+        run(
+            t.get_table(
+                job_id="job-c", name="tracks.csv", units="calibrated", context=c
+            )
+        )
+    with pytest.raises(ValueError, match="units must be"):
+        run(t.get_table(job_id="job-c", name="tracks.csv", units="um", context=c))
+    j["calibration"] = {"pixel_size_um": 0.5, "frame_interval_min": 2.0}
+    cal = run(
+        t.get_table(job_id="job-c", name="tracks.csv", units="calibrated", context=c)
+    )
+    assert cal.splitlines() == [
+        "TRACK_ID,NUMBER_SPOTS,TRACK_MEAN_SPEED_um_per_min,TRACK_DURATION_min",
+        "1,2,1.0,2.0",
+    ]
+    cells = run(
+        t.get_table(job_id="job-c", name="cells.csv", units="calibrated", context=c)
+    )
+    assert (
+        cells.splitlines()[0]
+        == "frame,time_min,label,area_um2,centroid_y_um,centroid_x_um"
+    )
+    # the pixel table is the same as for a run without a calibration
+    assert (
+        run(t.get_table(job_id="job-c", name="tracks.csv", units="px", context=c)) == px
+    )
+
+
+def test_the_zip_adds_calibrated_tables_and_the_pixel_ones_stay(ct_module):
+    import json
+    import zipfile
+
+    t = ct_module.CellTracker()
+    plain = zipfile.ZipFile(io.BytesIO(ct_module._zip_results(_finished_job(t))))
+    assert not any(n.startswith("calibrated/") for n in plain.namelist())
+    assert "calibration" not in json.loads(plain.read("run.json"))
+    cal = {"pixel_size_um": 0.5}
+    z = zipfile.ZipFile(io.BytesIO(ct_module._zip_results(_finished_job(t, cal))))
+    assert {"calibrated/tracks.csv", "calibrated/cells.csv"} <= set(z.namelist())
+    assert z.read("tracks.csv") == plain.read("tracks.csv")
+    assert z.read("cells.csv") == plain.read("cells.csv")
+    assert json.loads(z.read("run.json"))["calibration"] == cal
+    assert b"area_um2" in z.read("calibrated/cells.csv")
+
+
+def test_start_tracking_records_a_calibration_only_when_given(ct_module, monkeypatch):
+    j, _ = _start_and_finish(ct_module, monkeypatch)
+    assert "calibration" not in j  # a run without one has 1.4.0's record
+    j, _ = _start_and_finish(
+        ct_module, monkeypatch, pixel_size_um=0.65, frame_interval_min=None
+    )
+    assert j["calibration"] == {"pixel_size_um": 0.65}
+    assert "calibration" in ct_module._public(
+        j
+    )  # get_job and the stored record carry it
+    with pytest.raises(ValueError, match="positive number"):
+        _start_and_finish(ct_module, monkeypatch, pixel_size_um=-1.0)
+
+
+def test_the_page_sends_a_calibration_only_when_one_is_typed():
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    for i in ("pixelSize", "frameInterval"):
+        box = re.search(rf'<input type="number" id="{i}"[^>]*>', page).group(0)
+        assert "value=" not in box  # empty unless the user types one
+    args = re.search(r"const args = \{(.*?)\};", page, re.S).group(1)
+    assert "pixel_size_um" not in args and "frame_interval_min" not in args
+    assert "if (cal.pixel_size_um) args.pixel_size_um = cal.pixel_size_um;" in page
+    assert (
+        "if (cal.frame_interval_min) args.frame_interval_min = cal.frame_interval_min;"
+        in page
+    )
+    ids = re.search(r"const SETTING_IDS = \[(.*?)\];", page).group(1)
+    assert '"pixelSize"' in ids and '"frameInterval"' in ids
+
+
+def test_the_page_offers_speed_and_displacement_and_names_no_second_app():
+    import os
+    import re
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    # per-cell measures the user picks, speed and displacement among the defaults
+    assert re.search(r'const shown = new Set\(\["speed", "displacement",', page)
+    assert 'id="measureChecks"' in page and 'id="trackMeasureSel"' in page
+    for k in ("TRACK_MEAN_SPEED", "TRACK_DISPLACEMENT", "TOTAL_DISTANCE_TRAVELED"):
+        assert f'["{k}",' in page
+    assert "get_tracks_table" in page
+    # units: the switch appears only for a calibrated run
+    assert '$("unitRow").hidden = !c;' in page
+    assert "trackmate-tracker" not in page.lower()
+    assert "TrackMate" in page  # its algorithm is credited
+
+
+def test_two_runs_never_link_at_the_same_time(ct_module, monkeypatch):
+    # The memory budget counts ONE linking run; a second waits for the first.
+    import threading
+    import time as _t
+
+    masks = _fixture_masks()
+    state = {"now": 0, "max": 0}
+    lock = threading.Lock()
+
+    def slow(m, imgs, kw, j=None):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+        _t.sleep(0.3)
+        with lock:
+            state["now"] -= 1
+        return _fixture("link12_div40")
+
+    monkeypatch.setattr(ct_module, "_link_tables", slow)
+    t = ct_module.CellTracker()
+
+    class H:
+        async def get_service(self, sid):
+            return object()
+
+    t._hypha, t._store = H(), None
+
+    async def seg(mr, model_id, img, spec, runner):
+        return masks[int(img.flat[0])]
+
+    monkeypatch.setattr(t, "_segment_frame", seg)
+
+    def job(jid):
+        return {
+            "job_id": jid,
+            "owner": "u",
+            "owner_hash": "h",
+            "state": "queued",
+            "phase": "queued",
+            "model_id": "m",
+            "model_runner": ct_module.MODEL_RUNNER_ID,
+            "model_spec": None,
+            "n_frames": len(masks),
+            "frames_segmented": 0,
+            "frames_linked": 0,
+            "params": {
+                "tracker": "lap",
+                "max_link_distance": 12.0,
+                "max_frame_gap": 2,
+                "allow_splitting": True,
+            },
+            "_images": [np.full(m.shape, i, np.uint16) for i, m in enumerate(masks)],
+        }
+
+    for jid in ("job-a", "job-b"):
+        t._jobs[jid] = job(jid)
+
+    async def both():
+        await asyncio.gather(t._run("job-a", False), t._run("job-b", False))
+
+    run(both())
+    assert [t._jobs[k]["state"] for k in ("job-a", "job-b")] == ["completed"] * 2
+    assert state["max"] == 1
+
+
+def test_a_calibrated_track_duration_is_first_to_last_detection_not_a_frame_count():
+    # 12 frames at 30 min span 330 min, not 12 x 30 = 360
+    import os
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    assert "median(tracksTable.map(t => Number(t.TRACK_DURATION))) * tScale()" in page
+    assert "median(s.track_durations_frames || []) * tScale()" not in page
+    assert (
+        '["Track duration (median, frames)", median(s.track_durations_frames || []).toFixed(0)]'
+        in page
+    )

@@ -793,7 +793,7 @@ def reassemble(
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Rebuild TRACK_ID, SEGMENT_ID and the track and segment tables from edges.
 
-    The same rules as the tracker (trackmate-tracker): a track is a connected
+    The same rules as the tracker (tracking.py, export.tables): a track is a connected
     component, and keeps the track id of its earliest spot unless an earlier
     component already holds it, in which case it gets a new id; a spot starts
     a new segment unless it has exactly one predecessor with exactly one
@@ -1036,6 +1036,111 @@ def dataset_stats(
         "median_track_length": float(np.median(lengths)) if lengths else 0.0,
         "full_length_tracks": int(sum(1 for d in durations if d >= n_frames)),
     }
+
+
+# --------------------------------------------------------------------------
+# Optional physical calibration (1.5.0)
+# --------------------------------------------------------------------------
+
+# Columns that change with a calibration, by what they measure. Everything else
+# (ids, frames, counts, ratios, intensities, bounding boxes in pixel indices)
+# is the same with and without one.
+TRACK_LENGTH_COLS = (
+    "TRACK_DISPLACEMENT",
+    "TRACK_X_LOCATION",
+    "TRACK_Y_LOCATION",
+    "TOTAL_DISTANCE_TRAVELED",
+)
+TRACK_TIME_COLS = ("TRACK_DURATION", "TRACK_START", "TRACK_STOP")
+TRACK_SPEED_COLS = (
+    "TRACK_MEAN_SPEED",
+    "TRACK_MAX_SPEED",
+    "TRACK_MIN_SPEED",
+    "TRACK_MEDIAN_SPEED",
+)
+CELL_LENGTH_COLS = (
+    "centroid_y",
+    "centroid_x",
+    "equivalent_diameter",
+    "major_axis_length",
+    "minor_axis_length",
+)
+CELL_AREA_COLS = ("area",)
+
+
+def check_calibration(
+    pixel_size_um: Any, frame_interval_min: Any
+) -> Optional[Dict[str, float]]:
+    """The run's calibration: only the values given, or None for none at all."""
+    out: Dict[str, float] = {}
+    for key, v in (
+        ("pixel_size_um", pixel_size_um),
+        ("frame_interval_min", frame_interval_min),
+    ):
+        if v is None or v == "":
+            continue
+        if isinstance(v, bool):
+            raise ValueError(f"{key} must be a positive number")
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be a positive number, got {v!r}") from None
+        if not math.isfinite(f) or f <= 0:
+            raise ValueError(f"{key} must be a positive number, got {v!r}")
+        out[key] = f
+    return out or None
+
+
+def units(cal: Optional[Dict[str, float]]) -> Dict[str, str]:
+    """Unit names of a calibration: pixels and frames for what it does not give."""
+    cal = cal or {}
+    sp = "um" if cal.get("pixel_size_um") else "px"
+    tm = "min" if cal.get("frame_interval_min") else "frame"
+    return {"space": sp, "time": tm, "speed": f"{sp}_per_{tm}", "area": f"{sp}2"}
+
+
+def calibrate_rows(
+    rows: List[Dict[str, Any]], kind: str, cal: Optional[Dict[str, float]]
+) -> List[Dict[str, Any]]:
+    """A copy of tracks or cells in physical units, each converted column renamed
+    with its unit (TRACK_MEAN_SPEED -> TRACK_MEAN_SPEED_um_per_min). The pixel
+    tables themselves are never changed."""
+    cal = cal or {}
+    px = cal.get("pixel_size_um")
+    dt = cal.get("frame_interval_min")
+    u = units(cal)
+    conv: Dict[str, Tuple[str, float]] = {}
+    if kind == "tracks":
+        if px:
+            for c in TRACK_LENGTH_COLS:
+                conv[c] = (f"{c}_{u['space']}", px)
+        if dt:
+            for c in TRACK_TIME_COLS:
+                conv[c] = (f"{c}_{u['time']}", dt)
+        if px or dt:
+            for c in TRACK_SPEED_COLS:
+                conv[c] = (f"{c}_{u['speed']}", (px or 1.0) / (dt or 1.0))
+    elif kind == "cells":
+        if px:
+            for c in CELL_LENGTH_COLS:
+                conv[c] = (f"{c}_{u['space']}", px)
+            for c in CELL_AREA_COLS:
+                conv[c] = (f"{c}_{u['area']}", px * px)
+    else:
+        raise ValueError(f"no calibrated form of {kind!r}")
+    out = []
+    for r in rows:
+        o: Dict[str, Any] = {}
+        for k, v in r.items():
+            if k in conv and isinstance(v, (int, float)) and not isinstance(v, bool):
+                name, f = conv[k]
+                o[name] = v * f
+            else:
+                o[k] = v
+            if kind == "cells" and k == "frame" and dt:
+                o["time_min"] = v * dt
+        out.append(o)
+    return out
 
 
 def to_csv(rows: List[Dict[str, Any]], columns: Optional[List[str]] = None) -> str:

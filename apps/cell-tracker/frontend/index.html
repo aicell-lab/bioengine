@@ -87,7 +87,7 @@
 <header>
   <div>
     <h1>Cell Tracker</h1>
-    <div class="sub">Segment with a BioImage Model Zoo model, then link with the TrackMate-compatible tracker.<br><span id="versions">page 1.4.0</span></div>
+    <div class="sub">Segment with a BioImage Model Zoo model, then link the cells over time with TrackMate's tracking algorithms.<br><span id="versions">page 1.5.0</span></div>
   </div>
   <div class="spacer"></div>
   <div id="statusLine"><span class="dot" id="statusDot"></span><span id="status">Starting…</span></div>
@@ -106,6 +106,11 @@
         <span class="hint">A 2D time-lapse: one 2D file per frame (t000.tif, t001.tif, …) or one (T,Y,X) TIFF stack, single channel. Frames are ordered by file name. Z-stacks and multichannel images are refused. Up to 256 MB per file.</span>
       </div>
       <div id="fileSummary" class="hint"></div>
+      <div class="row">
+        <div><label class="f" for="pixelSize">Pixel size (µm / px)</label><input type="number" id="pixelSize" min="0" step="any" placeholder="optional" /></div>
+        <div><label class="f" for="frameInterval">Frame interval (min)</label><input type="number" id="frameInterval" min="0" step="any" placeholder="optional" /></div>
+      </div>
+      <div class="hint">Optional calibration. Leave empty to measure in pixels and frames; given, the results can also be shown in µm and minutes. Linking always works in pixels.</div>
       <div id="uploadProg" hidden>
         <div class="progress-label"><span id="uploadLbl">Uploading</span><span id="uploadPct"></span></div>
         <div class="bar"><div id="uploadBar"></div></div>
@@ -171,11 +176,13 @@
 
   <section>
     <div class="card" id="resultsCard" hidden>
-      <h2>Dataset statistics</h2>
+      <div style="display:flex;align-items:center;gap:1rem;margin-bottom:.7rem"><h2 style="margin:0">Dataset statistics</h2>
+        <label id="unitRow" hidden style="font-size:.82rem;color:var(--fg-dim);display:flex;gap:.4rem;align-items:center">Units <select id="unitSel" style="width:auto"></select></label></div>
       <div class="stats" id="statsTiles"></div>
       <div class="charts">
         <div class="chart"><h3>Cells per frame</h3><div id="cpfChart"></div></div>
         <div class="chart"><h3>Divisions per frame</h3><div id="divChart"></div><div id="divNote" class="empty" hidden></div></div>
+        <div class="chart"><h3 style="display:flex;gap:.5rem;align-items:center">Per track <select id="trackMeasureSel" style="width:auto;font-size:.8rem;padding:.15rem .3rem"></select></h3><div id="trackChart"></div><div class="hint" id="trackNote"></div></div>
       </div>
       <div style="margin-top:.8rem;display:flex;gap:.5rem;flex-wrap:wrap">
         <button id="dlZip">Download results (.zip)</button>
@@ -205,13 +212,9 @@
         <div>
           <div id="selInfo" class="sel-info"><div class="empty">No cell selected. Click a nucleus in the image to follow it over time.</div></div>
           <div class="plots" id="plots" hidden>
-            <label class="f" for="metricSel">Measurement</label>
-            <select id="metricSel"></select>
-            <div id="metricChart" style="margin-top:.4rem"></div>
-            <h3 style="margin-top:.6rem">Mean intensity</h3>
-            <div id="intChart"></div>
-            <h3 style="margin-top:.6rem">Area (px²)</h3>
-            <div id="areaChart"></div>
+            <div class="f">Measures to show</div>
+            <div id="measureChecks" class="toggles" style="margin-top:0"></div>
+            <div id="measureCharts"></div>
           </div>
         </div>
       </div>
@@ -221,9 +224,12 @@
       <h2>How it works</h2>
       <p style="max-width:70ch">Load your frames on the left, pick a segmentation model and press <b>Run tracking</b>.
       Every frame is segmented by a BioImage Model Zoo model through <b>Model Runner</b>, then the nuclei are linked over time
-      by the <b>TrackMate-compatible tracker</b> (LAP linking with gap closing and division detection).
-      When the run finishes you get dataset statistics, and you can click any cell to follow it with the time slider —
-      its track is highlighted and its area and intensity are plotted over time.</p>
+      in this app with the tracking algorithms of <a href="https://imagej.net/plugins/trackmate/" target="_blank" rel="noopener">TrackMate</a>
+      (Tinevez et al., 2017; Ershov et al., 2022): its LAP tracker (frame-to-frame linking, gap closing and division detection; the
+      assignment problems are solved with <a href="https://github.com/yfukai/laptrack" target="_blank" rel="noopener">laptrack</a>), its Simple LAP tracker, or its Kalman tracker.
+      When the run finishes you get dataset statistics, including per-track speed and displacement, and you can click any cell to follow it
+      with the time slider — its track is highlighted and the measures you pick (speed, displacement, area, intensity, shape) are plotted over time.
+      Give a pixel size and a frame interval to see them in µm and minutes.</p>
     </div>
   </section>
 </main>
@@ -253,7 +259,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 let server = null, svc = null;
-const PAGE_VERSION = "1.4.0"; // equals manifest.yaml version (tested)
+const PAGE_VERSION = "1.5.0"; // equals manifest.yaml version (tested)
 let anyZoo = false;           // the service takes any zoo model and a Model Runner service id (1.3.0+)
 let files = [];               // File objects, sorted by name
 let job = null;               // current completed job record
@@ -396,6 +402,18 @@ $("drop").addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDept
 $("drop").addEventListener("dragover", e => e.preventDefault());
 $("drop").addEventListener("drop", e => { e.preventDefault(); dragDepth = 0; $("drop").classList.remove("over"); setFiles(e.dataTransfer.files); });
 
+// The optional calibration: a positive number, or nothing at all.
+function calibrationInput() {
+  const out = {};
+  for (const [id, key, what] of [["pixelSize", "pixel_size_um", "Pixel size"], ["frameInterval", "frame_interval_min", "Frame interval"]]) {
+    const raw = $(id).value.trim();
+    if (!raw) continue;
+    const v = Number(raw);
+    if (!(v > 0) || !isFinite(v)) throw new Error(`ValueError: ${what} must be a positive number, or left empty.`);
+    out[key] = v;
+  }
+  return out;
+}
 let running = false;
 function refreshRun() { $("runBtn").disabled = running || !svc || !files.length; }
 
@@ -454,6 +472,9 @@ $("runBtn").onclick = async () => {
       allow_splitting: $("splitChk").checked, _rkwargs: true };
     if (anyZoo) args.model_runner = $("runnerSvc").value.trim() || "bioimage-io/model-runner";
     if ($("divSearchChk").checked) args.division_search = true; // sent only when on
+    const cal = calibrationInput();
+    if (cal.pixel_size_um) args.pixel_size_um = cal.pixel_size_um;       // each sent only when given
+    if (cal.frame_interval_min) args.frame_interval_min = cal.frame_interval_min;
     const r = await svc.start_tracking(args);
     await pollJob(r.job_id);
   } catch (e) {
@@ -509,7 +530,7 @@ async function refreshJobs() {
 /* ---------------- results ---------------- */
 // Put an opened run's own settings into the panel, so it never shows the defaults for a run made with others.
 // The note saying so goes away as soon as the user edits a setting or starts a run.
-const SETTING_IDS = ["modelSel", "otherModel", "runnerSvc", "trackerSel", "linkDist", "frameGap", "splitChk", "divSearchChk"];
+const SETTING_IDS = ["modelSel", "otherModel", "runnerSvc", "trackerSel", "linkDist", "frameGap", "splitChk", "divSearchChk", "pixelSize", "frameInterval"];
 function hideRunSettingsNote() { $("runSettingsNote").hidden = true; }
 for (const id of SETTING_IDS) for (const ev of ["input", "change"]) $(id).addEventListener(ev, hideRunSettingsNote);
 function showRunSettings(j) {
@@ -532,6 +553,9 @@ function showRunSettings(j) {
   if (p.max_frame_gap != null) $("frameGap").value = p.max_frame_gap;
   if (p.allow_splitting != null) $("splitChk").checked = !!p.allow_splitting;
   $("divSearchChk").checked = !!p.division_search;
+  const cal = j.calibration || {};
+  $("pixelSize").value = cal.pixel_size_um != null ? cal.pixel_size_um : "";
+  $("frameInterval").value = cal.frame_interval_min != null ? cal.frame_interval_min : "";
   const ds = j.division_search;
   $("runSettingsNote").hidden = false;
   $("runSettingsNote").textContent = "These are the settings of the opened run." + (ds
@@ -552,6 +576,10 @@ async function openJob(jobId) {
     if (!trackRows.has(t)) trackRows.set(t, []);
     trackRows.get(t).push(i);
   }
+  try { tracksTable = (await svc.get_tracks_table({ job_id: jobId, _rkwargs: true })).tracks || []; }
+  catch (e) { tracksTable = []; console.error("tracks table", e); }
+  deriveMotion();
+  setupUnits();
   frameCache.clear(); selTrack = null; selSeg = null;
   renderStats(job.stats);
   showRunSettings(job);
@@ -560,8 +588,7 @@ async function openJob(jobId) {
   if (ds) $("divNote").textContent = `Division search: cell diameter ${ds.cell_diameter_px.toFixed(1)} px; daughters within ${ds.division_radius_px.toFixed(1)} px of the mother and at least ${ds.sister_min_distance_px.toFixed(1)} px apart; ${ds.divisions_cut} of ${ds.divisions_found} divisions found by the tracker were cut.`;
   $("welcome").hidden = true; $("resultsCard").hidden = false; $("viewerCard").hidden = false;
   $("slider").max = n - 1; $("slider").value = 0; cur = 0;
-  const metrics = c.columns.filter(k => !["frame", "label", "track_id", "segment_id", "bbox_y0", "bbox_x0", "bbox_y1", "bbox_x1"].includes(k));
-  $("metricSel").innerHTML = metrics.map(m => `<option ${m === "eccentricity" ? "selected" : ""}>${m}</option>`).join("");
+  setupMeasures(c.columns);
   renderSelection();
   await showFrame(0);
   setStatus("ok", `Showing run ${jobId} (${job.model_id}).`);
@@ -573,9 +600,15 @@ function renderStats(s) {
     ["Frames", s.n_frames], ["Tracks", s.n_tracks], ["Divisions", s.n_divisions],
     ["Cells (all frames)", s.n_cells_total],
     ["Cells / frame (mean)", (s.cells_per_frame.reduce((a, b) => a + b, 0) / s.n_frames).toFixed(1)],
-    ["Track duration (median, frames)", median(s.track_durations_frames || []).toFixed(0)],
+    // in frames: the number of frames a track spans (as before); with a frame interval: the time
+    // from its first to its last detection (TrackMate's TRACK_DURATION), so 12 frames read 330 min at 30 min
+    cal().frame_interval_min
+      ? [`Track duration (median, ${U().time})`, tracksTable.length ? fmtNum(median(tracksTable.map(t => Number(t.TRACK_DURATION))) * tScale()) : "—"]
+      : ["Track duration (median, frames)", median(s.track_durations_frames || []).toFixed(0)],
     ["Full-length tracks", s.full_length_tracks],
     ["CTC branches", s.n_branches],
+    [`Track mean speed (median, ${U().speed})`, moving().length ? fmtNum(median(moving().map(t => t.TRACK_MEAN_SPEED)) * vScale()) : "—"],
+    [`Track displacement (median, ${U().space})`, moving().length ? fmtNum(median(moving().map(t => t.TRACK_DISPLACEMENT)) * sScale()) : "—"],
   ];
   $("statsTiles").innerHTML = tiles.map(([k, v]) => `<div class="stat"><div class="v">${v}</div><div class="k">${k}</div></div>`).join("");
   $("cpfChart").innerHTML = lineChart([{ xs: s.cells_per_frame.map((_, i) => i), ys: s.cells_per_frame, color: "#0284c7" }], { xLabel: "frame", yLabel: "cells", h: 170 });
@@ -583,6 +616,7 @@ function renderStats(s) {
   $("divChart").innerHTML = s.divisions_per_frame
     ? frameBars(s.divisions_per_frame, { xLabel: "frame", yLabel: "divisions", h: 170 })
     : '<div class="empty">Not recorded for runs made before version 1.3.0.</div>';
+  renderTrackChart();
 }
 
 function frameBars(vals, { w = 520, h = 160, xLabel = "", yLabel = "" } = {}) {
@@ -606,7 +640,7 @@ function niceTicks(lo, hi, n = 4) {
   return out;
 }
 function fmtNum(v) { const a = Math.abs(v); return a >= 1e5 ? v.toExponential(1) : a >= 100 ? v.toFixed(0) : a >= 1 ? +v.toFixed(2) + "" : +v.toPrecision(2) + ""; }
-function lineChart(series, { w = 520, h = 160, xLabel = "", yLabel = "", vline = null, xmin = null, xmax = null } = {}) {
+function lineChart(series, { w = 520, h = 160, xLabel = "", yLabel = "", vline = null, xmin = null, xmax = null, gap = 1 } = {}) {
   const m = { l: 46, r: 10, t: 8, b: 28 };
   const allX = series.flatMap(s => s.xs), allY = series.flatMap(s => s.ys).filter(v => v != null && isFinite(v));
   if (!allY.length) return '<div class="empty">No data.</div>';
@@ -616,13 +650,13 @@ function lineChart(series, { w = 520, h = 160, xLabel = "", yLabel = "", vline =
   const X = v => m.l + (v - x0) / (x1 - x0) * (w - m.l - m.r), Y = v => h - m.b - (v - y0) / (y1 - y0) * (h - m.t - m.b);
   let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img">`;
   for (const t of niceTicks(y0, y1)) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="#e2e8f0"/><text x="${m.l - 4}" y="${Y(t) + 3}" text-anchor="end">${fmtNum(t)}</text>`;
-  for (const t of niceTicks(x0, x1, 6)) if (Number.isInteger(t)) s += `<text x="${X(t)}" y="${h - m.b + 13}" text-anchor="middle">${t}</text>`;
+  for (const t of niceTicks(x0, x1, 6)) if (gap !== 1 || Number.isInteger(t)) s += `<text x="${X(t)}" y="${h - m.b + 13}" text-anchor="middle">${fmtNum(t)}</text>`;
   s += `<line x1="${m.l}" x2="${w - m.r}" y1="${h - m.b}" y2="${h - m.b}" stroke="#94a3b8"/>`;
   s += `<text x="${(m.l + w - m.r) / 2}" y="${h - 3}" text-anchor="middle">${xLabel}</text><text x="10" y="${(m.t + h - m.b) / 2}" transform="rotate(-90 10 ${(m.t + h - m.b) / 2})" text-anchor="middle">${yLabel}</text>`;
   if (vline != null) s += `<line x1="${X(vline)}" x2="${X(vline)}" y1="${m.t}" y2="${h - m.b}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="3 2"/>`;
   for (const se of series) {
     let d = "", prev = null;
-    se.xs.forEach((x, i) => { const y = se.ys[i]; if (y == null) { prev = null; return; } d += (prev == null || x - prev > 1 ? "M" : "L") + X(x).toFixed(1) + " " + Y(y).toFixed(1) + " "; prev = x; });
+    se.xs.forEach((x, i) => { const y = se.ys[i]; if (y == null) { prev = null; return; } d += (prev == null || x - prev > gap * 1.0001 ? "M" : "L") + X(x).toFixed(1) + " " + Y(y).toFixed(1) + " "; prev = x; });
     s += `<path d="${d}" fill="none" stroke="${se.color}" stroke-width="${se.width || 1.8}" stroke-linejoin="round"/>`;
     if (se.dots) se.xs.forEach((x, i) => { if (se.ys[i] != null) s += `<circle cx="${X(x).toFixed(1)}" cy="${Y(se.ys[i]).toFixed(1)}" r="${x === vline ? 3.6 : 1.8}" fill="${se.color}"/>`; });
   }
@@ -770,21 +804,119 @@ function renderPlots() {
   if (selTrack == null || !job) return;
   const rows = (trackRows.get(selTrack) || []).slice().sort((a, b) => cells.frame[a] - cells.frame[b]);
   const segs = [...new Set(rows.map(ri => cells.segment_id[ri]))].sort((a, b) => a - b);
-  const mk = key => segs.map((s, k) => {
+  const ts = tScale();
+  const mk = (key, f) => segs.map((s, k) => {
     const rs = rows.filter(ri => cells.segment_id[ri] === s);
-    return { xs: rs.map(ri => cells.frame[ri]), ys: rs.map(ri => cells[key][ri]), color: SEG_COLORS[k % SEG_COLORS.length], dots: true };
+    return { xs: rs.map(ri => cells.frame[ri] * ts), ys: rs.map(ri => cells[key][ri] == null ? null : cells[key][ri] * f), color: SEG_COLORS[k % SEG_COLORS.length], dots: true };
   });
-  const opts = { xLabel: "frame", h: 140, w: 340, vline: cur, xmin: 0, xmax: job.n_frames - 1 };
-  const m = $("metricSel").value;
-  $("metricChart").innerHTML = lineChart(mk(m), { ...opts, yLabel: m });
-  $("intChart").innerHTML = cells.mean_intensity ? lineChart(mk("mean_intensity"), { ...opts, yLabel: "mean intensity" }) : "";
-  $("areaChart").innerHTML = lineChart(mk("area"), { ...opts, yLabel: "area" });
+  const opts = { xLabel: ts === 1 ? "frame" : `time (${U().time})`, h: 140, w: 340, vline: cur * ts, xmin: 0, xmax: (job.n_frames - 1) * ts, gap: ts };
+  $("measureCharts").innerHTML = MEASURES.filter(m => shown.has(m.key) && cells[m.key]).map(m =>
+    `<h3 style="margin-top:.6rem">${esc(measureLabel(m))}</h3>` + lineChart(mk(m.key, scaleOf(m.kind)), { ...opts, yLabel: m.key })).join("")
+    || '<div class="empty">Tick a measure above to plot it.</div>';
   const here = rows.filter(ri => cells.frame[ri] === cur);
-  $("curVals") && ($("curVals").innerHTML = here.length ? `<table class="mini"><tr><th>t=${cur}</th><th>area</th><th>mean int.</th><th>x, y</th></tr>` + here.map(ri =>
-    `<tr><td>seg ${cells.segment_id[ri]}</td><td class="n">${cells.area[ri]}</td><td class="n">${cells.mean_intensity ? fmtNum(cells.mean_intensity[ri]) : "—"}</td><td class="n">${cells.centroid_x[ri].toFixed(0)}, ${cells.centroid_y[ri].toFixed(0)}</td></tr>`).join("") + "</table>"
+  const sp = scaleOf("speed"), sl = scaleOf("length"), sa = scaleOf("area");
+  $("curVals") && ($("curVals").innerHTML = here.length ? `<table class="mini"><tr><th>t=${cur}</th><th>area (${U().area})</th><th>speed (${U().speed})</th><th>mean int.</th><th>x, y (${U().space})</th></tr>` + here.map(ri =>
+    `<tr><td>seg ${cells.segment_id[ri]}</td><td class="n">${fmtNum(cells.area[ri] * sa)}</td><td class="n">${cells.speed[ri] == null ? "—" : fmtNum(cells.speed[ri] * sp)}</td><td class="n">${cells.mean_intensity ? fmtNum(cells.mean_intensity[ri]) : "—"}</td><td class="n">${fmtNum(cells.centroid_x[ri] * sl)}, ${fmtNum(cells.centroid_y[ri] * sl)}</td></tr>`).join("") + "</table>"
     : `<div class="muted" style="font-size:.8rem">Not detected in frame ${cur}.</div>`);
 }
-$("metricSel").onchange = renderPlots;
+
+/* ---------------- motion, measures and units ---------------- */
+let tracksTable = [];            // TrackMate track features, pixels and frames
+let useCal = false;              // show the run's calibration (only when it has one)
+const shown = new Set(["speed", "displacement", "area", "mean_intensity"]);
+// Per-cell measures. speed and displacement are worked out here from the centroids:
+// speed = distance from the cell's previous position in its lineage (the mother's last
+// position for a daughter's first frame) / frames in between; displacement = distance
+// from where the track started. Units: px/frame and px, scaled by the calibration.
+let MEASURES = [];
+const KIND = { speed: "speed", displacement: "length", area: "area", centroid_x: "length", centroid_y: "length",
+  equivalent_diameter: "length", major_axis_length: "length", minor_axis_length: "length" };
+const LABEL = { speed: "Speed", displacement: "Displacement from track start", area: "Area", mean_intensity: "Mean intensity",
+  total_intensity: "Total intensity", min_intensity: "Min intensity", max_intensity: "Max intensity", std_intensity: "Intensity SD",
+  equivalent_diameter: "Equivalent diameter", major_axis_length: "Major axis", minor_axis_length: "Minor axis",
+  eccentricity: "Eccentricity", centroid_x: "Centroid x", centroid_y: "Centroid y" };
+function cal() { return (useCal && job && job.calibration) || {}; }
+function sScale() { return cal().pixel_size_um || 1; }
+function tScale() { return cal().frame_interval_min || 1; }
+function vScale() { return sScale() / tScale(); }
+function U() {
+  const sp = cal().pixel_size_um ? "µm" : "px", per = cal().frame_interval_min ? "min" : "frame";
+  return { space: sp, time: cal().frame_interval_min ? "min" : "frames", speed: `${sp}/${per}`, area: `${sp}²` };
+}
+function scaleOf(kind) { return kind === "speed" ? vScale() : kind === "length" ? sScale() : kind === "area" ? sScale() ** 2 : kind === "time" ? tScale() : 1; }
+function unitOf(kind) { const u = U(); return kind === "speed" ? u.speed : kind === "length" ? u.space : kind === "area" ? u.area : kind === "time" ? u.time : ""; }
+function measureLabel(m) { const u = unitOf(m.kind); return (LABEL[m.key] || m.key) + (u ? ` (${u})` : ""); }
+function deriveMotion() {
+  const n = cells.frame.length;
+  cells.speed = new Array(n).fill(null); cells.displacement = new Array(n).fill(null);
+  const parent = job.seg_parent || {};
+  for (const [, rows] of trackRows) {
+    const bySeg = new Map();
+    for (const ri of rows) { const s = cells.segment_id[ri]; if (!bySeg.has(s)) bySeg.set(s, []); bySeg.get(s).push(ri); }
+    for (const rs of bySeg.values()) rs.sort((a, b) => cells.frame[a] - cells.frame[b]);
+    const start = rows.slice().sort((a, b) => cells.frame[a] - cells.frame[b] || cells.segment_id[a] - cells.segment_id[b])[0];
+    const x0 = cells.centroid_x[start], y0 = cells.centroid_y[start];
+    for (const [s, rs] of bySeg) {
+      const p = parent[String(s)];
+      let prev = p && bySeg.has(p) ? bySeg.get(p)[bySeg.get(p).length - 1] : null;
+      for (const ri of rs) {
+        cells.displacement[ri] = Math.hypot(cells.centroid_x[ri] - x0, cells.centroid_y[ri] - y0);
+        if (prev != null) { const df = cells.frame[ri] - cells.frame[prev]; if (df > 0) cells.speed[ri] = Math.hypot(cells.centroid_x[ri] - cells.centroid_x[prev], cells.centroid_y[ri] - cells.centroid_y[prev]) / df; }
+        prev = ri;
+      }
+    }
+  }
+}
+function setupMeasures(columns) {
+  const skip = ["frame", "label", "track_id", "segment_id", "ctc_label", "bbox_y0", "bbox_x0", "bbox_y1", "bbox_x1"];
+  MEASURES = ["speed", "displacement", ...columns.filter(k => !skip.includes(k))].map(k => ({ key: k, kind: KIND[k] || "" }));
+  renderMeasureChecks();
+}
+function renderMeasureChecks() {
+  $("measureChecks").innerHTML = MEASURES.filter(m => cells[m.key]).map(m =>
+    `<label><input type="checkbox" data-measure="${esc(m.key)}" ${shown.has(m.key) ? "checked" : ""}/> ${esc(measureLabel(m))}</label>`).join("");
+  $("measureChecks").querySelectorAll("input[data-measure]").forEach(b => b.onchange = () => { b.checked ? shown.add(b.dataset.measure) : shown.delete(b.dataset.measure); renderPlots(); });
+}
+function setupUnits() {
+  const c = job.calibration;
+  useCal = false;
+  $("unitRow").hidden = !c;
+  if (!c) { $("unitSel").innerHTML = ""; return; }
+  const sp = c.pixel_size_um ? "µm" : "px", tm = c.frame_interval_min ? "min" : "frames";
+  $("unitSel").innerHTML = `<option value="px">px, frames</option><option value="cal">${sp}, ${tm}</option>`;
+  $("unitSel").value = "px";
+}
+$("unitSel").onchange = () => { useCal = $("unitSel").value === "cal"; renderStats(job.stats); renderMeasureChecks(); renderPlots(); };
+const TRACK_MEASURES = [
+  ["TRACK_MEAN_SPEED", "Mean speed", "speed"], ["TRACK_MEDIAN_SPEED", "Median speed", "speed"], ["TRACK_MAX_SPEED", "Max speed", "speed"],
+  ["TRACK_DISPLACEMENT", "Displacement (start to end)", "length"], ["TOTAL_DISTANCE_TRAVELED", "Total distance travelled", "length"],
+  ["CONFINEMENT_RATIO", "Confinement ratio", ""], ["TRACK_DURATION", "Duration", "time"]];
+$("trackMeasureSel").innerHTML = TRACK_MEASURES.map(([k, l]) => `<option value="${k}">${l}</option>`).join("");
+$("trackMeasureSel").onchange = () => renderTrackChart();
+// tracks with at least two detections: a lone detection has no speed or displacement
+function moving() { return tracksTable.filter(t => Number(t.NUMBER_SPOTS) >= 2); }
+function renderTrackChart() {
+  const [key, label, kind] = TRACK_MEASURES.find(m => m[0] === $("trackMeasureSel").value) || TRACK_MEASURES[0];
+  const f = scaleOf(kind), u = unitOf(kind);
+  const vals = moving().map(t => Number(t[key]) * f).filter(v => isFinite(v));
+  $("trackChart").innerHTML = vals.length ? histChart(vals, { xLabel: label + (u ? ` (${u})` : ""), yLabel: "tracks", h: 170 }) : '<div class="empty">No track with two or more detections.</div>';
+  $("trackNote").textContent = vals.length ? `${vals.length} tracks with two or more detections; median ${fmtNum(median(vals))}${u ? " " + u : ""}. TrackMate track features.` : "";
+}
+function histChart(vals, { w = 520, h = 160, xLabel = "", yLabel = "", bins = 24 } = {}) {
+  const m = { l: 46, r: 10, t: 8, b: 28 };
+  let lo = Math.min(...vals), hi = Math.max(...vals); if (hi === lo) hi = lo + 1;
+  const bw0 = (hi - lo) / bins, counts = new Array(bins).fill(0);
+  for (const v of vals) counts[Math.min(bins - 1, Math.floor((v - lo) / bw0))]++;
+  const y1 = Math.max(1, ...counts) * 1.08, bw = (w - m.l - m.r) / bins, Y = v => h - m.b - v / y1 * (h - m.t - m.b);
+  const X = v => m.l + (v - lo) / (hi - lo) * (w - m.l - m.r);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" role="img">`;
+  for (const t of niceTicks(0, y1)) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${Y(t)}" y2="${Y(t)}" stroke="#e2e8f0"/><text x="${m.l - 4}" y="${Y(t) + 3}" text-anchor="end">${fmtNum(t)}</text>`;
+  counts.forEach((c, i) => { if (c) s += `<rect x="${(m.l + i * bw + 0.5).toFixed(1)}" y="${Y(c).toFixed(1)}" width="${Math.max(1, bw - 1).toFixed(1)}" height="${(h - m.b - Y(c)).toFixed(1)}" rx="1" fill="#0284c7"><title>${fmtNum(lo + i * bw0)}–${fmtNum(lo + (i + 1) * bw0)}: ${c} track${c === 1 ? "" : "s"}</title></rect>`; });
+  for (const t of niceTicks(lo, hi, 5)) if (t >= lo && t <= hi) s += `<text x="${X(t)}" y="${h - m.b + 13}" text-anchor="middle">${fmtNum(t)}</text>`;
+  s += `<line x1="${m.l}" x2="${w - m.r}" y1="${h - m.b}" y2="${h - m.b}" stroke="#94a3b8"/>`;
+  s += `<text x="${(m.l + w - m.r) / 2}" y="${h - 3}" text-anchor="middle">${esc(xLabel)}</text><text x="10" y="${(m.t + h - m.b) / 2}" transform="rotate(-90 10 ${(m.t + h - m.b) / 2})" text-anchor="middle">${yLabel}</text>`;
+  return s + "</svg>";
+}
 
 $("slider").oninput = e => showFrame(Number(e.target.value)).catch(err => deferError("Frame failed", "Could not load the frame.", err));
 for (const id of ["showOutlines", "showTrail", "dimOthers", "zoomCell"]) $(id).onchange = () => fetchFrame(cur).then(f => draw(f, cur));
@@ -818,7 +950,10 @@ $("dlZip").onclick = async () => {
   catch (e) { showError("Download failed", "", e); setStatus("err", "Download failed."); }
 };
 async function dlText(key) {
-  try { const t = await svc.get_table({ job_id: job.job_id, name: key, _rkwargs: true }); saveBlob(t, key, "text/csv"); }
+  // in the shown units: a calibrated run shown in µm / min downloads its calibrated table
+  const calibrated = useCal && !!job.calibration;
+  try { const a = { job_id: job.job_id, name: key, _rkwargs: true }; if (calibrated) a.units = "calibrated";
+        const t = await svc.get_table(a); saveBlob(t, calibrated ? key.replace(".csv", "_calibrated.csv") : key, "text/csv"); }
   catch (e) { showError("Download failed", "", e); }
 }
 $("dlCells").onclick = () => dlText("cells.csv");
