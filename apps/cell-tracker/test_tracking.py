@@ -15,7 +15,6 @@ import pytest
 sys.path.insert(0, os.path.dirname(__file__))
 
 from export import ctc_segments, tables, to_csv, to_ctc, to_trackmate_xml  # noqa: E402
-from providers import fit_to_axes, normalize_provider, to_label_mask  # noqa: E402
 from tracking import TrackerParams, TrackingSession, solve_lap  # noqa: E402
 
 
@@ -332,55 +331,6 @@ def test_mask_validation():
         TrackingSession(TrackerParams()).add_frame(np.zeros((2, 10, 10), np.int32))
     with pytest.raises(ValueError):
         TrackerParams(tracker="nearest")
-
-
-def test_provider_spec_and_output_conversion():
-    assert normalize_provider(None) is None
-    spec = normalize_provider({"type": "model-runner", "model_id": "x"})
-    assert spec["service_id"] == "bioimage-io/model-runner"
-    with pytest.raises(ValueError):
-        normalize_provider({"type": "model-runner"})
-    with pytest.raises(ValueError):
-        normalize_provider({"type": "cellpose"})
-    assert to_label_mask(np.ones((1, 1, 4, 4), np.uint16)).shape == (4, 4)
-    prob = np.zeros((10, 10), np.float32)
-    prob[1:3, 1:3] = 0.9
-    prob[6:9, 6:9] = 0.8
-    assert to_label_mask(prob, threshold=0.5).max() == 2
-    with pytest.raises(ValueError):
-        to_label_mask(prob)
-
-
-def test_fit_to_axes_grid_channels_and_fixed():
-    img = np.arange(700 * 1100, dtype=np.float32).reshape(700, 1100)
-    axes = [
-        {"type": "batch"},
-        {"type": "channel", "channel_names": ["a", "b", "c"]},
-        {"id": "y", "type": "space", "size": {"min": 64, "step": 8}},
-        {"id": "x", "type": "space", "size": {"min": 64, "step": 8}},
-    ]
-    x = fit_to_axes(img, axes)
-    assert x.shape == (1, 3, 704, 1104)
-    assert np.array_equal(x[0, 2, :700, :1100], img)
-    # a fixed size larger than the image pads; smaller is refused
-    fixed = [
-        {"type": "batch"},
-        {"type": "channel", "channel_names": ["c"]},
-        {"id": "y", "size": 1024},
-        {"id": "x", "size": 1024},
-    ]
-    assert fit_to_axes(np.zeros((700, 900)), fixed).shape == (1, 1, 1024, 1024)
-    with pytest.raises(ValueError):
-        fit_to_axes(np.zeros((700, 1100)), fixed)
-    # no channel axis
-    assert fit_to_axes(
-        np.zeros((70, 70)),
-        [
-            {"type": "batch"},
-            {"id": "y", "size": {"min": 16, "step": 16}},
-            {"id": "x", "size": {"min": 16, "step": 16}},
-        ],
-    ).shape == (1, 80, 80)
 
 
 # ---------------------------------------------------------------- final ids

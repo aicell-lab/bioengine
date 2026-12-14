@@ -1,9 +1,9 @@
 """Cell Tracker — BioEngine app.
 
 Segments every frame of a 2D time-lapse with a BioImage Model Zoo model run by
-Model Runner (bioimage-io/model-runner), links the cells over time
-with the TrackMate-compatible tracker (bioimage-io/trackmate-tracker), and
-serves dataset statistics, per-cell measurements and per-frame views to its
+Model Runner (bioimage-io/model-runner), links the cells over time in this
+app with TrackMate's LAP and Kalman trackers (tracking.py; the LAP solve is
+laptrack's), and serves dataset statistics, per-cell measurements and per-frame views to its
 web page. The pure logic lives in core.py.
 """
 
@@ -24,7 +24,6 @@ from pydantic import Field
 
 SERVER_URL = "https://hypha.aicell.io"
 MODEL_RUNNER_ID = "bioimage-io/model-runner"
-TRACKER_ID = "bioimage-io/trackmate-tracker"
 # Result URLs are only downloaded from the server this app is connected to.
 _SERVER_HOST = SERVER_URL.split("://", 1)[1].split("/", 1)[0]
 SEG_CONCURRENCY = 2  # frames in flight at Model Runner
@@ -235,7 +234,7 @@ class CellTracker:
             "version": getattr(self, "_version", None),
             "uptime": time.time() - self.start_time,
             "model_runner": MODEL_RUNNER_ID,
-            "tracker": TRACKER_ID,
+            "linking": "in this app (TrackMate LAP and Kalman trackers)",
             "storage": self._store is not None,
             "keep_days": KEEP_DAYS,
             "max_file_bytes": MAX_FILE_BYTES,
@@ -438,10 +437,32 @@ class CellTracker:
             "(get_job: division_search) gives D, both factors and both limits. "
             "Off: linking is exactly as without this option.",
         ),
+        pixel_size_um: Optional[float] = Field(
+            None,
+            description="Optional: micrometres per pixel. Given, the page and the "
+            "calibrated tables (get_table units='calibrated', the zip's calibrated/ "
+            "folder) also show distances in um. Linking always works in pixels, so "
+            "max_link_distance stays in pixels.",
+        ),
+        frame_interval_min: Optional[float] = Field(
+            None,
+            description="Optional: minutes between frames. Given, times are also "
+            "shown in min and speeds per min.",
+        ),
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Segment every frame and link the cells. Returns a job id; poll get_job."""
+        import core
+
         uid = _caller(context)
+        from pydantic.fields import FieldInfo
+
+        # an unresolved Field(None) default (a caller without the app decorator) is None
+        if isinstance(pixel_size_um, FieldInfo):
+            pixel_size_um = None
+        if isinstance(frame_interval_min, FieldInfo):
+            frame_interval_min = None
+        calibration = core.check_calibration(pixel_size_um, frame_interval_min)
         ds = self._own_dataset(dataset_id, uid)
         if not ds["frames"]:
             raise ValueError("The dataset has no frames.")
@@ -524,6 +545,8 @@ class CellTracker:
         }
         if division_search:  # only when on, so an off run's record is 1.3.0's
             j["params"]["division_search"] = True
+        if calibration:  # only when given, so a run without one has 1.4.0's record
+            j["calibration"] = calibration
         self._jobs[job_id] = j
         self._datasets.pop(dataset_id, None)  # the job now holds the frames
         self._job_tasks[job_id] = self._spawn(self._run(job_id, save_inputs=True))
@@ -990,9 +1013,9 @@ class CellTracker:
 
             await asyncio.gather(*(one(i) for i in range(n)))
 
-            # ---- link with the TrackMate-compatible tracker (precomputed masks)
+            # ---- link the cells over time (TrackMate's LAP / Kalman trackers),
+            # in this replica: a worker thread, so the event loop stays free
             j["phase"] = "linking"
-            trk = await self._svc(TRACKER_ID)
             p = j["params"]
             session_kw = dict(
                 tracker=p["tracker"],
@@ -1006,48 +1029,10 @@ class CellTracker:
 
                 div = core.division_limits(masks)
                 session_kw["splitting_max_distance"] = div["division_radius_px"]
-            s = await trk.start_session(**session_kw)
-            sid = s["session_id"]
-            try:
-                for t in range(n):
-                    for attempt in range(3):
-                        try:
-                            await trk.add_frame(
-                                session_id=sid,
-                                mask=masks[t].astype(np.uint16),
-                                image=np.asarray(imgs[t]),
-                                frame=t,
-                            )
-                            break
-                        except Exception:
-                            if attempt == 2:
-                                raise
-                            await asyncio.sleep(3)
-                    j["frames_linked"] = t + 1
-                j["phase"] = "solving tracks"
-                g = dict(
-                    await trk.get_tracks(
-                        session_id=sid,
-                        include=["tracks", "segments", "spots", "edges"],
-                        export="ctc",
-                    )
-                )
-            finally:
-                try:
-                    await trk.end_session(session_id=sid, export=None)
-                except Exception:
-                    pass
             loop = asyncio.get_running_loop()
-            tables = {}
-            for k in ("tracks", "segments", "spots", "edges"):
-                tables[k] = await loop.run_in_executor(None, _resolve_table, g.get(k))
-            export = g.get("export") or {}
-            res_track = None
-            rt = export.get("res_track.txt") if hasattr(export, "get") else None
-            if rt is not None:
-                res_track = rt.get("text") if hasattr(rt, "get") else str(rt)
-                if res_track is None and hasattr(rt, "get") and rt.get("url"):
-                    res_track = await loop.run_in_executor(None, _fetch_text, rt["url"])
+            tables = await loop.run_in_executor(
+                None, _link_tables, masks, imgs, session_kw, j
+            )
 
             if div is not None:
                 import core
@@ -1068,7 +1053,7 @@ class CellTracker:
                 )
                 j["division_search"] = div
             j["phase"] = "measuring"
-            await loop.run_in_executor(None, self._finish, j, masks, tables, res_track)
+            await loop.run_in_executor(None, self._finish, j, masks, tables)
             if self._store is not None:
                 j["phase"] = "saving the results"
                 try:
@@ -1124,7 +1109,7 @@ class CellTracker:
                         j["_stored"] = True
                 self._trim_cache()
 
-    def _finish(self, j, masks, tables, _tracker_res_track) -> None:
+    def _finish(self, j, masks, tables) -> None:
         import numpy as np
         import core
 
@@ -1294,6 +1279,12 @@ class CellTracker:
             "tracks.csv",
             description="tracks.csv, cells.csv, segments.csv or res_track.txt.",
         ),
+        units: str = Field(
+            "px",
+            description="'px' (pixels and frames, always available) or 'calibrated' "
+            "(tracks.csv and cells.csv in the run's pixel_size_um / "
+            "frame_interval_min; converted columns carry their unit in the name).",
+        ),
         context: Optional[Dict[str, Any]] = None,
     ) -> str:
         """One result table as text (the page downloads only the table asked for)."""
@@ -1301,6 +1292,26 @@ class CellTracker:
         import core
 
         j = await self._done(job_id, uid)
+        if not isinstance(units, str):  # an unresolved Field default
+            units = "px"
+        if units not in ("px", "calibrated"):
+            raise ValueError("units must be 'px' or 'calibrated'")
+        if units == "calibrated":
+            cal = j.get("calibration")
+            if not cal:
+                raise ValueError(
+                    "This run has no calibration; start it with pixel_size_um "
+                    "or frame_interval_min to get calibrated tables."
+                )
+            if name == "tracks.csv":
+                return core.to_csv(
+                    core.calibrate_rows(
+                        [_plain(r) for r in j["_tracks"]], "tracks", cal
+                    )
+                )
+            if name == "cells.csv":
+                return core.to_csv(core.calibrate_rows(j["_cells"], "cells", cal))
+            raise ValueError("calibrated units exist for tracks.csv and cells.csv only")
         if name == "tracks.csv":
             return core.to_csv([_plain(r) for r in j["_tracks"]])
         if name == "cells.csv":
@@ -1337,6 +1348,55 @@ _SVC_RE = re.compile(
 # a zoo id, bare ("affable-shark") or with its collection ("bioimage-io/affable-shark")
 _MODEL_RE = re.compile(r"^(?:[a-z0-9][a-z0-9-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _HIDDEN = ("owner", "owner_hash", "frame_names", "heartbeat")
+
+
+def _link_tables(masks, imgs, session_kw, j=None) -> Dict[str, List[Dict[str, Any]]]:
+    """Link the label masks over time and return the tracker's tables.
+
+    Spots, edges, tracks and segments in pixels and frames, exactly as the
+    separate tracker app returned them up to 1.4.0: the same TrackerParams,
+    one add_frame per frame, then the global solve. The tables go through a
+    JSON round trip, which is what the large tables did on their way back
+    from that app, so every value has the type it had then.
+    """
+    import numpy as np
+    import export
+    from tracking import TrackerParams, TrackingSession
+
+    params = TrackerParams(
+        tracker=session_kw["tracker"],
+        max_link_distance=session_kw["max_link_distance"],
+        max_frame_gap=session_kw["max_frame_gap"],
+        gap_closing_max_distance=None,
+        allow_splitting=session_kw["allow_splitting"],
+        splitting_max_distance=session_kw.get("splitting_max_distance"),
+        allow_merging=False,
+        merging_max_distance=None,
+        kalman_initial_search_radius=None,
+    )
+    sess = TrackingSession(params)
+    for t in range(len(masks)):
+        sess.add_frame(
+            np.squeeze(masks[t].astype(np.uint16)),
+            t,
+            np.squeeze(np.asarray(imgs[t])),
+        )
+        if j is not None:
+            j["frames_linked"] = t + 1
+    if j is not None:
+        j["phase"] = "solving tracks"
+    tabs = export.tables(sess, 1.0, 1.0)
+    tabs = json.loads(json.dumps(tabs))
+    return {
+        k: [_plain(r) for r in _records(tabs.get(k))]
+        for k in ("tracks", "segments", "spots", "edges")
+    }
+
+
+def _records(v) -> List[Dict[str, Any]]:
+    import core
+
+    return core._as_records(v) if v else []
 
 
 def _ohash(uid: str) -> str:
@@ -1385,32 +1445,6 @@ def _fetch_npy(url: str):
         return np.load(io.BytesIO(fh.read()), allow_pickle=False)
 
 
-def _fetch_text(url: str) -> str:
-    import urllib.request
-
-    with urllib.request.urlopen(url, timeout=300) as fh:
-        return fh.read().decode()
-
-
-def _resolve_table(v) -> List[Dict[str, Any]]:
-    import urllib.request
-    import core
-
-    if v is None:
-        return []
-    if hasattr(v, "get") and not isinstance(v, list) and v.get("url"):
-        with urllib.request.urlopen(v["url"], timeout=300) as fh:
-            v = json.loads(fh.read())
-    if not isinstance(v, (list, dict)):
-        v = list(v)
-    if isinstance(v, dict):
-        v = dict(v)
-    return [
-        _plain(r)
-        for r in core._as_records(v if isinstance(v, (list, dict)) else list(v))
-    ]
-
-
 def _frame_pngs(image, mask, display) -> Dict[str, Any]:
     import numpy as np
     from PIL import Image
@@ -1446,6 +1480,20 @@ def _zip_results(j) -> bytes:
         z.writestr("tracks.csv", core.to_csv([_plain(r) for r in j["_tracks"]]))
         z.writestr("cells.csv", core.to_csv(j["_cells"]))
         z.writestr("segments.csv", core.to_csv([_plain(r) for r in j["_segments"]]))
+        cal = j.get("calibration")
+        if cal:  # the pixel tables above are unchanged; these are extra
+            z.writestr(
+                "calibrated/tracks.csv",
+                core.to_csv(
+                    core.calibrate_rows(
+                        [_plain(r) for r in j["_tracks"]], "tracks", cal
+                    )
+                ),
+            )
+            z.writestr(
+                "calibrated/cells.csv",
+                core.to_csv(core.calibrate_rows(j["_cells"], "cells", cal)),
+            )
         z.writestr(
             "run.json",
             json.dumps(
@@ -1460,6 +1508,7 @@ def _zip_results(j) -> bytes:
                         if j.get("division_search")
                         else {}
                     ),
+                    **({"calibration": cal} if cal else {}),
                 },
                 indent=1,
             ),

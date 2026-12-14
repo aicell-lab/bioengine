@@ -1,3 +1,0 @@
-# What the in-bundle suite needs beyond the CI image: the replica's own
-# runtime deps. CI installs this into a venv of this app's own.
--r requirements-entry.txt

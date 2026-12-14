@@ -1,5 +1,17 @@
-# numpy and scipy are inherited from the worker image (numpy 1.x); do not pin them
-# here, or a numpy 2.x overlay breaks the image's compiled modules.
+# Runtime deps of the Cell Tracker replica (Python 3.11).
+# numpy is inherited from the worker image (numpy 1.x); do not pin it to 2.x, or
+# the overlay breaks the image's compiled modules.
 tifffile==2024.8.30
 Pillow==10.4.0
 imagecodecs==2024.9.22
+# The linking (tracking.py): laptrack is the LAP solver. These are the pins the
+# separate tracker app ran with up to Cell Tracker 1.4.0, so the linking result
+# is the same; laptrack's own dependencies are pinned so a deploy is reproducible.
+laptrack==0.17.1
+numpy==1.26.4
+scipy==1.17.1
+pandas==3.0.6
+networkx==3.6.1
+scikit-image==0.26.0
+scikit-learn==1.9.1
+imageio==2.38.2
