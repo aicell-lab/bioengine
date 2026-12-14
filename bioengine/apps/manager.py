@@ -378,6 +378,19 @@ _REGISTRATION_NUDGE_MIN_ABSENT_S = 150.0
 # re-register (Hypha refusing it, a dead replica) is not asked every tick.
 _REGISTRATION_NUDGE_COOLDOWN_S = 600.0
 
+# What Ray Serve says when the proxy's code predates request_reregistration.
+_PROXY_LACKS_REREGISTRATION = (
+    "Tried to call a method 'request_reregistration' that does not exist"
+)
+
+
+def _last_line(text: str, limit: int = 300) -> str:
+    """The last non-empty line of an error's text, cut to ``limit`` chars."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line = lines[-1] if lines else ""
+    return line if len(line) <= limit else line[: limit - 3] + "..."
+
+
 # Grace and backoff for the artifact-manager resolution done at BOOT, which is
 # the only caller that opts into this wait. Every *later* call on a resolved
 # proxy is covered by _ReconnectingArtifactManager, which re-resolves on demand;
@@ -2685,10 +2698,21 @@ class AppsManager:
                 timeout=10.0,
             )
         except Exception as exc:
+            # A RayTaskError's text carries the replica's whole traceback, so
+            # only its last line is logged, once per cooldown.
+            text = str(exc)
+            if _PROXY_LACKS_REREGISTRATION in text:
+                self.logger.warning(
+                    f"The proxy of '{application_id}' cannot re-register: it was "
+                    f"deployed by a worker that predates the re-registration request. "
+                    f"Its service "
+                    f"stays unreachable until the app is redeployed."
+                )
+                return
             self.logger.error(
                 f"Could not ask the proxy of '{application_id}' to re-register "
-                f"({type(exc).__name__}: {exc}). Its service stays unreachable; "
-                f"the next request is in {_REGISTRATION_NUDGE_COOLDOWN_S:.0f}s."
+                f"({type(exc).__name__}: {_last_line(text)}). Its service stays "
+                f"unreachable; the next request is in {_REGISTRATION_NUDGE_COOLDOWN_S:.0f}s."
             )
 
     async def _verify_running_identities(

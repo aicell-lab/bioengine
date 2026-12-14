@@ -359,6 +359,74 @@ async def test_a_failing_nudge_does_not_break_the_monitor(clock) -> None:
     assert manager._registration_checks[APP_ID]["nudged_at"] is not None
 
 
+# The text of a RayTaskError raised by a replica: the replica's traceback,
+# then the exception line. Measured from a live worker whose app proxies were
+# deployed by an older worker version.
+_REPLICA_TRACEBACK = (
+    "ray::ServeReplica:demo:ProxyDeployment.handle_request() "
+    "(pid=1, ip=10.0.0.1)\n"
+    '  File "ray/serve/_private/replica.py", line 3042, in get_user_method_info\n'
+    "    raise RayServeException(\n"
+)
+
+
+def _fail_nudge_with(manager: AppsManager, text: str) -> None:
+    app_handle = MagicMock()
+    app_handle.request_reregistration.remote = AsyncMock(side_effect=RuntimeError(text))
+
+    async def call_with_reconnect(fn, *args, **kwargs):
+        return app_handle
+
+    manager.ray_cluster.call_with_reconnect = call_with_reconnect
+
+
+async def _nudge_once(manager: AppsManager, clock: _Clock) -> None:
+    for _ in range(5):
+        await _tick(manager, clock, manager_module._REGISTRATION_CHECK_INTERVAL_S)
+    assert manager._registration_checks[APP_ID]["nudged_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_without_the_method_is_logged_in_one_line(clock, caplog) -> None:
+    manager = _make_manager(self_report=True, hypha=NOT_FOUND)
+    _fail_nudge_with(
+        manager,
+        _REPLICA_TRACEBACK
+        + "ray.serve.exceptions.RayServeException: Tried to call a method "
+        "'request_reregistration' that does not exist. Available methods: "
+        "['__call__', 'get_status']",
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="test"):
+        await _nudge_once(manager, clock)
+
+    about_it = [r for r in caplog.records if "re-register" in r.getMessage()]
+    assert len(about_it) == 1
+    (record,) = about_it
+    assert record.levelno == logging.WARNING
+    assert "redeployed" in record.getMessage()
+    assert "\n" not in record.getMessage()
+    assert not any('File "' in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_any_other_nudge_failure_logs_only_the_last_line(clock, caplog) -> None:
+    manager = _make_manager(self_report=True, hypha=NOT_FOUND)
+    _fail_nudge_with(
+        manager, _REPLICA_TRACEBACK + "RuntimeError: the proxy refused\n\n"
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="test"):
+        await _nudge_once(manager, clock)
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    assert "RuntimeError: RuntimeError: the proxy refused)" in message
+    assert "\n" not in message
+    assert 'File "' not in message
+
+
 @pytest.mark.asyncio
 async def test_an_untracked_app_loses_its_record(clock) -> None:
     manager = _make_manager(self_report=True, hypha=NOT_FOUND)
