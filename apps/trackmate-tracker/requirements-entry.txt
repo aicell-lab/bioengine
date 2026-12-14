@@ -1,0 +1,15 @@
+# Runtime deps of the trackmate-tracker replica (Python 3.11).
+# laptrack is the LAP tracker; its own dependencies (scipy, pandas, networkx,
+# scikit-image, scikit-learn, pooch, click) come with it and are pinned below
+# so a deploy is reproducible.
+laptrack==0.17.1
+# The worker pins numpy 1.26.4; laptrack would otherwise pull numpy 2.
+numpy==1.26.4
+scipy==1.17.1
+pandas==3.0.6
+networkx==3.6.1
+scikit-image==0.26.0
+scikit-learn==1.9.1
+tifffile==2026.3.3
+imageio==2.38.2
+httpx==0.28.1
