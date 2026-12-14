@@ -36,6 +36,8 @@ class BioimageioPackage:
         self.latest_remote_modified = latest_remote_modified
         self.replica_id = replica_id
         self._lock_file: Optional[Path] = None
+        # Set by ModelCache._fallback_package when served from a local copy.
+        self.cache_fallback: Optional[dict] = None
 
     @staticmethod
     def _resolve_source(package_path: Path) -> str:
