@@ -1,7 +1,7 @@
 {
   "run": {
     "annotation-broker": 300,
-    "cell-tracker": 177,
+    "cell-tracker": 178,
     "model-finetune": 90,
     "model-runner": 22
   },

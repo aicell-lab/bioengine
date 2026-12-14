@@ -2410,3 +2410,68 @@ def test_the_page_offers_speed_and_displacement_and_names_no_second_app():
     assert '$("unitRow").hidden = !c;' in page
     assert "trackmate-tracker" not in page.lower()
     assert "TrackMate" in page  # its algorithm is credited
+
+
+def test_two_runs_never_link_at_the_same_time(ct_module, monkeypatch):
+    # The memory budget counts ONE linking run; a second waits for the first.
+    import threading
+    import time as _t
+
+    masks = _fixture_masks()
+    state = {"now": 0, "max": 0}
+    lock = threading.Lock()
+
+    def slow(m, imgs, kw, j=None):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+        _t.sleep(0.3)
+        with lock:
+            state["now"] -= 1
+        return _fixture("link12_div40")
+
+    monkeypatch.setattr(ct_module, "_link_tables", slow)
+    t = ct_module.CellTracker()
+
+    class H:
+        async def get_service(self, sid):
+            return object()
+
+    t._hypha, t._store = H(), None
+
+    async def seg(mr, model_id, img, spec, runner):
+        return masks[int(img.flat[0])]
+
+    monkeypatch.setattr(t, "_segment_frame", seg)
+
+    def job(jid):
+        return {
+            "job_id": jid,
+            "owner": "u",
+            "owner_hash": "h",
+            "state": "queued",
+            "phase": "queued",
+            "model_id": "m",
+            "model_runner": ct_module.MODEL_RUNNER_ID,
+            "model_spec": None,
+            "n_frames": len(masks),
+            "frames_segmented": 0,
+            "frames_linked": 0,
+            "params": {
+                "tracker": "lap",
+                "max_link_distance": 12.0,
+                "max_frame_gap": 2,
+                "allow_splitting": True,
+            },
+            "_images": [np.full(m.shape, i, np.uint16) for i, m in enumerate(masks)],
+        }
+
+    for jid in ("job-a", "job-b"):
+        t._jobs[jid] = job(jid)
+
+    async def both():
+        await asyncio.gather(t._run("job-a", False), t._run("job-b", False))
+
+    run(both())
+    assert [t._jobs[k]["state"] for k in ("job-a", "job-b")] == ["completed"] * 2
+    assert state["max"] == 1

@@ -45,8 +45,10 @@ MAX_ACTIVE_PER_USER = 2  # queued or running jobs per user
 #   ARRAY_BUDGET                                  1792 MiB
 #   one file being joined: chunks + joined copy    2 x 256 = 512 MiB
 #   building one results zip (_zip_lock: one)       600 MiB
+#   linking one run (_link_lock: one)             ~110 MiB (measured: 104 MiB
+#                                                  for 92 frames, 26562 cells)
 #   interpreter, numpy, laptrack, hypha-rpc       ~800 MiB
-#   total                                        ~3704 MiB < 4096 MiB
+#   total                                        ~3814 MiB < 4096 MiB
 ARRAY_BUDGET = 1792 * 1024 * 1024
 MAX_JOB_BYTES = 900 * 1024 * 1024  # one job: images + 2 uint16 label stacks
 MAX_ACTIVE_TOTAL = 3  # queued or running jobs on this replica
@@ -147,6 +149,7 @@ class CellTracker:
         # so an upload during the slow load cannot take the same room.
         self._reserved = 0
         self._zip_lock = asyncio.Lock()  # one results zip is built at a time
+        self._link_lock = asyncio.Lock()  # one run links at a time (memory budget)
         here = Path(__file__).parent
         # reported by ping, so a page can show which service version it talks to: the
         # worker sets the deployed version; the manifest is the fallback outside a worker
@@ -1030,9 +1033,10 @@ class CellTracker:
                 div = core.division_limits(masks)
                 session_kw["splitting_max_distance"] = div["division_radius_px"]
             loop = asyncio.get_running_loop()
-            tables = await loop.run_in_executor(
-                None, _link_tables, masks, imgs, session_kw, j
-            )
+            async with self._link_lock:  # one run links at a time (memory, above)
+                tables = await loop.run_in_executor(
+                    None, _link_tables, masks, imgs, session_kw, j
+                )
 
             if div is not None:
                 import core
