@@ -2475,3 +2475,17 @@ def test_two_runs_never_link_at_the_same_time(ct_module, monkeypatch):
     run(both())
     assert [t._jobs[k]["state"] for k in ("job-a", "job-b")] == ["completed"] * 2
     assert state["max"] == 1
+
+
+def test_a_calibrated_track_duration_is_first_to_last_detection_not_a_frame_count():
+    # 12 frames at 30 min span 330 min, not 12 x 30 = 360
+    import os
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    page = open(os.path.join(here, "frontend", "index.html")).read()
+    assert "median(tracksTable.map(t => Number(t.TRACK_DURATION))) * tScale()" in page
+    assert "median(s.track_durations_frames || []) * tScale()" not in page
+    assert (
+        '["Track duration (median, frames)", median(s.track_durations_frames || []).toFixed(0)]'
+        in page
+    )

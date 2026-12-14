@@ -600,7 +600,11 @@ function renderStats(s) {
     ["Frames", s.n_frames], ["Tracks", s.n_tracks], ["Divisions", s.n_divisions],
     ["Cells (all frames)", s.n_cells_total],
     ["Cells / frame (mean)", (s.cells_per_frame.reduce((a, b) => a + b, 0) / s.n_frames).toFixed(1)],
-    [`Track duration (median, ${U().time})`, fmtNum(median(s.track_durations_frames || []) * tScale())],
+    // in frames: the number of frames a track spans (as before); with a frame interval: the time
+    // from its first to its last detection (TrackMate's TRACK_DURATION), so 12 frames read 330 min at 30 min
+    cal().frame_interval_min
+      ? [`Track duration (median, ${U().time})`, tracksTable.length ? fmtNum(median(tracksTable.map(t => Number(t.TRACK_DURATION))) * tScale()) : "—"]
+      : ["Track duration (median, frames)", median(s.track_durations_frames || []).toFixed(0)],
     ["Full-length tracks", s.full_length_tracks],
     ["CTC branches", s.n_branches],
     [`Track mean speed (median, ${U().speed})`, moving().length ? fmtNum(median(moving().map(t => t.TRACK_MEAN_SPEED)) * vScale()) : "—"],
