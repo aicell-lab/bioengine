@@ -10,7 +10,7 @@ manifest declares. These arms pin that contract:
 * a verified copy is served, from a separate ``.fallback`` dir, and the record
   names every served file's sha256 and the model version;
 * a copy whose declared file differs by one byte is REFUSED;
-* a file the manifest declares no hash for is not served;
+* a file the manifest declares no hash for is served but reported UNVERIFIED;
 * with the flag off, the original failure propagates unchanged;
 * another app's cache is read, never written.
 """
@@ -117,10 +117,15 @@ def test_verified_copy_is_served_with_hashes_and_version(tmp_path, monkeypatch):
     assert rec["rdf_version"] == "1.2" and rec["artifact_version"] == "v0"
     served = {f["name"]: f["sha256"] for f in rec["files"]}
     assert served == {n: _sha(FILES[n]) for n in ("rdf.yaml", "weights.pt", "unet.py")}
-    assert rec["excluded_undeclared"] == ["documentation.md"]
+    assert rec["all_files_verified"] is False
+    (u,) = rec["unverified_files"]
+    assert u["name"] == "documentation.md" and u["sha256"] == _sha(
+        FILES["documentation.md"]
+    )
     serve_dir = Path(rec["served_dir"])
     assert serve_dir.name == MODEL and serve_dir.parent.name == ".fallback"
-    assert not (serve_dir / "documentation.md").exists()
+    # served (the RDF loader needs it) but never counted as verified
+    assert (serve_dir / "documentation.md").read_bytes() == FILES["documentation.md"]
     for name, sha in served.items():
         assert _sha((serve_dir / name).read_bytes()) == sha
     assert pkg.source == str(serve_dir / "rdf.yaml")

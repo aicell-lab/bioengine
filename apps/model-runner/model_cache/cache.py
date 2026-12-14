@@ -1074,8 +1074,10 @@ class ModelCache:
     # A file is served only if its sha256 equals the sha256 the Zoo's own
     # manifest declares for it (the manifest endpoint does not touch the file
     # store, so it still answers during a file-store outage). Files the
-    # manifest declares no sha256 for are NOT served -- they cannot be shown to
-    # be the Zoo's bytes -- and are listed under ``excluded_undeclared``.
+    # manifest declares no sha256 for (typically covers and documentation) are
+    # served too, because the RDF loader refuses a package without them, but
+    # they are listed under ``unverified_files`` and ``all_files_verified`` is
+    # then False.
     # The RDF itself must be declared (``manifest.file_sha256``) and match.
     _FALLBACK_REMOTE_DOWN_SEC = 120.0
 
@@ -1197,7 +1199,13 @@ class ModelCache:
             if not p.is_file() or any(part.startswith(".") for part in rel.split("/")):
                 continue
             if rel not in declared:
-                undeclared.append(rel)
+                undeclared.append(
+                    {
+                        "name": rel,
+                        "sha256": self._sha256_of(p),
+                        "bytes": p.stat().st_size,
+                    }
+                )
                 continue
             sha = self._sha256_of(p)
             if sha != declared[rel]:
@@ -1257,6 +1265,12 @@ class ModelCache:
         def build() -> List[dict]:
             tmp_dir.mkdir(parents=True, exist_ok=True)
             served = []
+            for f in check["undeclared"]:
+                # Copied because the RDF loader refuses a package whose covers /
+                # documentation do not exist; reported as UNVERIFIED.
+                dst = tmp_dir / f["name"]
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src / f["name"], dst)
             for f in check["files"]:
                 dst = tmp_dir / f["name"]
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1286,6 +1300,22 @@ class ModelCache:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
         latest = await self._get_latest_remote_modified_time(serve_dir)
+
+        def agreement() -> Dict[str, int]:
+            # Independent downloads of the same file by other apps on this node.
+            # Corroboration, not proof: none of them is the Zoo's declared hash.
+            out: Dict[str, int] = {}
+            for root in self._fallback_candidate_roots():
+                other = root / model_id
+                if other.resolve() == src.resolve():
+                    continue
+                for u in check["undeclared"]:
+                    q = other / u["name"]
+                    if q.is_file() and self._sha256_of(q) == u["sha256"]:
+                        out[u["name"]] = out.get(u["name"], 0) + 1
+            return out
+
+        agree = await asyncio.to_thread(agreement)
         record = {
             "cache_fallback": True,
             "model_id": model_id,
@@ -1297,7 +1327,15 @@ class ModelCache:
             "verified_against": "sha256 declared in the Zoo manifest (bioimage-io/"
             f"{model_id}, metadata endpoint)",
             "files": served,
-            "excluded_undeclared": check["undeclared"],
+            "all_files_verified": not check["undeclared"],
+            "unverified_files": [
+                {
+                    **u,
+                    "reason": "the Zoo manifest declares no sha256 for this file",
+                    "same_sha256_in_other_node_caches": agree.get(u["name"], 0),
+                }
+                for u in check["undeclared"]
+            ],
             "missing_declared": sorted(n for n in declared if not (src / n).is_file()),
             "at": time.time(),
         }
@@ -1306,12 +1344,17 @@ class ModelCache:
             f"verified against the Zoo manifest from {src} "
             f"(rdf {version_info['rdf_version']}, artifact "
             f"{version_info['artifact_version']}, last_modified "
-            f"{version_info['artifact_last_modified']}); excluded undeclared "
-            f"{check['undeclared']}; reason: {remote_error}"
+            f"{version_info['artifact_last_modified']}); UNVERIFIED (no Zoo sha256) "
+            f"{[u['name'] for u in check['undeclared']]}; reason: {remote_error}"
         )
         for f in served:
             logger.warning(
-                f"🛟   {model_id} {f['name']} sha256={f['sha256']} bytes={f['bytes']}"
+                f"🛟   {model_id} {f['name']} sha256={f['sha256']} bytes={f['bytes']} verified"
+            )
+        for u in record["unverified_files"]:
+            logger.warning(
+                f"🛟   {model_id} {u['name']} sha256={u['sha256']} bytes={u['bytes']} "
+                f"UNVERIFIED (agrees with {u['same_sha256_in_other_node_caches']} other node caches)"
             )
         self._remote_down_until = time.time() + self._FALLBACK_REMOTE_DOWN_SEC
         package = BioimageioPackage(
