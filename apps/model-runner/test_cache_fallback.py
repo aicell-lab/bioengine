@@ -123,7 +123,10 @@ def test_verified_copy_is_served_with_hashes_and_version(tmp_path, monkeypatch):
         FILES["documentation.md"]
     )
     serve_dir = Path(rec["served_dir"])
-    assert serve_dir.name == MODEL and serve_dir.parent.name == ".fallback"
+    assert (
+        serve_dir.parent.name == MODEL and serve_dir.parent.parent.name == ".fallback"
+    )
+    assert serve_dir.name == str(_manifest()["last_modified"])
     # served (the RDF loader needs it) but never counted as verified
     assert (serve_dir / "documentation.md").read_bytes() == FILES["documentation.md"]
     for name, sha in served.items():
@@ -216,3 +219,81 @@ def test_declared_sha256_reads_spec_0_4_architecture():
         }
     }
     assert ModelCache.declared_sha256(m) == {"w.pt": "ab", "net.py": "cd"}
+
+
+def _two_replicas(build):
+    """Two ModelCache instances on one disk: separate in-process locks, like
+    two Entry replicas."""
+
+    async def go():
+        a, b = await build(), await build()
+        return a, b
+
+    return go
+
+
+def test_concurrent_requests_all_succeed_on_one_serving_copy(tmp_path, monkeypatch):
+    # 2.11.30-dev5: concurrent requests failed with
+    # "[Errno 39] Directory not empty: .fallback/.tmp_<id>_<n> -> .fallback/<id>"
+    # (row 1631, measured by the Tracking app on KTH, 4 failures 15:02-15:44Z).
+    build, _ = _make_cache(tmp_path, monkeypatch, flag=True)
+
+    async def go():
+        a, b = await build(), await build()
+        calls = [
+            c.get_model_package(MODEL, stage=False, allow_unpublished=False)
+            for c in (a, b, a, b, a, b, a, b)
+        ]
+        return await asyncio.gather(*calls)
+
+    pkgs = _run(go())
+    dirs = {p.cache_fallback["served_dir"] for p in pkgs}
+    assert len(dirs) == 1
+    serve_dir = Path(dirs.pop())
+    for name, data in FILES.items():
+        assert (serve_dir / name).read_bytes() == data
+    # no tmp copy is left behind
+    assert [p.name for p in serve_dir.parent.iterdir()] == [serve_dir.name]
+
+
+def test_a_second_request_reuses_the_copy_without_touching_it(tmp_path, monkeypatch):
+    build, _ = _make_cache(tmp_path, monkeypatch, flag=True)
+
+    async def go():
+        c = await build()
+        p1 = await c.get_model_package(MODEL, stage=False, allow_unpublished=False)
+        ino = {
+            n: (Path(p1.cache_fallback["served_dir"]) / n).stat().st_ino for n in FILES
+        }
+        p2 = await c.get_model_package(MODEL, stage=False, allow_unpublished=False)
+        ino2 = {
+            n: (Path(p2.cache_fallback["served_dir"]) / n).stat().st_ino for n in FILES
+        }
+        return p1, p2, ino, ino2
+
+    p1, p2, ino, ino2 = _run(go())
+    assert p1.cache_fallback["reused_serving_copy"] is False
+    assert p2.cache_fallback["reused_serving_copy"] is True
+    assert ino == ino2  # same files: nothing was deleted or rebuilt under a reader
+    assert p2.cache_fallback["files"] == p1.cache_fallback["files"]
+
+
+def test_a_truncated_serving_copy_is_not_reused(tmp_path, monkeypatch):
+    build, _ = _make_cache(tmp_path, monkeypatch, flag=True)
+
+    async def go():
+        c = await build()
+        p1 = await c.get_model_package(MODEL, stage=False, allow_unpublished=False)
+        d = Path(p1.cache_fallback["served_dir"])
+        (d / "weights.pt").write_bytes(b"short")
+        return c, d
+
+    c, d = _run(go())
+    assert ModelCache._load_serving_record(d) is None
+
+    async def again():
+        return await c.get_model_package(MODEL, stage=False, allow_unpublished=False)
+
+    p = _run(again())  # rebuilt, not stuck on the damaged copy
+    assert p.cache_fallback["reused_serving_copy"] is False
+    assert (d / "weights.pt").read_bytes() == FILES["weights.pt"]
