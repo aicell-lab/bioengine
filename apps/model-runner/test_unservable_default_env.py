@@ -342,6 +342,12 @@ class _RealSmokeRuntimeHarness(_RuntimeHarness):
             _RUNTIME_CLS, "_run_inference_smoke_test", self
         )
         self._interpreter = _method_of(_RUNTIME_CLS, "_interpreter", self)
+        self._inference_child_env = _method_of(
+            _RUNTIME_CLS, "_inference_child_env", self
+        )
+
+    def _ensure_nodeps_overlay(self):
+        return None
 
     def _ensure_alt_venv(self, name: str) -> str:
         self.builds.append((name, self._gpu_lock.locked()))
@@ -384,6 +390,12 @@ class _SmokeHarness:
             _RUNTIME_CLS, "_run_inference_smoke_test", self
         )
         self._interpreter = _method_of(_RUNTIME_CLS, "_interpreter", self)
+        self._inference_child_env = _method_of(
+            _RUNTIME_CLS, "_inference_child_env", self
+        )
+
+    def _ensure_nodeps_overlay(self):
+        return None
 
     def _ensure_alt_venv(self, name: str) -> str:
         self.built.append(name)

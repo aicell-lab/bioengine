@@ -1663,7 +1663,7 @@ class RuntimeDeployment:
                 [sys.executable, "-c", script, str(rdf_path), summary_path],
                 capture_output=True,
                 text=True,
-                env=self._safe_subprocess_env(),
+                env=self._inference_child_env(None),
             )
             # Route child stdio through the replica's logger so
             # bioimageio's own log lines (progress, per-weight-format
@@ -1897,7 +1897,7 @@ class RuntimeDeployment:
                 [self._interpreter(python_env), "-c", script, rdf_path],
                 capture_output=True,
                 text=True,
-                env=self._safe_subprocess_env(),
+                env=self._inference_child_env(python_env),
                 timeout=600,
             )
         except subprocess.TimeoutExpired:
@@ -1975,7 +1975,7 @@ class RuntimeDeployment:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             pass_fds=(w_fd,),
-            env=self._safe_subprocess_env(),
+            env=self._inference_child_env(python_env),
             text=True,
         )
         os.close(w_fd)
@@ -2169,6 +2169,99 @@ class RuntimeDeployment:
             (target / ".ready").write_text("")
             logger.info(f"✅ [{name}] Inference venv ready at {target}")
         return str(python)
+
+    def _ensure_nodeps_overlay(self) -> Optional[str]:
+        """Directory of ``requirements-runtime-nodeps.txt``, installed once with
+        ``--no-deps``, or ``None`` when there is nothing to install or it could
+        not be built.
+
+        These are packages whose DECLARED dependencies cannot be resolved
+        against the runtime's pins (empanada-dl declares ``numpy==1.22``) but
+        whose imported code needs nothing the runtime lacks. They go into a
+        separate ``--target`` directory on the shared HOME, keyed on the
+        requirement lines like the alternate venvs, rather than into the
+        replica's venv: the venv is Ray's shared runtime_env and is not this
+        deployment's to modify.
+
+        FAILS OPEN. A failed build logs and returns ``None``; every model that
+        does not import these packages runs exactly as before, and one that
+        does fails the way it did before this existed.
+        """
+        import fcntl
+        import shutil
+        import subprocess
+        import sys
+
+        req = Path(__file__).parent / "requirements-runtime-nodeps.txt"
+        if not req.exists():
+            return None
+        cached = getattr(self, "_nodeps_overlay", None)
+        if cached is not None:
+            return cached or None
+        root = Path(os.environ.get("HOME", "/tmp")) / ".model-runner-envs"
+        target = root / _alt_venv_dirname("nodeps", req.read_bytes())
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            if not (target / ".ready").exists():
+                with open(root / ".nodeps.lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    if not (target / ".ready").exists():
+                        if target.exists():
+                            shutil.rmtree(target, ignore_errors=True)
+                        logger.info(
+                            f"📦 [nodeps] Installing --no-deps overlay at {target}"
+                        )
+                        subprocess.run(
+                            [
+                                sys.executable,
+                                "-m",
+                                "pip",
+                                "install",
+                                "--no-deps",
+                                "--target",
+                                str(target),
+                                "-r",
+                                str(req),
+                            ],
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                            timeout=600,
+                        )
+                        (target / ".ready").write_text("")
+                        logger.info(f"✅ [nodeps] Overlay ready at {target}")
+        except Exception as e:
+            err = getattr(e, "stderr", None) or str(e)
+            logger.warning(
+                f"⚠️ [nodeps] Could not build the --no-deps overlay ({type(e).__name__}: "
+                f"{str(err)[-500:]}); models that need it will fail as before."
+            )
+            shutil.rmtree(target, ignore_errors=True)
+            self._nodeps_overlay = ""
+            return None
+        self._nodeps_overlay = str(target)
+        return self._nodeps_overlay
+
+    def _inference_child_env(self, python_env: Optional[str]) -> Dict[str, str]:
+        """Environment of an inference child: the scrubbed env, plus the
+        ``--no-deps`` overlay on ``PYTHONPATH`` when the child runs in the
+        DEFAULT environment. An alternate venv (``python_env``) gets nothing
+        added: its interpreter is a different stack, and the overlay was
+        measured against this one.
+
+        APPENDED to ``PYTHONPATH``, not prepended, so the overlay can only
+        supply a module the environment lacks and never shadow one it has.
+        """
+        env = self._safe_subprocess_env()
+        if python_env:
+            return env
+        overlay = self._ensure_nodeps_overlay()
+        if overlay:
+            existing = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = (
+                f"{existing}{os.pathsep}{overlay}" if existing else overlay
+            )
+        return env
 
     async def predict_from_disk(
         self,
