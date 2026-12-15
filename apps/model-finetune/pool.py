@@ -1313,6 +1313,166 @@ def uniform_soup(
     return acc
 
 
+# The merge rules ``aggregate()`` can apply, recorded in every community manifest
+# and merge record under ``rule``. "gated" is the historical rule and the default:
+# greedy admission on split A into a soup whose members ACCUMULATE across merges.
+# The other three are ROUND rules: the members of the published model are this
+# merge's own contributions only, and the previous head is the model they trained
+# from, not a set of members that carries forward.
+#   "fedavg"       uniform mean of this merge's contributions, no gate
+#                  (FedAvg with equal site weights).
+#   "ties"         TIES (Yadav et al. 2023) of this merge's contributions,
+#                  measured against the incoming head.
+#   "gated_round"  the gated rule restricted to this merge's contributions, with
+#                  the incoming head's split-A score as the bar.
+MERGE_RULES = ("gated", "fedavg", "ties", "gated_round")
+ROUND_RULES = frozenset({"fedavg", "ties", "gated_round"})
+# Fixed TIES settings, the paper's defaults: keep the top 20 % of each tensor's
+# task-vector entries by magnitude, then add the merged vector at full weight.
+TIES_DEFAULT_K = 0.2
+TIES_DEFAULT_LAMBDA = 1.0
+
+
+def ties_trim(delta: Any, k: float) -> Any:
+    """Per-tensor top-``k`` magnitude trim of a flat task vector.
+
+    Keeps the ``max(1, round(n * k))`` largest-magnitude entries and zeroes the
+    rest. Ties at the threshold are kept, so slightly more than that count can
+    survive. This matches the stacked, all-members-at-once formulation exactly
+    (``test_ties_matches_the_stacked_reference``).
+    """
+    import torch
+
+    n = delta.numel()
+    kk = max(1, int(round(n * k)))
+    mag = delta.abs()
+    thr = mag.kthvalue(n - kk + 1).values
+    return torch.where(mag >= thr, delta, torch.zeros_like(delta))
+
+
+def ties_merge(
+    loaders: Sequence[Callable[[], Dict[str, Any]]],
+    *,
+    incoming: Callable[[], Dict[str, Any]],
+    base: Optional[Dict[str, Any]],
+    k: float = TIES_DEFAULT_K,
+    lam: float = TIES_DEFAULT_LAMBDA,
+    member_non_learned: Optional[List[Dict[str, float]]] = None,
+) -> Dict[str, Any]:
+    """TIES merge of ``loaders`` against the ``incoming`` model.
+
+    Task vector = member minus incoming, on learned floating-point tensors only.
+    Per tensor: trim to the top ``k`` by magnitude (``ties_trim``), elect each
+    entry's sign as the sign of the sum of the trimmed values, then take the mean
+    over only the members whose trimmed value is non-zero and agrees with the
+    elected sign. The result is incoming + ``lam`` * merged.
+
+    Non-learned keys are carried from the pool's base commitment, exactly as
+    ``uniform_soup`` carries them, so a TIES head and a FedAvg head of the same pool
+    record the same ``diam_labels``.
+
+    It streams in TWO passes over the members, one for the election and one for the
+    disjoint mean, so at most one member is resident at a time. Peak memory is the
+    incoming model plus three float32 accumulators plus one member, independent of
+    the member count. The member cache makes the second pass a disk read, not a
+    second download.
+    """
+    import torch
+
+    if not loaders:
+        raise ValueError("ties_merge requires at least one state_dict")
+    if not 0.0 < float(k) <= 1.0:
+        raise ValueError(f"ties_merge k must be in (0, 1], got {k!r}")
+    commitment = assert_base_commitment(base)
+    base_non_learned = commitment["non_learned"]
+
+    inc = incoming()
+    _assert_commitment_keys(inc, commitment, "ties_merge incoming model")
+    carried: Dict[str, Any] = {}
+    for key in sorted(inc):
+        if not is_non_weight_param(key):
+            continue
+        if key not in base_non_learned:
+            raise ValueError(
+                f"this pool's base commitment carries no value for non-learned key "
+                f"{key!r}, so the merge cannot say what the published checkpoint "
+                f"should hold for it"
+            )
+        carried[key] = torch.full_like(inc[key], float(base_non_learned[key]))
+    learned = [
+        key
+        for key in sorted(inc)
+        if key not in carried and torch.is_floating_point(inc[key])
+    ]
+    passthrough = {
+        key: inc[key].clone()
+        for key in inc
+        if key not in carried and key not in learned
+    }
+    inc_f = {key: inc[key].detach().float().reshape(-1) for key in learned}
+    dtypes = {key: inc[key].dtype for key in learned}
+    shapes = {key: inc[key].shape for key in learned}
+    del inc
+
+    # Pass 1: sum of trimmed task vectors, whose sign is the elected sign.
+    elect = {key: torch.zeros_like(inc_f[key]) for key in learned}
+    for index, load in enumerate(loaders):
+        sd = load()
+        _assert_commitment_keys(sd, commitment, f"ties_merge member {index}")
+        if member_non_learned is not None:
+            member_non_learned.append(
+                {
+                    key: float(sd[key].detach().reshape(-1)[0])
+                    for key in sorted(sd)
+                    if is_non_weight_param(key)
+                }
+            )
+        for key in learned:
+            delta = sd[key].detach().float().reshape(-1) - inc_f[key]
+            elect[key] += ties_trim(delta, k)
+        del sd
+    for key in learned:
+        elect[key] = torch.sign(elect[key])
+
+    # Pass 2: disjoint mean over the entries that agree with the elected sign.
+    num = {key: torch.zeros_like(inc_f[key]) for key in learned}
+    cnt = {key: torch.zeros_like(inc_f[key]) for key in learned}
+    for load in loaders:
+        sd = load()
+        for key in learned:
+            trimmed = ties_trim(sd[key].detach().float().reshape(-1) - inc_f[key], k)
+            agree = (torch.sign(trimmed) == elect[key]) & (trimmed != 0)
+            num[key] += trimmed * agree
+            cnt[key] += agree
+        del sd
+
+    out: Dict[str, Any] = {}
+    for key in learned:
+        merged = num[key] / cnt[key].clamp(min=1)
+        out[key] = (
+            (inc_f[key] + float(lam) * merged).reshape(shapes[key]).to(dtypes[key])
+        )
+    out.update(passthrough)
+    out.update(carried)
+    return out
+
+
+def _assert_commitment_keys(
+    sd: Dict[str, Any], commitment: Dict[str, Any], who: str
+) -> None:
+    """Refuse a state_dict whose key set is not the pool's committed inventory."""
+    if not sd:
+        raise ValueError(f"{who} loaded an empty state_dict")
+    got_sha = key_set_digest(sd.keys())
+    if got_sha != commitment["key_set_sha256"] or len(sd) != int(
+        commitment["key_count"]
+    ):
+        raise ValueError(
+            f"{who} key set does not match this pool's base commitment: it has "
+            f"{len(sd)} keys, the commitment declares {commitment['key_count']}"
+        )
+
+
 # ── instance-segmentation metric (the gate + witness score) ──────────────────
 # Ported verbatim from the bioengine-paper analysis (single source of truth for
 # every figure): the greedy descending-IoU matcher is
