@@ -726,6 +726,65 @@ def test_a_re_upload_clears_the_record(tmp_path):
     )
 
 
+def test_a_record_from_another_runner_version_does_not_refuse(tmp_path, monkeypatch):
+    """Row 1651: HOME outlives a redeploy, so a record learned before a fix
+    that supplies the missing module refused the model for ever on the fixed
+    runner. The record is keyed on the runner version that learned it."""
+    rdf = _write_rdf(tmp_path, declares_env=True)
+    harness = _EntryHarness(tmp_path)
+    harness.model_cache.remote_modified["stupendous-sheep"] = 1_700_000_000.0
+    monkeypatch.setenv("HYPHA_ARTIFACT_VERSION", "2.11.29")
+    asyncio.run(
+        harness._note_unservable_environment(
+            "stupendous-sheep", str(rdf), 1_700_000_000.0, _EMPANADA_TAIL
+        )
+    )
+    records = json.loads(harness._unservable_path.read_text())
+    assert records["stupendous-sheep"]["runner_version"] == "2.11.29"
+
+    def refusal():
+        return asyncio.run(
+            harness._unservable_environment_error(
+                "stupendous-sheep", _rdf_dict(declares_env=True)
+            )
+        )
+
+    # Control: the version that learned it still refuses.
+    assert refusal() is not None
+    monkeypatch.setenv("HYPHA_ARTIFACT_VERSION", "2.11.30")
+    assert refusal() is None
+
+
+def test_a_record_written_before_the_version_field_does_not_refuse(
+    tmp_path, monkeypatch
+):
+    """Production HOMEs hold records with no ``runner_version``. They were
+    learned by an older runner, so on a runner that knows its version they
+    are not acted on."""
+    harness = _EntryHarness(tmp_path)
+    harness.model_cache.remote_modified["stupendous-sheep"] = 1_700_000_000.0
+    harness._unservable_path.write_text(
+        json.dumps(
+            {
+                "stupendous-sheep": {
+                    "latest_remote_modified": 1_700_000_000.0,
+                    "error": "ModuleNotFoundError: No module named 'empanada'",
+                    "recorded_at": 1.0,
+                }
+            }
+        )
+    )
+    monkeypatch.setenv("HYPHA_ARTIFACT_VERSION", "2.11.30")
+    assert (
+        asyncio.run(
+            harness._unservable_environment_error(
+                "stupendous-sheep", _rdf_dict(declares_env=True)
+            )
+        )
+        is None
+    )
+
+
 def test_a_failure_that_is_not_a_dependency_error_is_not_recorded(tmp_path):
     rdf = _write_rdf(tmp_path, declares_env=True)
     harness = _EntryHarness(tmp_path)

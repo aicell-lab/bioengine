@@ -4656,6 +4656,9 @@ class EntryDeployment:
             "latest_remote_modified": remote_modified,
             "error": dependency_error,
             "recorded_at": time.time(),
+            # The environment that failed is THIS runner version's. See
+            # ``_unservable_environment_error``.
+            "runner_version": os.environ.get("HYPHA_ARTIFACT_VERSION"),
         }
         if len(records) > self._UNSERVABLE_RECORD_LIMIT:
             ordered = sorted(
@@ -4768,6 +4771,16 @@ class EntryDeployment:
         if not remote_modified:
             return None
         if record.get("latest_remote_modified") != remote_modified:
+            return None
+        # A record describes the default environment of the runner version
+        # that learned it. HOME outlives a redeploy, so without this a record
+        # learned before a fix that SUPPLIES the missing module (row 1651:
+        # empanada for stupendous-sheep) refused the model for ever on the
+        # fixed runner. A record from another version (or one written before
+        # this field existed) measured a different environment: not acted on,
+        # and the next failed call on this version re-learns it if it still
+        # applies.
+        if record.get("runner_version") != os.environ.get("HYPHA_ARTIFACT_VERSION"):
             return None
         return _unservable_environment_refusal(
             model_id, str(record.get("error") or "a missing dependency")
