@@ -74,6 +74,118 @@ def _center_crop(chw: np.ndarray, size: int = 256) -> np.ndarray:
     return chw[:, top : top + ch, left : left + cw]
 
 
+# How many forward passes the sample search may spend before giving up. Each is
+# a CPU cellpose pass over one crop (seconds to tens of seconds), so this bounds
+# the extra build time a hard session can cost.
+SAMPLE_MAX_TRIES = 6
+# How many training images the search reads labels from. Labels are read only to
+# place crops; the search stops at the first crop whose mask is non-empty.
+SAMPLE_MAX_IMAGES = 20
+
+
+def _object_windows(label_hw: np.ndarray, size: int = 256, per_image: int = 2):
+    """Crop windows ``(top, left, h, w)`` centred on annotated objects.
+
+    Only objects whose bounding box fits inside a ``size`` crop are used, so the
+    crop holds at least one whole cell and a correct model has something to
+    find in it. Windows are clamped to the image and ordered by the object's
+    distance from the image centre, which keeps the choice deterministic.
+    """
+    lab = np.asarray(label_hw)
+    if lab.ndim != 2:
+        lab = np.squeeze(lab)
+    if lab.ndim != 2:
+        return []
+    h, w = lab.shape
+    ch, cw = min(size, h), min(size, w)
+    ids = [int(i) for i in np.unique(lab) if i != 0]
+    found = []
+    for i in ids:
+        ys, xs = np.nonzero(lab == i)
+        if ys.size == 0:
+            continue
+        if ys.max() - ys.min() + 1 > ch or xs.max() - xs.min() + 1 > cw:
+            continue
+        cy, cx = (ys.min() + ys.max()) / 2.0, (xs.min() + xs.max()) / 2.0
+        top = int(min(max(round(cy - ch / 2.0), 0), h - ch))
+        left = int(min(max(round(cx - cw / 2.0), 0), w - cw))
+        found.append(((cy - h / 2.0) ** 2 + (cx - w / 2.0) ** 2, top, left))
+    found.sort()
+    windows = []
+    for _, top, left in found:
+        win = (top, left, ch, cw)
+        if win not in windows:
+            windows.append(win)
+        if len(windows) >= per_image:
+            break
+    return windows
+
+
+def _sample_candidates(train_images, train_labels, size: int = 256):
+    """Yield ``(description, chw_crop)`` sample candidates, cheapest first.
+
+    The first candidate is the historical one -- the centre crop of the first
+    training image -- so a session that exported before still exports the same
+    test tensors. The rest are crops centred on annotated objects of the
+    session's own training labels. A centre crop can fall entirely inside one
+    large cell (measured on an EM kidney session: 256 px inside a cell, mask
+    all zero), and a zero output is refused by bioimageio.spec ("Output values
+    are too small for reliable testing"), so the label-guided crops are what
+    make such a session exportable at all.
+    """
+    images = list(train_images or [])
+    labels = list(train_labels or [])
+    if not images:
+        return
+    yield "centre crop of train image 0", _center_crop(
+        _to_chw3(_load_array(images[0])), size
+    )
+    for k, (img_path, lab_path) in enumerate(
+        zip(images[:SAMPLE_MAX_IMAGES], labels[:SAMPLE_MAX_IMAGES])
+    ):
+        try:
+            lab = _load_array(lab_path)
+        except Exception as e:  # an unreadable label only skips this image
+            print(f"sample search: label {k} unreadable: {e}", flush=True)
+            continue
+        windows = _object_windows(lab, size)
+        if not windows:
+            continue
+        chw = _to_chw3(_load_array(img_path))
+        for top, left, ch, cw in windows:
+            if chw.shape[1:] != np.squeeze(lab).shape:
+                break  # image and label disagree; do not guess an alignment
+            yield (
+                f"train image {k}, object crop at y={top} x={left}",
+                chw[:, top : top + ch, left : left + cw],
+            )
+
+
+def _pick_sample(candidates, forward, max_tries: int = SAMPLE_MAX_TRIES):
+    """Run ``forward`` on candidates until one yields a non-empty mask.
+
+    Returns ``(description, input_chw, output)`` where ``output`` is the
+    float32 ``(1, H, W)`` array ``forward`` returned. Raises a plain
+    ``RuntimeError`` naming every crop tried when none finds an object, instead
+    of letting the package reach the spec check with an all-zero test tensor.
+    """
+    tried = []
+    for desc, chw in candidates:
+        if len(tried) >= max_tries:
+            break
+        out = np.asarray(forward(chw[None].astype(np.float32)), dtype=np.float32)
+        n = len(np.unique(out)) - (1 if (out == 0).any() else 0)
+        tried.append(f"{desc}: {n} objects")
+        print(f"sample search: {tried[-1]}", flush=True)
+        if n > 0:
+            return desc, chw, out
+    raise RuntimeError(
+        "Could not find a test sample on which the model segments anything, so "
+        "the package would carry an all-zero test output, which BioImage.IO "
+        f"refuses. Tried {len(tried)} crop(s): " + "; ".join(tried)
+    )
+
+
 def _cite():
     return [
         {
@@ -288,9 +400,6 @@ def main(session_id: str, export_dir: str) -> None:
     shutil.copy(str(ckpt), pkg_dir / "model_weights.pth")
     shutil.copy(str(HERE / "cellpose_model.py"), pkg_dir / "model.py")
 
-    input_chw = _center_crop(_to_chw3(_load_array(params["train_images"][0])))
-    input_sample = input_chw[None].astype(np.float32)  # (1, 3, H, W)
-
     sys.path.insert(0, str(HERE))
     from cellpose_model import CellposeSAMWrapper
 
@@ -310,9 +419,18 @@ def main(session_id: str, export_dir: str) -> None:
     )
     wrapper.load_state_dict(torch.load(str(ckpt), map_location="cpu"))
     wrapper.eval()
-    with torch.no_grad():
-        out = wrapper(torch.from_numpy(input_sample).float())
-    output_sample = out.detach().cpu().numpy().astype(np.float32)  # (1, H, W)
+
+    def _forward(batch: np.ndarray) -> np.ndarray:
+        with torch.no_grad():
+            out = wrapper(torch.from_numpy(batch).float())
+        return out.detach().cpu().numpy().astype(np.float32)  # (1, H, W)
+
+    sample_desc, input_chw, output_sample = _pick_sample(
+        _sample_candidates(params.get("train_images"), params.get("train_labels")),
+        _forward,
+    )
+    print(f"sample: {sample_desc}", flush=True)
+    input_sample = input_chw[None].astype(np.float32)  # (1, 3, H, W)
 
     np.save(pkg_dir / "input_sample.npy", input_sample)
     np.save(pkg_dir / "output_sample.npy", output_sample)
