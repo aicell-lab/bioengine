@@ -94,7 +94,7 @@ OPEN_TO_ANY_HOLDER = frozenset(
 # that the restriction was ruled on but unshipped. It has since shipped, and
 # that set is gone: a "not yet" category outlives the thing it describes and
 # then quietly asserts something false.
-CREATOR_OR_ADMIN = frozenset({"get_export_status", "push_export"})
+CREATOR_OR_ADMIN = frozenset({"get_export_status", "push_export", "start_push_export"})
 
 OWNER_OR_ADMIN = frozenset(
     {
