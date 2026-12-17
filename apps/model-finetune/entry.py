@@ -22,7 +22,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Literal, Optional, Union
+from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 
 import bioengine
 import busy
@@ -656,6 +656,105 @@ def _is_staged_source(source: str) -> bool:
     ``?prefix=temp/...`` parameter cannot masquerade as one either.
     """
     return _STAGED_PATH_RE.search(source.split("?", 1)[0]) is not None
+
+
+# --- pushing a built package into a draft (push_export, start_push_export) ---
+
+
+def _resolve_push(export_id: str, files: Dict[str, str]) -> List[Tuple[str, str, Path]]:
+    """Validate a push BEFORE the first byte moves: the export must be READY
+    and every key must be a file the export announced, inside its package.
+
+    Shared by ``push_export`` and ``start_push_export`` so the two cannot
+    drift apart on what they refuse. The caller gate is NOT in here on
+    purpose: each public method calls it in its own body, where the
+    capability test looks for it.
+    """
+    import training
+
+    rec = training.get_export(export_id)
+    if not rec:
+        raise KeyError(f"Unknown export_id '{export_id}'.")
+    if rec.get("status") != "READY":
+        raise RuntimeError(
+            f"Export '{export_id}' is not READY (status={rec.get('status')})."
+        )
+    pkg_dir = Path(rec["_package_dir"])
+    # EVERY name is bounded BEFORE the first byte moves, not as each file
+    # comes up. `files` keys come from the caller: before this bound
+    # existed, a key was joined to the package directory unchecked and a
+    # caller holding any READY export of their own could push
+    # "../../<another run>/best.pt" -- another run's checkpoint -- to a URL
+    # of their choosing. `package_member_path` requires the name to be one
+    # this export ANNOUNCED and to resolve inside the package.
+    #
+    # Validating the whole mapping first is the review's point and it is
+    # right: checking inside the loop meant a push whose last key was bad
+    # had already streamed the earlier files. Nothing leaked -- they were
+    # the caller's own announced files -- but a refused push that half
+    # happened is a worse thing to explain than one that did nothing.
+    resolved = []
+    for rel in files:
+        fpath = training.package_member_path(pkg_dir, rel, announced=rec.get("files"))
+        if not fpath.is_file():
+            raise FileNotFoundError(
+                f"Package file '{rel}' not found for export '{export_id}'."
+            )
+        resolved.append((rel, files[rel], fpath))
+    return resolved
+
+
+async def _stream_push(put_file, resolved, on_file=None) -> List[str]:
+    """PUT each resolved package file to its URL with ``put_file`` (the
+    replica's ``_put_file``), in order; ``on_file(name)`` after each lands."""
+    pushed = []
+    for rel, url, fpath in resolved:
+        resp = await put_file(url, fpath, timeout=600.0)
+        resp.raise_for_status()
+        pushed.append(rel)
+        if on_file is not None:
+            on_file(rel)
+    return pushed
+
+
+async def _push_heartbeat(export_id: str, interval: float = 60.0) -> None:
+    """Refresh ``push_updated_at`` while the push is alive, so a single large
+    file does not read as an interrupted push. Dies with the replica."""
+    import training
+
+    while True:
+        await asyncio.sleep(interval)
+        if training.read_export(export_id).get("push_status") != "PUSHING":
+            return
+        training.write_export(export_id, push_updated_at=time.time())
+
+
+async def _run_push(put_file, export_id: str, resolved) -> None:
+    import training
+
+    hb = asyncio.create_task(_push_heartbeat(export_id))
+    landed: List[str] = []
+
+    def _landed(name: str) -> None:
+        landed.append(name)
+        training.write_export(
+            export_id, push_pushed=list(landed), push_updated_at=time.time()
+        )
+
+    try:
+        await _stream_push(put_file, resolved, on_file=_landed)
+        training.write_export(
+            export_id, push_status="DONE", push_updated_at=time.time()
+        )
+    except Exception as e:
+        training.write_export(
+            export_id,
+            push_status="FAILED",
+            push_error=f"{type(e).__name__}: {e}"[-1000:],
+            push_updated_at=time.time(),
+        )
+    finally:
+        hb.cancel()
 
 
 @bioengine.app(
@@ -4697,55 +4796,74 @@ class EntryApp:
         ),
         context=None,
     ) -> Dict[str, Any]:
-        """Stream the built package files straight into a draft artifact so the
-        browser never moves the ~350 MB twice. The frontend creates the staged
-        draft with the user's token, mints a presigned put_file URL per package
-        file, then calls this. Draft-only: this app never creates, commits, or
-        reads the artifact."""
+        """Stream the built package files straight into a draft artifact and
+        return when the last one has landed. Draft-only: this app never creates,
+        commits, or reads the artifact.
+
+        A Cellpose-SAM package takes ~9 min to push, and a browser caller was
+        measured never receiving this call's reply although the service logged
+        it as returned. Browsers should use ``start_push_export`` and poll
+        ``get_export_status`` instead; this blocking form stays for callers that
+        already use it."""
         import training
 
         # The sharper half of the same gap: this streams the whole package --
         # weights included -- to any presigned URL the caller hands over. Gated
         # before the record is read, for the same reason as the status read.
         training.require_caller_may_use_export(export_id, context)
-        rec = training.get_export(export_id)
-        if not rec:
-            raise KeyError(f"Unknown export_id '{export_id}'.")
-        if rec.get("status") != "READY":
-            raise RuntimeError(
-                f"Export '{export_id}' is not READY (status={rec.get('status')})."
-            )
-        pkg_dir = Path(rec["_package_dir"])
-        # EVERY name is bounded BEFORE the first byte moves, not as each file
-        # comes up. `files` keys come from the caller: before this bound
-        # existed, a key was joined to the package directory unchecked and a
-        # caller holding any READY export of their own could push
-        # "../../<another run>/best.pt" -- another run's checkpoint -- to a URL
-        # of their choosing. `package_member_path` requires the name to be one
-        # this export ANNOUNCED and to resolve inside the package.
-        #
-        # Validating the whole mapping first is the review's point and it is
-        # right: checking inside the loop meant a push whose last key was bad
-        # had already streamed the earlier files. Nothing leaked -- they were
-        # the caller's own announced files -- but a refused push that half
-        # happened is a worse thing to explain than one that did nothing.
-        resolved = []
-        for rel in files:
-            fpath = training.package_member_path(
-                pkg_dir, rel, announced=rec.get("files")
-            )
-            if not fpath.is_file():
-                raise FileNotFoundError(
-                    f"Package file '{rel}' not found for export '{export_id}'."
-                )
-            resolved.append((rel, files[rel], fpath))
-
-        pushed = []
-        for rel, url, fpath in resolved:
-            resp = await self._put_file(url, fpath, timeout=600.0)
-            resp.raise_for_status()
-            pushed.append(rel)
+        resolved = _resolve_push(export_id, files)
+        pushed = await _stream_push(self._put_file, resolved)
         return {"pushed": pushed, "n_files": len(pushed)}
+
+    @bioengine.method(context=True)
+    async def start_push_export(
+        self,
+        export_id: str = Field(..., description="A READY export_id from export_model."),
+        files: Dict[str, str] = Field(
+            ...,
+            description="Map of package file name -> presigned PUT URL, exactly as "
+            "for push_export.",
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Start streaming the package into a draft and return AT ONCE; poll
+        ``get_export_status`` for ``push_status`` (PUSHING, DONE or FAILED),
+        ``push_pushed`` (the files landed so far), ``push_n_files`` and
+        ``push_error``.
+
+        The same checks as ``push_export`` run before this returns, so a bad
+        name or an export that is not READY still fails the call itself. One
+        push per export at a time: a second start while one is PUSHING is
+        refused. A push whose replica dies stops heartbeating and reads as
+        FAILED after a while, like an interrupted build."""
+        import training
+
+        # Same gate as push_export, in this method's own body.
+        training.require_caller_may_use_export(export_id, context)
+        resolved = _resolve_push(export_id, files)
+        rec = training.get_export(export_id)
+        if rec.get("push_status") == "PUSHING":
+            raise RuntimeError(
+                f"A push of export '{export_id}' is already running; poll "
+                "get_export_status for its push_status."
+            )
+        training.write_export(
+            export_id,
+            push_status="PUSHING",
+            push_pushed=[],
+            push_n_files=len(resolved),
+            push_error=None,
+            push_started_at=time.time(),
+            push_updated_at=time.time(),
+        )
+        self._export_tasks[f"push:{export_id}"] = asyncio.create_task(
+            _run_push(self._put_file, export_id, resolved)
+        )
+        return {
+            "export_id": export_id,
+            "push_status": "PUSHING",
+            "push_n_files": len(resolved),
+        }
 
     # === community model-soup pool (async, at-your-own-pace) ===
     #
