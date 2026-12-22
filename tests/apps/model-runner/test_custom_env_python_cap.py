@@ -63,12 +63,48 @@ def test_romantic_sheeps_open_bound_is_capped(ns):
         ("python>3.10", "python>3.10,<3.13"),
         ("conda-forge::python>=3.10", "conda-forge::python>=3.10,<3.13"),
         ("python!=3.12.0", "python!=3.12.0,<3.13"),
+        # Review round 1 on row 1687: open forms that contain "<" or "~=" or a
+        # bare major. Each solved to 3.15.3 uncapped (reviewer's builds and
+        # dry-runs); the capped forms were dry-run solved to 3.12.16.
+        ("python>=3.10,<4", "python>=3.10,<4,<3.13"),
+        ("python~=3.10", "python>=3.10,<3.13"),
+        ("python=3", "python=3,<3.13"),
+        ("python 3.*", "python 3.*,<3.13"),
+        ("python=*", "python<3.13"),
+        ("python[version='>=3.11']", "python[version='>=3.11,<3.13']"),
+        ("python>=3.8|<3.0", "python (>=3.8|<3.0),<3.13"),
     ],
 )
 def test_open_bounds_are_capped(ns, dep, expected):
     deps, note = ns["cap_open_python"]([dep, "pip"])
     assert deps == [expected, "pip"]
-    assert note and repr(dep) in note
+    assert note and "capped" in note
+
+
+@pytest.mark.parametrize(
+    "dep",
+    [
+        "python>=3.11",
+        "python>=3.10,<4",
+        "python~=3.10",
+        "python=3",
+        "python 3.*",
+        "python=*",
+        "python[version='>=3.11']",
+        "python",
+    ],
+)
+def test_the_capped_spec_admits_nothing_at_or_above_the_cap_and_something_below(
+    ns, dep
+):
+    """The question the round-1 review asked: not "does it contain <", but
+    "does it ADMIT a minor at or above the cap"."""
+    (capped,) = ns["cap_open_python"]([dep])[0]
+    name, spec, _ = ns["_python_dep_parts"](capped)
+    above_before, _ = ns["_python_spec_admits_cap"](ns["_python_dep_parts"](dep)[1], 13)
+    above, below = ns["_python_spec_admits_cap"](spec, 13)
+    assert above_before is True
+    assert above is False and below is True, (dep, capped)
 
 
 @pytest.mark.parametrize(
@@ -77,12 +113,15 @@ def test_open_bounds_are_capped(ns, dep, expected):
         "python=3.11",
         "python==3.10.4",
         "python 3.10.*",
+        "python 3.10",
         "python=3.9",
+        "python=3.12",
+        "python==3.12.*",
         "python<3.12",
         "python>=3.9,<3.12",
         "python>=3.9,<=3.11",
         "conda-forge::python=3.10",
-        "python~=3.10",
+        "python~=3.10.0",
     ],
 )
 def test_a_bounded_or_pinned_python_is_untouched(ns, dep):
@@ -95,11 +134,19 @@ def test_a_bounded_or_pinned_python_is_untouched(ns, dep):
     assert deps == [dep, "pip"] and note is None
 
 
-def test_a_floor_at_or_above_the_cap_is_left_alone(ns):
-    """Capping python>=3.13 below 3.13 would make the env unsolvable."""
-    for dep in ("python>=3.13", "python>=3.14"):
+def test_a_floor_at_or_above_the_cap_is_left_alone_and_said_so(ns):
+    """Lead ruling, row 1687: capping python>=3.13 below 3.13 would make the env
+    unsolvable, so it is left as declared, and the note says why a build there
+    may fail."""
+    for dep in ("python>=3.13", "python>=3.14", "python>3.12.99"):
         deps, note = ns["cap_open_python"]([dep])
-        assert deps == [dep] and note is None
+        assert deps == [dep]
+        assert note and "at or above the supported cap" in note
+
+
+def test_an_unreadable_spec_is_left_alone(ns):
+    deps, note = ns["cap_open_python"](["python>=3.1a", "pip"])
+    assert deps == ["python>=3.1a", "pip"] and note is None
 
 
 def test_an_env_that_names_no_python_gets_a_capped_one(ns):

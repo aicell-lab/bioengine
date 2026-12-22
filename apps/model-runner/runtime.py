@@ -757,55 +757,121 @@ CUSTOM_ENV_PYTHON_CAP = "3.13"
 
 
 def _python_dep_parts(dep) -> Optional[tuple]:
-    """``(prefix, spec)`` when ``dep`` is the conda ``python`` package, else None.
+    """``(name_part, spec, bracket)`` when ``dep`` is the conda ``python``
+    package, else None.
 
-    ``prefix`` keeps a channel qualifier (``conda-forge::python``); ``spec``
-    is everything after the name, stripped (``">=3.11"``, ``"=3.10"``, ``""``).
+    ``name_part`` keeps a channel qualifier (``conda-forge::python``). ``spec``
+    is the version spec, from either the plain form (``python>=3.11``,
+    ``python 3.10.*``) or the bracket form (``python[version='>=3.11']``);
+    ``bracket`` says which form it came from, so a rewrite keeps the form.
     """
     if not isinstance(dep, str):
         return None
     chan, sep, bare = dep.rpartition("::")
-    m = re.match(r"^\s*python(?![\w.-])(.*)$", bare)
+    m = re.match(r"^\s*python(?![\w.-])\s*(.*)$", bare)
     if not m:
         return None
-    return (chan + sep + "python", m.group(1).strip())
+    rest = m.group(1).strip()
+    b = re.match(r"^\[\s*version\s*=\s*['\"]?([^'\"\]]*)['\"]?\s*\]$", rest)
+    if b:
+        return (chan + sep + "python", b.group(1).strip(), True)
+    if rest.startswith("["):
+        return None  # another bracket key: not ours to reinterpret
+    return (chan + sep + "python", rest, False)
 
 
-def _python_spec_is_open(spec: str) -> bool:
-    """True when a conda ``python`` spec has no upper bound.
-
-    Bounded: any ``<``; an exact or fuzzy pin (``=3.10``, ``==3.10.4``,
-    ``3.10.*``, ``python 3.10``); ``~=``. Open: empty, ``>=``/``>`` only,
-    ``!=`` only.
-    """
-    if "<" in spec or "~=" in spec:
-        return False
-    for part in re.split(r"[ ,|]+", spec):
-        part = part.strip()
-        if not part:
-            continue
-        if part.startswith((">", "!")):
-            continue
-        # "=3.10", "==3.10.4", or a bare version "3.10" / "3.10.*": a pin.
-        return False
-    return True
+def _vtuple(text: str) -> Optional[tuple]:
+    parts = text.strip().split(".")
+    try:
+        return tuple(int(p) for p in parts)
+    except ValueError:
+        return None
 
 
-def _python_floor_minor(spec: str) -> Optional[int]:
-    """The minor of a ``>=3.N`` / ``>3.N`` floor, or None."""
-    m = re.search(r">=?\s*3\.(\d+)", spec)
-    return int(m.group(1)) if m else None
+def _vcmp(a: tuple, b: tuple) -> int:
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return (a > b) - (a < b)
+
+
+def _clause_admits(clause: str, v: tuple) -> Optional[bool]:
+    """Whether conda version clause ``clause`` admits version ``v``; ``None``
+    when the clause is not understood (the caller then leaves the env alone)."""
+    clause = clause.strip()
+    if clause in ("", "*", "=*", "==*"):
+        return True
+    m = re.match(r"^(>=|<=|==|!=|~=|>|<|=)?\s*([0-9][0-9.]*)(\.\*|\*)?$", clause)
+    if not m:
+        return None
+    op, ver, star = m.group(1) or "", m.group(2).rstrip("."), m.group(3)
+    t = _vtuple(ver)
+    if t is None:
+        return None
+    prefix = v[: len(t)] == t
+    if op in ("", "=") or (op == "==" and star):
+        return prefix  # fuzzy: "3.10", "=3.10", "3.10.*", "=3"
+    if op == "==":
+        return _vcmp(v, t) == 0
+    if op == "!=":
+        return not prefix if star else _vcmp(v, t) != 0
+    if op == "~=":
+        return _vcmp(v, t) >= 0 and v[: len(t) - 1] == t[:-1]
+    c = _vcmp(v, t)
+    return {">=": c >= 0, ">": c > 0, "<=": c <= 0, "<": c < 0}[op]
+
+
+def _spec_admits(spec: str, v: tuple) -> Optional[bool]:
+    """Conda version spec: ``|`` is OR, ``,`` is AND (``,`` binds tighter)."""
+    any_true = False
+    for alt in spec.split("|"):
+        ok = True
+        for clause in alt.split(","):
+            r = _clause_admits(clause, v)
+            if r is None:
+                return None
+            ok = ok and r
+        any_true = any_true or ok
+    return any_true
+
+
+#: Versions a spec is probed with: every 3.x minor from 3.0 to 3.30 at patch
+#: 0, 5 and 99, plus 4.0.0. "Open" means the spec admits one at or above the
+#: cap; "satisfiable under the cap" means it admits one below it.
+_PROBE_VERSIONS = [(3, m, p) for m in range(0, 31) for p in (0, 5, 99)] + [(4, 0, 0)]
+
+
+def _python_spec_admits_cap(spec: str, cap_minor: int) -> tuple:
+    """``(admits_at_or_above_cap, admits_below_cap)``, or ``(None, None)`` when
+    the spec cannot be read."""
+    above = below = False
+    for v in _PROBE_VERSIONS:
+        r = _spec_admits(spec, v)
+        if r is None:
+            return None, None
+        if r and (v[0] > 3 or v[1] >= cap_minor):
+            above = True
+        if r and v[0] == 3 and v[1] < cap_minor:
+            below = True
+    return above, below
 
 
 def cap_open_python(dependencies: List) -> tuple:
     """``(dependencies, note)`` with an open python bound capped below
-    :data:`CUSTOM_ENV_PYTHON_CAP`; ``note`` is ``None`` when nothing changed.
+    :data:`CUSTOM_ENV_PYTHON_CAP`; ``note`` is ``None`` when nothing applies.
 
-    Three cases change: ``python`` with no version, ``python`` with only a
-    lower bound, and NO python dependency at all (conda then solves python
-    for the pip section, newest first). A floor at or above the cap
-    (``python>=3.13``) is left alone: the model asked for it, and capping
-    would make the env unsolvable.
+    "Open" is decided by what the spec ADMITS, not by its syntax (review
+    round 1 on row 1687): ``python``, ``>=3.11``, ``>=3.10,<4``, ``~=3.10``,
+    ``=3``, ``3.*``, ``=*`` and the bracket form all admit 3.13+ and are
+    capped. A spec that admits nothing at or above the cap (``=3.11``,
+    ``==3.10.4``, ``3.10.*``, ``<3.12``) is returned byte-identical, so its
+    env-name hash and its cached build are unchanged.
+
+    A spec that admits NOTHING below the cap (``>=3.13``) is left alone: capping
+    it would make the env unsolvable. The note then says the requested minimum
+    is above the supported cap, so a build failure there is legible (lead
+    ruling, row 1687). A spec this cannot read is left alone with no note.
+    An env naming no python gets ``python<cap`` (conda would solve newest).
     """
     cap = CUSTOM_ENV_PYTHON_CAP
     cap_minor = int(cap.split(".")[1])
@@ -818,14 +884,39 @@ def cap_open_python(dependencies: List) -> tuple:
             out.append(dep)
             continue
         seen = True
-        prefix, spec = parts
-        floor = _python_floor_minor(spec)
-        if _python_spec_is_open(spec) and (floor is None or floor < cap_minor):
-            new = f"{prefix}{spec},<{cap}" if spec else f"{prefix}<{cap}"
-            out.append(new)
-            note = f"python bound {dep!r} was open; capped to {new!r}"
-        else:
+        name, spec, bracket = parts
+        above, below = _python_spec_admits_cap(spec, cap_minor)
+        if not above:  # None (unreadable) or bounded under the cap
             out.append(dep)
+            continue
+        if not below:
+            out.append(dep)
+            note = (
+                f"python bound {dep!r} requests a minimum at or above the "
+                f"supported cap (<{cap}); left unchanged, so the env may resolve "
+                "a python some packages publish no wheels for"
+            )
+            continue
+        trivial = spec.strip() in ("", "*", "=*", "==*")
+        # Measured: micromamba solves "python~=3.10,<3.13" to 3.15.3 (it does
+        # not combine "~=" with a following clause), while ">=3.10,<3.13"
+        # gives 3.12.16. An open "~=X.Y" admits ">=X.Y" within 3.x, and the cap
+        # is tighter than its own upper end, so ">=" is the same set here.
+        spec = re.sub(r"~=\s*", ">=", spec)
+        if "|" in spec:
+            capped = f"({spec}),<{cap}"
+        elif trivial:
+            capped = f"<{cap}"
+        else:
+            capped = f"{spec},<{cap}"
+        if bracket:
+            new = f"{name}[version='{capped}']"
+        else:
+            # "python 3.*" keeps its space: "python3.*" is a different name.
+            sep = "" if capped[0] in "<>=!~" else " "
+            new = f"{name}{sep}{capped}"
+        out.append(new)
+        note = f"python bound {dep!r} was open; capped to {new!r}"
     if not seen:
         out.insert(0, f"python<{cap}")
         note = f"no python was declared; added 'python<{cap}'"
