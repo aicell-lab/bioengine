@@ -115,11 +115,23 @@ async def test_a_failing_env_build_raises_env_build_error_from_the_real_create(
 
 
 def _fake_descr(monkeypatch):
+    """Stub ``bioimageio`` and ``bioimageio.spec`` in ``sys.modules``.
+
+    The CI job runs in ghcr.io/aicell-lab/bioengine-worker:latest, which has no
+    bioimageio (test-suite.yml leaves it out on purpose), so importing the real
+    package made these tests fail there (review round 2 on row 1687). A stub is
+    all ``_prebuild_conda_envs`` needs: it imports ``load_description`` from
+    ``bioimageio.spec``, and ``_python_cap_note`` falls back to None when
+    ``get_conda_env`` is absent. Not importorskip: the bundle gate allows 0 skips.
+    """
     weights = types.SimpleNamespace(pytorch_state_dict=object())
     descr = types.SimpleNamespace(weights=weights)
-    import bioimageio.spec as spec
-
-    monkeypatch.setattr(spec, "load_description", lambda _p: descr, raising=False)
+    pkg = types.ModuleType("bioimageio")
+    spec = types.ModuleType("bioimageio.spec")
+    spec.load_description = lambda _p: descr
+    pkg.spec = spec
+    monkeypatch.setitem(sys.modules, "bioimageio", pkg)
+    monkeypatch.setitem(sys.modules, "bioimageio.spec", spec)
 
 
 async def test_the_resolved_python_is_read_from_the_built_envs_conda_meta(

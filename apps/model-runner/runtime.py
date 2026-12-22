@@ -751,8 +751,12 @@ def resolve_conda_binary() -> Optional[str]:
 #:
 #: 3.13 (exclusive) means 3.12, the newest minor the zoo's common stacks all
 #: ship wheels for: tensorflow 2.16 stops at 3.12, while torch, pydantic-core
-#: 2.46.5 and fill-voids go further. An env that bounds or pins python itself
-#: is NEVER touched, so its dump and its env-name hash stay byte-identical.
+#: 2.46.5 and fill-voids go further. Whether a spec is capped is decided by what
+#: it ADMITS (see ``cap_open_python``): any spec that admits nothing at or above
+#: the cap (an exact or minor-level pin under it, ``<3.12``) is returned
+#: byte-identical, so its env-name hash stays the same. A spec whose own upper
+#: end lies above the cap (``>=3.10,<3.14``, ``<=3.13``) IS capped and its hash
+#: changes.
 CUSTOM_ENV_PYTHON_CAP = "3.13"
 
 
@@ -843,9 +847,21 @@ _PROBE_VERSIONS = [(3, m, p) for m in range(0, 31) for p in (0, 5, 99)] + [(4, 0
 
 def _python_spec_admits_cap(spec: str, cap_minor: int) -> tuple:
     """``(admits_at_or_above_cap, admits_below_cap)``, or ``(None, None)`` when
-    the spec cannot be read."""
+    the spec cannot be read.
+
+    The probes are the fixed grid PLUS every version literal written in the
+    spec, so an exact pin like ``==3.13.2`` is seen even though the grid only
+    holds patches 0, 5 and 99 (review round 2). No invented neighbours: a
+    "3.12.100" probe would call ``>3.12.99`` satisfiable under the cap and cap
+    it into a spec no real python meets.
+    """
     above = below = False
-    for v in _PROBE_VERSIONS:
+    extra = []
+    for lit in re.findall(r"\d+(?:\.\d+)+", spec):
+        t = _vtuple(lit)
+        if t:
+            extra.append(t)
+    for v in _PROBE_VERSIONS + extra:
         r = _spec_admits(spec, v)
         if r is None:
             return None, None
@@ -889,12 +905,28 @@ def cap_open_python(dependencies: List) -> tuple:
         if not above:  # None (unreadable) or bounded under the cap
             out.append(dep)
             continue
-        if not below:
+        if "|" in spec:
+            # Alternatives are not rewritten: "(=3.12|3.13),<3.13" is rejected
+            # by micromamba ('Version spec "" is an incorrect expression') while
+            # the original solves (review round 2). Left as declared, said so.
             out.append(dep)
             note = (
-                f"python bound {dep!r} requests a minimum at or above the "
-                f"supported cap (<{cap}); left unchanged, so the env may resolve "
-                "a python some packages publish no wheels for"
+                f"python bound {dep!r} admits a python at or above the supported "
+                f"cap (<{cap}) but uses alternatives ('|'), which are not "
+                "rewritten; left unchanged"
+            )
+            continue
+        if not below:
+            out.append(dep)
+            kind = (
+                "requests a minimum"
+                if re.search(r"(^|[ ,])>", spec)
+                else "pins a python"
+            )
+            note = (
+                f"python bound {dep!r} {kind} at or above the supported cap "
+                f"(<{cap}); left unchanged, so the env may resolve a python some "
+                "packages publish no wheels for"
             )
             continue
         trivial = spec.strip() in ("", "*", "=*", "==*")
@@ -903,9 +935,7 @@ def cap_open_python(dependencies: List) -> tuple:
         # gives 3.12.16. An open "~=X.Y" admits ">=X.Y" within 3.x, and the cap
         # is tighter than its own upper end, so ">=" is the same set here.
         spec = re.sub(r"~=\s*", ">=", spec)
-        if "|" in spec:
-            capped = f"({spec}),<{cap}"
-        elif trivial:
+        if trivial:
             capped = f"<{cap}"
         else:
             capped = f"{spec},<{cap}"

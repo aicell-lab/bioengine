@@ -72,7 +72,6 @@ def test_romantic_sheeps_open_bound_is_capped(ns):
         ("python 3.*", "python 3.*,<3.13"),
         ("python=*", "python<3.13"),
         ("python[version='>=3.11']", "python[version='>=3.11,<3.13']"),
-        ("python>=3.8|<3.0", "python (>=3.8|<3.0),<3.13"),
     ],
 )
 def test_open_bounds_are_capped(ns, dep, expected):
@@ -142,6 +141,39 @@ def test_a_floor_at_or_above_the_cap_is_left_alone_and_said_so(ns):
         deps, note = ns["cap_open_python"]([dep])
         assert deps == [dep]
         assert note and "at or above the supported cap" in note
+
+
+@pytest.mark.parametrize("dep", ["python=3.13", "python=3.14", "python==3.13.2"])
+def test_a_pin_at_or_above_the_cap_is_left_alone_and_called_a_pin(ns, dep):
+    """Review round 2: these are pins, not minimums, and ==3.13.2 used to get no
+    note at all because the probe grid only held patches 0, 5 and 99."""
+    deps, note = ns["cap_open_python"]([dep])
+    assert deps == [dep]
+    assert note and "pins a python at or above the supported cap" in note
+
+
+def test_a_minimum_at_or_above_the_cap_is_called_a_minimum(ns):
+    deps, note = ns["cap_open_python"](["python>=3.13"])
+    assert deps == ["python>=3.13"]
+    assert "requests a minimum" in note
+
+
+@pytest.mark.parametrize("dep", ["python=3.12|3.13", "python>=3.8|<3.0"])
+def test_alternatives_are_left_alone_not_rewritten_into_an_unsolvable_spec(ns, dep):
+    """Review round 2: "(=3.12|3.13),<3.13" is rejected by micromamba while the
+    original solves, so a "|" spec is left as declared, with a note."""
+    deps, note = ns["cap_open_python"]([dep, "pip"])
+    assert deps == [dep, "pip"]
+    assert note and "alternatives" in note
+
+
+def test_an_upper_end_above_the_cap_is_capped(ns):
+    """The CUSTOM_ENV_PYTHON_CAP comment says so: these change hash."""
+    for dep, expected in (
+        ("python>=3.10,<3.14", "python>=3.10,<3.14,<3.13"),
+        ("python<=3.13", "python<=3.13,<3.13"),
+    ):
+        assert ns["cap_open_python"]([dep])[0] == [expected]
 
 
 def test_an_unreadable_spec_is_left_alone(ns):
