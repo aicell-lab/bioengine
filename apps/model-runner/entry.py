@@ -49,6 +49,7 @@ from runtime import (
     SINGLE_INPUT_KEY,
     RuntimeDeployment,
     model_declares_own_environment,
+    cap_open_python,
     pin_bioimageio_conda_env,
     rdf_declares_own_environment,
     resolve_conda_binary,
@@ -56,6 +57,21 @@ from runtime import (
 
 logger = logging.getLogger("ray.serve")
 logger.setLevel("INFO")
+
+
+class EnvBuildError(RuntimeError):
+    """A model's declared conda environment could not be BUILT.
+
+    Raised by ``_mamba_env_create``. ``_execute_test`` reports it as an
+    environment-build failure, which is a fact about the runner and the
+    environment spec, not a verdict on the model (row 1687).
+    """
+
+    def __init__(self, message: str, *, weight_format: str, env_name: str):
+        super().__init__(message)
+        self.weight_format = weight_format
+        self.env_name = env_name
+
 
 SUPPORTED_FILES_TYPES = Literal[".npy", ".png", ".tiff", ".tif", ".jpeg", ".jpg"]
 
@@ -2258,12 +2274,22 @@ class EntryDeployment:
             "keras_v3",
         ]
         env_specs: List[tuple] = []  # (wf, env_name, encoded_yaml)
+        # What the report says about each env: its name, whether its python
+        # bound was capped, and (once it exists) the python it resolved to.
+        env_meta: Dict[str, dict] = {}
+        if job is not None:
+            job["custom_env"] = env_meta
         for wf_name in weight_formats:
             wf = getattr(descr.weights, wf_name, None)
             if not wf:
                 continue
             env_name, encoded = self._compute_conda_env_name(wf)
             env_specs.append((wf_name, env_name, encoded))
+            env_meta[wf_name] = {
+                "env_name": env_name,
+                "python_cap": self._python_cap_note(wf),
+                "python": None,
+            }
 
         if not env_specs:
             logger.info(f"🐍 No custom conda envs to prebuild for '{model_id}'.")
@@ -2332,6 +2358,8 @@ class EntryDeployment:
             # so mtime wouldn't move otherwise.
             for name in needed_env_names:
                 self._touch_env(name)
+            for meta in env_meta.values():
+                meta["python"] = self._env_python_version(meta["env_name"])
 
             # Mark in use before releasing the lock so a concurrent test's
             # eviction (which also holds the lock) can't reap these while the
@@ -2340,6 +2368,33 @@ class EntryDeployment:
             self._acquire_inuse_envs(needed_env_names)
 
         return needed_env_names
+
+    def _python_cap_note(self, wf) -> Optional[str]:
+        """Whether ``pin_bioimageio_conda_env`` capped this env's python, in
+        words for the report; ``None`` when the env bounds python itself or
+        the declaration cannot be read."""
+        try:
+            from bioimageio.spec import get_conda_env
+
+            deps = (
+                get_conda_env(entry=wf)
+                .model_dump(mode="python")
+                .get("dependencies", [])
+            )
+            return cap_open_python([d for d in deps if not isinstance(d, dict)])[1]
+        except Exception:
+            return None
+
+    def _env_python_version(self, env_name: str) -> Optional[str]:
+        """The python version installed in a built env, read from its
+        ``conda-meta`` record (no subprocess); ``None`` if not found."""
+        try:
+            meta = self._conda_envs_dir() / env_name / "conda-meta"
+            for f in meta.glob("python-[0-9]*.json"):
+                return json.loads(f.read_text()).get("version")
+        except Exception:
+            return None
+        return None
 
     def _mark_env_complete(self, env_name: str) -> None:
         try:
@@ -2496,9 +2551,11 @@ class EntryDeployment:
                 # Match on the FULL stderr, not the tail below: a noisy build
                 # pushes the git line out of the last kilobyte.
                 explanation = self._explain_env_create_failure(text)
-                raise RuntimeError(
+                raise EnvBuildError(
                     f"mamba env create failed for weight format "
-                    f"{wf!r} (env {env_name}): {explanation or text[-1000:]}"
+                    f"{wf!r} (env {env_name}): {explanation or text[-1000:]}",
+                    weight_format=wf,
+                    env_name=env_name,
                 )
             self._mark_env_complete(env_name)
             logger.info(f"✅ Built conda env for {wf!r}: {env_name}")
@@ -3899,6 +3956,37 @@ class EntryDeployment:
                         "saved_conda_list": "",
                     }
 
+                    if isinstance(e, EnvBuildError):
+                        # Say what failed in words a contributor can act on:
+                        # the environment could not be built, which is not a
+                        # verdict on the model (row 1687).
+                        meta = dict(
+                            (job.get("custom_env") or {}).get(e.weight_format) or {}
+                        )
+                        test_report["environment_build"] = {
+                            "status": "failed",
+                            "weight_format": e.weight_format,
+                            "env_name": e.env_name,
+                            "python_cap": meta.get("python_cap"),
+                            "error": str(e)[-2000:],
+                        }
+                        test_report["details"] = [
+                            {
+                                "name": "environment build",
+                                "status": "failed",
+                                "errors": [
+                                    {
+                                        "msg": (
+                                            "The model's declared environment could not "
+                                            "be built, so the model itself was NOT "
+                                            "tested. This is an environment-build "
+                                            f"failure, not a model failure: {e}"
+                                        )
+                                    }
+                                ],
+                            },
+                            {"errors": [{"msg": error_traceback}]},
+                        ]
                     logger.warning(
                         f"⚠️ Generated fallback test report for '{model_id}' due to test error."
                     )
@@ -3924,6 +4012,10 @@ class EntryDeployment:
                 test_report["test_environment"] = (
                     "custom" if custom_environment else "standard"
                 )
+                # Per weight format: the env it ran in, the python that env
+                # resolved to, and whether an open python bound was capped.
+                if custom_environment and job.get("custom_env"):
+                    test_report["custom_env"] = job["custom_env"]
 
                 # Tags the RUN, not the verdict — ``status`` already carries the
                 # verdict. False means "the test did not really happen here",

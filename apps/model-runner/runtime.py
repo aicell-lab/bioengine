@@ -739,6 +739,99 @@ def resolve_conda_binary() -> Optional[str]:
     return None
 
 
+#: Exclusive upper bound put on a custom env's ``python`` when the env leaves
+#: it open (``python``, ``python>=3.11``) or does not name python at all.
+#:
+#: Measured 2026-12-22 (row 1687): conda-forge's newest python is 3.15, so an
+#: open bound solved to 3.15. ``fill-voids`` (pulled by cellpose) and the
+#: ``pydantic-core`` that ``CUSTOM_ENV_PYDANTIC_PIN`` selects (2.46.5) publish
+#: no cp315 wheels, pip fell back to building them from source, and the runner
+#: image has no C++ compiler. So a model that declared nothing wrong failed to
+#: build its environment.
+#:
+#: 3.13 (exclusive) means 3.12, the newest minor the zoo's common stacks all
+#: ship wheels for: tensorflow 2.16 stops at 3.12, while torch, pydantic-core
+#: 2.46.5 and fill-voids go further. An env that bounds or pins python itself
+#: is NEVER touched, so its dump and its env-name hash stay byte-identical.
+CUSTOM_ENV_PYTHON_CAP = "3.13"
+
+
+def _python_dep_parts(dep) -> Optional[tuple]:
+    """``(prefix, spec)`` when ``dep`` is the conda ``python`` package, else None.
+
+    ``prefix`` keeps a channel qualifier (``conda-forge::python``); ``spec``
+    is everything after the name, stripped (``">=3.11"``, ``"=3.10"``, ``""``).
+    """
+    if not isinstance(dep, str):
+        return None
+    chan, sep, bare = dep.rpartition("::")
+    m = re.match(r"^\s*python(?![\w.-])(.*)$", bare)
+    if not m:
+        return None
+    return (chan + sep + "python", m.group(1).strip())
+
+
+def _python_spec_is_open(spec: str) -> bool:
+    """True when a conda ``python`` spec has no upper bound.
+
+    Bounded: any ``<``; an exact or fuzzy pin (``=3.10``, ``==3.10.4``,
+    ``3.10.*``, ``python 3.10``); ``~=``. Open: empty, ``>=``/``>`` only,
+    ``!=`` only.
+    """
+    if "<" in spec or "~=" in spec:
+        return False
+    for part in re.split(r"[ ,|]+", spec):
+        part = part.strip()
+        if not part:
+            continue
+        if part.startswith((">", "!")):
+            continue
+        # "=3.10", "==3.10.4", or a bare version "3.10" / "3.10.*": a pin.
+        return False
+    return True
+
+
+def _python_floor_minor(spec: str) -> Optional[int]:
+    """The minor of a ``>=3.N`` / ``>3.N`` floor, or None."""
+    m = re.search(r">=?\s*3\.(\d+)", spec)
+    return int(m.group(1)) if m else None
+
+
+def cap_open_python(dependencies: List) -> tuple:
+    """``(dependencies, note)`` with an open python bound capped below
+    :data:`CUSTOM_ENV_PYTHON_CAP`; ``note`` is ``None`` when nothing changed.
+
+    Three cases change: ``python`` with no version, ``python`` with only a
+    lower bound, and NO python dependency at all (conda then solves python
+    for the pip section, newest first). A floor at or above the cap
+    (``python>=3.13``) is left alone: the model asked for it, and capping
+    would make the env unsolvable.
+    """
+    cap = CUSTOM_ENV_PYTHON_CAP
+    cap_minor = int(cap.split(".")[1])
+    out: List = []
+    note = None
+    seen = False
+    for dep in dependencies:
+        parts = _python_dep_parts(dep)
+        if parts is None:
+            out.append(dep)
+            continue
+        seen = True
+        prefix, spec = parts
+        floor = _python_floor_minor(spec)
+        if _python_spec_is_open(spec) and (floor is None or floor < cap_minor):
+            new = f"{prefix}{spec},<{cap}" if spec else f"{prefix}<{cap}"
+            out.append(new)
+            note = f"python bound {dep!r} was open; capped to {new!r}"
+        else:
+            out.append(dep)
+    if not seen:
+        out.insert(0, f"python<{cap}")
+        note = f"no python was declared; added 'python<{cap}'"
+    return out, note
+
+
 def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
     """Return ``conda_env`` with ``bioimageio.core``/``.spec`` pinned to the
     given versions in its pip section, and ``pydantic`` bounded; the model's
@@ -784,6 +877,8 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
         if _is_pydantic_req(dep):
             continue
         kept.append(dep)
+
+    kept, _ = cap_open_python(kept)
 
     pip = [
         p

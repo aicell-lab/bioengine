@@ -66,7 +66,11 @@ def _load(path, *names):
     found = {n.name if hasattr(n, "name") else n.targets[0].id for n in wanted}
     if found != set(names):
         pytest.fail(f"missing {sorted(set(names) - found)} in {path.name}")
-    ns = {"List": __import__("typing").List}
+    ns = {
+        "List": __import__("typing").List,
+        "Optional": __import__("typing").Optional,
+        "re": __import__("re"),
+    }
     exec(  # noqa: S102 — the house pattern in this directory
         compile(ast.Module(body=wanted, type_ignores=[]), str(path), "exec"), ns
     )
@@ -78,7 +82,12 @@ def ns():
     return _load(
         RUNTIME,
         "CUSTOM_ENV_PYDANTIC_PIN",
+        "CUSTOM_ENV_PYTHON_CAP",
         "_is_pydantic_req",
+        "_python_dep_parts",
+        "_python_spec_is_open",
+        "_python_floor_minor",
+        "cap_open_python",
         "pin_bioimageio_conda_env",
     )
 
@@ -181,7 +190,8 @@ def test_a_conda_level_pydantic_is_replaced_not_left_to_be_solved(ns):
     """A conda ``pydantic`` would be solved by conda and would defeat a pip bound."""
     result = _pin(ns, ["micro_sam", "pydantic", "conda-forge::pydantic=2.14.3"])
     deps = [d for d in result["dependencies"] if isinstance(d, str)]
-    assert deps == ["micro_sam"], deps
+    # python is added by the open-python cap (row 1687); this test is about pydantic.
+    assert [d for d in deps if not d.startswith("python")] == ["micro_sam"], deps
     assert ns["CUSTOM_ENV_PYDANTIC_PIN"] in _pip_of(result)
 
 
