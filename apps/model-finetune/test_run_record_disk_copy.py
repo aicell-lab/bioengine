@@ -276,3 +276,83 @@ async def test_a_record_that_VANISHES_after_the_listing_does_not_lose_the_others
     store.list_files = _list
     got = await a.app._read_run_records()
     assert sorted(got) == [sid(k) for k in (0, 1, 3, 4, 5)]
+
+
+# ── a store that stalls ──────────────────────────────────────────────────────
+
+
+async def test_a_FRESH_copy_is_answered_while_the_sync_waits_for_the_store(make):
+    store = Store()
+    fill(store, 5)
+    a = make(store)
+    a.app.RUNS_CACHE_TTL_S = 30
+    first = await a.app._read_run_records()
+    released, waiting = asyncio.Event(), asyncio.Event()
+    real = store.list_files
+
+    async def _stalls(**kwargs):
+        waiting.set()
+        await released.wait()
+        return await real(**kwargs)
+
+    store.list_files = _stalls
+    sync = asyncio.create_task(a.app._read_run_records(max_age_s=0))
+    await asyncio.wait_for(waiting.wait(), 5)
+    assert await asyncio.wait_for(a.app._read_run_records(), 1) == first
+    assert not sync.done(), "the sync was still waiting"
+    released.set()
+    assert await sync == first
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "expired copy"])
+async def test_readers_of_a_store_that_FAILS_share_ONE_failure(make, warm):
+    store = Store()
+    fill(store, 5)
+    a = make(store)
+    if warm:
+        await a.app._read_run_records()
+        a.app._runs_cache_at = 0.0
+    calls = 0
+
+    async def _times_out(**kwargs):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.01)
+        raise TimeoutError
+
+    store.list_files = _times_out
+    got = await asyncio.gather(*(a.app._read_run_records() for _ in range(5)))
+    assert got == [None] * 5 and calls == 1
+    # and a failure is not kept: the next reader asks again
+    assert await a.app._read_run_records() is None and calls == 2
+
+
+async def test_a_caller_that_GIVES_UP_does_not_stop_the_refresh_for_the_others(make):
+    store = Store()
+    fill(store, 30)
+    a = make(store)
+    first = asyncio.create_task(a.app._read_run_records())
+    second = asyncio.create_task(a.app._read_run_records())
+    async with asyncio.timeout(5):
+        while not store.reads:
+            await asyncio.sleep(0)
+    first.cancel()
+    assert len(await second) == 30
+    assert len(store.reads) == 30
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+
+async def test_what_a_KILLED_write_left_behind_is_removed_later(make):
+    store = Store()
+    fill(store, 2)
+    a = make(store)
+    path = training.run_record_cache_path()
+    old, young = (path.parent / f".{path.name}.{n}" for n in ("old", "young"))
+    for left in (old, young):
+        left.write_text("{")
+    os.utime(old, (1.0, 1.0))
+    await a.app._read_run_records()
+    assert not old.exists()
+    assert young.exists(), "another process may be writing it now"
+    assert path.exists()

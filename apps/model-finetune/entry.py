@@ -2696,7 +2696,8 @@ class EntryApp:
     #: Records the last listing named and this replica could not read.
     _runs_unread: frozenset = frozenset()
     _runs_listing_complete: bool = False
-    _runs_read_lock: Optional[asyncio.Lock] = None
+    #: The refresh now running, if any. Readers share it.
+    _runs_reading: Optional[asyncio.Task] = None
 
     async def _runs_artifact_manager(self):
         """The artifact manager on the APP's own connection.
@@ -2978,9 +2979,12 @@ class EntryApp:
         A record that will not parse is COUNTED and skipped rather than
         dropping the whole read: one bad file must not empty a run history.
 
-        ONE READER AT A TIME. A listing and the sync used to download the whole
-        history side by side after a start. The second one now waits, and then
-        finds it in memory.
+        ONE REFRESH AT A TIME, SHARED. A listing and the sync used to download the
+        whole history side by side after a start. Whoever comes while a refresh runs
+        now gets its result, a failure included: queueing for a refresh each would
+        make every reader wait out the same stalled store in turn. A copy in memory
+        that is fresh enough is answered at once, whatever is running. The refresh
+        outlives a caller that gives up, so its work is not lost.
 
         THE HISTORY IS ALSO KEPT ON DISK (:func:`training.load_run_record_cache`).
         This process stops when the app is idle, and the next one used to download
@@ -2988,24 +2992,21 @@ class EntryApp:
         truth: a copy from disk counts only for a record the store still lists
         with the same size and time.
         """
-        if self._runs_read_lock is None:
-            self._runs_read_lock = asyncio.Lock()
-        async with self._runs_read_lock:
-            return await self._refresh_run_records(
-                self.RUNS_CACHE_TTL_S if max_age_s is None else max_age_s
-            )
+        if max_age_s is None:
+            max_age_s = self.RUNS_CACHE_TTL_S
+        age = time.time() - self._runs_cache_at
+        if self._runs_cache is not None and age <= max_age_s:
+            return self._runs_cache
+        if self._runs_reading is None or self._runs_reading.done():
+            self._runs_reading = asyncio.create_task(self._refresh_run_records())
+        return await asyncio.shield(self._runs_reading)
 
-    async def _refresh_run_records(
-        self, max_age_s: float
-    ) -> Optional[Dict[str, Dict[str, Any]]]:
-        """The body of :meth:`_read_run_records`, which holds the lock for it."""
+    async def _refresh_run_records(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Bring the copy in memory up to date. Only :meth:`_read_run_records` calls it."""
         import json as _json
         import training
 
         now = time.time()
-        if self._runs_cache is not None and (now - self._runs_cache_at) <= max_age_s:
-            return self._runs_cache
-
         store = training.record_store_id()
         if store is None:
             logger.warning(

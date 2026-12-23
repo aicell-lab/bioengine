@@ -1167,10 +1167,18 @@ def save_run_record_cache(application_id: str, records: Dict[str, Any]) -> bool:
     Written under a temporary name and renamed, so a stop halfway leaves the
     previous copy and never half a file. Readable by the app's user only: it holds
     the runs of every user of this deployment.
+
+    A process killed while writing leaves its temporary file. The next save removes
+    such files once they are an hour old; a younger one may belong to another process
+    that is writing now, as during a redeploy.
     """
     tmp = None
     try:
         path = run_record_cache_path()
+        for left in path.parent.glob(f".{path.name}.*"):
+            with contextlib.suppress(OSError):
+                if time.time() - left.stat().st_mtime > 3600:
+                    left.unlink()
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(
