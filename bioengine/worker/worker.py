@@ -25,7 +25,7 @@ from bioengine.heartbeat import (
     heartbeat_stale_after_seconds,
     write_heartbeat,
 )
-from bioengine.cluster.ray_cluster import RayCluster
+from bioengine.cluster.ray_cluster import LocalRayLostError, RayCluster
 from bioengine.utils import (
     RECONNECT_BUDGET_S,
     STARTUP_CONNECT_BUDGET_S,
@@ -65,6 +65,20 @@ _REGISTRATION_FLAP_THRESHOLD = 5
 # close can stall the monitoring loop on exactly the socket that prompted the
 # rebuild.
 _DISCONNECT_TIMEOUT_S = 5.0
+
+# How long the Ray that a single-machine worker started itself may be gone before the
+# worker exits. "Gone" is proven by the missing process, not by a slow answer, and Ray
+# does not start that process again; the time only leaves room for a stop in progress.
+_LOCAL_RAY_LOST_EXIT_S = 180.0
+
+# Limit for the cleanup before that exit. The process ends in any case.
+_LOST_RAY_CLEANUP_TIMEOUT_S = 30.0
+
+# Backstop for one step of the monitoring loop of a single-machine worker, which has no
+# liveness probe that would notice a stuck loop. Every wait inside a step has its own,
+# much shorter limit; deploys run in tasks of their own. The longest regular step deletes
+# applications one after the other, at up to 60 s each.
+_MONITORING_STEP_TIMEOUT_S = 600.0
 
 # What a failed registration probe is allowed to claim about WHY it failed.
 # Three states and no plausible default: the first line an operator reads after
@@ -790,6 +804,7 @@ class BioEngineWorker:
         # the Kubernetes liveness probe reads that file, so under Apptainer on
         # SLURM and in a plain ``docker run`` a frozen loop restarts no worker.
         self._monitor_consecutive_errors = 0
+        self._local_ray_loss_logged = False
         self._monitor_degraded_threshold = 5
 
         # A loop hung mid-pass raises nothing, so it never reaches that counter
@@ -1913,6 +1928,61 @@ class BioEngineWorker:
             return False
         return time.time() - last_cluster_update > self._monitor_stale_after_seconds
 
+    async def _check_local_ray(self) -> None:
+        """Notice that the Ray this worker started itself is gone for good.
+
+        Raises:
+            LocalRayLostError: On a single machine, once it has been gone for
+                ``_LOCAL_RAY_LOST_EXIT_S``.
+        """
+        if getattr(self.ray_cluster, "mode", None) not in ("single-machine", "slurm"):
+            return
+        lost_for = self.ray_cluster.local_ray_lost_seconds()
+        if lost_for is None:
+            self._local_ray_loss_logged = False
+            return
+
+        if not self._local_ray_loss_logged:
+            self._local_ray_loss_logged = True
+            ending = (
+                f"The worker exits with an error in {_LOCAL_RAY_LOST_EXIT_S:.0f}s, so "
+                "that its restart policy can start it again."
+                if getattr(self.ray_cluster, "mode", None) == "single-machine"
+                else "Restart the worker."
+            )
+            self.logger.error(
+                "The Ray cluster of this worker is gone: its raylet or its GCS server "
+                f"no longer runs, and Ray starts neither again. No app can run. {ending}"
+            )
+        if (
+            self.ray_cluster.mode == "single-machine"
+            and lost_for >= _LOCAL_RAY_LOST_EXIT_S
+        ):
+            raise LocalRayLostError(
+                f"The Ray cluster of this worker has been gone for {lost_for:.0f}s."
+            )
+
+    async def _exit_after_lost_ray(self, lost: Exception) -> None:
+        """End the process with an error, so that a restart policy starts it again.
+
+        The normal shutdown calls into Ray and would wait for an answer that never comes.
+        """
+        self.logger.error(f"{lost} Exiting with code 1.")
+
+        async def clean_up():
+            if self.server:
+                await asyncio.wait_for(
+                    self.server.disconnect(), timeout=_DISCONNECT_TIMEOUT_S
+                )
+
+        for step in (clean_up, self.ray_cluster.discard_lost_local_ray):
+            try:
+                await asyncio.wait_for(step(), timeout=_LOST_RAY_CLEANUP_TIMEOUT_S)
+            except Exception as e:
+                self.logger.error(f"Cleanup before the exit failed: {e!r}")
+        logging.shutdown()
+        os._exit(1)
+
     async def _create_monitoring_task(
         self,
         backoff_initial_seconds: float = 2.0,
@@ -1925,8 +1995,9 @@ class BioEngineWorker:
         any monitoring step (Hypha reconnect, Ray client, Serve status, apps
         manager, …) are treated as transient: the loop logs, sleeps with
         exponential backoff capped at ``backoff_max_seconds``, then retries.
-        It never self-terminates the worker — only an explicit ``stop()`` /
-        OS signal does. Hypha's own websocket reconnect logic recovers
+        Only an explicit ``stop()`` or an OS signal ends the worker, with one
+        exception: a single-machine worker whose own Ray is gone exits, see
+        ``_check_local_ray``. Hypha's own websocket reconnect logic recovers
         transparently once the server returns, so a multi-hour outage no
         longer brings every BioEngine worker down with it.
 
@@ -1991,10 +2062,26 @@ class BioEngineWorker:
                     # Failures are re-raised at tick end so backoff still runs.
                     step_errors: List[tuple] = []
 
+                    step_timeout = (
+                        _MONITORING_STEP_TIMEOUT_S
+                        if getattr(self.ray_cluster, "mode", None) == "single-machine"
+                        else None
+                    )
+
                     async def _step(name, coro):
                         try:
-                            await coro
-                        except asyncio.CancelledError:
+                            # Not ``wait_for``: on Python 3.11 it drops a cancel that
+                            # arrives as the step ends, and ``stop()`` cancels once.
+                            try:
+                                async with asyncio.timeout(step_timeout) as limit:
+                                    await coro
+                            except TimeoutError as exc:
+                                if not limit.expired():
+                                    raise
+                                raise TimeoutError(
+                                    f"did not finish within {step_timeout:.0f}s"
+                                ) from exc
+                        except (asyncio.CancelledError, LocalRayLostError):
                             raise
                         except Exception as step_exc:
                             step_errors.append((name, step_exc))
@@ -2013,6 +2100,7 @@ class BioEngineWorker:
                     await _step("token_expiry", self._check_token_expiry())
 
                     # ===== 2. Ray cluster monitoring =====
+                    await _step("local_ray", self._check_local_ray())
                     await _step(
                         "ray_check_connection", self.ray_cluster.check_connection()
                     )
@@ -2058,6 +2146,8 @@ class BioEngineWorker:
                 except asyncio.CancelledError:
                     # Propagate so the outer handler performs clean shutdown.
                     raise
+                except LocalRayLostError as lost:
+                    await self._exit_after_lost_ray(lost)
                 except Exception as e:
                     self._monitor_consecutive_errors += 1
                     # Exponential backoff capped at backoff_max_seconds.
@@ -2084,7 +2174,7 @@ class BioEngineWorker:
                             f"Monitoring degraded for "
                             f"{self._monitor_consecutive_errors} consecutive ticks — "
                             f"get_status now reports the worker not-ready. The loop "
-                            f"keeps retrying; nothing restarts it automatically."
+                            f"keeps retrying."
                         )
                     await asyncio.sleep(backoff)
 

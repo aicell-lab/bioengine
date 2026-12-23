@@ -32,6 +32,7 @@ from bioengine.utils.registration_verdict import (
     verify_registration,
 )
 from bioengine.utils import (
+    CLUSTER_STATE_TIMEOUT_S,
     check_permissions,
     create_application_from_files,
     create_context,
@@ -201,6 +202,23 @@ def _serve_controller_is_missing() -> bool:
         return True
     except Exception:
         return False
+
+
+async def _read_proxy_actor(ray_cluster, reference):
+    """Await an answer of the proxy actor, with a limit if this worker started the Ray.
+
+    An external cluster has none on purpose, see ``LOCAL_RAY_CALL_TIMEOUT_S``.
+    """
+    if getattr(ray_cluster, "mode", None) not in ("single-machine", "slurm"):
+        return await reference
+    try:
+        # Not ``wait_for``: on Python 3.11 it can drop a cancel, see the monitoring loop.
+        async with asyncio.timeout(CLUSTER_STATE_TIMEOUT_S):
+            return await reference
+    except TimeoutError as exc:
+        raise RuntimeError(
+            f"The Ray proxy actor did not answer within {CLUSTER_STATE_TIMEOUT_S:.0f}s."
+        ) from exc
 
 
 async def _controller_is_missing_off_loop() -> bool:
@@ -2039,8 +2057,11 @@ class AppsManager:
             )
 
         try:
-            await self.ray_cluster.proxy_actor_handle.clear_application_replicas.remote(
-                application_id
+            await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.clear_application_replicas.remote(
+                    application_id
+                ),
             )
             self.logger.info(
                 f"Cleared application replica history for '{application_id}'."
@@ -2505,11 +2526,12 @@ class AppsManager:
         # is therefore stable across ProxyDeployment restarts and doesn't
         # need the live replica_tag; we still gate on "is a replica alive"
         # so the dashboard doesn't advertise a URL that would 404 right now.
-        replica_ids = (
-            await self.ray_cluster.proxy_actor_handle.get_deployment_replicas.remote(
+        replica_ids = await _read_proxy_actor(
+            self.ray_cluster,
+            self.ray_cluster.proxy_actor_handle.get_deployment_replicas.remote(
                 application_id=application_id,
                 deployment_name="ProxyDeployment",
-            )
+            ),
         )
         if not replica_ids:
             self._forget_registration_check(application_id)
@@ -2521,8 +2543,11 @@ class AppsManager:
         # id in between hands out an address that does not resolve yet.
         registered = None
         try:
-            registered = await self.ray_cluster.proxy_actor_handle.get_service_registration.remote(
-                application_id
+            registered = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_service_registration.remote(
+                    application_id
+                ),
             )
         except Exception as exc:
             self.logger.debug(
@@ -2784,10 +2809,11 @@ class AppsManager:
         expected_signature = info.get("source_signature")
         entry_name = info.get("entry_deployment_name")
         try:
-            identities = (
-                await self.ray_cluster.proxy_actor_handle.get_replica_identities.remote(
+            identities = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_replica_identities.remote(
                     application_id
-                )
+                ),
             )
         except Exception as exc:
             self.logger.debug(
@@ -3150,8 +3176,11 @@ class AppsManager:
         a status call must not fail because a diagnostic was unavailable.
         """
         try:
-            return await self.ray_cluster.proxy_actor_handle.get_app_self_registration.remote(
-                application_id
+            return await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_app_self_registration.remote(
+                    application_id
+                ),
             )
         except Exception as exc:
             self.logger.debug(
@@ -3176,8 +3205,11 @@ class AppsManager:
         under-states the remaining life, which errs toward alerting.
         """
         try:
-            reported = await self.ray_cluster.proxy_actor_handle.get_reported_token_issued_at.remote(
-                application_id
+            reported = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_reported_token_issued_at.remote(
+                    application_id
+                ),
             )
         except Exception as exc:
             self.logger.debug(
@@ -3687,7 +3719,9 @@ class AppsManager:
                     continue
                 if now - issued_at < ttl_seconds * _TOKEN_RENEW_AFTER_FRACTION:
                     continue
-                if await handle.has_pending_token.remote(application_id):
+                if await _read_proxy_actor(
+                    self.ray_cluster, handle.has_pending_token.remote(application_id)
+                ):
                     continue
 
                 token = await self.server.generate_token(
@@ -3697,11 +3731,14 @@ class AppsManager:
                         "expires_in": int(ttl_seconds),
                     }
                 )
-                await handle.set_pending_token.remote(
-                    application_id=application_id,
-                    token=token,
-                    issued_at=time.time(),
-                    ttl_seconds=ttl_seconds,
+                await _read_proxy_actor(
+                    self.ray_cluster,
+                    handle.set_pending_token.remote(
+                        application_id=application_id,
+                        token=token,
+                        issued_at=time.time(),
+                        ttl_seconds=ttl_seconds,
+                    ),
                 )
             except Exception as exc:
                 self.logger.warning(
@@ -3863,8 +3900,9 @@ class AppsManager:
                 return
 
         try:
-            instance_details = (
-                await self.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote()
+            instance_details = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote(),
             )
         except Exception:
             instance_details = {}

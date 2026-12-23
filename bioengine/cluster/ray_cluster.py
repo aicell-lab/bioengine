@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -22,6 +23,8 @@ from bioengine.cluster.proxy_actor import BioEngineProxyActor
 from bioengine.cluster.slurm_workers import SlurmWorkers
 from bioengine.utils import (
     CLUSTER_STATE_TIMEOUT_S,
+    LOCAL_RAY_CALL_TIMEOUT_S,
+    LOCAL_RAY_DELETE_TIMEOUT_S,
     RECONNECT_BUDGET_S,
     STARTUP_CONNECT_BUDGET_S,
     acquire_free_port,
@@ -98,6 +101,57 @@ def _is_stale_handle_error(exc: BaseException) -> bool:
     fresh handles. Match on substring because the exception type is generic.
     """
     return "doesn't have a handle for" in str(exc)
+
+
+class RayCallTimeoutError(RuntimeError):
+    """A call into Ray did not return in time, or was not started because of that."""
+
+
+class LocalRayLostError(RuntimeError):
+    """The Ray that this worker started itself is gone and cannot come back."""
+
+
+# A call that ran into its limit leaves a blocked thread behind, because a thread cannot
+# be cancelled. This many may be left. After that, one new call per interval is tried, so
+# that a Ray which answers again is noticed, up to the maximum. This holds for calls one
+# after the other, as in the monitoring loop. Calls that run at the same time are not
+# held back, because none of them has reached its limit yet.
+_ABANDONED_CALLS_FREE = 4
+_ABANDONED_CALLS_MAX = 20
+_ABANDONED_CALL_RETRY_S = 300.0
+
+
+async def _run_in_daemon_thread(fn, *args, **kwargs):
+    """Like ``asyncio.to_thread``, but a call that never returns blocks nobody else.
+
+    The shared thread pool has few threads and the interpreter waits for them at exit.
+    """
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(result, error):
+        if future.done():
+            return
+        if error is None:
+            future.set_result(result)
+        else:
+            future.set_exception(error)
+
+    def run():
+        result, error = None, None
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as exc:
+            error = exc
+        try:
+            loop.call_soon_threadsafe(deliver, result, error)
+        except RuntimeError:
+            pass  # the loop is closed: nobody waits for the answer any more
+
+    threading.Thread(
+        target=run, name=f"ray-{getattr(fn, '__name__', 'call')}", daemon=True
+    ).start()
+    return await future
 
 
 class RayCluster:
@@ -305,6 +359,13 @@ class RayCluster:
         # Serializes reconnect paths; concurrent callers each racing into
         # ray.init() trigger "Ray Client is already connected".
         self._connect_lock = asyncio.Lock()
+
+        # The raylet and GCS processes of the Ray this worker started, and since when one
+        # of them has been missing. See `local_ray_lost_seconds`.
+        self._local_ray_processes: List["psutil.Process"] = []
+        self._local_ray_lost_at: Optional[float] = None
+        self._abandoned_calls: List["asyncio.Task"] = []
+        self._last_abandoned_at = 0.0
         # Version-suffix the actor name so workers on different BioEngine
         # versions get their own detached actor — they don't fight over the
         # same one. Strip characters that aren't safe in a Ray actor name.
@@ -1754,6 +1815,9 @@ class RayCluster:
             The exception ``fn`` raises if it is not a stale-handle error, or
             if the retry after reconnect also fails.
         """
+        if getattr(self, "mode", None) in ("single-machine", "slurm"):
+            return await self._call_local_ray(fn, *args, **kwargs)
+
         try:
             return await asyncio.to_thread(fn, *args, **kwargs)
         except Exception as exc:
@@ -1766,6 +1830,100 @@ class RayCluster:
             )
             await self.reconnect()
             return await asyncio.to_thread(fn, *args, **kwargs)
+
+    async def _call_local_ray(self, fn, *args, **kwargs):
+        """Run a blocking call into the Ray this worker started, with a time limit.
+
+        There is no reconnect here: ``ray.shutdown()`` would stop the cluster itself.
+
+        Raises:
+            RayCallTimeoutError: The call did not return in time, or earlier calls are
+                still stuck and no new one is started.
+        """
+        name = getattr(fn, "__name__", repr(fn))
+        self._abandoned_calls = [t for t in self._abandoned_calls if not t.done()]
+        stuck = len(self._abandoned_calls)
+        waited = time.monotonic() - self._last_abandoned_at
+        if stuck >= _ABANDONED_CALLS_MAX or (
+            stuck >= _ABANDONED_CALLS_FREE and waited < _ABANDONED_CALL_RETRY_S
+        ):
+            raise RayCallTimeoutError(
+                f"Not calling {name!r}: {stuck} earlier calls into Ray have not returned."
+            )
+
+        timeout = (
+            LOCAL_RAY_DELETE_TIMEOUT_S if name == "delete" else LOCAL_RAY_CALL_TIMEOUT_S
+        )
+        task = asyncio.ensure_future(_run_in_daemon_thread(fn, *args, **kwargs))
+        # Read the outcome in any case, so that a late failure is not reported as unhandled.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        done = ()
+        try:
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+        finally:
+            if not task.done():
+                self._abandoned_calls.append(task)
+                self._last_abandoned_at = time.monotonic()
+        if not done:
+            raise RayCallTimeoutError(
+                f"Ray did not answer {name!r} within {timeout:.0f}s."
+            )
+        return task.result()
+
+    def _remember_local_ray_processes(self) -> None:
+        """Keep hold of the raylet and the GCS server that this worker just started.
+
+        The processes themselves are remembered, not how to find them: a lookup by
+        session directory comes back empty for a healthy cluster whose directory in the
+        temp folder was cleaned away.
+        """
+        try:
+            raylets, _, gcs = self._find_cluster_processes()
+        except Exception as e:  # must not stop a worker whose Ray just started
+            self.logger.warning(f"Could not list the processes of this Ray: {e}")
+            return
+        if len(raylets) == 1 and len(gcs) == 1:
+            self._local_ray_processes = [raylets[0], gcs[0]]
+        else:
+            self.logger.warning(
+                f"Found {len(raylets)} raylet and {len(gcs)} GCS processes of this "
+                "worker, expected one of each. The worker will not notice by itself if "
+                "its Ray is lost."
+            )
+
+    def local_ray_lost_seconds(self) -> Optional[float]:
+        """For how long the Ray this worker started has been gone. None if it is alive.
+
+        Gone means that its raylet or its GCS server no longer exists as a process. Ray
+        starts neither of them again, so this cannot be confused with a slow answer. None
+        also stands for "not known": an external cluster, or processes never found.
+        """
+        for process in self._local_ray_processes:
+            try:
+                alive = (
+                    process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+                )
+            except psutil.NoSuchProcess:
+                alive = False
+            except psutil.Error:
+                continue
+            if not alive:
+                now = time.monotonic()
+                if self._local_ray_lost_at is None:
+                    self._local_ray_lost_at = now
+                return now - self._local_ray_lost_at
+        self._local_ray_lost_at = None
+        return None
+
+    async def discard_lost_local_ray(self) -> None:
+        """Clean up after a lost local Ray without calling into it, before an exit."""
+        self.is_ready.clear()
+        self._withdraw_host_census()
+        try:
+            await self._shutdown_head_node(grace_period=-1)
+        finally:
+            if self.lock_file and self.lock_file.exists():
+                self.lock_file.unlink()
 
     async def _get_cluster_state_bounded(self):
         """Fetch cluster state with a ceiling on the round trip.
@@ -1900,6 +2058,8 @@ class RayCluster:
             self._set_head_node_address()
             self._set_serve_http_url()
             await self._connect_to_cluster(STARTUP_CONNECT_BUDGET_S)
+            if self.mode != "external-cluster":
+                await asyncio.to_thread(self._remember_local_ray_processes)
 
             # Do a first cluster status check
             await self.monitor_cluster()

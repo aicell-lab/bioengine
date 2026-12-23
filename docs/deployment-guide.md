@@ -207,6 +207,21 @@ apptainer exec \
     --head-num-gpus 1
 ```
 
+### Restarting after a crash
+
+A single-machine worker runs its own Ray cluster. If that cluster dies, the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and ends with an error, usually after 3 to 5 minutes, or after about one minute if Ray's control store died. Give the container a restart policy, so that it starts again by itself:
+
+```bash
+docker run -d --restart on-failure --name bioengine-worker ... \
+  ghcr.io/aicell-lab/bioengine-worker:latest \
+  python -m bioengine.worker --mode single-machine --token-file /path/to/token ...
+```
+
+- `--restart` replaces `--rm`; Docker refuses the two together.
+- The worker must find its token without asking, see [Supplying the token](#supplying-the-token).
+- Apps from `--startup-applications` are deployed again. Apps that you deployed by hand are not.
+- `bioengine worker start` sets no restart policy. After such an exit, start the worker again yourself.
+
 ### Key parameters
 
 | Parameter | Default | Description |

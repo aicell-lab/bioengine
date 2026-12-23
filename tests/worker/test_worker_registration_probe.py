@@ -570,7 +570,10 @@ def _loop_worker(server, tmp_path, **attrs):
     worker._refresh_datasets = _noop
     worker._cleanup = _noop
     worker.ray_cluster = SimpleNamespace(
-        check_connection=_noop, monitor_cluster=_noop, mode="single-machine"
+        check_connection=_noop,
+        monitor_cluster=_noop,
+        local_ray_lost_seconds=lambda: None,
+        mode="single-machine",
     )
     worker.apps_manager = SimpleNamespace(monitor_applications=_noop)
     return worker
