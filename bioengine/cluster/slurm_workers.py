@@ -1333,9 +1333,12 @@ class SlurmWorkers:
         # So ``max_pending_workers`` bounds the pending jobs of each account: no
         # new job goes to an account that has a stuck one, and on the last
         # account every job counts.
-        covering = in_flight
-        if in_flight and len(self.slurm_accounts) > 1:
-            covering -= min(in_flight, await self._count_jobs_past_overflow())
+        # Read once per turn, for this and for the choice of account below: two
+        # readings can disagree, and then new jobs go to the full account.
+        stuck = await self._jobs_past_overflow() if in_flight else None
+        covering = in_flight - min(
+            in_flight, sum(len(jobs) for jobs in (stuck or {}).values())
+        )
         if covering >= self.max_pending_workers:
             return
 
@@ -1458,7 +1461,7 @@ class SlurmWorkers:
         if n_submit <= 0:
             return
 
-        account = await self._choose_account() if self.slurm_accounts else None
+        account = await self._choose_account(stuck) if self.slurm_accounts else None
 
         # Update last scale up time
         self.last_scale_up_time = current_time
@@ -1484,52 +1487,53 @@ class SlurmWorkers:
             )
             self.worker_creation_tasks.add(task)
 
-    async def _count_jobs_past_overflow(self) -> int:
-        """How many of this worker's queued jobs have waited past
-        ``account_overflow_after`` on an account that is not the last one.
+    async def _jobs_past_overflow(self) -> Dict[str, List[str]]:
+        """This worker's queued jobs that have waited past
+        ``account_overflow_after``, by account, for every account but the last.
 
-        Those are the jobs ``_choose_account`` spills away from. A job on the
-        last account is never counted: there is nowhere further to spill to, so
-        a long wait there must not trigger a duplicate on the same account.
+        Those are the jobs new ones spill away from. The last account is left
+        out: there is nowhere further to spill to, so a long wait there must not
+        bring a duplicate on the same account. Only jobs this worker submitted
+        under an account count, so another user's queue never decides anything.
         """
+        if len(self.slurm_accounts) < 2:
+            return {}
         try:
             queued = (await self.get_job_status())["queued"]
         except Exception as e:
             self.logger.warning(f"Could not read the queue to find stuck jobs: {e}")
-            return 0
-        spillable = set(self.slurm_accounts[:-1])
-        return sum(
-            1
-            for job in queued
-            if self.submitted_accounts.get(job["job_id"]) in spillable
-            and (job.get("pending_seconds") or 0) > self.account_overflow_after
-        )
-
-    async def _choose_account(self) -> str:
-        """Pick the account for the next worker job from ``slurm_accounts``.
-
-        The first account, unless one of this worker's jobs has waited on it for
-        longer than ``account_overflow_after_seconds``; then the next, and so
-        on, ending at the last. Only jobs this worker submitted under an account
-        count toward that account, so another user's queue never decides it.
-        """
-        try:
-            queued = (await self.get_job_status())["queued"]
-        except Exception as e:
-            self.logger.warning(f"Could not read the queue to pick an account: {e}")
             queued = []
-        for account in self.slurm_accounts[:-1]:
-            stuck = [
+        return {
+            account: [
                 job["job_id"]
                 for job in queued
                 if self.submitted_accounts.get(job["job_id"]) == account
                 and (job.get("pending_seconds") or 0) > self.account_overflow_after
             ]
-            if not stuck:
+            for account in self.slurm_accounts[:-1]
+        }
+
+    async def _choose_account(
+        self, stuck: Optional[Dict[str, List[str]]] = None
+    ) -> str:
+        """Pick the account for the next worker job from ``slurm_accounts``.
+
+        The first account, unless one of this worker's jobs has waited on it for
+        longer than ``account_overflow_after_seconds``; then the next, and so
+        on, ending at the last.
+
+        Args:
+            stuck: The result of ``_jobs_past_overflow``, read now if not given
+        """
+        if stuck is None:
+            stuck = await self._jobs_past_overflow()
+        for account in self.slurm_accounts[:-1]:
+            if not stuck.get(account):
                 return account
             self.logger.info(
-                f"Job(s) {', '.join(stuck)} have waited on account '{account}' for "
-                f"over {self.account_overflow_after}s; trying the next account"
+                f"Job(s) {', '.join(stuck[account])} have waited on account "
+                f"'{account}' for over {self.account_overflow_after}s; trying the "
+                "next account"
             )
         return self.slurm_accounts[-1]
 

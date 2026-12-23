@@ -416,3 +416,25 @@ async def test_max_workers_bounds_the_spill_too():
         assert accounts == ["proj-a"] * 4 + ["proj-b"] * 2
     finally:
         await _finish(w)
+
+
+async def test_a_queue_that_cannot_be_read_twice_does_not_overfill_an_account():
+    """Which jobs are stuck and where the next ones go must come from one reading:
+    with two, a failure in between sent the new jobs back to the full account."""
+    w = _scaler(4)
+    accounts = _two_account_queue(w, lambda i, a: 7200 if a == "proj-a" else 10)
+    try:
+        await _turns(w, 1)
+        reads = 0
+        whole_queue = w.get_job_status
+
+        async def flaky():
+            nonlocal reads
+            reads += 1
+            return await whole_queue() if reads == 1 else {"queued": []}
+
+        w.get_job_status = flaky
+        await _turns(w, 1)
+        assert accounts == ["proj-a"] * 4 + ["proj-b"] * 4
+    finally:
+        await _finish(w)
