@@ -328,6 +328,9 @@ class _Scaler:
         self.gpu_probes += 1
         return set(self.gpu_idle_nodes)
 
+    async def _log_replicas_that_stop(self, node_ids, worker_nodes):
+        pass
+
     async def _close_worker(self, node_id, job_id):
         self.closed.append((node_id, job_id))
 

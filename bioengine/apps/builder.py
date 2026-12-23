@@ -49,6 +49,11 @@ from bioengine._app.bootstrap import (
 )
 from bioengine._app.errors import BioEngineUserError
 from bioengine.apps.proxy_deployment import ProxyDeployment
+from bioengine.cluster.head_preference import (
+    head_preference,
+    prefer_head,
+    serve_accepts_preference,
+)
 from bioengine.utils import (
     create_logger,
     get_pip_requirements,
@@ -649,6 +654,26 @@ class AppBuilder:
             ),
         )
 
+    def _keep_small_replicas_on_head(self, spec: Dict[str, Any]) -> Dict[str, Any]:
+        """On SLURM, let the replicas without a GPU ask for the head node first.
+
+        Call it once the GPU reservations are settled. Returns the options for the
+        proxy, which holds the application's Hypha service. Both stay as they are
+        on a cluster whose nodes this worker does not give back.
+        """
+        if not self.elastic_gpu_cluster:
+            return {}
+        if not serve_accepts_preference():
+            self.logger.warning(
+                f"Ray {ray.__version__} cannot place a replica on the head node by "
+                "preference (Ray 2.54 or newer can). A replica without a GPU may land "
+                "on a GPU job and stop with it when the job is given back."
+            )
+            return {}
+        for meta in spec["classes"].values():
+            prefer_head(meta["ray_actor_options"])
+        return head_preference()
+
     @staticmethod
     def _apply_gpu_memory(
         spec: Dict[str, Any],
@@ -911,6 +936,7 @@ class AppBuilder:
         # disable_gpu), then sum resource totals.
         gpu_sizing = await self._get_cluster_gpu_sizing()
         self._apply_gpu_memory(spec, disable_gpu, gpu_sizing, self.logger)
+        proxy_placement = self._keep_small_replicas_on_head(spec)
         required_resources = self._sum_resources(spec, proxy_memory_in_gb)
 
         # 6. Generate the proxy service token.
@@ -1079,6 +1105,7 @@ class AppBuilder:
             replica_secret_env_vars=replica_secret_env_vars,
             proxy_memory_in_gb=proxy_memory_in_gb,
             scaling=dict(scaling or {}),
+            proxy_placement=proxy_placement,
         )
 
     async def submit(self, built_app: "BuiltApp", application_id: str) -> None:
@@ -1141,6 +1168,7 @@ class AppBuilder:
             _ensure_jsonable(built_app.replica_env_vars),
             built_app.proxy_memory_in_gb,
             _ensure_jsonable(built_app.scaling),
+            _ensure_jsonable(built_app.proxy_placement),
         )
         try:
             await asyncio.to_thread(ray.get, ref)
@@ -1256,6 +1284,7 @@ class BuiltApp:
         "replica_secret_env_vars",
         "proxy_memory_in_gb",
         "scaling",
+        "proxy_placement",
     )
 
     def __init__(
@@ -1272,6 +1301,7 @@ class BuiltApp:
         replica_secret_env_vars: Dict[str, str],
         proxy_memory_in_gb: float,
         scaling: Optional[Dict[str, Dict[str, Any]]] = None,
+        proxy_placement: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.metadata = metadata
         self.spec = spec
@@ -1291,3 +1321,4 @@ class BuiltApp:
         # @bioengine.app decorator declared — an empty map is NOT "one replica
         # with no autoscaling" for a class that declares autoscaling_config.
         self.scaling = dict(scaling or {})
+        self.proxy_placement = dict(proxy_placement or {})

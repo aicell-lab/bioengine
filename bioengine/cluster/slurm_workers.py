@@ -1688,6 +1688,31 @@ class SlurmWorkers:
         )
         return is_busy
 
+    async def _read_serve_details(self) -> Optional[Dict[str, Any]]:
+        """The Serve controller's details, or None if they could not be read.
+
+        Anything but None has an ``applications`` key, empty if there are none.
+        """
+        handle = self.ray_cluster.proxy_actor_handle
+        if handle is None:
+            return None
+        try:
+            details = await asyncio.wait_for(
+                handle.get_serve_instance_details.remote(),
+                timeout=SERVE_COUNTER_PROBE_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            self.logger.warning(f"Could not read Serve replica placement: {e}")
+            return None
+
+        if not isinstance(details, dict) or "applications" not in details:
+            self.logger.warning(
+                "Serve replica placement came back without an 'applications' key, "
+                "so this turn cannot say what any node was serving"
+            )
+            return None
+        return details
+
     async def _serve_replicas_by_node(
         self,
     ) -> Optional[Dict[str, Dict[str, Optional[str]]]]:
@@ -1718,23 +1743,8 @@ class SlurmWorkers:
         failed read has no key at all. Collapsing those two would release a
         node on the strength of a read that never happened.
         """
-        handle = self.ray_cluster.proxy_actor_handle
-        if handle is None:
-            return None
-        try:
-            details = await asyncio.wait_for(
-                handle.get_serve_instance_details.remote(),
-                timeout=SERVE_COUNTER_PROBE_TIMEOUT_SECONDS,
-            )
-        except Exception as e:
-            self.logger.warning(f"Could not read Serve replica placement: {e}")
-            return None
-
-        if not isinstance(details, dict) or "applications" not in details:
-            self.logger.warning(
-                "Serve replica placement came back without an 'applications' key, "
-                "so this turn cannot say what any node was serving"
-            )
+        details = await self._read_serve_details()
+        if details is None:
             return None
 
         by_node: Dict[str, Dict[str, Optional[str]]] = {}
@@ -2115,7 +2125,7 @@ class SlurmWorkers:
                 )
             elif not deadline_only and low_for > self.scale_down_threshold:
                 reason = (
-                    f"it has held no replica and been below the floor for "
+                    f"it has held no GPU replica and been below the floor for "
                     f"{low_for:.1f}s"
                 )
             else:
@@ -2421,6 +2431,45 @@ class SlurmWorkers:
         self.shape_backoff_until.clear()
         self.shape_backoff_logged.clear()
 
+    async def _log_replicas_that_stop(
+        self, node_ids: Set[str], worker_nodes: Dict[str, dict]
+    ) -> None:
+        """
+        Name the Serve replicas that stop with the nodes about to be given back.
+
+        A node counts as unused when its GPU is, and a replica without a GPU may
+        still run there, for example because the head node had no room for it. Its
+        application is then without it until Serve has started it elsewhere.
+        """
+        details = await self._read_serve_details()
+        if details is None:
+            self.logger.warning(
+                "Could not read which replicas run on the "
+                f"{len(node_ids)} worker(s) about to be released"
+            )
+            return
+        stopping: Dict[str, List[str]] = {}
+        for app_name, application in (details["applications"] or {}).items():
+            deployments = (application or {}).get("deployments") or {}
+            for deployment_name, deployment in deployments.items():
+                config = (deployment or {}).get("deployment_config") or {}
+                options = config.get("ray_actor_options") or {}
+                kind = "GPU" if options.get("num_gpus") else "no GPU"
+                for replica in (deployment or {}).get("replicas") or []:
+                    if (replica or {}).get("node_id") in node_ids:
+                        stopping.setdefault(replica["node_id"], []).append(
+                            f"{app_name}/{deployment_name}/{replica.get('replica_id')} "
+                            f"({kind})"
+                        )
+        for node_id, replicas in stopping.items():
+            self.logger.warning(
+                f"Releasing worker '{node_id}' "
+                f"(job_id='{worker_nodes[node_id]['slurm_job_id']}') stops "
+                f"{len(replicas)} replica(s) running there: "
+                f"{', '.join(sorted(replicas))}. Ray Serve starts them again on "
+                "another node."
+            )
+
     async def _check_scale_down(self, probe_gpus: bool = True) -> None:
         """
         Attempt to scale down the cluster by removing idle workers.
@@ -2531,9 +2580,14 @@ class SlurmWorkers:
         elif probe_gpus:
             nodes_to_close |= await self._find_gpu_idle_nodes(worker_nodes)
 
+        nodes_to_close = {
+            node_id
+            for node_id in nodes_to_close
+            if node_id not in self.worker_deletion_tasks
+        }
+        if nodes_to_close:
+            await self._log_replicas_that_stop(nodes_to_close, worker_nodes)
         for node_id in nodes_to_close:
-            if node_id in self.worker_deletion_tasks:
-                continue
             job_id = worker_nodes[node_id]["slurm_job_id"]
             self.worker_deletion_tasks[node_id] = asyncio.create_task(
                 self._close_worker(node_id=node_id, job_id=job_id),

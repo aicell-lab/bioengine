@@ -372,7 +372,8 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         type=int,
         metavar="GB",
         help="Memory allocation in GB for head node task execution. "
-        "If not specified, Ray will auto-detect available memory.",
+        "If not specified, Ray will auto-detect available memory. In SLURM mode the "
+        "default is 70%% of the memory the head's job may use.",
     )
     ray_cluster_group.add_argument(
         "--head-memory-budget-fraction",
