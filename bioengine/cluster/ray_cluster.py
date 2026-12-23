@@ -172,6 +172,9 @@ class RayCluster:
         scale_down_check_interval_seconds: int = 60,
         scale_down_threshold_seconds: int = 300,
         enable_gpu_churn_brake: bool = False,
+        gpu_min_power_watts: Optional[float] = None,
+        gpu_power_ema_seconds: float = 300.0,
+        gpu_power_grace_seconds: float = 3600.0,
         max_pending_workers: int = 4,
         slurm_accounts: Optional[List[str]] = None,
         account_overflow_after_seconds: int = 1800,
@@ -247,6 +250,13 @@ class RayCluster:
                 and expected to stay off; see ``SlurmWorkers.__init__`` for why.
                 ``slurm`` mode only -- the other two modes do not provision
                 worker nodes themselves, so there is nothing to brake.
+            gpu_min_power_watts: Opt-in SLURM site power policy: release a GPU job
+                before its moving-average power per GPU falls below this floor.
+                Default None (off). ``slurm`` mode only; see
+                ``SlurmWorkers.__init__``.
+            gpu_power_ema_seconds: Time constant of that average. Default 300.
+            gpu_power_grace_seconds: Time after a job starts during which the
+                site does not cancel it. Default 3600.
             max_pending_workers: Most SLURM worker jobs pending at once; the
                 scaler submits one per pending request, in parallel, up to
                 this, for each of ``slurm_accounts``. Default 4. ``slurm``
@@ -477,6 +487,13 @@ class RayCluster:
                             scale_down_threshold_seconds
                         ),
                         "enable_gpu_churn_brake": bool(enable_gpu_churn_brake),
+                        "gpu_min_power_watts": (
+                            float(gpu_min_power_watts)
+                            if gpu_min_power_watts is not None
+                            else None
+                        ),
+                        "gpu_power_ema_seconds": float(gpu_power_ema_seconds),
+                        "gpu_power_grace_seconds": float(gpu_power_grace_seconds),
                         "max_pending_workers": int(max_pending_workers),
                         "slurm_accounts": list(slurm_accounts or []),
                         "account_overflow_after_seconds": int(

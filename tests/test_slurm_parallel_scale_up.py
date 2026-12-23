@@ -24,15 +24,10 @@ GPU_REQUEST = {"required_resources": {"CPU": 1.0, "GPU": 1.0}}
 
 
 def _scaler(n_pending, *, n_worker_jobs=0, max_workers=16, max_pending=4):
-    """A real ``SlurmWorkers`` with the state ``_check_scale_up`` reads.
-
-    Built without ``__init__`` (which needs SLURM). It carries both the old
-    single-task field and the new set, so the same object drives the code on
-    a branch without parallel scale-up, where the set is simply ignored.
-    """
+    """A real ``SlurmWorkers`` with the state ``_check_scale_up`` reads, built
+    without ``__init__`` (which needs SLURM)."""
     w = SlurmWorkers.__new__(SlurmWorkers)
     w.logger = logger
-    w.worker_creation_task = None  # the field main reads
     w.worker_creation_tasks = set()
     w.max_pending_workers = max_pending
     w.slurm_accounts = []
