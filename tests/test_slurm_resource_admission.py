@@ -119,6 +119,8 @@ async def test_the_last_job_is_not_counted_as_more_than_it_offers(nodes):
             mgr, "app", {**REQUEST, "memory": OFFERED + 1}
         )
     assert f"up to {OFFERED / 1024**2:.0f} MiB" in str(refusal.value)
+    assert "--max-workers" in str(refusal.value)
+    assert "--default-mem-in-gb-per-cpu" in str(refusal.value)
 
 
 @pytest.mark.asyncio

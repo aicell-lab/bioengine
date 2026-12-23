@@ -1445,7 +1445,9 @@ class AppsManager:
                     f"{self.ray_cluster.slurm_workers.max_workers} worker jobs it may "
                     "have, so none can be started for this application. A job that was "
                     "started for something else offers replicas up to "
-                    f"{default_memory_bytes / 1024**2:.0f} MiB."
+                    f"{default_memory_bytes / 1024**2:.0f} MiB. To make room, stop another "
+                    "application, or start the worker with more jobs (--max-workers) or "
+                    "larger ones (--default-mem-in-gb-per-cpu)."
                 )
             if (
                 (can_add_job or pending_worker_jobs > 0)
