@@ -318,6 +318,27 @@ def _in_every_order(**nodes):
 MIXED = _in_every_order(empty=_node(1), parked_1=_node(2, 1), parked_2=_node(3, 1))
 
 
+@pytest.mark.parametrize(
+    "n_parked, min_workers, stopped", [(1, 1, 0), (2, 1, 1), (2, 2, 0)]
+)
+@pytest.mark.parametrize("empty_last", [True, False])
+@pytest.mark.parametrize("power", [None, 90.0], ids=["idle-rule", "power-rule"])
+async def test_no_replica_stops_while_an_empty_node_stays(
+    n_parked, min_workers, stopped, empty_last, power
+):
+    # Under a power policy a GPU replica stays until the deadline, so the replica that
+    # can be stopped there is one without a GPU.
+    parked = {**_node(0), "used_cpu": 1} if power else _node(0, used_gpu=1)
+    names = [f"parked_{i}" for i in range(n_parked)]
+    names = [*names, "empty"] if empty_last else ["empty", *names]
+    nodes = {
+        name: {**(_node(0) if name == "empty" else parked), "slurm_job_id": str(i)}
+        for i, name in enumerate(names)
+    }
+    closed = await _release(nodes, min_workers, power=power)
+    assert "empty" in closed and len(closed) == 1 + stopped
+
+
 @pytest.mark.parametrize("nodes", MIXED)
 @pytest.mark.parametrize("min_workers", [1, 2])
 async def test_an_empty_node_goes_before_an_unused_replica(nodes, min_workers):
