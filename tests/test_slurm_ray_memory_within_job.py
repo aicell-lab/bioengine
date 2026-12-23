@@ -110,6 +110,29 @@ async def test_the_operator_can_set_the_object_store_on_a_single_machine(monkeyp
     assert _planned(command) == (None, 2 * GIB)
 
 
+@pytest.mark.parametrize(
+    "mount_gib, own_gib, claimed_gib",
+    [(64, None, 64), (64, 2, 2), (1, 2, 1), (None, 2, 2), (None, None, None)],
+)
+def test_the_claim_on_the_host_counts_what_ray_can_use(
+    monkeypatch, mount_gib, own_gib, claimed_gib
+):
+    """Other workers on the host are warned by this number."""
+    in_bytes = lambda gib: None if gib is None else gib * GIB
+    monkeypatch.setattr(
+        ray_cluster_module.host_census, "shm_size_bytes", lambda: in_bytes(mount_gib)
+    )
+    config = {
+        "head_memory_in_gb": 4,
+        "head_object_store_memory_in_gb": own_gib,
+        "head_num_cpus": 1,
+        "head_num_gpus": 0,
+    }
+    cluster = SimpleNamespace(ray_cluster_config=config, mode="single-machine")
+    claim = RayCluster._own_advertisement(cluster)
+    assert claim["shm_size_bytes"] == in_bytes(claimed_gib)
+
+
 def test_the_option_reaches_the_cluster():
     options = vars(
         create_parser().parse_args(
