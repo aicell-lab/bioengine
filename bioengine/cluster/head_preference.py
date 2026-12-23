@@ -10,7 +10,10 @@ preference and not a rule: a head without room must not keep an application from
 starting, so the replica then takes any node, as it would without this.
 """
 
+from functools import lru_cache
 from typing import Any, Dict
+
+from ray import serve
 
 HEAD_LABEL_KEY = "bioengine-role"
 HEAD_LABEL_VALUE = "head"
@@ -29,6 +32,23 @@ def head_preference() -> Dict[str, Any]:
         "label_selector": {HEAD_LABEL_KEY: HEAD_LABEL_VALUE},
         "fallback_strategy": [{"label_selector": {}}],
     }
+
+
+@lru_cache(maxsize=None)
+def serve_accepts_preference() -> bool:
+    """Whether this Ray Serve knows the options; the ones before Ray 2.54 refuse them.
+
+    A refusal there would fail every deploy, so the caller leaves them out instead.
+    """
+
+    class Probe:
+        pass
+
+    try:
+        serve.deployment(ray_actor_options=head_preference())(Probe)
+    except ValueError:
+        return False
+    return True
 
 
 def prefer_head(ray_actor_options: Dict[str, Any]) -> bool:

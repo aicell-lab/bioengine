@@ -49,7 +49,11 @@ from bioengine._app.bootstrap import (
 )
 from bioengine._app.errors import BioEngineUserError
 from bioengine.apps.proxy_deployment import ProxyDeployment
-from bioengine.cluster.head_preference import head_preference, prefer_head
+from bioengine.cluster.head_preference import (
+    head_preference,
+    prefer_head,
+    serve_accepts_preference,
+)
 from bioengine.utils import (
     create_logger,
     get_pip_requirements,
@@ -658,6 +662,13 @@ class AppBuilder:
         on a cluster whose nodes this worker does not give back.
         """
         if not self.elastic_gpu_cluster:
+            return {}
+        if not serve_accepts_preference():
+            self.logger.warning(
+                f"Ray {ray.__version__} cannot place a replica on the head node by "
+                "preference (Ray 2.54 or newer can). A replica without a GPU may land "
+                "on a GPU job and stop with it when the job is given back."
+            )
             return {}
         for meta in spec["classes"].values():
             prefer_head(meta["ray_actor_options"])

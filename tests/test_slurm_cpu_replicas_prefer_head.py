@@ -20,16 +20,19 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from ray.serve._private.config import ReplicaConfig
+import ray
+from packaging.version import Version
 
 from bioengine._app import bootstrap
 from bioengine.apps import builder as builder_module
 from bioengine.apps.builder import AppBuilder, BuiltApp
+from bioengine.cluster import head_preference as head_preference_module
 from bioengine.cluster import ray_cluster as ray_cluster_module
 from bioengine.cluster.head_preference import (
     HEAD_LABEL_ARG,
     HEAD_REPLICA_MAX_CPUS,
     head_preference,
+    serve_accepts_preference,
 )
 from bioengine.cluster.ray_cluster import RayCluster
 from bioengine.cluster.slurm_workers import SlurmWorkers
@@ -39,16 +42,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024**3
 
 
-def _serve_knows_labels():
-    try:
-        ReplicaConfig.create(lambda: None, ray_actor_options=head_preference())
-    except ValueError:
-        return False
-    return True
-
-
 needs_labels = pytest.mark.skipif(
-    not _serve_knows_labels(), reason="this Ray Serve has no label_selector"
+    not serve_accepts_preference(), reason="this Ray Serve has no label_selector"
 )
 
 
@@ -57,16 +52,30 @@ needs_labels = pytest.mark.skipif(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.fixture
+def serve_accepts(monkeypatch):
+    """Set what the worker finds out about Ray Serve."""
+
+    def set_to(accepts):
+        monkeypatch.setattr(builder_module, "serve_accepts_preference", lambda: accepts)
+
+    set_to(True)
+    return set_to
+
+
 def _keep(options, slurm=True):
     spec = {"classes": {"m:C": {"ray_actor_options": options}}}
     proxy = AppBuilder._keep_small_replicas_on_head(
-        SimpleNamespace(elastic_gpu_cluster=slurm), spec
+        SimpleNamespace(
+            elastic_gpu_cluster=slurm, logger=logging.getLogger("head-preference")
+        ),
+        spec,
     )
     return spec["classes"]["m:C"]["ray_actor_options"], proxy
 
 
 @pytest.mark.parametrize("num_cpus", [0, 0.5, HEAD_REPLICA_MAX_CPUS, None])
-def test_a_small_replica_without_a_gpu_prefers_the_head(num_cpus):
+def test_a_small_replica_without_a_gpu_prefers_the_head(num_cpus, serve_accepts):
     options, _ = _keep({"num_cpus": num_cpus, "num_gpus": 0, "memory": 5})
     assert options == {
         "num_cpus": num_cpus,
@@ -89,7 +98,7 @@ def test_a_small_replica_without_a_gpu_prefers_the_head(num_cpus):
     ],
     ids=["just-over", "compute", "gpu", "vram", "own-label", "own-fallback"],
 )
-def test_every_other_replica_is_placed_as_before(options):
+def test_every_other_replica_is_placed_as_before(options, serve_accepts):
     assert _keep(copy.deepcopy(options))[0] == options
 
 
@@ -103,10 +112,31 @@ def test_the_preference_lets_a_replica_go_elsewhere():
     assert head_preference()["fallback_strategy"] == [{"label_selector": {}}]
 
 
-def test_the_proxy_prefers_the_head_on_slurm_only():
+def test_the_proxy_prefers_the_head_on_slurm_only(serve_accepts):
     before = {"num_cpus": 1, "num_gpus": 0}
     assert _keep(dict(before), slurm=True)[1] == head_preference()
     assert _keep(dict(before), slurm=False) == (before, {})
+
+
+def test_an_older_serve_gets_no_preference_and_the_log_says_so(serve_accepts, caplog):
+    """It refuses the option, and with it every deploy."""
+    serve_accepts(False)
+    before = {"num_cpus": 1, "num_gpus": 0}
+    with caplog.at_level(logging.WARNING):
+        assert _keep(dict(before)) == (before, {})
+    assert [ray.__version__ in r.getMessage() for r in caplog.records] == [True]
+
+
+def test_a_serve_that_refuses_the_options_is_recognised(monkeypatch):
+    def refuse(**options):
+        raise ValueError("Specifying 'label_selector' in ray_actor_options ...")
+
+    monkeypatch.setattr(head_preference_module.serve, "deployment", refuse)
+    assert serve_accepts_preference.__wrapped__() is False
+
+
+def test_the_worker_finds_out_what_this_serve_accepts():
+    assert serve_accepts_preference() == (Version(ray.__version__) >= Version("2.54"))
 
 
 def test_build_settles_the_gpu_before_the_placement():
@@ -170,9 +200,9 @@ class Entry:
 """
 
 
-@needs_labels
-@pytest.mark.parametrize("placement", [head_preference(), {}], ids=["slurm", "other"])
-def test_what_the_worker_decided_reaches_serve(tmp_path, monkeypatch, placement):
+@pytest.mark.parametrize("slurm", [True, False], ids=["slurm", "other"])
+def test_what_the_worker_decided_reaches_serve(tmp_path, monkeypatch, slurm):
+    """On every Ray the package allows, so nothing is skipped or replaced here."""
     from ray import serve
 
     (tmp_path / "head_preference_app.py").write_text(APP)
@@ -183,7 +213,8 @@ def test_what_the_worker_decided_reaches_serve(tmp_path, monkeypatch, placement)
     submitted = []
     monkeypatch.setattr(serve, "run", lambda app, **kwargs: submitted.append(app))
     cid = "head_preference_app:Entry"
-    options = {"num_cpus": 1, "num_gpus": 0, **placement}
+    options, placement = _keep({"num_cpus": 1, "num_gpus": 0}, slurm)
+    assert bool(placement) == (slurm and serve_accepts_preference())
     spec = {
         "entry_id": cid,
         "classes": {

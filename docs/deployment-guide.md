@@ -372,9 +372,14 @@ asks for a new GPU job at once.
 there. So a replica without a GPU that asks for at most 1 CPU goes to the head node first, and
 so does the application's proxy, which holds its Hypha service. If the head has no room, they
 take a worker job, and stop with it when it is given back. The log then names them, and Ray
-Serve starts them again elsewhere. Give the head room for them with `--head-num-cpus`. With its
-default of 0, only the proxy and replicas that ask for no CPU fit there. A replica that asks for
-more than 1 CPU, or sets its own `label_selector`, is placed as Ray decides.
+Serve starts them again elsewhere. A replica that asks for more than 1 CPU, or sets its own
+`label_selector`, is placed as Ray decides. This needs Ray 2.54 or newer, which the worker image
+has.
+
+Give the head room for them with `--head-num-cpus`: the CPUs of all such replicas, plus those of
+the application you redeploy, because the old and the new replica run side by side for a moment.
+On a head that is exactly full, the new replica goes to a worker job. With the default of 0, only
+the proxy and replicas that ask for no CPU fit on the head.
 
 Ray books memory on the head up to 70 % of what the head's job may use. Set
 `--head-memory-in-gb` to change that.
