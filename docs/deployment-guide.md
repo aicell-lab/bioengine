@@ -403,8 +403,11 @@ the application you redeploy, because the old and the new replica run side by si
 On a head that is exactly full, the new replica goes to a worker job. With the default of 0, only
 the proxy and replicas that ask for no CPU fit on the head.
 
-Ray books memory on the head up to 70 % of what the head's job may use. Set
-`--head-memory-in-gb` to change that.
+**Memory.** Ray books at most 70 % of a job's memory for replicas, on the head and on the GPU
+jobs, and uses 10 % for its object store. Objects beyond that go to disk. The rest is for Ray's
+own processes. On the head, `--head-memory-in-gb` replaces the 70 %; leave room for the other
+two. A replica that asks for more than 70 % of a default GPU job gets a larger job. A `--mem`
+in `--further-slurm-args` is not seen here; use `--default-mem-in-gb-per-cpu` instead.
 
 `--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
 the site's power policy is about to cancel is released regardless, also when that leaves fewer.
