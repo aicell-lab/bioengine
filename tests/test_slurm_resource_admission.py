@@ -89,3 +89,16 @@ async def test_full_cluster_rejects_oversized_request():
     oversized = {**REQUEST, "num_cpus": 64}
     with pytest.raises(ValueError, match="Insufficient resources"):
         await AppsManager._check_resources(mgr, "app", oversized)
+
+
+@pytest.mark.asyncio
+async def test_memory_up_to_one_default_job_is_accepted_and_more_is_refused():
+    """A replica that no job can hold is refused here, with the reason, and never
+    becomes a pending request for which the scaler would ask SLURM again and again."""
+    default_job = 16 * 8 * 1024**3
+    mgr = _Manager(nodes={}, num_worker_jobs=0, max_workers=1)
+    await AppsManager._check_resources(mgr, "app", {**REQUEST, "memory": default_job})
+    with pytest.raises(ValueError, match="Insufficient resources"):
+        await AppsManager._check_resources(
+            mgr, "app", {**REQUEST, "memory": default_job + 1}
+        )

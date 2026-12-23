@@ -13,8 +13,9 @@ from types import SimpleNamespace
 import pytest
 
 from bioengine.cluster import ray_cluster as ray_cluster_module
-from bioengine.cluster.job_memory import ray_memory_of_job
+from bioengine.cluster.job_memory import OBJECT_STORE_MINIMUM, ray_memory_of_job
 from bioengine.cluster.ray_cluster import RayCluster
+from bioengine.cluster.slurm_workers import SlurmWorkers
 from bioengine.worker.__main__ import create_parser
 
 GIB = 1024**3
@@ -122,3 +123,106 @@ def test_the_option_reaches_the_cluster():
 @pytest.mark.parametrize("mode, limit", [("slurm", None), ("single-machine", 30 * GIB)])
 async def test_otherwise_ray_decides_as_before(monkeypatch, mode, limit):
     assert _planned(await _head_command(monkeypatch, mode, limit)) == (None, None)
+
+
+# --------------------------------------------------------------------------- #
+# The GPU jobs
+# --------------------------------------------------------------------------- #
+
+DEFAULT_JOB = 16 * 16  # GB
+
+
+def _workers(tmp_path):
+    return SlurmWorkers(
+        ray_cluster=SimpleNamespace(address="10.0.0.1:6379"),
+        worker_workspace_dir=tmp_path,
+        image="bioengine-worker.sif",
+        default_num_cpus=16,
+        default_mem_in_gb_per_cpu=16,
+        default_num_gpus=1,
+    )
+
+
+def _asked_and_planned(script):
+    """The memory SLURM is asked for, and what Ray is told, in bytes."""
+    cpus = int(re.search(r"#SBATCH --cpus-per-task=(\d+)", script)[1])
+    per_cpu = int(re.search(r"#SBATCH --mem-per-cpu=(\d+)G", script)[1])
+    return cpus * per_cpu * GIB, _planned(script)
+
+
+async def _submit_for(workers, monkeypatch, *requests):
+    """The scripts that one real scale-up turn submits for these pending replicas."""
+    scripts = []
+
+    async def submit(path, delete_script):
+        scripts.append(open(path).read())
+        return str(len(scripts))
+
+    async def no_jobs(*args):
+        return {}
+
+    async def cancel(_):
+        return []
+
+    demands = [{"required_resources": request} for request in requests]
+    workers.ray_cluster.status = {
+        "nodes": {},
+        "cluster": {"pending_resources": {"demands": demands, "total": len(demands)}},
+    }
+    workers.max_workers = workers.max_pending_workers = 8
+    monkeypatch.setattr(workers, "_submit_job", submit)
+    monkeypatch.setattr(workers, "_get_jobs", no_jobs)
+    monkeypatch.setattr(workers, "_cancel_jobs", cancel)
+    await workers._check_scale_up()
+    tasks = set(workers.worker_creation_tasks)
+    while len(scripts) < len(requests):
+        await asyncio.sleep(0.01)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    return scripts
+
+
+def _request(gib, cpus=1):
+    return {"CPU": cpus, "GPU": 1, "memory": gib * GIB}
+
+
+@pytest.mark.parametrize("cpus", [1, 16, 24])
+@pytest.mark.parametrize("gib", [0, 1, 40, 179, 180, 255, 256])
+async def test_the_job_for_a_replica_has_room_for_it(tmp_path, monkeypatch, cpus, gib):
+    """Otherwise the replica never fits, and every turn asks for one more job."""
+    workers = _workers(tmp_path)
+    (script,) = await _submit_for(workers, monkeypatch, _request(gib, cpus))
+    asked, (replicas, object_store) = _asked_and_planned(script)
+    # Never a larger job than before, which might not fit on any node.
+    assert asked == max(cpus, 16) * 16 * GIB
+    assert replicas == max(int(0.7 * asked), gib * GIB)
+    assert OBJECT_STORE_MINIMUM <= object_store <= 0.1 * asked
+    # A replica that fills the whole job leaves only what Ray needs to start.
+    spare = OBJECT_STORE_MINIMUM if gib * GIB == asked else 0
+    assert replicas + object_store <= asked + spare
+
+
+async def test_each_job_has_room_for_its_own_replica(tmp_path, monkeypatch):
+    workers = _workers(tmp_path)
+    requests = [_request(200), _request(10), _request(230)]
+    scripts = await _submit_for(workers, monkeypatch, *requests)
+    offered = sorted(_asked_and_planned(script)[1][0] for script in scripts)
+    assert offered == [int(0.7 * DEFAULT_JOB * GIB), 200 * GIB, 230 * GIB]
+
+
+async def test_a_replica_above_a_default_job_gets_a_job_that_holds_it(
+    tmp_path, monkeypatch
+):
+    (script,) = await _submit_for(_workers(tmp_path), monkeypatch, _request(300))
+    asked, (replicas, object_store) = _asked_and_planned(script)
+    assert asked == 304 * GIB  # 19 GB for each of 16 CPUs
+    assert replicas == 300 * GIB and replicas + object_store <= asked
+
+
+async def test_the_memory_is_not_multiplied_by_the_cpus_of_the_job(
+    tmp_path, monkeypatch
+):
+    """One CPU and 40 GB used to become 40 GB for each of 16 CPUs."""
+    (script,) = await _submit_for(_workers(tmp_path), monkeypatch, _request(40))
+    assert _asked_and_planned(script)[0] == DEFAULT_JOB * GIB
