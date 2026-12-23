@@ -1522,9 +1522,16 @@ class EntryApp:
             timeout=timeout,
         )
 
-    async def _load_image_from_source(self, source: str, raw: bool = False) -> Any:
+    async def _load_image_from_source(
+        self, source: str, raw: bool = False, is_label: bool = False
+    ) -> Any:
         """The decoded array at *source*; with ``raw``, its bytes (any suffix),
-        with the same staged-source error handling."""
+        with the same staged-source error handling.
+
+        ``is_label`` keeps a multi-page TIFF at its FIRST page. The pages of an
+        image are its channels, but the pages of a label file are separate masks
+        (cells, nuclei): stacked, three of them pass for an RGB-coloured instance
+        map and train on the wrong objects without an error."""
         ext = Path(source.split("?")[0]).suffix.lower()
         if not raw and ext not in SUPPORTED_FILE_TYPES.__args__:
             raise ValueError(
@@ -1571,7 +1578,7 @@ class EntryApp:
         buffer = BytesIO(resp.content)
         if ext == ".npy":
             return await asyncio.to_thread(np.load, buffer)
-        if ext in (".tif", ".tiff"):
+        if ext in (".tif", ".tiff") and not is_label:
             arr = await asyncio.to_thread(_read_channelled_tiff, resp.content)
             if arr is not None:
                 return arr
@@ -1694,7 +1701,7 @@ class EntryApp:
             return training.decode_staged_label(
                 await self._load_image_from_source(source, raw=True)
             )
-        return await self._load_image_from_source(source)
+        return await self._load_image_from_source(source, is_label=True)
 
     async def _save_staged_label_to_temp(self, label: np.ndarray) -> str:
         """Stage a prepared label. One that carries an ignore mask goes up as

@@ -312,6 +312,59 @@ async def test_inference_gets_the_whole_image(write):
     assert np.array_equal(sam, np.stack([arr[..., 0]] * 3, axis=-1))
 
 
+# ── labels: pages are masks, not channels ────────────────────────────────────
+
+
+LABEL_TIF = "https://data.example/labels/cell.tif"
+
+
+def _mask_pages(pages):
+    """``pages`` different instance masks, e.g. cells and nuclei: 6 objects on the
+    first page, each later page holding smaller ones."""
+    out = np.zeros((pages, H, W), np.uint16)
+    for page in range(pages):
+        for k in range(6):
+            y, x = 5 + 30 * (k // 3), 5 + 28 * (k % 3)
+            out[page, y : y + 20 - 2 * page, x : x + 20 - 2 * page] = k + 1
+    return out
+
+
+@pytest.mark.parametrize("kind", [{"ome": True}, {"imagej": True}])
+@pytest.mark.parametrize("pages", [2, 3, 4])
+async def test_a_label_with_several_mask_pages_trains_on_the_first(
+    monkeypatch, tmp_path, kind, pages
+):
+    masks = _mask_pages(pages)
+    buf = io.BytesIO()
+    tifffile.imwrite(buf, masks, metadata={"axes": "CYX"}, **kind)
+    image = _image(2, np.uint8)
+    files = {IMG: _interleaved(image), LABEL_TIF: buf.getvalue()}
+    app = _App(files, trainers.CELLPOSE)
+
+    label = await app._resolve_label_array(LABEL_TIF, (H, W))
+    assert np.array_equal(training.coerce_label_array(label), masks[0])
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    params = {"val_fraction": 0.2, "patch_shape": (64, 64), "model_type": "m"}
+    out = await app._prepare_training_data(
+        SID, [IMG], [LABEL_TIF], [IMG], [LABEL_TIF], params
+    )
+    assert np.array_equal(tifffile.imread(out["train_labels"][0]), masks[0])
+    # The image beside it still arrives with both of its channels.
+    assert np.array_equal(tifffile.imread(out["train_images"][0]), image)
+
+    checked = await app.preflight_training_dataset(
+        train_images=[IMG],
+        train_labels=[LABEL_TIF],
+        val_images=None,
+        val_labels=None,
+        enable_clahe=False,
+        stage=False,
+    )
+    pair = checked["pairs"][0]
+    assert pair["ok"] and pair["n_instances"] == 6, pair
+
+
 # ── what micro-SAM gets ──────────────────────────────────────────────────────
 
 

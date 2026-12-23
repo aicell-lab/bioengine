@@ -273,7 +273,8 @@ launch instead of OOMing mid-train.
   images that applied to and how many channels were ignored. Inference does the same and
   says so in the app log. Cellpose is given every channel. A multi-channel TIFF is read
   whole up to 8 channels; one with more pages than that, or with pages labelled as z or
-  time, is read as its first page.
+  time, is read as its first page. A label TIFF is always read as its first page: its
+  pages are separate masks, not channels.
 - **Contention, in `get_training_status`.** `slot_busy` is true when all training
   slots were held at the moment this one started, and `slot_busy_message` says
   so in words. It answers "was my run sharing a worker?", which `status` cannot answer
