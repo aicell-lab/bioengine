@@ -564,6 +564,37 @@ def _record_rank(record: Any) -> tuple:
     )
 
 
+def _read_channelled_tiff(content: bytes) -> Optional[np.ndarray]:
+    """The full array of a TIFF whose first series carries CHANNELS, else None.
+
+    ``iio.imread(buffer)`` gets no file name, so imageio picks Pillow, and Pillow
+    reads page 0 and nothing else. Measured on ``(700, 900, 2)`` uint16 images:
+
+    * channels stored as one interleaved page: Pillow raises "unknown pixel mode";
+    * channels stored as separate pages: only the first channel comes back;
+    * the annotation tool's older copies, which hold one page per image ROW and
+      label them as channels: ``(900, 2)`` comes back, silently the wrong image,
+      although the file as a whole still holds every pixel in the right order;
+    * uint16 RGB: 8-bit values come back.
+
+    tifffile reads all four exactly. It is used ONLY when the series says it has
+    channels (a trailing ``S`` axis, or exactly ``CYX``). A plain page stack
+    (z, time, or unlabelled) keeps today's behaviour, its first page: handing back
+    the whole stack would turn slices into channels. So does anything tifffile
+    cannot decode here, such as a compression that needs imagecodecs.
+    """
+    import tifffile
+
+    try:
+        with tifffile.TiffFile(BytesIO(content)) as tf:
+            series = tf.series[0]
+            if series.axes not in ("YXS", "CYX"):
+                return None
+            return series.asarray()
+    except Exception:
+        return None
+
+
 def _write_file_atomic(path: Path, content: bytes) -> None:
     """Write ``content`` to ``path`` so no reader can observe a partial file.
 
@@ -1540,6 +1571,10 @@ class EntryApp:
         buffer = BytesIO(resp.content)
         if ext == ".npy":
             return await asyncio.to_thread(np.load, buffer)
+        if ext in (".tif", ".tiff"):
+            arr = await asyncio.to_thread(_read_channelled_tiff, resp.content)
+            if arr is not None:
+                return arr
         import imageio.v3 as iio
 
         return await asyncio.to_thread(iio.imread, buffer)
