@@ -409,6 +409,14 @@ power, and only shortly before the site would cancel the job itself
 (`--gpu-power-grace-seconds`, default one hour after the job started). A running request does
 not keep it: the site does not look at requests and would end the job anyway.
 
+#### When the worker loses its own Ray
+
+The worker runs the Ray head node in its own process tree. If that Ray dies, its apps cannot be reached any more and the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and exits with code 1 after 3 to 5 minutes, or after about one minute if Ray's control store died. The last log line names the SLURM jobs it leaves.
+
+`start_hpc_worker.sh` then cancels those jobs and ends with the same code. Work that still runs in them is lost, except for what it has saved. If the worker itself runs in a SLURM job, that job ends, and a successor that you queued with `--dependency=afterany` can start.
+
+A Ray that only answers slowly does not end the worker.
+
 #### Surviving site policies that kill idle GPU jobs
 
 Some sites cancel jobs that hold a GPU without drawing power — a worker waiting for

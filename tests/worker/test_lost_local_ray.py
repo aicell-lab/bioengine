@@ -1,6 +1,6 @@
-"""A worker whose own Ray is gone must not hang, and on a single machine must exit.
+"""A worker whose own Ray is gone must not hang, it must exit.
 
-A single-machine worker runs Ray itself. When its raylet died, the next call to Ray Serve
+A worker on a single machine or on SLURM runs Ray itself. When its raylet died, the next call to Ray Serve
 never returned: Ray retries calls to the Serve controller for ever and its client waits
 without a limit. The monitoring loop stopped, the process stayed alive, and no restart
 policy started it again.
@@ -245,7 +245,7 @@ def _worker(cluster) -> BioEngineWorker:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["single-machine", "slurm"])
-async def test_only_a_single_machine_worker_gives_up(
+async def test_a_worker_gives_up_when_its_own_ray_is_gone(
     ray_processes, mode, monkeypatch, caplog
 ):
     worker = _worker(_with_processes(ray_processes, mode))
@@ -259,12 +259,20 @@ async def test_only_a_single_machine_worker_gives_up(
     assert len(caplog.records) == 1 and "is gone" in caplog.text
 
     monkeypatch.setattr(worker_module, "_LOCAL_RAY_LOST_EXIT_S", 0.0)
-    if mode == "single-machine":
-        with pytest.raises(LocalRayLostError):
-            await worker._check_local_ray()
-    else:
+    with pytest.raises(LocalRayLostError):
         await worker._check_local_ray()
-        assert len(caplog.records) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["single-machine", "slurm"])
+async def test_a_stalled_ray_does_not_end_the_worker(ray_processes, mode, monkeypatch):
+    """An exit costs the running jobs, so only a missing process may cause it."""
+    monkeypatch.setattr(worker_module, "_LOCAL_RAY_LOST_EXIT_S", 0.0)
+    worker = _worker(_with_processes(ray_processes, mode))
+    for process in ray_processes:
+        os.kill(process.pid, signal.SIGSTOP)
+
+    await worker._check_local_ray()
 
 
 class _Exited(BaseException):
@@ -309,11 +317,31 @@ def _start_loop(worker, monkeypatch, steps) -> asyncio.Task:
 
 
 @pytest.mark.asyncio
-async def test_the_loop_ends_the_process_with_an_error(ray_processes, monkeypatch):
-    worker = _worker(_with_processes(ray_processes))
+@pytest.mark.parametrize(
+    "mode, squeue, named",
+    [
+        ("single-machine", None, "180s. Exiting"),
+        ("slurm", ["41", "42"], "It leaves these SLURM jobs: 41, 42."),
+        ("slurm", [], "No SLURM jobs of this worker could be listed."),
+        ("slurm", OSError("no squeue"), "Its SLURM jobs could not be listed"),
+    ],
+)
+async def test_the_loop_ends_the_process_with_an_error(
+    ray_processes, mode, squeue, named, monkeypatch, caplog
+):
+    worker = _worker(_with_processes(ray_processes, mode))
     monkeypatch.setattr(worker_module, "_LOCAL_RAY_LOST_EXIT_S", 0.0)
     monkeypatch.setattr(worker_module, "_LOST_RAY_CLEANUP_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(
+        worker.ray_cluster, "local_ray_lost_seconds", lambda: 180.0, raising=False
+    )
     codes = []
+
+    async def get_job_status():
+        if isinstance(squeue, Exception):
+            raise squeue
+        jobs = [{"job_id": job} for job in squeue]
+        return {"running": jobs[:1], "queued": jobs[1:]}
 
     def leave(code):
         codes.append(code)
@@ -322,14 +350,16 @@ async def test_the_loop_ends_the_process_with_an_error(ray_processes, monkeypatc
     async def stuck_cleanup():
         await asyncio.sleep(60)
 
+    worker.ray_cluster.slurm_workers = SimpleNamespace(get_job_status=get_job_status)
     monkeypatch.setattr(worker_module.os, "_exit", leave)
     worker.ray_cluster.discard_lost_local_ray = stuck_cleanup
-    ray_processes[1].kill()
-    ray_processes[1].wait()
 
     with pytest.raises(_Exited):
         await asyncio.wait_for(_start_loop(worker, monkeypatch, {}), 5)
     assert codes == [1]
+    last = caplog.records[-1].getMessage()
+    assert "has been gone for 180s" in last and named in last
+    assert last.endswith("Exiting with code 1.")
 
 
 @pytest.mark.asyncio
