@@ -1140,7 +1140,7 @@ The `deploy_app` method supports these parameters:
 
   It defaults on because a short platform outage kills a replica that is still *starting* while one already serving rides it out — so without this the application that dies is the one nobody is watching yet, and it stays dead until someone notices. Retries are bounded: after repeated consecutive failures the worker gives up, logs it, and reports `auto_redeploy_exhausted_at` on the application's status, so a permanently broken application does not retry forever.
 
-  One failed replica is not a reason to re-deploy. Ray Serve reports the whole application `UNHEALTHY` while it replaces that replica, and a re-deploy would replace the healthy ones too, with everything running on them. So as long as every deployment has a running replica, the worker leaves the repair to Ray Serve. If a deployment has none, Ray Serve gets to try each of its replicas 3 times, for at most 10 minutes; then the worker re-deploys the application. The count starts again once Ray Serve reports the application `RUNNING`.
+  One failed replica is not a reason to re-deploy. Ray Serve reports the whole application `UNHEALTHY` while it replaces that replica, and a re-deploy would replace the healthy ones too, with everything running on them. So as long as every deployment has a running replica, the worker leaves the repair to Ray Serve. If a deployment has none, Ray Serve gets to try each of its replicas 3 times, for at most 10 minutes; then the worker re-deploys the application. A recovery that lasts less than 2 minutes does not start that over.
 - **`max_ongoing_requests`** *(optional)*: Concurrent request limit (default: 10)
 
 #### Per-deployment credentials

@@ -24,6 +24,7 @@ import pytest
 import bioengine.apps.manager as manager_module
 from bioengine.apps.manager import (
     _REDEPLOY_MAX_ATTEMPTS,
+    _SERVE_REPAIR_LASTING_SECONDS,
     _SERVE_REPAIR_MAX_FAILED_STARTS,
     _SERVE_REPAIR_MAX_SECONDS,
     AppsManager,
@@ -244,28 +245,40 @@ async def test_a_failure_while_the_deployment_serves_is_not_held_against_it(moni
         assert await monitor.tick("UNHEALTHY", down) == 0
 
 
-async def test_the_time_limit_counts_one_outage_not_the_sum(monitor):
-    """Down for most of the limit, back for a moment, down again: the clock runs
-    from the second outage."""
+LASTING = int(_SERVE_REPAIR_LASTING_SECONDS / TICK)
+
+
+@pytest.mark.parametrize("state", ["UNHEALTHY", "RUNNING"])
+@pytest.mark.parametrize("up_turns, lasts", [(LASTING, False), (LASTING + 1, True)])
+async def test_only_a_recovery_that_lasts_starts_the_clock_again(
+    monitor, state, up_turns, lasts
+):
+    """Both sides of the duration, whether Serve reports the whole application as
+    RUNNING meanwhile or not. ``n`` turns are ``n - 1`` intervals apart."""
     slow = {**HEALTHY, "Runtime": {"a": "STARTING"}}
-    nearly = int(_SERVE_REPAIR_MAX_SECONDS / TICK) - 5
+    nearly = int(_SERVE_REPAIR_MAX_SECONDS / TICK) - LASTING - 5
     for _ in range(nearly):
         assert await monitor.tick("UNHEALTHY", slow) == 0
-    await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"a": "RUNNING"}})
-    for _ in range(nearly):
-        assert (
-            await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"b": "STARTING"}})
-            == 0
-        )
+    for _ in range(up_turns):
+        await monitor.tick(state, {**HEALTHY, "Runtime": {"a": "RUNNING"}})
+    again = {**HEALTHY, "Runtime": {"b": "STARTING"}}
+    n = [await monitor.tick("UNHEALTHY", again) for _ in range(nearly)][-1]
+    assert (n == 0) is lasts
 
 
-async def test_the_count_starts_again_once_the_application_is_running(monitor):
-    for round_ in range(5):
-        for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS):
-            down = {**HEALTHY, "Runtime": {f"{round_}-{i}": "STARTING"}}
-            assert await monitor.tick("UNHEALTHY", down) == 0
-        serving = {**HEALTHY, "Runtime": {"ok": "RUNNING"}}
-        assert await monitor.tick("RUNNING", serving) == 0
+@pytest.mark.parametrize("up_turns, lasts", [(LASTING, False), (LASTING + 1, True)])
+async def test_only_a_recovery_that_lasts_starts_the_count_again(
+    monitor, up_turns, lasts
+):
+    """The same for the failed starts: a replacement that breaks again soon after
+    Serve called the application RUNNING is one more failed one."""
+    n = 0
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS + 1):
+        await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {f"r{i}": "STARTING"}})
+        for _ in range(up_turns):
+            await monitor.tick("RUNNING", {**HEALTHY, "Runtime": {f"r{i}": "RUNNING"}})
+        n = await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {}})
+    assert (n == 0) is lasts
 
 
 async def test_after_a_redeploy_serve_gets_a_fresh_chance(monitor):

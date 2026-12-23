@@ -363,6 +363,11 @@ _REDEPLOY_MAX_ATTEMPTS = 10
 # and a redeploy would begin that again.
 _SERVE_REPAIR_MAX_FAILED_STARTS = 3
 _SERVE_REPAIR_MAX_SECONDS = 600.0
+# How long a deployment has to serve again before that counts as repaired. Serve
+# stops a replica after three failed health checks, by default about 30 s after it
+# broke, so a replacement with the same fault is gone well within this time. A
+# shorter recovery resets neither the failed starts nor the clock above.
+_SERVE_REPAIR_LASTING_SECONDS = 120.0
 
 # Whether an app's proxy is registered is asked of HYPHA, from the worker's own
 # connection, not taken from the proxy's self-report. The self-report is what the
@@ -3884,7 +3889,7 @@ class AppsManager:
                 # auto_redeploy_exhausted_at forever, i.e. a healthy app reads
                 # as permanently dead.
                 application_info.pop("auto_redeploy_exhausted_at", None)
-                application_info.pop("serve_repair", None)
+                self._note_serve_recovery(application_info, now)
                 # RUNNING is not proof the new code is live: Ray Serve can reuse
                 # a replica of ANY deployment (not just the entry) after a
                 # version bump, serving stale in-memory code. If any live replica
@@ -4104,7 +4109,7 @@ class AppsManager:
         Args:
             application_id: The application Serve reports as UNHEALTHY
             application_info: Its tracking entry; the repair is recorded there as
-                ``serve_repair`` until the application is RUNNING or redeployed
+                ``serve_repair`` until the repair has lasted, or until a redeploy
             application_details: Its entry in Serve's instance details, or None if
                 they could not be read
             now: Current time
@@ -4121,8 +4126,9 @@ class AppsManager:
             Each deployment is judged by its own replacements: when several are
             down at once, one that is back says nothing about the others. A
             replacement counts as failed if it is gone while its deployment is
-            down, also if it was running for a moment in between. The count ends
-            when Serve reports the application as RUNNING.
+            down, also if it was running for a moment in between. The failed
+            starts and the clock begin again once the deployment has served for
+            ``_SERVE_REPAIR_LASTING_SECONDS``.
 
             Unreadable details say neither, so only the time limit applies then.
         """
@@ -4143,14 +4149,16 @@ class AppsManager:
                 }
                 target = deployment.get("target_num_replicas")
                 record = repair["deployments"].setdefault(
-                    name, {"down_since": None, "tried": set(), "failed": 0}
+                    name,
+                    {"down_since": None, "up_since": None, "tried": set(), "failed": 0},
                 )
                 # PENDING_MIGRATION still serves, on a node that is about to go.
                 serving = {"RUNNING", "PENDING_MIGRATION"} & set(states.values())
                 if serving or target == 0:
-                    record["down_since"] = None
                     record["tried"] &= set(states)
+                    self._note_deployment_up(record, now)
                     continue
+                record["up_since"] = None
                 if record["down_since"] is None:
                     record["down_since"] = now
                 record["failed"] += len(record["tried"] - set(states))
@@ -4184,7 +4192,7 @@ class AppsManager:
             if now - record["down_since"] >= _SERVE_REPAIR_MAX_SECONDS:
                 return (
                     f"Ray Serve reports status UNHEALTHY, and '{name}' has had no "
-                    f"running replica for {now - record['down_since']:.0f}s"
+                    f"lasting running replica for {now - record['down_since']:.0f}s"
                 )
         if not deployments and now - repair["unread_since"] >= (
             _SERVE_REPAIR_MAX_SECONDS
@@ -4207,6 +4215,36 @@ class AppsManager:
                 f"before redeploying."
             )
         return None
+
+    @staticmethod
+    def _note_deployment_up(record: Dict[str, Any], now: float) -> bool:
+        """Note that a deployment serves; begin anew once that has lasted.
+
+        Returns:
+            Whether it has served for ``_SERVE_REPAIR_LASTING_SECONDS``.
+        """
+        if record["up_since"] is None:
+            record["up_since"] = now
+        if now - record["up_since"] < _SERVE_REPAIR_LASTING_SECONDS:
+            return False
+        record.update(down_since=None, tried=set(), failed=0)
+        return True
+
+    def _note_serve_recovery(
+        self, application_info: Dict[str, Any], now: float
+    ) -> None:
+        """Forget the repair of an application that Serve reports as RUNNING, once
+        that has lasted. A replacement that breaks again soon is not a repair."""
+        repair = application_info.get("serve_repair")
+        if repair is None:
+            return
+        repair["unread_since"] = None
+        lasted = [
+            self._note_deployment_up(record, now)
+            for record in repair["deployments"].values()
+        ]
+        if all(lasted):
+            application_info.pop("serve_repair", None)
 
     async def _recover_from_controller_loss(self, application_ids: List[str]) -> bool:
         """Re-establish Ray Serve in-place after the controller was lost.
