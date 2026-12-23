@@ -411,7 +411,7 @@ not keep it: the site does not look at requests and would end the job anyway.
 
 #### When the worker loses its own Ray
 
-The worker runs the Ray head node in its own process tree. If that Ray dies, its apps cannot be reached any more and the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and exits with code 1 after 3 to 5 minutes, or after about one minute if Ray's control store died. The last log line names the SLURM jobs it leaves.
+The worker runs the Ray head node in its own process tree. If that Ray dies, its apps cannot be reached any more and the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and exits with code 1 after 3 to 5 minutes. The last log line then names the SLURM jobs it leaves. If Ray's control store died, Ray itself ends the worker after about one minute, without that line.
 
 `start_hpc_worker.sh` then cancels those jobs and ends with the same code. Work that still runs in them is lost, except for what it has saved. If the worker itself runs in a SLURM job, that job ends, and a successor that you queued with `--dependency=afterany` can start.
 

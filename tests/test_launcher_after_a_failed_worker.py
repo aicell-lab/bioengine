@@ -41,7 +41,10 @@ def test_the_jobs_are_cancelled_and_the_exit_code_is_kept(tmp_path, code):
 
     script, exists = LAUNCHER.read_text(), 'if [[ ! -e "$1" ]]; then'
     assert script.count(exists) == 1
-    launcher = tmp_path / "launcher.sh"
+    # Laid out like a checkout, so that it reads the version there and not from GitHub.
+    (tmp_path / "scripts").mkdir()
+    launcher = tmp_path / "scripts" / LAUNCHER.name
+    shutil.copy(LAUNCHER.parents[1] / "pyproject.toml", tmp_path)
     launcher.write_text(script.replace(exists, "if false; then"))
 
     # `python -m bioengine.worker` is the worker, everything else succeeds.
