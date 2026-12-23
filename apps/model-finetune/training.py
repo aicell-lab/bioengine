@@ -2906,6 +2906,18 @@ def _to_hwc_or_hw(image: np.ndarray) -> np.ndarray:
     return image
 
 
+def first_channel_unless_rgb(image: np.ndarray) -> Tuple[np.ndarray, int]:
+    """What micro-SAM can take of a channel-last image, and how many channels
+    were left out: ``(image, ignored)``.
+
+    SAM's encoder takes one channel or three. For any other count the FIRST
+    channel is used, as a 2-D image, in training and in inference alike.
+    """
+    if image.ndim != 3 or image.shape[-1] == 3:
+        return image, 0
+    return image[..., 0], image.shape[-1] - 1
+
+
 def coerce_label_array(label: np.ndarray) -> np.ndarray:
     """Coerce a loaded label mask to a 2D integer instance map.
 
@@ -2950,6 +2962,7 @@ def materialize_pairs(
     val: Optional[List[Tuple[np.ndarray, np.ndarray]]],
     val_fraction: float,
     patch_shape: Tuple[int, int],
+    one_or_three_channels: bool = False,
 ) -> Dict[str, Any]:
     """Write (image, instance-label) arrays to per-split TIFFs, drop empty-label
     pairs, split train/val when val is not supplied, and clamp the patch shape to
@@ -3006,6 +3019,7 @@ def materialize_pairs(
             val_reused_train = True
 
     image_sizes: List[Tuple[int, int]] = []
+    channels_ignored: List[int] = []
 
     def dump(split, pairs):
         img_dir = sdir / "data" / split / "images"
@@ -3019,6 +3033,10 @@ def materialize_pairs(
         for i, (im, lb) in enumerate(pairs):
             ign = ignore_mask_of(lb)
             im = _to_hwc_or_hw(np.asarray(im))
+            if one_or_three_channels:
+                im, ignored = first_channel_unless_rgb(im)
+                if ignored:
+                    channels_ignored.append(ignored)
             image_sizes.append(im.shape[:2])
             lb = coerce_label_array(np.asarray(lb)).astype(np.uint16)
             ip = img_dir / f"{i:04d}.tif"
@@ -3052,7 +3070,7 @@ def materialize_pairs(
     min_w = min(w for _, w in image_sizes)
     ph = (min(patch_shape[0], min_h), min(patch_shape[1], min_w))
 
-    return {
+    prepared = {
         "train_images": train_imgs,
         "train_labels": train_lbls,
         "val_images": val_imgs,
@@ -3063,6 +3081,15 @@ def materialize_pairs(
         "val_reused_train": val_reused_train,
         "ignore_mask": with_ignore,
     }
+    if channels_ignored:
+        lo, hi = min(channels_ignored), max(channels_ignored)
+        prepared["channels_message"] = (
+            f"{len(channels_ignored)} image(s) have a channel count this model "
+            "cannot take (it takes 1 or 3). Only channel 1 of each was used; "
+            f"{lo if lo == hi else f'{lo} to {hi}'} other channel(s) per image "
+            "were ignored."
+        )
+    return prepared
 
 
 # === training params (written by the entry, read by train_worker.py) ===
