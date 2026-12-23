@@ -314,7 +314,7 @@ async def test_scale_down_runs_the_power_check_while_work_is_pending(monkeypatch
     deadline-only mode."""
     calls = []
 
-    async def power_check(self, nodes, deadline_only):
+    async def power_check(self, nodes, deadline_only, **_):
         calls.append(deadline_only)
         return set()
 

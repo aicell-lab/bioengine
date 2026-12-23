@@ -324,7 +324,7 @@ class _Scaler:
     async def get_num_worker_jobs(self):
         return len(self.ray_cluster.status["nodes"])
 
-    async def _find_gpu_idle_nodes(self, worker_nodes):
+    async def _find_gpu_idle_nodes(self, worker_nodes, **_):
         self.gpu_probes += 1
         return set(self.gpu_idle_nodes)
 

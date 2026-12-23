@@ -364,6 +364,13 @@ The script handles container image download (via Singularity/Apptainer), Ray clu
 
 Monitor submitted jobs with `squeue -u $USER`.
 
+> **One head per workspace folder.** The jobs of a worker carry a name that comes from
+> `--worker-workspace-dir`, and a worker cancels every job of that name when it stops. Two heads
+> that run at the same time need two folders, or the first to stop cancels the jobs of the other.
+
+A job that runs for 15 minutes without joining the cluster is cancelled, and a new one is
+submitted if the work is still waiting.
+
 An application that needs no GPU gets a job with one all the same, if it does not fit on the head: `--default-num-gpus` applies to every job.
 
 #### What the time limit of a job means
@@ -415,6 +422,11 @@ the proxy and replicas that ask for no CPU fit on the head.
 
 Ray books memory on the head up to 70 % of what the head's job may use. Set
 `--head-memory-in-gb` to change that.
+
+`--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
+the site's power policy is about to cancel is released regardless, also when that leaves fewer.
+The worker submits a new job only when work is waiting, such as the replica that ran there. It
+does not fill up to the minimum by itself.
 
 > **Work the worker cannot see.** If a method starts work in the background and returns
 > before that work is done, no request is running any more. While such work does not use the
