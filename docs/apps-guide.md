@@ -840,9 +840,8 @@ The script performs the following steps:
    - Adds metadata like `created_by` field with your user ID
 
 4. **File Management**: If updating an existing artifact:
-   - Uploads all new files
-   - Removes files that existed before but are not in the new directory
-   - Only removes old files after all new files upload successfully
+   - Puts exactly the uploaded files into the new version, and does not commit if any file fails
+   - Leaves earlier versions untouched, and fails if the previously newest one changed
 
 #### Success Output
 
