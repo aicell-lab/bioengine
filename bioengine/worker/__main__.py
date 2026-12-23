@@ -430,8 +430,8 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "--default-num-gpus",
         type=int,
         metavar="COUNT",
-        help="Default number of GPU devices to request per SLURM worker job. "
-        "Can be overridden per deployment.",
+        help="Least number of GPU devices to request per SLURM worker job. A "
+        "deployment that needs more gets more, one that needs fewer does not get fewer.",
     )
     slurm_job_group.add_argument(
         "--default-num-cpus",

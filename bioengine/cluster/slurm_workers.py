@@ -54,6 +54,38 @@ SERVE_REQUEST_COUNTER_METRIC = "ray_serve_deployment_request_counter_total"
 # unmeasurable, never as idle.
 SERVE_COUNTER_PROBE_TIMEOUT_SECONDS = 15
 
+# Waits after a job that SLURM refused: 1, 2, 4, 8 minutes, then 10 each time.
+REFUSAL_WAIT_SECONDS = 60
+REFUSAL_WAIT_MAX_SECONDS = 600
+
+# States of a job that has ended or is ending. It holds nothing worth waiting for.
+ENDED_JOB_STATES = frozenset(
+    "BOOT_FAIL CANCELLED COMPLETED COMPLETING DEADLINE FAILED NODE_FAIL "
+    "OUT_OF_MEMORY REVOKED SPECIAL_EXIT TIMEOUT".split()
+)
+
+# SLURM's own texts for "nobody answered". They say nothing about the account.
+SLURM_IS_SILENT = (
+    "Unable to contact slurm controller",
+    "Socket timed out",
+    "Zero Bytes",
+)
+
+
+def slurm_error_reason(stderr: str) -> Optional[str]:
+    """The reason in SLURM's own words, or None if the text is not SLURM's.
+
+    The status of the worker is readable by its users, and an error text can name an
+    account or a path. The part after these two prefixes is a fixed text of the SLURM
+    library, so it is the only part that is passed on.
+    """
+    match = re.search(
+        r"(?:Batch job submission failed|slurm_load_jobs error): *([^\n]+)",
+        stderr or "",
+    )
+    return match.group(1).strip()[:200] if match else None
+
+
 # How long a job may run without joining Ray before it is given up. Joining takes
 # about 20 s with the container image on disk; a first pull of it takes minutes.
 WORKER_JOIN_LIMIT_SECONDS = 900
@@ -633,6 +665,9 @@ class SlurmWorkers:
         #: shape -> whether this brake has already been announced at INFO.
         self.shape_backoff_logged = {}
 
+        # Jobs that SLURM refused, by account (None without ``slurm_accounts``).
+        self.refusals: Dict[Optional[str], Dict[str, Any]] = {}
+
     @staticmethod
     def _derive_job_name(worker_workspace_dir: Union[str, Path]) -> str:
         """This worker's SLURM job name, derived from its workspace directory.
@@ -960,15 +995,6 @@ class SlurmWorkers:
             output = stdout.decode().strip()
             self.logger.info(output)
 
-            # Clean up the temporary file
-            if delete_script:
-                try:
-                    await asyncio.to_thread(os.remove, sbatch_script)
-                except Exception:
-                    self.logger.warning(
-                        f"Failed to remove temporary script: {sbatch_script}"
-                    )
-
             # Parse job ID from SlurmManager output (usually "Submitted batch job 12345")
             if output and "Submitted batch job" in output:
                 job_id = output.split()[-1]
@@ -979,6 +1005,15 @@ class SlurmWorkers:
         except Exception as e:
             self.logger.error(f"Failed to submit job: {e}")
             raise e
+        finally:
+            # Also after a refusal, which is repeated for as long as work waits.
+            if delete_script:
+                try:
+                    await asyncio.to_thread(os.remove, sbatch_script)
+                except Exception:
+                    self.logger.warning(
+                        f"Failed to remove temporary script: {sbatch_script}"
+                    )
 
     # Whether the last read of the queue failed.
     _job_read_failing = False
@@ -1246,7 +1281,14 @@ class SlurmWorkers:
             )
 
             # Submit the job
-            submitted_job_id = await self._submit_job(sbatch_script, delete_script=True)
+            try:
+                submitted_job_id = await self._submit_job(
+                    sbatch_script, delete_script=True
+                )
+            except Exception as e:
+                self._note_refusal(account, e)
+                raise
+            self.refusals.pop(account, None)
             # Remember what this job was asked for. This is the only point
             # where the job id and the shape are both known, and
             # ``_note_gpu_release`` needs the pairing to aim a GPU-churn brake
@@ -1606,6 +1648,13 @@ class SlurmWorkers:
             return
 
         account = await self._choose_account(stuck) if self.slurm_accounts else None
+        if self._is_held(None) or (self.slurm_accounts and account is None):
+            refusal = self._last_refusal()
+            self.logger.debug(
+                f"No new job for another {refusal['next_attempt'] - current_time:.0f}s, "
+                f"because SLURM refused the last one: {refusal['reason']}"
+            )
+            return
 
         # Update last scale up time
         self.last_scale_up_time = current_time
@@ -1630,6 +1679,42 @@ class SlurmWorkers:
                 name="WorkerScaleUpTask",
             )
             self.worker_creation_tasks.add(task)
+
+    def _note_refusal(self, account: Optional[str], error: Exception) -> None:
+        """Wait longer after each job that SLURM refused, per account."""
+        stderr = getattr(error, "stderr", None) or ""
+        reason = slurm_error_reason(stderr) or (
+            "sbatch did not accept the job; the log of the worker says why"
+        )
+        # A silent SLURM is no fault of one account, and another one would not help.
+        silent = any(text in stderr for text in SLURM_IS_SILENT)
+        now = time.time()
+        for name in (self.slurm_accounts or [None]) if silent else [account]:
+            last = self.refusals.get(name)
+            if last and now < last["next_attempt"]:
+                continue  # Submitted in the same turn as the job that was counted.
+            count = last["count"] + 1 if last else 1
+            wait = min(
+                REFUSAL_WAIT_SECONDS * 2 ** min(count - 1, 10), REFUSAL_WAIT_MAX_SECONDS
+            )
+            self.refusals[name] = {
+                "count": count,
+                "time": now,
+                "reason": reason,
+                "next_attempt": now + wait,
+            }
+
+    def _is_held(self, account: Optional[str]) -> bool:
+        """Whether SLURM refused a job of this account and the wait is not over."""
+        refusal = self.refusals.get(account)
+        return refusal is not None and time.time() < refusal["next_attempt"]
+
+    def _last_refusal(self) -> Optional[Dict[str, Any]]:
+        """The newest refusal that no accepted job of the same account has followed."""
+        if not self.refusals:
+            return None
+        last = max(self.refusals.values(), key=lambda refusal: refusal["time"])
+        return {key: last[key] for key in ("time", "reason", "next_attempt")}
 
     async def _jobs_past_overflow(self) -> Dict[str, List[str]]:
         """This worker's queued jobs that have waited past
@@ -1659,12 +1744,13 @@ class SlurmWorkers:
 
     async def _choose_account(
         self, stuck: Optional[Dict[str, List[str]]] = None
-    ) -> str:
+    ) -> Optional[str]:
         """Pick the account for the next worker job from ``slurm_accounts``.
 
         The first account, unless one of this worker's jobs has waited on it for
-        longer than ``account_overflow_after_seconds``; then the next, and so
-        on, ending at the last.
+        longer than ``account_overflow_after_seconds`` or SLURM refused the last
+        one; then the next, and so on, ending at the last. None if SLURM refused
+        the last one there as well and its wait is not over.
 
         Args:
             stuck: The result of ``_jobs_past_overflow``, read now if not given
@@ -1672,6 +1758,8 @@ class SlurmWorkers:
         if stuck is None:
             stuck = await self._jobs_past_overflow()
         for account in self.slurm_accounts[:-1]:
+            if self._is_held(account):
+                continue
             if not stuck.get(account):
                 return account
             self.logger.info(
@@ -1679,7 +1767,8 @@ class SlurmWorkers:
                 f"'{account}' for over {self.account_overflow_after}s; trying the "
                 "next account"
             )
-        return self.slurm_accounts[-1]
+        last = self.slurm_accounts[-1]
+        return None if self._is_held(last) else last
 
     async def _check_is_idle(self, node_resources: Dict) -> bool:
         """
@@ -2814,9 +2903,30 @@ class SlurmWorkers:
           (int, may be ``None``), ``elapsed_seconds`` (int),
           ``remaining_seconds`` (int, may be ``None`` if no time limit).
 
+        - **other** (neither waiting nor running nor ended, such as ``SUSPENDED``):
+          ``job_id``, ``state``, ``reason``.
+
+        Two more fields tell "no jobs" from "nobody can say" and "none accepted":
+
+        - **error** (str or ``None``): why the queue could not be read. The lists are
+          empty then, which says nothing about the jobs.
+        - **last_refusal** (or ``None``): ``time`` (epoch s), ``reason`` and
+          ``next_attempt`` (epoch s) of the last job that SLURM did not accept, until
+          it accepts one.
+
         All durations are accurate to the second, but the UI should round to
         the minute when displaying — per-second updates would be churny.
         """
+
+        def result(queued=(), running=(), other=(), error=None):
+            return {
+                "queued": list(queued),
+                "running": list(running),
+                "other": list(other),
+                "error": error,
+                "last_refusal": self._last_refusal(),
+            }
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 "squeue",
@@ -2825,6 +2935,8 @@ class SlurmWorkers:
                 "-n",
                 self.job_name,
                 "-h",
+                # By default squeue leaves out suspended and other rare states.
+                "--states=all",
                 "-o",
                 "%i|%T|%V|%S|%l|%M|%R|%N",
                 stdout=asyncio.subprocess.PIPE,
@@ -2834,14 +2946,18 @@ class SlurmWorkers:
             if proc.returncode != 0:
                 err = (stderr.decode() if stderr else "").strip()
                 self.logger.warning(f"squeue failed (exit {proc.returncode}): {err}")
-                return {"queued": [], "running": []}
+                return result(
+                    error=slurm_error_reason(err)
+                    or "squeue failed; the log of the worker says why"
+                )
         except FileNotFoundError:
             # squeue not available (e.g. running unit tests without SLURM)
-            return {"queued": [], "running": []}
+            return result(error="squeue is not installed on this machine")
 
         now = time.time()
         queued: List[Dict[str, Any]] = []
         running: List[Dict[str, Any]] = []
+        other: List[Dict[str, Any]] = []
         for line in stdout.decode().splitlines():
             line = line.strip()
             if not line:
@@ -2876,10 +2992,6 @@ class SlurmWorkers:
                 )
             elif state in ("PENDING", "CONFIGURING"):
                 # Only states that have not yet started the user payload.
-                # Terminal states (COMPLETING, COMPLETED, CANCELLED, FAILED,
-                # TIMEOUT, NODE_FAIL, ...) are intentionally dropped: the
-                # job's resources are being released and the dashboard
-                # shouldn't render it as "waiting" any more.
                 pending_secs: Optional[int]
                 if submit_t is not None:
                     pending_secs = max(0, int(now - submit_t))
@@ -2894,8 +3006,11 @@ class SlurmWorkers:
                         "reason": reason,
                     }
                 )
-            # else: terminal state — skip
-        return {"queued": queued, "running": running}
+            elif state not in ENDED_JOB_STATES:
+                other.append({"job_id": job_id, "state": state, "reason": reason})
+            # Ended states are intentionally dropped: the job's resources are being
+            # released and the dashboard shouldn't render it as "waiting" any more.
+        return result(queued, running, other)
 
     async def check_scaling(self) -> None:
         """

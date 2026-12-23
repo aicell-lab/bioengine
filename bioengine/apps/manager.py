@@ -204,6 +204,38 @@ def _serve_controller_is_missing() -> bool:
         return False
 
 
+def slurm_wait_note(jobs: Optional[Dict[str, Any]]) -> str:
+    """What a deploying application may be waiting for on SLURM, in one or two sentences.
+
+    About the worker and not about the application: SLURM does not know which application
+    a job is for.
+
+    Args:
+        jobs: The last reading of ``SlurmWorkers.get_job_status``, None without SLURM.
+    """
+    if not jobs:
+        return ""
+    notes = []
+    if jobs.get("error"):
+        notes.append(f"The SLURM queue cannot be read: {jobs['error']}.")
+    elif jobs["queued"]:
+        waiting = ", ".join(
+            f"{job['job_id']} {job['reason'] or job['state']}" for job in jobs["queued"]
+        )
+        notes.append(f"SLURM jobs of this worker that wait to start: {waiting}.")
+    refusal = jobs.get("last_refusal")
+    if refusal:
+        at, again = (
+            time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(refusal[key]))
+            for key in ("time", "next_attempt")
+        )
+        notes.append(
+            f"SLURM did not accept a job at {at}: {refusal['reason']}. "
+            f"The next attempt is at {again} or later."
+        )
+    return " ".join(notes)
+
+
 async def _read_proxy_actor(ray_cluster, reference):
     """Await an answer of the proxy actor, with a limit if this worker started the Ray.
 
@@ -3063,6 +3095,10 @@ class AppsManager:
                 f"&webrtc_service_id={service_ids['webrtc_service_id']}"
             )
             static_site_url = f"{base_static_url}?{params}"
+
+        if status == "DEPLOYING":
+            note = slurm_wait_note(getattr(self.ray_cluster, "_last_slurm_jobs", None))
+            message = " ".join(text for text in (message, note) if text)
 
         return {
             "display_name": application_info["display_name"],

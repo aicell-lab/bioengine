@@ -1,0 +1,385 @@
+"""A refused job or a silent SLURM must not look like "no jobs".
+
+``get_job_status`` feeds the status of the worker and the dashboard. When ``sbatch``
+refused every job, or ``squeue`` failed, it showed the same empty lists as an idle worker,
+and a refused job was submitted again every minute without end.
+
+The SLURM commands are stand-ins, the rest is the real code.
+"""
+
+import asyncio
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from bioengine.apps.manager import slurm_wait_note
+from bioengine.cluster import slurm_workers as module
+from bioengine.cluster.ray_cluster import RayCluster
+from bioengine.cluster.slurm_workers import SlurmWorkers, slurm_error_reason
+from tests.apps.test_service_id_registration_gate import APP_ID, _make_manager
+
+NO_ACCOUNT = "Invalid account or account/partition combination specified"
+REFUSED = f"sbatch: error: Batch job submission failed: {NO_ACCOUNT}"
+SILENT = "Unable to contact slurm controller (connect failure)"
+
+
+class _Slurm:
+    """`sbatch` and `squeue` for one test. Every submission is recorded."""
+
+    def __init__(self, path):
+        self.path = path
+        self.accounts = path / "accounts"
+        self.accounts.touch()
+        self.sbatch(REFUSED)
+        self.squeue([])
+        self._command("scancel", "exit 0")
+
+    def _command(self, name, body):
+        command = self.path / name
+        command.write_text(f"#!/bin/bash\n{body}\n")
+        command.chmod(0o755)
+
+    def sbatch(self, error=None, *, refused="*"):
+        """Refuse the jobs of the accounts that match, accept the others."""
+        self._command(
+            "sbatch",
+            'account=$(sed -n "s/^ *#SBATCH --account=//p" "$1")\n'
+            f'echo "${{account:-none}}" >> {self.accounts}\n'
+            f"case $account in {refused if error else 'nobody'}) "
+            f'echo "{error}" >&2; exit 1;; esac\n'
+            f'echo "Submitted batch job $(wc -l < {self.accounts})"',
+        )
+
+    def squeue(self, rows=(), error=None):
+        """`rows` are (job id, state). Only asked for all states does it show them all."""
+        lines = [
+            f"{job}|{state}|2026-01-01T00:00:00|2026-01-01T00:00:00|1:00:00|10:00|"
+            f"(Priority)|node{job}"
+            for job, state in rows
+        ]
+        common = [
+            line
+            for line, (_, state) in zip(lines, rows)
+            if state in ("PENDING", "RUNNING", "COMPLETING")
+        ]
+        text = lambda some: "\n".join(["cat <<'END'", *some, "END"])
+        self._command(
+            "squeue",
+            (
+                f'echo "{error}" >&2; exit 1'
+                if error
+                else 'if [[ "$*" != *" -h"* ]]; then echo "JOBID NAME STATE TIME LEFT"\n'
+                f'elif [[ "$*" == *"--states=all"* ]]; then {text(lines)}\n'
+                f"else {text(common)}\nfi"
+            ),
+        )
+
+    def submitted(self):
+        return self.accounts.read_text().split()
+
+
+@pytest.fixture
+def slurm(tmp_path, monkeypatch):
+    commands = tmp_path / "bin"
+    commands.mkdir()
+    monkeypatch.setenv("PATH", f"{commands}:{os.environ['PATH']}")
+    monkeypatch.setenv("USER", "someone")
+    return _Slurm(commands)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The time that the module sees."""
+    now = SimpleNamespace(value=1_800_000_000.0)
+    monkeypatch.setattr(
+        module,
+        "time",
+        SimpleNamespace(**{**vars(module.time), "time": lambda: now.value}),
+    )
+    return now
+
+
+def _workers(tmp_path, accounts=()):
+    demand = {"required_resources": {"CPU": 1, "GPU": 1}}
+    cluster = SimpleNamespace(
+        address="head:6379",
+        status={
+            "cluster": {"pending_resources": {"total": 1, "demands": [demand]}},
+            "nodes": {},
+        },
+    )
+    workers = SlurmWorkers(
+        ray_cluster=cluster,
+        worker_workspace_dir=str(tmp_path),
+        image="worker.sif",
+        slurm_accounts=list(accounts),
+    )
+    return workers
+
+
+async def _turn(workers):
+    """One turn of the scaler, until every submission of it has been answered."""
+    await workers._check_scale_up()
+    for _ in range(200):
+        if all(t.done() for t in workers.worker_creation_tasks):
+            break
+        if workers.submitted_shapes:  # accepted: the task now waits for the node
+            break
+        await asyncio.sleep(0.02)
+
+
+async def _stop(workers):
+    for task in list(workers.worker_creation_tasks):
+        task.cancel()
+    await asyncio.gather(*workers.worker_creation_tasks, return_exceptions=True)
+
+
+# --- what the status says ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_refused_job_is_shown_until_one_is_accepted(tmp_path, slurm, clock):
+    workers = _workers(tmp_path)
+    assert (await workers.get_job_status())["last_refusal"] is None
+
+    await _turn(workers)
+    status = await workers.get_job_status()
+    assert status["queued"] == status["running"] == []
+    assert status["last_refusal"] == {
+        "time": clock.value,
+        "reason": NO_ACCOUNT,
+        "next_attempt": clock.value + 60,
+    }
+
+    slurm.sbatch()
+    clock.value += 61
+    await _turn(workers)
+    assert (await workers.get_job_status())["last_refusal"] is None
+    await _stop(workers)
+
+
+@pytest.mark.asyncio
+async def test_a_queue_that_cannot_be_read_is_not_an_empty_queue(tmp_path, slurm):
+    workers = _workers(tmp_path)
+    assert (await workers.get_job_status())["error"] is None
+
+    slurm.squeue(error=f"slurm_load_jobs error: {SILENT}")
+    status = await workers.get_job_status()
+    assert status["error"] == SILENT
+    assert status["queued"] == status["running"] == status["other"] == []
+
+
+@pytest.mark.asyncio
+async def test_every_job_that_has_not_ended_is_shown(tmp_path, slurm):
+    rows = ["PENDING", "RUNNING", "CONFIGURING", "SUSPENDED", "PREEMPTED", "REQUEUED"]
+    ended = ["COMPLETING", "COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "NODE_FAIL"]
+    slurm.squeue(list(enumerate(rows + ended)))
+
+    status = await _workers(tmp_path).get_job_status()
+
+    states = {key: [j["state"] for j in status[key]] for key in status if status[key]}
+    assert states == {
+        "queued": ["PENDING", "CONFIGURING"],
+        "running": ["RUNNING"],
+        "other": ["SUSPENDED", "PREEMPTED", "REQUEUED"],
+    }
+
+
+@pytest.mark.parametrize(
+    "text, reason",
+    [
+        (REFUSED, NO_ACCOUNT),
+        (f"slurm_load_jobs error: {SILENT}", SILENT),
+        ("sbatch: error: Unable to open file /home/someone/job.sh", None),
+        ("sbatch: error: Project secret-2026-1 has no hours left", None),
+        (f"sbatch: error: Project secret-2026-1 is empty\n{REFUSED}", NO_ACCOUNT),
+        ("", None),
+    ],
+)
+def test_only_the_words_of_slurm_itself_are_public(text, reason):
+    assert slurm_error_reason(text) == reason
+
+
+@pytest.mark.asyncio
+async def test_a_text_that_may_name_an_account_stays_in_the_log(
+    tmp_path, slurm, caplog
+):
+    slurm.sbatch("sbatch: error: Project secret-2026-1 has no hours left")
+    workers = _workers(tmp_path)
+    workers.logger.addHandler(caplog.handler)  # this logger does not propagate
+    try:
+        await _turn(workers)
+    finally:
+        workers.logger.removeHandler(caplog.handler)
+
+    assert "secret" not in str(await workers.get_job_status())
+    assert "secret-2026-1" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_worker_without_a_reading_has_the_same_fields(tmp_path, slurm):
+    cluster = object.__new__(RayCluster)
+    cluster.cluster_status_history = {}
+    cluster.address = "head:6379"
+    cluster.start_time = None
+    cluster.mode = "slurm"
+    cluster.head_geo_location = None
+
+    empty = cluster.status["slurm_jobs"]
+    assert empty == await _workers(tmp_path).get_job_status()
+
+
+# --- how often the worker tries ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_waits_get_longer_and_an_accepted_job_ends_them(
+    tmp_path, slurm, clock
+):
+    workers = _workers(tmp_path)
+    start, tries = clock.value, []
+    for _ in range(300):  # 50 minutes, a turn every 10 s
+        before = len(slurm.submitted())
+        await _turn(workers)
+        if len(slurm.submitted()) > before:
+            tries.append(round((clock.value - start) / 60))
+        clock.value += 10
+    assert tries == [0, 1, 3, 7, 15, 25, 35, 45]
+
+    slurm.sbatch()
+    clock.value += 600
+    await _turn(workers)
+    assert workers.refusals == {}
+    await _stop(workers)
+
+
+@pytest.mark.asyncio
+async def test_jobs_refused_in_the_same_turn_count_once(tmp_path, slurm, clock):
+    workers = _workers(tmp_path)
+    workers.ray_cluster.status["cluster"]["pending_resources"]["demands"] *= 4
+    await _turn(workers)
+
+    assert len(slurm.submitted()) == 4
+    assert workers._last_refusal()["next_attempt"] == clock.value + 60
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_on_one_account_does_not_delay_another(tmp_path, slurm, clock):
+    slurm.sbatch(REFUSED, refused="first")
+    workers = _workers(tmp_path, ["first", "second"])
+    await _turn(workers)
+    clock.value += 61  # the usual break between two turns that submit
+    workers.refusals["first"]["next_attempt"] = clock.value + 60
+    await _turn(workers)
+
+    assert slurm.submitted() == ["first", "second"]
+    # The first account still has its refusal; the job of the second does not hide it.
+    assert workers._last_refusal()["reason"] == NO_ACCOUNT
+    await _stop(workers)
+
+
+@pytest.mark.asyncio
+async def test_a_silent_slurm_does_not_send_jobs_to_the_next_account(
+    tmp_path, slurm, clock
+):
+    slurm.sbatch(f"sbatch: error: Batch job submission failed: {SILENT}")
+    workers = _workers(tmp_path, ["first", "second"])
+    await _turn(workers)
+    clock.value += 30
+    workers.last_scale_up_time = 0
+    await _turn(workers)
+    assert slurm.submitted() == ["first"]
+
+    clock.value += 31
+    slurm.sbatch()
+    await _turn(workers)
+    assert slurm.submitted() == ["first", "first"]
+    await _stop(workers)
+
+
+@pytest.mark.asyncio
+async def test_no_script_is_left_behind_by_a_refused_job(tmp_path, slurm, monkeypatch):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    monkeypatch.setattr(module.tempfile, "tempdir", str(scripts))
+    await _turn(_workers(tmp_path))
+
+    assert len(slurm.submitted()) == 1
+    assert list(scripts.iterdir()) == []
+
+
+# --- the two readers inside the scaler --------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_scaler_reads_a_failed_queue_as_before(tmp_path, slurm):
+    slurm.squeue(error=f"slurm_load_jobs error: {SILENT}")
+    workers = _workers(tmp_path, ["first", "second"])
+    workers.submitted_accounts = {"1": "first"}
+
+    # No job is known to be stuck, so nothing spills to the second account.
+    assert await workers._jobs_past_overflow() == {"first": []}
+    assert await workers._choose_account() == "first"
+
+    # No job age is known, so the age is counted from when the worker saw the node.
+    workers.gpu_min_power_watts = 90.0
+    workers._read_gpu_power = lambda *_: _nothing()
+    node = {"total_gpu": 1, "used_gpu": 0, "slurm_job_id": "1"}
+    assert not await workers._find_power_policy_nodes({"n": node}, deadline_only=False)
+
+
+async def _nothing():
+    return None
+
+
+# --- the message of a waiting application -----------------------------------------------
+
+
+def _jobs(**fields):
+    empty = {"queued": [], "running": [], "other": [], "error": None}
+    return {**empty, "last_refusal": None, **fields}
+
+
+@pytest.mark.parametrize("jobs", [None, _jobs(), _jobs(running=[{"job_id": "1"}])])
+def test_nothing_is_said_when_nothing_is_known(jobs):
+    assert slurm_wait_note(jobs) == ""
+
+
+def test_the_message_names_what_the_worker_waits_for():
+    job = {"job_id": "41", "state": "PENDING", "reason": "(Priority)"}
+    refusal = {"time": 0, "reason": NO_ACCOUNT, "next_attempt": 120}
+
+    note = slurm_wait_note(_jobs(queued=[job], last_refusal=refusal))
+    assert "wait to start: 41 (Priority)." in note
+    assert f"did not accept a job at 1970-01-01 00:00 UTC: {NO_ACCOUNT}." in note
+    assert "at 1970-01-01 00:02 UTC or later" in note
+    assert "cannot be read" in slurm_wait_note(_jobs(error=SILENT))
+
+
+@pytest.mark.parametrize("serve_knows_it", [True, False])
+async def test_a_deploying_application_says_what_it_waits_for(serve_knows_it):
+    manager = _make_manager(replicas={}, registered=False)
+    manager.ray_cluster._last_slurm_jobs = _jobs(error=SILENT)
+
+    async def message(status):
+        info = manager._deployed_applications[APP_ID]
+        applications = {APP_ID: {"status": status, "deployments": {}}}
+        if not serve_knows_it and status == "DEPLOYING":
+            info["is_deployed"].clear()
+            info["deployment_task"] = asyncio.get_running_loop().create_future()
+            applications = {}
+        read = await manager._get_app_status(
+            application_id=APP_ID,
+            instance_details={"applications": applications},
+            n_previous_replica=0,
+            logs_tail=0,
+        )
+        assert read["status"] == status
+        return read["message"]
+
+    assert SILENT not in await message("RUNNING")
+    assert SILENT in await message("DEPLOYING")
+
+    manager.ray_cluster._last_slurm_jobs = None
+    assert "SLURM" not in await message("DEPLOYING")
