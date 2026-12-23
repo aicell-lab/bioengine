@@ -467,6 +467,15 @@ _CONTROLLER_RECOVERY_COOLDOWN_SECONDS = 25.0
 # signal becomes noise an operator filters. Long enough to stay visible, rare enough to read.
 _ORPHAN_REPORT_COOLDOWN_SECONDS = 300.0
 
+# Whether ``delete_app_version`` may delete anything. Off, because deleting any version
+# of a Hypha artifact, even the newest, can damage a released one: the deleted version's
+# files stay behind, the next upload finds and removes them, and Hypha then also removes
+# files of the same name from the version before it (amun-ai/hypha#1072).
+# Switch it on only when the Hypha server runs the fix for that issue AND a delete
+# followed by an upload was checked there on a throwaway artifact: every other version
+# keeps its files, and the new version holds exactly what was uploaded.
+_VERSION_DELETES_ARE_SAFE = False
+
 # How long absence must HOLD after a delete before the application counts as gone. ray.cancel
 # requests cancellation and does not prove the task is dead, and the measured re-creation landed
 # 4s after the delete reported success, so one sample straight afterwards answers for a build
@@ -4972,7 +4981,7 @@ class AppsManager:
         ),
         version: str = Field(
             ...,
-            description="Pre-release version to delete. Its tag must contain 'dev' (e.g. '1.2.3-dev1') — released versions are immutable and cannot be deleted through this method. It must also be the artifact's newest committed version, because deleting it would otherwise corrupt every version committed after it.",
+            description="Pre-release version to delete. Currently EVERY version is refused: deleting one, even the newest, can remove files from a released version and leaves files behind that the next upload contains (amun-ai/hypha#1072). Leave the version in place. Once deletes are possible again: the tag must contain 'dev' (e.g. '1.2.3-dev1'), because released versions are immutable, and it must be the artifact's newest committed version.",
         ),
         context: Dict[str, Any] = Field(
             ...,
@@ -4982,21 +4991,29 @@ class AppsManager:
         """
         Delete a single PRE-RELEASE version of an application artifact.
 
-        For the dev-iteration workflow: iterate on 'X.Y.Z-devN' pre-releases,
-        drop the throwaway pre-releases with this method, and only then publish
-        the verified bundle as 'X.Y.Z'. Only versions whose tag contains 'dev'
-        are deletable, so released versions stay permanent; the version must not
-        be currently deployed on this worker; and nothing may have been committed
-        after it, so delete pre-releases newest-first and before the release.
+        CURRENTLY REFUSES EVERY VERSION. Publish 'X.Y.Z' and leave its 'X.Y.Z-devN'
+        pre-releases in place. Deleting a version, even the newest, leaves its files
+        behind on Hypha. The next upload then contains them, and a released version
+        can lose files of the same name (amun-ai/hypha#1072).
+
+        The refusal can be lifted (``_VERSION_DELETES_ARE_SAFE``) when the Hypha server
+        runs the fix for that issue and a delete followed by an upload was checked
+        there on a throwaway artifact.
+
+        The rules that apply then: only versions whose tag contains 'dev' are
+        deletable, so released versions stay permanent; the version must not be
+        currently deployed on this worker; and nothing may have been committed
+        after it.
 
         Args:
             artifact_id: The artifact whose version to delete (current workspace).
             version: The pre-release version tag (must contain 'dev').
 
         Raises:
-            ValueError: version isn't a 'dev' pre-release, is currently deployed,
-                has later committed versions that the delete would corrupt, or
-                the artifact isn't in this workspace.
+            ValueError: always, for now (see above). Otherwise: version isn't a
+                'dev' pre-release, is currently deployed, has later committed
+                versions that the delete would corrupt, or the artifact isn't in
+                this workspace.
             PermissionError: If the caller lacks admin permissions.
             RuntimeError: If the worker is not initialized.
         """
@@ -5007,6 +5024,15 @@ class AppsManager:
             authorized_users=self.admin_users,
             resource_name=f"deleting version '{version}' of artifact '{artifact_id}'",
         )
+
+        if not _VERSION_DELETES_ARE_SAFE:
+            raise ValueError(
+                f"Refusing to delete version '{version}' of '{artifact_id}': deleting "
+                f"any version, even the newest, can remove files from a released "
+                f"version, and the next upload would contain files of the deleted one "
+                f"(https://github.com/amun-ai/hypha/issues/1072). Leave the version in "
+                f"place."
+            )
 
         # Only pre-releases are deletable — a released version is immutable and
         # something may reference it (test-reports, the website version list).
@@ -5053,8 +5079,7 @@ class AppsManager:
                     f"{len(later)} version(s) were committed after it "
                     f"({', '.join(later)}), and deleting it would make each of them "
                     f"serve the preceding version's files under its own label, with "
-                    f"no error anywhere. Delete versions newest-first, and drop "
-                    f"pre-releases before publishing the release that follows them."
+                    f"no error anywhere. Leave the version in place."
                 )
 
         await self.artifact_manager.delete(artifact_id, version=version)
