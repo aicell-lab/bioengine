@@ -442,14 +442,20 @@ def _apply_clahe(img_array: np.ndarray) -> np.ndarray:
     if arr.ndim == 3 and arr.shape[0] in (1, 2, 3, 4) and arr.shape[0] < arr.shape[1]:
         arr = arr.transpose(1, 2, 0)
     if arr.ndim == 3:
-        if arr.shape[2] == 1:
+        if arr.shape[2] < 3:
+            # One channel, or two: two have no luminance, so the first is used.
             arr = arr[:, :, 0]
-        elif arr.shape[2] >= 3:
+        else:
+            was_uint8 = arr.dtype == np.uint8
             arr = (
                 0.299 * arr[:, :, 0].astype(np.float32)
                 + 0.587 * arr[:, :, 1].astype(np.float32)
                 + 0.114 * arr[:, :, 2].astype(np.float32)
-            ).astype(np.uint8)
+            )
+            # Only 8-bit luminance fits uint8. Casting a uint16 image's here
+            # wrapped it round; it is left to the rescale below instead.
+            if was_uint8:
+                arr = arr.astype(np.uint8)
     if arr.dtype != np.uint8:
         lo, hi = float(arr.min()), float(arr.max())
         if hi > lo:
@@ -534,8 +540,12 @@ def _is_missing_file(exc: BaseException) -> bool:
     return bool(lines) and lines[-1].startswith("FileNotFoundError:")
 
 
+#: The most channels a TIFF is read as having. See ``_read_channelled_tiff``.
+_MAX_TIFF_CHANNELS = 8
+
+
 def _read_channelled_tiff(content: bytes) -> Optional[np.ndarray]:
-    """The full array of a TIFF whose first series carries CHANNELS, else None.
+    """A multi-channel TIFF as ``(H, W, C)``, or None if it is not one.
 
     ``iio.imread(buffer)`` gets no file name, so imageio picks Pillow, and Pillow
     reads page 0 and nothing else. Measured on ``(700, 900, 2)`` uint16 images:
@@ -547,20 +557,41 @@ def _read_channelled_tiff(content: bytes) -> Optional[np.ndarray]:
       although the file as a whole still holds every pixel in the right order;
     * uint16 RGB: 8-bit values come back.
 
-    tifffile reads all four exactly. It is used ONLY when the series says it has
-    channels (a trailing ``S`` axis, or exactly ``CYX``). A plain page stack
-    (z, time, or unlabelled) keeps today's behaviour, its first page: handing back
-    the whole stack would turn slices into channels. So does anything tifffile
-    cannot decode here, such as a compression that needs imagecodecs.
+    tifffile reads all four exactly, so it is used when the first series is
+    labelled ``YXS`` or ``CYX``.
+
+    THE CHANNELS ARE MOVED LAST HERE, not left to the trainer's normaliser. Every
+    caller takes ``shape[:2]`` as the image size before that normaliser runs: a
+    label is rasterised on it and compared with it.
+
+    WHICH AXIS HOLDS THE CHANNELS IS READ FROM THE SHAPE, not from the ``CYX``
+    label, because the label is wrong on the older copies above: their array is
+    already ``(H, W, C)``. The channel axis is the first or the last one, holds at
+    most ``_MAX_TIFF_CHANNELS`` and is smaller than both others.
+
+    KNOWN LIMIT. tifffile labels ANY unlabelled OME page stack ``CYX``, so a z
+    stack written that way looks exactly like channels. More than
+    ``_MAX_TIFF_CHANNELS`` pages are taken as slices and read as before, the
+    first page only. A mislabelled stack of 2 to 8 slices is read as channels;
+    nothing in the file tells the two apart. Stacks labelled z or time are never
+    affected, and neither is anything tifffile cannot decode here, such as a
+    compression that needs imagecodecs: both keep today's path.
     """
     import tifffile
 
     try:
         with tifffile.TiffFile(BytesIO(content)) as tf:
             series = tf.series[0]
-            if series.axes not in ("YXS", "CYX"):
+            if series.axes == "YXS":
+                return series.asarray()
+            if series.axes != "CYX":
                 return None
-            return series.asarray()
+            first, middle, last = series.shape
+            if first <= _MAX_TIFF_CHANNELS and first < min(middle, last):
+                return np.moveaxis(series.asarray(), 0, 2)
+            if last <= _MAX_TIFF_CHANNELS and last < min(first, middle):
+                return series.asarray()
+            return None
     except Exception:
         return None
 
@@ -2350,6 +2381,12 @@ class EntryApp:
             )
             if data.get("val_reused_train"):
                 training.write_status(session_id, val_reused_train=True)
+            if data.get("channels_message"):
+                # Channels the model cannot take were left out: say so on the
+                # record the user polls, not only in a log.
+                training.write_status(
+                    session_id, channels_message=data["channels_message"]
+                )
             resolved = {}
             resume_id = params.get("resume_session_id")
             init_checkpoint = params.get("init_checkpoint")
