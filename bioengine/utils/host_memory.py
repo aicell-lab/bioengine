@@ -1,4 +1,4 @@
-"""Startup check for a head memory reservation that the host cannot back."""
+"""What the memory of this host, and the limit on this process, leave for a head node."""
 
 from pathlib import Path
 from typing import Dict, Optional, Union
@@ -6,6 +6,8 @@ from typing import Dict, Optional, Union
 _GIB = 1024**3
 
 MEMINFO_PATH = "/proc/meminfo"
+CGROUP_PATH = "/proc/self/cgroup"
+CGROUP_ROOT = "/sys/fs/cgroup"
 
 
 def read_meminfo(path: Union[str, Path] = MEMINFO_PATH) -> Dict[str, int]:
@@ -30,6 +32,45 @@ def read_meminfo(path: Union[str, Path] = MEMINFO_PATH) -> Dict[str, int]:
             amount *= 1024
         fields[name.strip()] = amount
     return fields
+
+
+def cgroup_memory_limit(
+    cgroup_path: Union[str, Path] = CGROUP_PATH,
+    cgroup_root: Union[str, Path] = CGROUP_ROOT,
+) -> Optional[int]:
+    """The smallest memory limit in bytes on this process, or None without one.
+
+    A SLURM job is limited by a cgroup of its own, somewhere above the one its
+    processes are in, so every level up to the root counts. Ray reads the root
+    only, and inside an Apptainer container that is the root of the host: it then
+    takes the memory of the whole machine for its own.
+    """
+    limits = []
+    try:
+        lines = Path(cgroup_path).read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        _, _, rest = line.partition(":")
+        controllers, _, group = rest.partition(":")
+        if not controllers:
+            base, name = Path(cgroup_root), "memory.max"
+        elif "memory" in controllers.split(","):
+            base, name = Path(cgroup_root) / "memory", "memory.limit_in_bytes"
+        else:
+            continue
+        directory = base / group.lstrip("/")
+        for level in (directory, *directory.parents):
+            try:
+                limits.append(int((level / name).read_text()))
+            except (OSError, ValueError):
+                # No such file at the root of cgroup v2, and "max" for no limit.
+                pass
+            if level == base:
+                break
+    # cgroup v1 writes "no limit" as a number just below 2**63.
+    limits = [limit for limit in limits if 0 < limit < 2**60]
+    return min(limits, default=None)
 
 
 def head_memory_budget_warning(

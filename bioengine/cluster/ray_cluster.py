@@ -17,6 +17,7 @@ from ray import serve
 
 import bioengine
 from bioengine.cluster._ray_compat import RAY_PROCESSES, psutil
+from bioengine.cluster.head_preference import HEAD_LABEL_ARG
 from bioengine.cluster.proxy_actor import BioEngineProxyActor
 from bioengine.cluster.slurm_workers import SlurmWorkers
 from bioengine.utils import (
@@ -24,6 +25,7 @@ from bioengine.utils import (
     RECONNECT_BUDGET_S,
     STARTUP_CONNECT_BUDGET_S,
     acquire_free_port,
+    cgroup_memory_limit,
     connect_with_retry,
     create_logger,
     date_format,
@@ -38,6 +40,11 @@ from bioengine.utils import (
 # which is smaller than two of the app environments seen in practice, so the whole cache can be
 # evicted by a single deploy.
 DEFAULT_RUNTIME_ENV_PIP_CACHE_SIZE_GB = 30
+
+# The share of a SLURM job's memory that Ray may book on the head when the operator sets none.
+# It is the share Ray itself takes of what it finds; the rest is for its object store and its own
+# processes.
+SLURM_HEAD_MEMORY_FRACTION = 0.7
 
 # The modes in which this process starts Ray, and therefore the only modes in which exporting
 # RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB here can reach the Ray processes that read it.
@@ -202,7 +209,8 @@ class RayCluster:
                 which is REFUSED in single-machine mode -- that mode runs tasks on the
                 head node, so it needs a value above 0 and has no usable default.
             head_num_gpus: Number of GPUs for head node (single-machine mode). Default 0.
-            head_memory_in_gb: Memory limit for head node in GB. If not set, Ray will auto-detect available memory.
+            head_memory_in_gb: Memory limit for head node in GB. If not set, Ray will auto-detect available memory;
+                in SLURM mode it is a share of what the job may use.
             head_memory_budget_fraction: Fraction of the host's MemTotal that the head
                 memory reservation plus the memory already held by other tenants of the
                 host may occupy before a startup warning is logged. Default 0.9. Set to
@@ -422,6 +430,9 @@ class RayCluster:
                     "other node to run tasks. The other two modes get their "
                     "workers elsewhere and are unaffected."
                 )
+
+            if head_memory_in_gb is None and self.mode == "slurm":
+                head_memory_in_gb = self._head_memory_of_job()
 
             # Set cluster configuration
             self.ray_cluster_config.update(
@@ -1001,6 +1012,24 @@ class RayCluster:
             return None
         return mems[0]
 
+    def _head_memory_of_job(self) -> Optional[int]:
+        """The memory in GB that Ray may book on the head of a SLURM cluster.
+
+        Ray looks at the whole machine, of which the job has only a part. Replicas
+        without a GPU prefer the head, so what it books there has to fit the job.
+        None, and with it Ray's own guess, if the job has no limit.
+        """
+        limit = cgroup_memory_limit()
+        if limit is None:
+            return None
+        memory_in_gb = max(1, int(limit * SLURM_HEAD_MEMORY_FRACTION / 1024**3))
+        self.logger.info(
+            f"This job may use {limit / 1024**3:.1f} GB of memory; Ray books at most "
+            f"{memory_in_gb} GB of it on the head node (set --head-memory-in-gb to "
+            "change that)."
+        )
+        return memory_in_gb
+
     def _check_head_memory_budget(self) -> None:
         """Log a warning if the head memory reservation does not fit the host.
 
@@ -1154,6 +1183,10 @@ class RayCluster:
                 f"--dashboard-port={self.ray_cluster_config['ports']['dashboard']}",
                 f"--temp-dir={ray_temp_dir}",
             ]
+
+            # Replicas without a GPU ask for this label, see head_preference.py.
+            if self.mode == "slurm":
+                args.append(HEAD_LABEL_ARG)
 
             # Add memory limit if specified
             if self.ray_cluster_config["head_memory_in_gb"] is not None:

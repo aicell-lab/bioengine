@@ -315,6 +315,7 @@ def test_the_WRITER_and_the_READER_agree_on_the_key_and_it_is_REQUIRED():
 async def _blob_from_the_real_builder(auto_redeploy):
     """Run the real AppBuilder.build and return the app_data blob it produced."""
     b = object.__new__(AppBuilder)
+    b.elastic_gpu_cluster = False
     b.logger = MagicMock()
     b.server_url = "https://example.invalid"
     b.proxy_actor_name = "bioengine-proxy"

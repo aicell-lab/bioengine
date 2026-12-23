@@ -161,6 +161,7 @@ class _BuiltApp:
     replica_secret_env_vars = {}
     proxy_memory_in_gb = 1
     scaling = {}
+    proxy_placement = {}
 
 
 def _real_builder_or_missing(name: str):

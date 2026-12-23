@@ -641,6 +641,7 @@ async def _placement(details):
             proxy_actor_handle=None if details is _NO_HANDLE else _Handle(details)
         ),
     )
+    scaler._read_serve_details = lambda: SlurmWorkers._read_serve_details(scaler)
     return await SlurmWorkers._serve_replicas_by_node(scaler)
 
 

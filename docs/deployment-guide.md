@@ -368,6 +368,17 @@ therefore keeps its node until you stop the application or the job reaches its t
 When the node of a deployed application is released, its replica stops, and the application
 asks for a new GPU job at once.
 
+**Replicas without a GPU.** A GPU job counts as unused when its GPU is, whatever else runs
+there. So a replica without a GPU that asks for at most 1 CPU goes to the head node first, and
+so does the application's proxy, which holds its Hypha service. If the head has no room, they
+take a worker job, and stop with it when it is given back. The log then names them, and Ray
+Serve starts them again elsewhere. Give the head room for them with `--head-num-cpus`. With its
+default of 0, only the proxy and replicas that ask for no CPU fit there. A replica that asks for
+more than 1 CPU, or sets its own `label_selector`, is placed as Ray decides.
+
+Ray books memory on the head up to 70 % of what the head's job may use. Set
+`--head-memory-in-gb` to change that.
+
 > **Work the worker cannot see.** If a method starts work in the background and returns
 > before that work is done, no request is running any more. While such work does not use the
 > GPU, the node can be released under it. Keep the call open until the work is finished.
