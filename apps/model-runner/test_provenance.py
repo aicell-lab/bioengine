@@ -319,7 +319,7 @@ def test_a_loaded_and_a_reused_child_both_report_their_format(tmp_path, monkeypa
     monkeypatch.setattr(cls, "_get_memory_usage", lambda self: (0, 0))
     monkeypatch.setattr(cls, "_inference_dir", lambda self: tmp_path)
     inst = object.__new__(cls)
-    inst._warm = None
+    inst._warm = inst._gpu_unusable = None
     rdf = tmp_path / "rdf.yaml"
     rdf.write_text("")
 
