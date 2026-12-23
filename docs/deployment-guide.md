@@ -358,11 +358,13 @@ deployed application, "without use" depends on whether the site has a power limi
 **Without a power limit (the default).** The node is kept while one of these holds, and
 released once none of them has held for the whole threshold:
 
+- one of its replicas is still starting: its environment is being built, or its `__init__` runs;
 - a request is running on one of its replicas, for however long, even while the GPU is idle;
 - a request finished on one of its replicas since the last check;
 - a GPU of the job is working.
 
-If one of these cannot be read, the node is kept. When the node of a deployed application is
+If one of these cannot be read, the node is kept. A replica whose `__init__` never finishes
+therefore keeps its node until you stop the application or the job reaches its time limit. When the node of a deployed application is
 released, its replica stops, and the application asks for a new GPU job at once.
 
 > **Work the worker cannot see.** If a method starts work in the background and returns

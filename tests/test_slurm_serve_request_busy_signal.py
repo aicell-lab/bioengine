@@ -441,10 +441,39 @@ async def test_a_running_request_counts_even_if_another_replica_is_silent(monkey
     assert got is True
 
 
-async def test_a_starting_replica_is_not_asked(monkeypatch):
+async def test_a_starting_replica_is_not_asked_and_is_neither_busy_nor_idle(
+    monkeypatch,
+):
     got, fake = await _running(monkeypatch, {"a1": 0}, {"r1": "a1", "r2": ""})
-    assert got is False
+    assert got is None
     assert fake.asked == [("a1", "serve")]
+    # a request on another replica of the node is still evidence of use
+    got, _ = await _running(monkeypatch, {"a1": 1}, {"r1": "a1", "r2": ""})
+    assert got is True
+
+
+async def test_a_node_whose_replica_is_still_starting_is_kept_until_it_is_ready(
+    monkeypatch,
+):
+    """A constructor that loads a model from disk for longer than the threshold:
+    no request, no counter, an idle GPU. Releasing the node would end the start
+    and begin it again elsewhere. Once the replica is ready and nobody calls it,
+    the ordinary idle time counts from then on."""
+
+    class _Asks(_Scaler):
+        _serve_request_running = SlurmWorkers._serve_request_running
+
+    monkeypatch.setattr(slurm_workers_module, "ray", _FakeActors({"a1": 0}))
+    scaler = _Asks(
+        {"1": False}, serve_totals={"1": [0.0] * 60}, replicas={"n1": {"r1": ""}}
+    )
+    assert await _turns(scaler, 20, monkeypatch) is None
+    # kept, but not used: starting must not clear the churn brake
+    assert "n1" not in scaler.gpu_observed_busy
+
+    scaler.replicas = {"n1": {"r1": "a1"}}
+    released = await _turns(scaler, 20, monkeypatch, start=1_002_000.0)
+    assert released is not None and released > THRESHOLD
 
 
 async def test_no_replicas_and_no_placement_are_different_answers(monkeypatch):
@@ -642,9 +671,9 @@ async def test_replicas_are_grouped_by_the_node_serve_reports():
 
 
 async def test_a_starting_replica_is_told_apart_from_one_without_an_actor_name():
-    """A starting replica cannot have a request, so it must not be asked: its
-    actor may not answer for as long as its environment builds. A missing actor
-    name on any other replica is a gap in what Serve told us, not an answer."""
+    """A starting replica cannot have a request, so it must not be asked: it may
+    not answer while its constructor runs. A missing actor name on any other
+    replica is a gap in what Serve told us, not an answer."""
 
     class _State(str, enum.Enum):
         STARTING = "STARTING"

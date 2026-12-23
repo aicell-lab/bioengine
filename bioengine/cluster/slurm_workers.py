@@ -1707,6 +1707,9 @@ class SlurmWorkers:
             so callers must treat None as unmeasurable.
             The actor name is ``""`` for a replica that is still starting, which
             cannot have a request yet, and None if Serve did not report one.
+            Serve reports no node for a replica whose environment is still being
+            built, so that one is not in the map. Ray lists it as a pending actor,
+            and this whole check is skipped while anything is pending.
 
         ``BioEngineProxyActor.get_serve_instance_details`` reports its own
         failure as an empty dict, which is why the test here is for the
@@ -1839,6 +1842,13 @@ class SlurmWorkers:
         answer. It is not a public Ray API: if a Ray upgrade removes it, every
         node reads as unmeasurable and is kept, with a warning on each turn.
 
+        A replica that is still starting (its constructor runs) is not asked. It
+        has no request yet, and it may not be able to answer. Its node is kept:
+        loading a model from disk leaves the GPU idle, and releasing the node then
+        would end the start and begin it again on another node. It does not count
+        as use, though. Every replica starts once, so counting it would clear the
+        churn brake for replicas that are never called.
+
         Args:
             node_id: Ray node ID, for the log
             replicas: Replica ID -> actor name on that node, or None if the
@@ -1846,14 +1856,14 @@ class SlurmWorkers:
 
         Returns:
             True if any replica has a request, False if all of them answered and
-            none has, or None if that cannot be told.
+            none has, or None if that cannot be told or a replica is starting.
         """
         if replicas is None:
             return None
 
         async def ongoing(replica_id: str, actor_name: Optional[str]) -> Optional[int]:
             if actor_name == "":
-                return 0  # still starting, so Serve routes nothing to it yet
+                return None  # still starting: keep the node, but it is not in use
             try:
                 actor = ray.get_actor(actor_name, namespace=SERVE_ACTOR_NAMESPACE)
                 return int(
@@ -2225,7 +2235,8 @@ class SlurmWorkers:
             #
             #   | any signal says busy                    | busy               |
             #   | no counter rise, no request, GPU idle   | IDLE, may release  |
-            #   | none busy, at least one could not tell  | unmeasurable, kept |
+            #   | none busy, at least one could not tell, | kept, but not      |
+            #   |   or a replica is still starting        |   counted as used  |
             #
             # ``None`` from a probe means "could not tell", never "idle": a node
             # that cannot be measured must not be released on the strength of a
@@ -2239,7 +2250,7 @@ class SlurmWorkers:
                 self.gpu_idle_since.pop(node_id, None)
                 continue
             if any(signal is None for signal in signals):
-                # None says busy, but at least one could not be read.
+                # None says busy, but one could not be read or a replica starts.
                 self.gpu_idle_since.pop(node_id, None)
                 continue
 
