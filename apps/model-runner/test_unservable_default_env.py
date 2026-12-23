@@ -235,6 +235,10 @@ class _RuntimeHarness:
         self.venv_builds: List[tuple] = []
         self._smoke_result = smoke or {"status": "passed", "error": None}
         self.test = _method_of(_RUNTIME_CLS, "test", self)
+        # No GPU here, so the real GPU checks have nothing to report.
+        self._gpu_unusable = None
+        for name in ("_raise_if_condemned", "_raise_if_gpu_unusable"):
+            setattr(self, name, _method_of(_RUNTIME_CLS, name, self))
 
     def _get_memory_usage(self):
         return 0, 0

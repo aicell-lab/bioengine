@@ -14,6 +14,7 @@ import collections
 import io
 import json
 import subprocess
+import sys
 import types
 
 import pytest
@@ -113,19 +114,180 @@ def test_a_replica_without_a_gpu_is_never_probed(monkeypatch):
     assert runs == []
 
 
-def test_a_replica_does_not_start_on_a_broken_gpu(monkeypatch):
+# --- through ``check_health``, which is what Ray Serve calls ------------------
+
+
+def _served(**kw):
+    """A replica as the framework hands it to Ray, minus its own GPU sampler."""
+    r = _replica(**kw)
+    r._bioengine_health_check_lock = asyncio.Lock()
+    r._bioengine_replica_initialized = False
+    r._bioengine_replica_test_failed = False
+    r._bioengine_test_task = r._bioengine_proxy_handle = None
+    r._bioengine_gpu_sampler = types.SimpleNamespace(sample=lambda: (0, 0))
+    r._bioengine_gpu_init_failed = False
+    return r
+
+
+def test_ray_is_told_that_a_replica_started_on_a_broken_gpu(monkeypatch):
     _probe(monkeypatch, 3, 3)
-    with pytest.raises(RuntimeError, match="not usable"):
-        asyncio.run(_replica()._refuse_an_unusable_gpu())
-    _probe(monkeypatch, 0)
-    asyncio.run(_replica()._refuse_an_unusable_gpu())
+    with pytest.raises(RuntimeError, match="GPU is not usable"):
+        asyncio.run(_served().check_health())
 
 
-def test_all_three_failure_sites_ask_about_the_gpu():
-    """Load, exit during prediction, and an error reply each raise their own
-    out-of-memory message; each must check the GPU first."""
-    import inspect
+def test_ray_is_told_when_the_gpu_breaks_after_the_start(monkeypatch):
+    r = _served()
 
-    src = inspect.getsource(_CLS)
-    assert src.count('raise RuntimeError(f"CUDA out of memory during inference') == 3
-    assert src.count("self._raise_if_gpu_unusable(") == 3
+    async def go():
+        runs = _probe(monkeypatch, 0)
+        await r.check_health()
+        await r.check_health()
+        assert len(runs) == 1, "the GPU is probed at the start, not at every check"
+        _probe(monkeypatch, 3, 3)
+        with pytest.raises(RuntimeError, match="fault of the server"):
+            r._raise_if_gpu_unusable(_REAL_ERROR)
+        with pytest.raises(RuntimeError, match="GPU is not usable"):
+            await r.check_health()
+
+    asyncio.run(go())
+
+
+def test_a_replica_without_a_gpu_stays_healthy_unprobed(monkeypatch):
+    runs = _probe(monkeypatch)
+    asyncio.run(_served(has_gpu=False).check_health())
+    assert runs == []
+
+
+# --- the load path, where every one of the 183 failures happened --------------
+
+
+def test_a_child_that_dies_while_loading_condemns_the_gpu(monkeypatch, tmp_path):
+    """The real spawn around a child that prints the real error and exits."""
+    monkeypatch.setattr(
+        runtime,
+        "_WARM_CHILD_SCRIPT",
+        "print('RuntimeError: CUDA error: out of memory'); raise SystemExit(1)",
+    )
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda: "cuInit failed")
+    r = _replica()
+    r._interpreter = lambda env: sys.executable
+    r._inference_child_env = lambda env: None
+    with pytest.raises(RuntimeError, match="fault of the server"):
+        r._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
+    assert r._gpu_unusable == "cuInit failed" and r._warm is None
+
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda: None)
+    healthy = _replica()
+    healthy._interpreter, healthy._inference_child_env = (
+        r._interpreter,
+        r._inference_child_env,
+    )
+    with pytest.raises(RuntimeError, match="^CUDA out of memory during inference"):
+        healthy._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
+    assert healthy._gpu_unusable is None
+
+
+# --- a condemned replica does no more work ------------------------------------
+
+
+def _worker(tmp_path):
+    r = _replica()
+    r._gpu_lock = asyncio.Lock()
+    r._get_memory_usage = lambda: (0, 0)
+    r._get_accelerator_name = lambda: None
+    r._inference_dir = lambda: tmp_path
+    return r
+
+
+def test_requests_already_waiting_do_not_load_on_a_condemned_replica(
+    monkeypatch, tmp_path
+):
+    r = _worker(tmp_path)
+    rdf = tmp_path / "rdf.yaml"
+    rdf.write_text("")
+    loads = []
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda: "cuInit failed")
+
+    def spawn(*args):
+        loads.append(args)
+        r._raise_if_gpu_unusable(_REAL_ERROR)
+
+    r._spawn_warm = spawn
+
+    async def go():
+        for i in range(10):
+            (tmp_path / f"ij-{i}" / "input").mkdir(parents=True)
+        return await asyncio.gather(
+            *(r.predict_from_disk(f"ij-{i}", str(rdf)) for i in range(10)),
+            return_exceptions=True,
+        )
+
+    errors = asyncio.run(go())
+    assert len(loads) == 1, "only the call that found the fault may load a model"
+    assert all("fault of the server" in str(e) for e in errors)
+
+
+def test_a_condemned_replica_does_not_test_a_model(tmp_path):
+    r = _worker(tmp_path)
+    r._gpu_unusable = "cuInit failed"
+    r._test = lambda *a: pytest.fail("the model was tested")
+    with pytest.raises(RuntimeError, match="fault of the server"):
+        asyncio.run(r.test(str(tmp_path / "rdf.yaml")))
+
+
+# --- test() must not blame the model for the GPU ------------------------------
+
+_OK = {"status": "passed"}
+_SMOKE_OK = {"status": "passed", "error": None}
+
+
+def _test_run(monkeypatch, tmp_path, report, smoke, gpu):
+    probes = []
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda: probes.append(1) or gpu)
+    r = _worker(tmp_path)
+    rdf = tmp_path / "rdf.yaml"
+    rdf.write_text("weights: {}\n")
+
+    def _test(*args):
+        if isinstance(report, Exception):
+            raise report
+        return dict(report)
+
+    r._test = _test
+    r._run_inference_smoke_test = lambda *a: dict(smoke)
+    return r, probes, lambda: asyncio.run(r.test(str(rdf)))
+
+
+@pytest.mark.parametrize(
+    "report, smoke",
+    [
+        (_OK, {"status": "failed", "error": _REAL_ERROR}),
+        (_OK, {"status": "failed", "error": "failed call to cuInit: UNKNOWN"}),
+        ({"status": "valid-format"}, _SMOKE_OK),
+        (RuntimeError("no summary"), _SMOKE_OK),
+    ],
+    ids=["smoke", "smoke-other-wording", "report", "raised"],
+)
+def test_a_broken_gpu_never_becomes_a_verdict(monkeypatch, tmp_path, report, smoke):
+    r, probes, run = _test_run(monkeypatch, tmp_path, report, smoke, "cuInit failed")
+    with pytest.raises(RuntimeError, match="fault of the server"):
+        run()
+    assert probes and r._gpu_unusable
+
+
+def test_a_model_that_fails_on_a_working_gpu_keeps_its_verdict(monkeypatch, tmp_path):
+    smoke = {"status": "failed", "error": _REAL_ERROR}
+    r, _, run = _test_run(
+        monkeypatch, tmp_path, {"status": "valid-format"}, smoke, None
+    )
+    report = run()
+    assert report["status"] == "valid-format" and report["inference_check"] == smoke
+    assert r._gpu_unusable is None
+    r, _, run = _test_run(monkeypatch, tmp_path, ValueError("bad"), smoke, None)
+    with pytest.raises(ValueError, match="bad"):
+        run()
+
+
+def test_a_passing_test_is_not_probed(monkeypatch, tmp_path):
+    _, probes, run = _test_run(monkeypatch, tmp_path, _OK, _SMOKE_OK, "broken")
+    assert run()["inference_check"] == _SMOKE_OK and probes == []

@@ -1560,16 +1560,40 @@ class RuntimeDeployment:
                 f"This replica's GPU is not usable: {self._gpu_unusable}"
             )
 
-    def _raise_if_gpu_unusable(self, error_text: str) -> None:
+    def _raise_if_condemned(self) -> None:
+        """Refuse work once this replica's GPU is known to be unusable.
+
+        Checked right after taking ``_gpu_lock``: Ray Serve goes on routing here
+        until several health checks in a row have failed, and requests may
+        already be waiting on the lock. Each would load a model only to fail.
+        """
+        if self._gpu_unusable:
+            raise RuntimeError(
+                "The GPU of the replica that took this request is not usable "
+                f"({self._gpu_unusable}). This is a fault of the server, not of "
+                "the model or the input. The replica has been taken out of "
+                "service; please submit the request again."
+            )
+
+    def _raise_if_gpu_unusable(self, error_text: Optional[str] = None) -> None:
         """After a child failed: is it the GPU, and not the model?
+
+        ``error_text`` is what the child said; without a word about the GPU in
+        it nothing is probed. ``None`` probes whatever the failure was.
 
         Called once the child is gone, so its own memory is free again. A model
         that is really too big leaves a GPU that passes the probe, and the
-        caller raises its usual error. Blocking; both callers are in a thread.
+        caller raises its usual error. Blocking; every caller is in a thread.
+
+        A GPU that another process keeps completely full fails the probe like a
+        broken one. The app books its GPU in Ray as a whole, so that takes a
+        process outside Ray holding it through both attempts. The cost is one
+        replica replacement, and a new model could not have been loaded anyway.
         """
-        text = error_text.lower()
-        if not getattr(self, "_bioengine_has_gpu", False) or not any(
-            m in text for m in _GPU_SUSPECT_MARKERS
+        if not getattr(self, "_bioengine_has_gpu", False):
+            return
+        if error_text is not None and not any(
+            m in error_text.lower() for m in _GPU_SUSPECT_MARKERS
         ):
             return
         reason = _probe_gpu()
@@ -1577,12 +1601,7 @@ class RuntimeDeployment:
             return
         self._gpu_unusable = reason
         logger.error(f"❌ [gpu] Taking this replica out of service: {reason}")
-        raise RuntimeError(
-            "The GPU of the replica that took this request is not usable "
-            f"({reason}). This is a fault of the server, not of the model or the "
-            "input. The replica has been taken out of service; please submit "
-            "the request again."
-        )
+        self._raise_if_condemned()
 
     # === Liveness ===
 
@@ -2064,6 +2083,7 @@ class RuntimeDeployment:
         # to queue at the replica so the autoscaler sees them, but only
         # one may hold the GPU at a time.
         async with self._gpu_lock:
+            self._raise_if_condemned()
             cpu_before, gpu_before = self._get_memory_usage()
             logger.info(
                 f"📊 [test] Memory before: CPU: {cpu_before / (1024 * 1024):.2f} MB, "
@@ -2153,8 +2173,24 @@ class RuntimeDeployment:
                             "status": "failed",
                             "error": f"inference smoke-test harness error: {e}",
                         }
+            except Exception:
+                # Raises in place of the model's error if the GPU is the cause.
+                await asyncio.to_thread(self._raise_if_gpu_unusable)
+                raise
             finally:
                 gpu_sampler.stop()
+
+            # A failed report is a verdict on the model that may be published. On
+            # a broken GPU there is no verdict: raise, and the entry publishes
+            # nothing. Probed whatever the failure says, because each framework
+            # words a dead GPU differently and the probe costs a healthy one
+            # under a second.
+            if (
+                inference_check.get("status") == "failed"
+                or not isinstance(test_report, dict)
+                or test_report.get("status") != "passed"
+            ):
+                await asyncio.to_thread(self._raise_if_gpu_unusable)
 
             if isinstance(test_report, dict):
                 test_report["inference_check"] = inference_check
@@ -2673,6 +2709,7 @@ class RuntimeDeployment:
             await asyncio.to_thread(self._ensure_alt_venv, python_env)
 
         async with self._gpu_lock:
+            self._raise_if_condemned()
             cpu_before, gpu_before = self._get_memory_usage()
             logger.info(
                 f"📊 [predict] Memory before: CPU: {cpu_before / (1024 * 1024):.2f} MB, "
