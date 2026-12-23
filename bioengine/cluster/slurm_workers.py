@@ -39,9 +39,13 @@ GPU_PROBE_TIMEOUT_SECONDS = 30
 # byte-equal to ``ReplicaDetails.replica_id``, which is how a count is
 # attributed to the node Serve says the replica runs on.
 #
-# ``ray_serve_replica_processing_queries`` is NOT used and must not be
-# substituted: it is an instantaneous gauge of in-flight requests, so it can be
-# slipped past exactly the way the power sample can.
+# It rises only when a request ENDS, so it cannot show one that is still running.
+# That is asked of the replica itself, see ``_serve_request_running``.
+#
+# ``ray_serve_replica_processing_queries`` is NOT used for either. It is a gauge,
+# so a short call slips past it, and it does not show a long one reliably: Ray
+# exports it only about every 10 s and it is absent from the endpoint in between
+# (measured on Ray 2.55.1: present in 4 of 36 one-second scrapes of a running call).
 SERVE_REQUEST_COUNTER_METRIC = "ray_serve_deployment_request_counter_total"
 
 # Upper bound for one node-local read of that counter. Shorter than the GPU
@@ -49,6 +53,9 @@ SERVE_REQUEST_COUNTER_METRIC = "ray_serve_deployment_request_counter_total"
 # driver call behind it. A node that cannot answer in this window is reported as
 # unmeasurable, never as idle.
 SERVE_COUNTER_PROBE_TIMEOUT_SECONDS = 15
+
+# Ray namespace Serve creates its replica actors in.
+SERVE_ACTOR_NAMESPACE = "serve"
 
 # Longest the GPU-churn brake will hold a scale-up back. The brake exists because
 # a request that has already been satisfied and then released as never-used says
@@ -1681,9 +1688,12 @@ class SlurmWorkers:
         )
         return is_busy
 
-    async def _serve_replicas_by_node(self) -> Optional[Dict[str, Set[str]]]:
+    async def _serve_replicas_by_node(
+        self,
+    ) -> Optional[Dict[str, Dict[str, Optional[str]]]]:
         """
-        Map Ray node ID -> the Serve replica IDs the controller places on it.
+        Map Ray node ID -> the Serve replicas the controller places on it, each
+        replica ID with the name of its actor.
 
         The join is the documented one: the ``replica`` label on
         ``SERVE_REQUEST_COUNTER_METRIC`` is byte-equal to
@@ -1695,6 +1705,8 @@ class SlurmWorkers:
             the placement could not be read. None is NOT "no replicas": a node
             whose replicas are unknown cannot be shown to have served nothing,
             so callers must treat None as unmeasurable.
+            The actor name is ``""`` for a replica that is still starting, which
+            cannot have a request yet, and None if Serve did not report one.
 
         ``BioEngineProxyActor.get_serve_instance_details`` reports its own
         failure as an empty dict, which is why the test here is for the
@@ -1722,15 +1734,20 @@ class SlurmWorkers:
             )
             return None
 
-        by_node: Dict[str, Set[str]] = {}
+        by_node: Dict[str, Dict[str, Optional[str]]] = {}
         for application in (details["applications"] or {}).values():
             deployments = (application or {}).get("deployments") or {}
             for deployment in deployments.values():
                 for replica in (deployment or {}).get("replicas") or []:
                     node_id = (replica or {}).get("node_id")
                     replica_id = (replica or {}).get("replica_id")
-                    if node_id and replica_id:
-                        by_node.setdefault(node_id, set()).add(replica_id)
+                    if not node_id or not replica_id:
+                        continue
+                    state = replica.get("state")
+                    starting = getattr(state, "value", state) == "STARTING"
+                    by_node.setdefault(node_id, {})[replica_id] = (
+                        "" if starting else replica.get("actor_name")
+                    )
         return by_node
 
     async def _sample_serve_requests(
@@ -1805,6 +1822,59 @@ class SlurmWorkers:
             except (IndexError, ValueError):
                 continue
         return total
+
+    async def _serve_request_running(
+        self, node_id: str, replicas: Optional[Dict[str, Optional[str]]]
+    ) -> Optional[bool]:
+        """
+        Is a Serve replica on this node working on a request right now?
+
+        The request counter rises only when a request ends. A long call, or a
+        training that runs inside one, leaves it still for its whole length, and
+        in a phase that does not use the GPU nothing else says the node is busy.
+
+        Each replica actor is asked for its number of ongoing requests. Serve's
+        own router uses the same method, and it runs in a separate concurrency
+        group, so application code that blocks the replica does not block the
+        answer. It is not a public Ray API: if a Ray upgrade removes it, every
+        node reads as unmeasurable and is kept, with a warning on each turn.
+
+        Args:
+            node_id: Ray node ID, for the log
+            replicas: Replica ID -> actor name on that node, or None if the
+                placement could not be read
+
+        Returns:
+            True if any replica has a request, False if all of them answered and
+            none has, or None if that cannot be told.
+        """
+        if replicas is None:
+            return None
+
+        async def ongoing(replica_id: str, actor_name: Optional[str]) -> Optional[int]:
+            if actor_name == "":
+                return 0  # still starting, so Serve routes nothing to it yet
+            try:
+                actor = ray.get_actor(actor_name, namespace=SERVE_ACTOR_NAMESPACE)
+                return int(
+                    await asyncio.wait_for(
+                        actor.get_num_ongoing_requests.remote(),
+                        timeout=SERVE_COUNTER_PROBE_TIMEOUT_SECONDS,
+                    )
+                )
+            except Exception as e:
+                self.logger.warning(
+                    f"Could not read the ongoing requests of replica '{replica_id}' "
+                    f"on '{node_id}': {type(e).__name__}: {e}"
+                )
+                return None
+
+        counts = await asyncio.gather(
+            *(ongoing(replica_id, name) for replica_id, name in replicas.items())
+        )
+        if any(count for count in counts):
+            return True
+        return None if None in counts else False
 
     def _metrics_port_for_job(self, job_id: str) -> Optional[int]:
         """Metrics-agent port of the node running ``job_id``, from ``ray.nodes()``.
@@ -2071,15 +2141,20 @@ class SlurmWorkers:
         draws idle power until the site reaps the allocation. Measuring the
         hardware instead is what closes that gap.
 
-        TWO signals decide "was this node used", because one of them cannot do
+        THREE signals decide "was this node used", because none of them can do
         it alone. ``_sample_gpu_is_busy`` reads ``nvidia-smi`` once per turn, so
         a call that starts and finishes between two turns is never observed --
         the normal case for an interactive app, not an edge case.
         ``_serve_traffic_rose`` reads Ray Serve's cumulative per-replica request
-        counter, which such a call still increments. The GPU sample is kept
-        because a node can be working without Serve traffic at all, and because
-        the counter says nothing about work in progress right now. The combining
-        rule, and which signal wins when they disagree, is in the loop below.
+        counter, which such a call still increments once it has ended.
+        ``_serve_request_running`` asks the replicas for a request in progress,
+        which the counter cannot show: a long call or a training in a phase that
+        does not use the GPU. The GPU sample is kept because a node can be
+        working without Serve traffic at all. The combining rule is in the loop
+        below.
+
+        What none of them sees is work an application starts in the background
+        and leaves running after its call has returned, while the GPU is idle.
 
         Args:
             worker_nodes: Current per-node resources, keyed by Ray node ID
@@ -2116,12 +2191,15 @@ class SlurmWorkers:
                 continue
 
             job_id = node_resources["slurm_job_id"]
-            # Concurrently, because the two probes are independent and each has
+            replicas = (
+                None if replicas_by_node is None else replicas_by_node.get(node_id, {})
+            )
+            # Concurrently, because the probes are independent and each has
             # its own timeout. Serially they ADD, and the sum matters: this
             # function clears every node's idle clock once a turn overruns twice
             # the check interval (see the sampling_gap reset above), so stretching
             # a turn does not merely delay the decision, it stops idle time
-            # accumulating at all. Two serial probes would lower the number of
+            # accumulating at all. Serial probes would lower the number of
             # wedged nodes needed to trigger that, which would be a regression in
             # the very release path this signal is here to improve.
             #
@@ -2130,36 +2208,29 @@ class SlurmWorkers:
             # BUSY by the table below -- traffic wins over a GPU reading nobody
             # obtained -- so short-circuiting on the GPU probe would discard the
             # one signal that can still decide.
-            gpu_is_busy, serve_rose = await asyncio.gather(
+            signals = await asyncio.gather(
                 self._sample_gpu_is_busy(job_id),
                 self._serve_traffic_rose(
-                    node_id,
-                    job_id,
-                    (
-                        None
-                        if replicas_by_node is None
-                        else replicas_by_node.get(node_id, set())
-                    ),
+                    node_id, job_id, None if replicas is None else set(replicas)
                 ),
+                self._serve_request_running(node_id, replicas),
             )
 
-            # Two signals, and they answer different questions. The GPU sample
-            # is instantaneous, so it sees work in progress and misses a call
-            # that began and ended between two turns. The Serve counter is
-            # cumulative, so it sees that call and says nothing about whether
-            # the GPU is working right now. Neither subsumes the other, so both
-            # are kept and traffic wins when they disagree:
+            # Three signals, and they answer different questions. The GPU sample
+            # is instantaneous, so it misses a call that began and ended between
+            # two turns. The Serve counter is cumulative, so it sees that call but
+            # not one that is still running. The replicas know about the running
+            # one. None subsumes the others, so any of them is enough for "busy",
+            # and "idle" takes all three:
             #
-            #   | counter rose | GPU power     | verdict                      |
-            #   | yes          | either        | busy -- traffic wins         |
-            #   | no           | busy          | busy -- power is still work  |
-            #   | no           | idle          | IDLE, the only release case  |
-            #   | unreadable   | anything else | unmeasurable, NOT idle       |
+            #   | any signal says busy                    | busy               |
+            #   | no counter rise, no request, GPU idle   | IDLE, may release  |
+            #   | none busy, at least one could not tell  | unmeasurable, kept |
             #
-            # ``None`` from either probe means "could not tell", never "idle":
-            # a node that cannot be measured must not be released on the
-            # strength of a reading nobody obtained.
-            if serve_rose is True or gpu_is_busy is True:
+            # ``None`` from a probe means "could not tell", never "idle": a node
+            # that cannot be measured must not be released on the strength of a
+            # reading nobody obtained.
+            if any(signal is True for signal in signals):
                 # Real work reached this node, so the request it was provisioned
                 # for was worth satisfying. Only a genuine busy reading counts:
                 # an unmeasurable node reads ``None``, which is not evidence of
@@ -2167,8 +2238,8 @@ class SlurmWorkers:
                 self.gpu_observed_busy.add(node_id)
                 self.gpu_idle_since.pop(node_id, None)
                 continue
-            if not (serve_rose is False and gpu_is_busy is False):
-                # At least one signal could not be read and neither says busy.
+            if any(signal is None for signal in signals):
+                # None says busy, but at least one could not be read.
                 self.gpu_idle_since.pop(node_id, None)
                 continue
 

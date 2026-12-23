@@ -186,6 +186,9 @@ class _Sampler:
     async def _serve_replicas_by_node(self):
         return self.serve_replicas
 
+    async def _serve_request_running(self, node_id, replicas):
+        return False
+
     async def _serve_traffic_rose(self, node_id, job_id, replica_ids):
         return await SlurmWorkers._serve_traffic_rose(
             self, node_id, job_id, replica_ids

@@ -77,10 +77,13 @@ class _ServeSignalStub:
 
     async def _serve_replicas_by_node(self):
         node = getattr(self, "live_node", None)
-        return {node: {"r1"}} if node else {}
+        return {node: {"r1": "actor-r1"}} if node else {}
 
     async def _sample_serve_requests(self, job_id, replica_ids):
         return self.serve_requests_total
+
+    async def _serve_request_running(self, node_id, replicas):
+        return False
 
     async def _serve_traffic_rose(self, node_id, job_id, replica_ids):
         return await SlurmWorkers._serve_traffic_rose(

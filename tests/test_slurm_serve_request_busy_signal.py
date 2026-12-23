@@ -1,4 +1,4 @@
-"""The busy signal a short call cannot slip between.
+"""The busy signals neither a short call nor a long one can slip past.
 
 ``_sample_gpu_is_busy`` reads ``nvidia-smi`` once per monitoring turn, and the
 turn is 60s. That is an instantaneous reading, so a request that starts and
@@ -7,18 +7,20 @@ that is the normal case, not an edge case, and the consequence is a GPU node
 released as unused while it is in active service.
 
 Ray Serve's ``ray_serve_deployment_request_counter_total`` is CUMULATIVE, so
-such a request still leaves the count higher than it was. These cases pin that
-property, the rule that combines the two signals, and the rule that a node
-nobody could measure is never treated as idle.
+such a request still leaves the count higher than it was. It rises only when a
+request ENDS, so a call that is still running is asked of the replicas instead.
+These cases pin both properties, the rule that combines the signals, and the
+rule that a node nobody could measure is never treated as idle.
 
 Everything is driven through stubs: no Ray, no SLURM, no GPU and no Serve
-controller. The stand-in deliberately supplies both signals as collaborators,
+controller. The stand-in deliberately supplies the signals as collaborators,
 so this file is runnable against the PRE-CHANGE ``_find_gpu_idle_nodes`` as
 well — where it fails on behaviour, releasing a node the counter says is in
 use, rather than failing to import.
 """
 
 import asyncio
+import enum
 import logging
 import time
 from types import SimpleNamespace
@@ -56,7 +58,7 @@ class _Scaler:
     GPU sample stays idle.
     """
 
-    def __init__(self, gpu_samples, serve_totals=None, replicas=_UNSET):
+    def __init__(self, gpu_samples, serve_totals=None, replicas=_UNSET, running=False):
         self.logger = logger
         self.scale_down_threshold = THRESHOLD
         self.scale_down_check_interval = TURN
@@ -64,6 +66,7 @@ class _Scaler:
         self.gpu_idle_since = {}
         self.worker_deletion_tasks = {}
         self.enable_gpu_churn_brake = True
+        self.gpu_min_power_watts = None  # no site power limit
         self.gpu_observed_busy = set()
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
@@ -75,7 +78,9 @@ class _Scaler:
         #: node id -> replica ids Serve places there. ``None`` models a
         #: placement that could not be read at all, which is why "not given"
         #: needs its own sentinel: passing None has to stay expressible.
-        self.replicas = {"n1": {"r1"}} if replicas is _UNSET else replicas
+        self.replicas = {"n1": {"r1": "a1"}} if replicas is _UNSET else replicas
+        #: what the replicas answer to "is a request running now"
+        self.running = running
         self.serve_totals = {} if serve_totals is None else dict(serve_totals)
         self.serve_reads = []
 
@@ -84,6 +89,9 @@ class _Scaler:
 
     async def _serve_replicas_by_node(self):
         return self.replicas
+
+    async def _serve_request_running(self, node_id, replicas):
+        return None if replicas is None else self.running
 
     async def _serve_traffic_rose(self, node_id, job_id, replica_ids):
         # The real method: the baseline rule and the counter-went-backwards
@@ -292,7 +300,7 @@ async def test_a_sampling_gap_does_not_discard_the_counter_baseline():
 # --------------------------------------------------------------------------- #
 
 
-async def test_the_two_probes_for_a_node_run_concurrently():
+async def test_the_probes_for_a_node_run_concurrently():
     """Serially the probe timeouts ADD, and the sum is not merely slower.
 
     ``_find_gpu_idle_nodes`` clears every idle clock once a turn overruns twice
@@ -301,7 +309,7 @@ async def test_the_two_probes_for_a_node_run_concurrently():
     Serial probes would lower the number of wedged nodes needed to cause that.
 
     This is a real concurrency assertion, not a count of calls: each probe waits
-    on an event that only the OTHER probe can set, so if they were awaited one
+    on an event that only the LAST probe can set, so if they were awaited one
     after another the first would wait for something that cannot happen and the
     test would fail on the timeout.
     """
@@ -311,7 +319,7 @@ async def test_the_two_probes_for_a_node_run_concurrently():
     class _Concurrent(_Scaler):
         async def _arrive(self, tag):
             started.append(tag)
-            if len(started) == 2:
+            if len(started) == 3:
                 both_in_flight.set()
             await asyncio.wait_for(both_in_flight.wait(), timeout=5)
 
@@ -323,13 +331,125 @@ async def test_the_two_probes_for_a_node_run_concurrently():
             await self._arrive("serve")
             return 1.0
 
+        async def _serve_request_running(self, node_id, replicas):
+            await self._arrive("running")
+            return False
+
     scaler = _Concurrent({"1": False})
     scaler.serve_requests_seen["n1"] = 1.0  # a baseline, so the read is reached
 
     await _find(scaler, {"n1": _node("1")})
 
-    assert sorted(started) == ["gpu", "serve"]
+    assert sorted(started) == ["gpu", "running", "serve"]
     assert both_in_flight.is_set()
+
+
+# --------------------------------------------------------------------------- #
+# A request that is still running: the counter stands still until it ends
+# --------------------------------------------------------------------------- #
+
+
+async def _turns(scaler, n, monkeypatch, start=1_000_000.0):
+    """Run ``n`` monitoring turns on a simulated clock; the first release, or None."""
+    clock = [start]
+    monkeypatch.setattr(
+        slurm_workers_module, "time", SimpleNamespace(time=lambda: clock[0])
+    )
+    scaler.last_gpu_sample_time = start
+    for turn in range(1, n + 1):
+        clock[0] = start + turn * TURN
+        if await _find(scaler, {"n1": _node("1")}):
+            return turn * TURN
+    return None
+
+
+async def test_a_call_that_outlasts_the_threshold_with_an_idle_gpu_keeps_its_node(
+    monkeypatch,
+):
+    """A long call, or a training inside one, in a phase that does not use the
+    GPU. The counter does not move and every GPU sample reads idle, for longer
+    than the threshold. Only the replica knows. The node goes once it ends."""
+    scaler = _Scaler({"1": False}, serve_totals={"1": [5.0] * 60}, running=True)
+
+    assert await _turns(scaler, 20, monkeypatch) is None
+    assert "n1" in scaler.gpu_observed_busy
+
+    scaler.running = False
+    released = await _turns(scaler, 20, monkeypatch, start=1_002_000.0)
+    assert released is not None and released > THRESHOLD
+
+
+async def test_without_any_call_the_node_is_still_released(monkeypatch):
+    """The other half: a parked replica answers "no request", and the idle
+    release keeps doing what it is for."""
+    scaler = _Scaler({"1": False}, serve_totals={"1": [5.0] * 60})
+    released = await _turns(scaler, 20, monkeypatch)
+    assert released is not None and THRESHOLD < released <= THRESHOLD + 3 * TURN
+
+
+async def test_replicas_that_cannot_say_are_not_idle_and_not_busy(monkeypatch):
+    scaler = _Scaler({"1": False}, serve_totals={"1": [5.0] * 60}, running=None)
+    assert await _turns(scaler, 20, monkeypatch) is None
+    assert "n1" not in scaler.gpu_observed_busy
+
+
+class _FakeActors:
+    """``ray.get_actor`` over a dict of actor name -> ongoing count or exception."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.asked = []
+
+    def get_actor(self, name, namespace=None):
+        self.asked.append((name, namespace))
+        answer = self.answers[name]  # KeyError: no such actor
+        method = SimpleNamespace(remote=lambda: _FakeObjectRef(answer))
+        return SimpleNamespace(get_num_ongoing_requests=method)
+
+
+async def _running(monkeypatch, answers, replicas):
+    fake = _FakeActors(answers)
+    monkeypatch.setattr(slurm_workers_module, "ray", fake)
+    scaler = SimpleNamespace(logger=logger)
+    return await SlurmWorkers._serve_request_running(scaler, "n1", replicas), fake
+
+
+async def test_one_running_request_on_any_replica_is_enough(monkeypatch):
+    got, fake = await _running(
+        monkeypatch, {"a1": 0, "a2": 1}, {"r1": "a1", "r2": "a2"}
+    )
+    assert got is True
+    assert fake.asked == [("a1", "serve"), ("a2", "serve")]
+
+
+async def test_no_running_request_takes_an_answer_from_every_replica(monkeypatch):
+    replicas = {"r1": "a1", "r2": "a2"}
+    assert (await _running(monkeypatch, {"a1": 0, "a2": 0}, replicas))[0] is False
+    for silent in (RuntimeError("replica died"), asyncio.TimeoutError()):
+        got, _ = await _running(monkeypatch, {"a1": 0, "a2": silent}, replicas)
+        assert got is None
+    # the actor is gone from Ray
+    assert (await _running(monkeypatch, {"a1": 0}, replicas))[0] is None
+    # Serve did not say which actor it is
+    assert (await _running(monkeypatch, {"a1": 0}, {"r1": "a1", "r2": None}))[0] is None
+
+
+async def test_a_running_request_counts_even_if_another_replica_is_silent(monkeypatch):
+    got, _ = await _running(
+        monkeypatch, {"a1": RuntimeError("x"), "a2": 2}, {"r1": "a1", "r2": "a2"}
+    )
+    assert got is True
+
+
+async def test_a_starting_replica_is_not_asked(monkeypatch):
+    got, fake = await _running(monkeypatch, {"a1": 0}, {"r1": "a1", "r2": ""})
+    assert got is False
+    assert fake.asked == [("a1", "serve")]
+
+
+async def test_no_replicas_and_no_placement_are_different_answers(monkeypatch):
+    assert (await _running(monkeypatch, {}, {}))[0] is False
+    assert (await _running(monkeypatch, {}, None))[0] is None
 
 
 # --------------------------------------------------------------------------- #
@@ -513,12 +633,36 @@ def _details(*replicas):
 async def test_replicas_are_grouped_by_the_node_serve_reports():
     got = await _placement(
         _details(
-            {"replica_id": "r1", "node_id": "nodeA"},
-            {"replica_id": "r2", "node_id": "nodeA"},
-            {"replica_id": "r3", "node_id": "nodeB"},
+            {"replica_id": "r1", "node_id": "nodeA", "actor_name": "a1"},
+            {"replica_id": "r2", "node_id": "nodeA", "actor_name": "a2"},
+            {"replica_id": "r3", "node_id": "nodeB", "actor_name": "a3"},
         )
     )
-    assert got == {"nodeA": {"r1", "r2"}, "nodeB": {"r3"}}
+    assert got == {"nodeA": {"r1": "a1", "r2": "a2"}, "nodeB": {"r3": "a3"}}
+
+
+async def test_a_starting_replica_is_told_apart_from_one_without_an_actor_name():
+    """A starting replica cannot have a request, so it must not be asked: its
+    actor may not answer for as long as its environment builds. A missing actor
+    name on any other replica is a gap in what Serve told us, not an answer."""
+
+    class _State(str, enum.Enum):
+        STARTING = "STARTING"
+
+    got = await _placement(
+        _details(
+            {
+                "replica_id": "r1",
+                "node_id": "n",
+                "actor_name": "a",
+                "state": "STARTING",
+            },
+            {"replica_id": "r2", "node_id": "n", "state": _State.STARTING},
+            {"replica_id": "r3", "node_id": "n", "actor_name": "c", "state": "RUNNING"},
+            {"replica_id": "r4", "node_id": "n", "state": "RUNNING"},
+        )
+    )
+    assert got == {"n": {"r1": "", "r2": "", "r3": "c", "r4": None}}
 
 
 async def test_an_answer_with_no_applications_is_an_empty_map_not_a_failure():
@@ -562,4 +706,4 @@ async def test_a_replica_without_a_node_is_skipped_not_guessed():
             }
         }
     )
-    assert got == {"nodeA": {"r2"}}
+    assert got == {"nodeA": {"r2": None}}
