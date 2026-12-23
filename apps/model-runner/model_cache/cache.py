@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import shutil
 import time
 from pathlib import Path
@@ -99,6 +100,10 @@ def unknown_model_error(model_id: str) -> "UnknownModelError":
     )
 
 
+class _ClaimLost(Exception):
+    """Another request took over this download while it seemed dead."""
+
+
 class ModelCache:
     def __init__(
         self,
@@ -116,8 +121,10 @@ class ModelCache:
         download_timeout = httpx.Timeout(self.per_file_download_timeout)
         self.client = httpx.AsyncClient(timeout=download_timeout, follow_redirects=True)
 
-        # A download that has not GROWN for this long is dead. Longer than the
-        # client's own read timeout, after which a living download tries again.
+        # A download that has not GROWN for this long is taken for dead. Longer
+        # than one silent read may last. An attempt that is silent while it
+        # connects, is redirected AND reads can last longer; if it is then taken
+        # over, it notices and waits for the request that replaced it.
         self.timeout_threshold = self.per_file_download_timeout + 60.0  # 60s buffer
         # The longest a request waits for a download that is still growing.
         self.max_download_wait = 1800.0
@@ -201,18 +208,24 @@ class ModelCache:
                 )
 
     @staticmethod
-    def _last_growth(folder: Path) -> float:
-        """When anything in a download folder was last written.
+    def _last_growth(*paths: Path) -> float:
+        """When anything in these files and folders was last written; 0 if none
+        of them exists.
 
         A folder's own times change only when a file is added to it, so a single
         big file that is still arriving is seen only in that file's own time.
         """
-        newest = folder.stat().st_mtime
-        for path in folder.rglob("*"):
+        newest = 0.0
+        for path in paths:
             try:
-                newest = max(newest, path.stat().st_mtime)
+                inside = list(path.rglob("*"))
             except FileNotFoundError:
-                continue  # replaced or removed while we looked
+                inside = []  # another request removed the folder while we listed it
+            for item in (path, *inside):
+                try:
+                    newest = max(newest, item.stat().st_mtime)
+                except FileNotFoundError:
+                    continue  # moved or removed while we looked
         return newest
 
     async def _stream_to_file(
@@ -347,8 +360,13 @@ class ModelCache:
         """Where the download claimed at ``start_time`` collects its files."""
         return self.cache_dir / f".temp_{model_id}_{int(start_time * 1000000)}"
 
-    def _drop_claim(self, marker: Path, claim: dict) -> bool:
+    def _drop_claim(
+        self, marker: Path, claim: dict, last_growth: Optional[float] = None
+    ) -> bool:
         """Remove ``marker`` if it still holds ``claim``; say whether it did.
+
+        ``last_growth`` is given by a request that judged the claim dead on it.
+        The claim stays if its owner has renewed it since.
 
         Reading and removing are two steps. Two requests that both found the
         same dead claim could remove it, and then remove the new claim that one
@@ -361,8 +379,22 @@ class ModelCache:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if self._read_download_marker(marker) != claim:
                 return False
+            if last_growth is not None and self._last_growth(marker) > last_growth:
+                return False
             marker.unlink(missing_ok=True)
             return True
+
+    def _renew_claim(self, marker: Path, claim: dict) -> None:
+        """Show that the download is alive, or raise ``_ClaimLost`` if another
+        request has taken it over. Nobody can take it over for the next
+        ``timeout_threshold`` seconds."""
+        import fcntl
+
+        with open(self.cache_dir / ".claims.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self._read_download_marker(marker) != claim:
+                raise _ClaimLost(marker.name)
+            os.utime(marker)
 
     @staticmethod
     def _read_download_marker(marker: Path) -> Optional[dict]:
@@ -411,28 +443,32 @@ class ModelCache:
             folder = None
             if isinstance(started, (int, float)):
                 unreadable_since = None
-                last_growth = started
                 folder = self._temp_download_dir(package_dir.name, started)
-                try:
-                    last_growth = max(
-                        started, await asyncio.to_thread(self._last_growth, folder)
-                    )
-                except OSError:
-                    pass  # not created yet, or just moved into place
+                # The marker's own time counts too: its owner renews it when a
+                # step begins that does not show in the folder, above all right
+                # before the finished folder is moved into place.
+                last_growth = max(
+                    started,
+                    await asyncio.to_thread(self._last_growth, marker, folder),
+                )
             else:
                 # Being written this moment, or broken for good: time decides.
                 unreadable_since = last_growth = unreadable_since or now
 
             if now - last_growth > self.timeout_threshold:
+                if not await asyncio.to_thread(
+                    self._drop_claim, marker, claim, last_growth
+                ):
+                    # The claim we judged is gone or renewed: the download just
+                    # finished, or another request was faster. Look again.
+                    await asyncio.sleep(DOWNLOAD_POLL_S)
+                    continue
                 logger.warning(
                     f"🕒 Download of '{package_dir.name}' by "
                     f"'{claim.get('replica_id', 'unknown')}' has not grown for "
                     f"{now - last_growth:.0f}s; taking over."
                 )
-                if (
-                    await asyncio.to_thread(self._drop_claim, marker, claim)
-                    and folder is not None
-                ):
+                if folder is not None:
                     await asyncio.to_thread(shutil.rmtree, folder, True)
                 return False
 
@@ -440,7 +476,7 @@ class ModelCache:
                 raise RuntimeError(
                     f"Model '{package_dir.name}' is still being downloaded by "
                     f"another request, which has run for {now - (started or now):.0f}s "
-                    "and is still receiving data. Please submit the request "
+                    "and has not finished. Please submit the request "
                     "again later."
                 )
             await asyncio.sleep(DOWNLOAD_POLL_S)
@@ -942,7 +978,7 @@ class ModelCache:
         # the others go back to waiting, now for that one.
         give_up_at = time.time() + self.max_download_wait
         while True:
-            lock_data = {
+            claim = {
                 "replica_id": self.replica_id,
                 "start_time": time.time(),
                 "model_id": model_id,
@@ -950,12 +986,24 @@ class ModelCache:
             }
             try:
                 async with aiofiles.open(downloading_marker, "x") as f:
-                    await f.write(json.dumps(lock_data, indent=2))
-                logger.info(f"🔒 Claimed download for model '{model_id}'.")
-                break
+                    await f.write(json.dumps(claim, indent=2))
             except FileExistsError:
-                pass
-            logger.info(f"⏳ Another request is downloading '{model_id}', waiting...")
+                logger.info(
+                    f"⏳ Another request is downloading '{model_id}', waiting..."
+                )
+            else:
+                logger.info(f"🔒 Claimed download for model '{model_id}'.")
+                try:
+                    await self._download_package(
+                        model_id, stage, file_list, model_size_bytes, claim
+                    )
+                    return
+                except _ClaimLost:
+                    # Stop, and wait for the request that has it now.
+                    logger.warning(
+                        f"⚠️ Another request took over the download of "
+                        f"'{model_id}'; waiting for that one."
+                    )
             if await self._wait_for_download_completion(package_dir, give_up_at):
                 # Update access time
                 access_file = package_dir / ".last_access"
@@ -965,12 +1013,45 @@ class ModelCache:
                     logger.warning(f"⚠️ Failed to update access time after waiting: {e}")
                 return
 
-        temp_download_dir = self._temp_download_dir(model_id, lock_data["start_time"])
+    async def _download_while_claimed(self, marker: Path, claim: dict, **kwargs):
+        """``_download_model_files``, stopped as soon as the claim is lost."""
+        download = asyncio.ensure_future(self._download_model_files(**kwargs))
+        try:
+            while not (await asyncio.wait({download}, timeout=DOWNLOAD_POLL_S))[0]:
+                if await asyncio.to_thread(self._read_download_marker, marker) != claim:
+                    raise _ClaimLost(marker.name)
+            return download.result()
+        finally:
+            if not download.done():
+                download.cancel()
+                await asyncio.gather(download, return_exceptions=True)
+
+    async def _download_package(
+        self,
+        model_id: str,
+        stage: bool,
+        file_list: List[dict],
+        model_size_bytes: int,
+        claim: dict,
+    ) -> None:
+        """Download the model under ``claim`` and move it into place.
+
+        Raises ``_ClaimLost`` if another request took over meanwhile; nothing is
+        then moved into place, and the new claim is left alone.
+        """
+        package_dir = self.cache_dir / model_id
+        downloading_marker = self.cache_dir / f".downloading_{model_id}.lock"
+        temp_download_dir = self._temp_download_dir(model_id, claim["start_time"])
+
+        async def renew_claim() -> None:
+            await asyncio.to_thread(self._renew_claim, downloading_marker, claim)
+
         try:
             # Ensure cache space AFTER claiming download (so download marker counts towards limit)
             await self._ensure_cache_space(model_id, model_size_bytes)
 
             # Create temporary download directory
+            await renew_claim()
             await asyncio.to_thread(temp_download_dir.mkdir)
             logger.info(
                 f"📁 Starting download of model '{model_id}' to temporary directory."
@@ -1008,7 +1089,10 @@ class ModelCache:
             download_start = time.time()
 
             # Use concurrent file download for all models, passing the pre-fetched file list
-            download_result = await self._download_model_files(
+            await renew_claim()
+            download_result = await self._download_while_claimed(
+                downloading_marker,
+                claim,
                 model_id=model_id,
                 model_dir=temp_download_dir,
                 stage=stage,
@@ -1024,6 +1108,10 @@ class ModelCache:
             logger.info(
                 f"⚡ Download completed in {download_duration:.2f}s for model '{model_id}'."
             )
+
+            # Before the move: from here until the claim is released there is no
+            # download folder that a waiting request could see grow.
+            await renew_claim()
 
             # Atomically move to final location (handle existing directory)
             if await asyncio.to_thread(package_dir.exists):
@@ -1056,7 +1144,11 @@ class ModelCache:
         except UnknownModelError:
             raise
         except Exception as e:
-            logger.error(f"❌ Failed to download model '{model_id}': {e}")
+            lost = isinstance(e, _ClaimLost) or claim != await asyncio.to_thread(
+                self._read_download_marker, downloading_marker
+            )
+            if not lost:
+                logger.error(f"❌ Failed to download model '{model_id}': {e}")
             # Clean up temporary directory
             if await asyncio.to_thread(temp_download_dir.exists):
                 try:
@@ -1065,14 +1157,14 @@ class ModelCache:
                     logger.warning(
                         f"⚠️ Failed to cleanup temp directory: {cleanup_error}"
                     )
+            if lost:
+                raise _ClaimLost(downloading_marker.name) from e
             raise RuntimeError(f"Failed to download model {model_id}: {e}")
         finally:
             # Remove downloading marker, but only our own: if this download was
             # taken for dead, the marker now belongs to the one that replaced it.
             try:
-                if await asyncio.to_thread(
-                    self._drop_claim, downloading_marker, lock_data
-                ):
+                if await asyncio.to_thread(self._drop_claim, downloading_marker, claim):
                     logger.info(f"🔓 Released download claim for model '{model_id}'.")
                 else:
                     logger.warning(
