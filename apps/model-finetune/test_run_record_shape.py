@@ -15,7 +15,7 @@ import training
 #: version -> digest of the record built below. When this test fails: raise
 #: ``training.RUN_RECORD_VERSION`` and ADD an entry. Editing the entry of a version
 #: that has been released leaves every record already shared as it is.
-CONTENT = {1: "b33bcd38e5d31b3b"}
+CONTENT = {1: "d4bc2475f8945c9b"}
 
 
 def test_a_changed_record_comes_with_a_new_version(tmp_path, monkeypatch):
@@ -27,7 +27,25 @@ def test_a_changed_record_comes_with_a_new_version(tmp_path, monkeypatch):
     params = {name: f"value of {name}" for name in training.RUN_CONFIG_FIELDS}
     params.update(train_images=[url], not_a_known_field="must not appear")
     (tmp_path / sid / "training_params.json").write_text(json.dumps(params))
-    status = {"status": "COMPLETED", "updated_at": 1.0, "owner": "o", "source": url}
+    # The status goes into the record as the trainers write it, so this is where
+    # something private would be found and taken out later: names, paths, errors.
+    status = {
+        "status": "FAILED",
+        "updated_at": 1.0,
+        "session_id": sid,
+        "model_type": "cpsam",
+        "backend": "cellpose",
+        "owner": "github|1",
+        "owner_anonymous": False,
+        "dataset_id": "workspace/some-dataset",
+        "message": "failed",
+        "error": "ValueError: could not read /home/user/data/a.tif",
+        "traceback": 'File "/home/user/app/training.py", line 1',
+        "checkpoint_path": "/home/user/sessions/best.pt",
+        "epochs": [{"epoch": 0, "train_loss": 0.4}],
+        "source": url,
+        "mirror": "https://user:password@data.example/b.tif",
+    }
 
     record = training.run_record(sid, status)
 

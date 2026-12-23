@@ -1,0 +1,6 @@
+# What the in-bundle suite needs beyond the CI image. CI installs this into a venv
+# of this app's own (.github/workflows/test-suite.yml). Both are runtime
+# dependencies of the entry (requirements-entry.txt). numpy is deliberately not
+# named: the image's own version is the one production runs.
+imageio>=2.37.0
+tifffile
