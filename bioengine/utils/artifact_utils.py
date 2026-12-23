@@ -1094,6 +1094,18 @@ _SNAPSHOT_ATTEMPTS = 3
 _LIST_PAGE_SIZE = 1000
 
 
+def _error_text(error: Exception) -> str:
+    """
+    The text of ``error``, or its type when it has none (``TimeoutError()``).
+
+    Only the status of an HTTP error: its own text quotes the URL, and a download
+    URL carries a signature that grants access to the file.
+    """
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    return str(error).strip() or repr(error)
+
+
 async def list_version_files(
     artifact_manager: ObjectProxy, artifact_id: str, version: str
 ) -> Dict[str, Optional[int]]:
@@ -1140,14 +1152,18 @@ async def list_version_files(
 
 
 async def snapshot_version(
-    artifact_manager: ObjectProxy, artifact_id: str, version: str
+    artifact_manager: ObjectProxy,
+    artifact_id: str,
+    version: str,
+    errors: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Optional[str]]:
     """
     Read one committed version back as ``{path: sha256}``.
 
     A file that is listed but still cannot be fetched after a few attempts maps
     to ``None``. That is not raised, because a version that was already damaged
-    must not block the upload that supersedes it.
+    must not block the upload that supersedes it. Why it failed is added to
+    ``errors``, if given.
     """
     paths = list(await list_version_files(artifact_manager, artifact_id, version))
     if not paths:
@@ -1175,7 +1191,9 @@ async def snapshot_version(
                 for attempt in range(_SNAPSHOT_ATTEMPTS):
                     try:
                         return path, await fetch(path)
-                    except Exception:
+                    except Exception as e:
+                        if errors is not None:
+                            errors[path] = _error_text(e)
                         await asyncio.sleep(attempt)
                 return path, None
 
@@ -1331,8 +1349,8 @@ async def create_application_from_files(
         )
         raise RuntimeError(
             f"Upload of '{artifact.id}' stopped before any file was uploaded, because "
-            f"{reading} could not be read: {e}. The stage it opened is still OPEN; "
-            f"uploading again uses it. {state}"
+            f"{reading} could not be read: {_error_text(e)}. It had opened a stage for "
+            f"this version, and neither committed nor discarded it. {state}"
         )
     if leftover_files:
         logger.info(
@@ -1461,26 +1479,33 @@ async def create_application_from_files(
             f"'{artifact.id}' version '{application_manifest.get('version')}' was "
             f"published, but the previously newest version '{previous_version}'"
         )
+        files_now = None
         error = None
-        files_now = {}
+        read_errors: Dict[str, str] = {}
         try:
             files_now = await snapshot_version(
-                artifact_manager, artifact.id, previous_version
+                artifact_manager, artifact.id, previous_version, errors=read_errors
             )
         except Exception as e:
-            error = str(e)
+            error = _error_text(e)
+        # Nothing was read, so nothing can be said to have changed.
         change = (
-            describe_snapshot_change(previous_files, files_now) if not error else ""
+            ""
+            if files_now is None
+            else describe_snapshot_change(previous_files, files_now)
         )
         # Readable before the upload and not now: an outage looks exactly like this, so
         # it is not reported as a change.
         lost = sorted(
             path
             for path, sha in previous_files.items()
-            if sha is not None and path in files_now and files_now[path] is None
+            if sha is not None and files_now and files_now.get(path, "") is None
         )
         if lost:
-            error = f"{len(lost)} file(s) could not be read back: {', '.join(lost)}"
+            error = (
+                f"{len(lost)} file(s) could not be read back: {', '.join(lost)} "
+                f"({lost[0]}: {read_errors.get(lost[0])})"
+            )
         if change:
             raise RuntimeError(
                 f"{published_note} is not what it was before this upload: {change}. "

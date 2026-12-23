@@ -25,6 +25,7 @@ import asyncio
 import hashlib
 import logging
 
+import httpx
 import pytest
 
 from bioengine.utils import artifact_utils
@@ -293,8 +294,29 @@ async def test_an_outage_after_the_commit_is_unknown_not_damage(published) -> No
 
     text = str(raised.value)
     assert "UNKNOWN" in text and "'1.1.0' was published" in text
-    assert "app.py" in text
+    assert "app.py" in text and "404 Not Found" in text
     assert "restore" not in text and "not what it was" not in text
+
+
+@pytest.mark.parametrize("call", ["list_files", "get_file"])
+@pytest.mark.parametrize("error", [TimeoutError(), ConnectionError()], ids=repr)
+@pytest.mark.asyncio
+async def test_an_outage_without_a_message_is_unknown_too(
+    published, call, error
+) -> None:
+    """An exception can have an empty text, and that must not read as "no error"."""
+
+    async def _down(*a, **kw):
+        raise error
+
+    published.on_commit = lambda: setattr(published, call, _down)
+
+    with pytest.raises(RuntimeError) as raised:
+        await _upload(published, "1.1.0", **V1)
+
+    text = str(raised.value)
+    assert "UNKNOWN" in text and type(error).__name__ in text
+    assert "restore" not in text and "missing" not in text
 
 
 @pytest.mark.asyncio
@@ -382,7 +404,28 @@ async def test_an_unreadable_stage_stops_the_upload(published, monkeypatch) -> N
     with pytest.raises(RuntimeError, match="listing timed out") as raised:
         await _upload(published, "1.1.0", **V1)
     assert list(published.versions) == ["1.0.0"]
-    assert "stage it opened is still OPEN" in str(raised.value)
+    assert "had opened a stage" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_commit_during_the_read_is_not_called_an_open_stage(
+    published, monkeypatch
+) -> None:
+    """Another uploader commits the id while this one reads. The message may only say what
+    this upload did; whether a stage is open now is for the re-read to answer."""
+
+    async def _taken(*a, **kw):
+        await published.commit("ws/my-app", version="1.1.0")
+        raise RuntimeError("get_file timed out")
+
+    monkeypatch.setattr(published, "get_file", _taken)
+
+    with pytest.raises(RuntimeError) as raised:
+        await _upload(published, "1.1.0", **V1)
+
+    text = str(raised.value)
+    assert "had opened a stage" in text and "SOMETHING ELSE committed this id" in text
+    assert "still OPEN" not in text and "uploading again uses it" not in text
 
 
 @pytest.mark.asyncio
@@ -401,6 +444,16 @@ async def test_an_unreadable_previous_version_names_the_open_stage(
         await _upload(published, "1.1.0", **V1)
 
     text = str(raised.value)
-    assert "stage it opened is still OPEN" in text
+    assert "had opened a stage" in text
     assert "before any file was uploaded" in text
     assert list(published.versions) == ["1.0.0"]
+
+
+def test_an_http_error_is_told_without_its_signed_url() -> None:
+    request = httpx.Request("GET", "https://store.example/app.py?X-Amz-Signature=abc")
+    response = httpx.Response(404, request=request)
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        response.raise_for_status()
+
+    assert "X-Amz-Signature" in str(raised.value)  # what it would have shown
+    assert artifact_utils._error_text(raised.value) == "HTTP 404"
