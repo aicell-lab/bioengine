@@ -11,12 +11,16 @@ writes the terminal status. Runs in the runtime's pip env (micro-sam / torch-em 
 
 import contextlib
 import inspect
+import os
+import shutil
 import sys
 import threading
 import time
 import traceback
+from pathlib import Path
 
 import training
+import val_select
 
 # Objects smaller than this many pixels are dropped from a crop's labels by
 # default_sam_loader's label transform, and they must also be ignored by the
@@ -212,6 +216,130 @@ def _heartbeat(session_id: str, stop: threading.Event, interval: float = 60.0) -
         training.write_status_best_effort(session_id, **extra)
 
 
+class BestEpochScorer:
+    """``select_best_by`` for micro-sam: score every epoch's weights, keep the best.
+
+    WHERE IT RUNS. ``train_sam`` has no per-epoch callback, but torch_em's
+    ``DefaultTrainer.fit`` writes ``latest.pt`` once at the end of every epoch
+    (after validation, before the next epoch starts), and micro-sam's
+    ``JointSamTrainer.save_checkpoint`` delegates the write to it. So
+    :func:`score_each_epoch` wraps that one method for the duration of the run
+    and scores the file just written.
+
+    WHAT IT SCORES. The file is loaded exactly as ``infer`` loads a fine-tuned
+    session (``get_predictor_and_segmenter`` with ``checkpoint=``), and each
+    validation image goes through ``val_select.sam_image_format`` and micro-sam's
+    ``automatic_instance_segmentation`` with default settings -- the serving
+    path, so the chosen epoch is the one ``infer`` would rank first.
+
+    WHAT IT KEEPS. When an epoch improves the score, that ``latest.pt`` is copied
+    to ``best_by_score.pt``; at the end it becomes ``best.pt`` (the served
+    checkpoint) and torch_em's loss-selected file is kept as ``best_by_loss.pt``.
+    torch_em's own LR scheduler and checkpointing still see the validation LOSS
+    unchanged, so training itself is identical to a run without the option
+    except that early stopping is off (a fixed epoch budget).
+    """
+
+    def __init__(self, sam_model_type, device, val_images, val_labels, reader):
+        self.model_type = sam_model_type
+        self.device = device
+        self.imgs, self.gts = val_select.read_pairs(val_images, val_labels, reader)
+        self.tracker = val_select.BestTracker()
+        self.errors = []
+        self.best_file = None
+
+    def predict(self, checkpoint):
+        import numpy as np
+        from micro_sam.automatic_segmentation import (
+            automatic_instance_segmentation,
+            get_predictor_and_segmenter,
+        )
+
+        predictor, segmenter = get_predictor_and_segmenter(
+            model_type=self.model_type,
+            checkpoint=str(checkpoint),
+            device=self.device,
+            segmentation_mode=None,
+        )
+        try:
+            return [
+                np.asarray(
+                    automatic_instance_segmentation(
+                        predictor=predictor,
+                        segmenter=segmenter,
+                        input_path=val_select.sam_image_format(im),
+                        ndim=2,
+                        verbose=False,
+                    )
+                ).astype(np.int32)
+                for im in self.imgs
+            ]
+        finally:
+            del predictor, segmenter
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def on_latest(self, latest: Path):
+        try:
+            value = val_select.pooled_f1(self.gts, self.predict(latest))
+        except Exception as exc:  # recorded, never fatal mid-run
+            value = None
+            self.errors.append(f"epoch {len(self.tracker.scores)}: {str(exc)[:200]}")
+        if self.tracker.observe(value):
+            dest = latest.with_name("best_by_score.pt")
+            tmp = latest.with_name("best_by_score.pt.tmp")
+            shutil.copyfile(latest, tmp)
+            os.replace(tmp, dest)
+            self.best_file = dest
+
+    def finish(self, served: Path) -> bool:
+        """Make *served* (torch_em's best.pt) the best-scoring epoch."""
+        if self.best_file is None or not self.best_file.exists():
+            return False
+        if served.exists():
+            os.replace(served, served.with_name("best_by_loss.pt"))
+        os.replace(self.best_file, served)
+        return True
+
+    def status_fields(self, select_best_by):
+        out = self.tracker.status_fields(select_best_by)
+        if self.errors:
+            out["val_score_errors"] = self.errors[-10:]
+        return out
+
+
+@contextlib.contextmanager
+def score_each_epoch(on_latest):
+    """Call ``on_latest(path)`` after torch_em writes each epoch's latest.pt."""
+    from torch_em.trainer.default_trainer import DefaultTrainer
+
+    original = DefaultTrainer.save_checkpoint
+    params = list(inspect.signature(original).parameters)
+    # Refused rather than run blind: the wrapper relies on this signature.
+    if params[:4] != ["self", "name", "current_metric", "best_metric"]:
+        raise RuntimeError(
+            "select_best_by: torch_em's DefaultTrainer.save_checkpoint no longer "
+            f"has the expected signature ({params[:4]}); nothing was trained."
+        )
+
+    def save_checkpoint(self, name, current_metric, best_metric, *args, **kwargs):
+        out = original(self, name, current_metric, best_metric, *args, **kwargs)
+        if name == "latest":
+            on_latest(Path(self.checkpoint_folder) / "latest.pt")
+        return out
+
+    DefaultTrainer.save_checkpoint = save_checkpoint
+    try:
+        yield
+    finally:
+        DefaultTrainer.save_checkpoint = original
+
+
 def main(session_id: str) -> None:
     import torch
     from micro_sam.training import default_sam_loader, train_sam
@@ -288,6 +416,35 @@ def main(session_id: str) -> None:
             shuffle=False,
             **common,
         )
+        select_best_by = p.get("select_best_by")
+        scorer = None
+        select_ctx = contextlib.nullcontext()
+        if select_best_by:
+            if not with_decoder:
+                raise ValueError(
+                    "select_best_by scores automatic instance segmentation, which "
+                    "needs the AIS decoder; this run trains without it."
+                )
+            if not p.get("val_images") or not p.get("val_labels"):
+                raise ValueError(
+                    "select_best_by needs validation images; this run has none."
+                )
+            import imageio.v3 as iio
+
+            scorer = BestEpochScorer(
+                sam_model_type, device, p["val_images"], p["val_labels"], iio.imread
+            )
+
+            def _on_latest(latest):
+                scorer.on_latest(latest)
+                training.write_status_best_effort(
+                    session_id, **scorer.status_fields(select_best_by)
+                )
+
+            select_ctx = score_each_epoch(_on_latest)
+            # A fixed epoch budget: torch_em's early stopping watches the LOSS,
+            # which is not what this run selects by.
+            extra["early_stopping"] = None
         calls = [0]
         if masks is not None:
             add_ignore_channel(train_loader)
@@ -296,7 +453,7 @@ def main(session_id: str) -> None:
             loss_ctx = ignore_masked_decoder_loss(calls)
         else:
             loss_ctx = contextlib.nullcontext()
-        with loss_ctx:
+        with loss_ctx, select_ctx:
             train_sam(
                 name=session_id,
                 # ``sam_model_type`` and ``with_decoder`` rather than
@@ -322,9 +479,20 @@ def main(session_id: str) -> None:
                 "loss, so the ignored pixels were not excluded.",
             )
         stop.set()
+        selection = {}
+        if scorer is not None:
+            changed = scorer.finish(training.checkpoint_path(session_id))
+            selection = scorer.status_fields(select_best_by)
+            print(
+                f"select_best_by={select_best_by}: val_scores={scorer.tracker.scores} "
+                f"best_epoch={scorer.tracker.best_epoch} "
+                f"({'best.pt is the best-scoring epoch' if changed else 'no epoch scored'})",
+                flush=True,
+            )
         ok = training.checkpoint_path(session_id).exists()
         training.write_status(
             session_id,
+            **selection,
             status="COMPLETED" if ok else "FAILED",
             message=(
                 "checkpoint saved"
