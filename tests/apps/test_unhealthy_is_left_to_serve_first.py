@@ -235,14 +235,119 @@ async def test_replacements_that_run_only_for_a_moment_are_failed_ones(monitor):
 
 async def test_a_failure_while_the_deployment_serves_is_not_held_against_it(monitor):
     """A second replica of the deployment keeps failing while the first serves.
-    When the first one goes too, Serve gets its whole budget, not the rest."""
+    That says nothing about whether the deployment can run."""
     await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"x": "STARTING"}})
     for i in range(10):
         runtime = {"a": "RUNNING", f"b{i}": "STARTING"}
         assert await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": runtime}) == 0
+    assert monitor.info["serve_repair"]["deployments"]["Runtime"]["failed"] == 0
+
+
+def _broken_chain(start_s: float, up_s: float = 30.0, stop_s: float = 20.0):
+    """A deployment whose every replica breaks after ``up_s``. Serve starts the next
+    one when it stops the last one, and says UNHEALTHY until the next one runs and
+    the last one is gone. Returns the (status, replicas) at a time."""
+
+    def at(t: float):
+        period = start_s + up_s
+        n, into = int(t // period), t % period
+        running = into >= start_s
+        replicas = {f"r{n}": "RUNNING" if running else "STARTING"}
+        stopping = n > 0 and into < stop_s
+        if stopping:
+            replicas[f"r{n - 1}"] = "STOPPING"
+        return ("RUNNING" if running and not stopping else "UNHEALTHY"), replicas
+
+    return at
+
+
+@pytest.mark.parametrize("start_s", [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 14.0])
+@pytest.mark.parametrize("phase", [0.0, 3.0, 7.0])
+@pytest.mark.parametrize("stop_s", [2.0, 20.0])
+async def test_a_row_of_replicas_that_each_break_soon_is_not_a_recovery(
+    monitor, start_s, phase, stop_s
+):
+    """The monitor looks every 10 s. With a short start, every look may find a
+    running replica, but never the same one for long."""
+    at = _broken_chain(start_s, stop_s=stop_s)
+    first = None
+    for i in range(720):  # two hours
+        status, replicas = at(phase + i * TICK)
+        if await monitor.tick(status, {**HEALTHY, "Runtime": replicas}):
+            first = i * TICK
+            break
+    assert first is not None, "never redeployed in two hours"
+    # the limit, plus the wait for a look that finds the application UNHEALTHY
+    assert first <= 2 * _SERVE_REPAIR_MAX_SECONDS
+
+
+async def test_a_row_is_ended_even_if_no_look_ever_finds_it_down(monitor):
+    """Each look finds another running replica, for longer than the limit."""
+    redeploys = []
+    for i in range(int(_SERVE_REPAIR_MAX_SECONDS / TICK) + 1):
+        up = {**HEALTHY, "Runtime": {f"r{i // 3}": "RUNNING"}}
+        redeploys.append(await monitor.tick("UNHEALTHY", up))
+    assert redeploys == [0] * (len(redeploys) - 1) + [1]
+
+
+async def test_a_running_replica_is_not_redeployed_over_because_others_failed(monitor):
+    """The tries are used up, but the last replacement runs, and it stays."""
+    await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {}})
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS + 2):
+        up = {**HEALTHY, "Runtime": {f"r{i}": "RUNNING"}}
+        assert await monitor.tick("UNHEALTHY", up) == 0
+    record = monitor.info["serve_repair"]["deployments"]["Runtime"]
+    assert record["failed"] > _SERVE_REPAIR_MAX_FAILED_STARTS
+    for _ in range(120):
+        assert await monitor.tick("UNHEALTHY", up) == 0
+
+
+async def test_a_replacement_that_lasted_is_no_failed_one_when_it_goes(monitor):
+    """It repaired the deployment. When it dies later, that is a new outage."""
+    await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"r0": "STARTING"}})
+    for _ in range(int(_SERVE_REPAIR_LASTING_SECONDS / TICK) + 1):
+        await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"r0": "RUNNING"}})
+    await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"r1": "STARTING"}})
+    assert monitor.info["serve_repair"]["deployments"]["Runtime"]["failed"] == 0
+
+
+async def test_the_same_looks_at_one_replica_that_stays_are_a_recovery(monitor):
+    """The counterpart: as many looks, all RUNNING, but one and the same replica."""
+    await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"r0": "STARTING"}})
+    for i in range(720):
+        status = "UNHEALTHY" if i % 3 else "RUNNING"
+        up = {**HEALTHY, "Runtime": {"r1": "RUNNING", f"x{i}": "STARTING"}}
+        assert await monitor.tick(status, up) == 0
+
+
+async def test_a_redeploy_nobody_saw_pass_still_starts_anew(monitor):
+    """The transition can be over between two looks. The record must not outlive
+    the replicas it is about, or the next outage gets a redeploy at once."""
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS + 1):
+        n = await monitor.tick(
+            "UNHEALTHY", {**HEALTHY, "Runtime": {f"r{i}": "STARTING"}}
+        )
+    assert n == 1
+    assert "serve_repair" not in monitor.info
+    for _ in range(5):
+        await monitor.tick("RUNNING", {**HEALTHY, "Runtime": {"new": "RUNNING"}})
     for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS):
-        down = {**HEALTHY, "Runtime": {f"c{i}": "STARTING"}}
-        assert await monitor.tick("UNHEALTHY", down) == 0
+        down = {**HEALTHY, "Runtime": {f"n{i}": "STARTING"}}
+        assert await monitor.tick("UNHEALTHY", down) == 1
+
+
+async def test_healthy_replicas_beside_a_dying_one_reset_nothing_and_lose_nothing(
+    monitor,
+):
+    """What already ran when the trouble began is no failed replacement: three
+    replicas die one after the other, and Serve still has its whole budget."""
+    looks = [
+        {"a": "STOPPING", "b": "RUNNING", "c": "RUNNING", "n1": "STARTING"},
+        {"b": "STOPPING", "c": "STOPPING", "n1": "STARTING", "n2": "STARTING"},
+    ]
+    for runtime in looks:
+        await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": runtime})
+    assert monitor.info["serve_repair"]["deployments"]["Runtime"]["failed"] == 0
 
 
 LASTING = int(_SERVE_REPAIR_LASTING_SECONDS / TICK)
@@ -296,11 +401,13 @@ async def test_after_a_redeploy_serve_gets_a_fresh_chance(monitor):
     assert await monitor.tick("UNHEALTHY", down) == 1
 
 
-async def test_a_deployment_scaled_to_zero_is_not_down(monitor):
+async def test_a_deployment_scaled_to_zero_is_not_down(monitor, caplog):
     """Autoscaling may keep a deployment at zero replicas on purpose."""
     details = {**HEALTHY, "Runtime": {"a": "RUNNING"}, "Idle": {}}
-    for _ in range(90):
-        assert await monitor.tick("UNHEALTHY", details, targets={"Idle": 0}) == 0
+    with caplog.at_level(logging.WARNING, logger="test.unhealthy"):
+        for _ in range(90):
+            assert await monitor.tick("UNHEALTHY", details, targets={"Idle": 0}) == 0
+    assert not any("no running replica" in r.getMessage() for r in caplog.records)
 
 
 async def test_deploy_failed_is_still_redeployed_at_once(monitor):

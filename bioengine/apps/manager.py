@@ -363,10 +363,11 @@ _REDEPLOY_MAX_ATTEMPTS = 10
 # and a redeploy would begin that again.
 _SERVE_REPAIR_MAX_FAILED_STARTS = 3
 _SERVE_REPAIR_MAX_SECONDS = 600.0
-# How long a deployment has to serve again before that counts as repaired. Serve
+# How long ONE replica has to serve before its deployment counts as repaired. Serve
 # stops a replica after three failed health checks, by default about 30 s after it
-# broke, so a replacement with the same fault is gone well within this time. A
-# shorter recovery resets neither the failed starts nor the clock above.
+# broke, so a replacement with the same fault is gone well within this time. It has
+# to be the same replica: the monitor looks only every few seconds, and a row of
+# replicas that each break after 30 s can be running at every look.
 _SERVE_REPAIR_LASTING_SECONDS = 120.0
 
 # Whether an app's proxy is registered is asked of HYPHA, from the worker's own
@@ -3889,7 +3890,11 @@ class AppsManager:
                 # auto_redeploy_exhausted_at forever, i.e. a healthy app reads
                 # as permanently dead.
                 application_info.pop("auto_redeploy_exhausted_at", None)
-                self._note_serve_recovery(application_info, now)
+                self._note_serve_recovery(
+                    application_info,
+                    (instance_details.get("applications") or {}).get(application_id),
+                    now,
+                )
                 # RUNNING is not proof the new code is live: Ray Serve can reuse
                 # a replica of ANY deployment (not just the entry) after a
                 # version bump, serving stale in-memory code. If any live replica
@@ -4022,6 +4027,9 @@ class AppsManager:
                 fired = self._fire_redeploy(
                     application_id, application_info, attempt=1, reason=reason
                 )
+                # The replicas are new ones after it. The transitional state may
+                # be too short for a turn to see, so do not wait for that.
+                application_info.pop("serve_repair", None)
                 self._redeploy_backoff[application_id] = {
                     "consecutive_failures": 1,
                     # How many of the counted attempts never actually ran. An
@@ -4083,6 +4091,7 @@ class AppsManager:
             fired = self._fire_redeploy(
                 application_id, application_info, attempt=attempt, reason=reason
             )
+            application_info.pop("serve_repair", None)
             if not fired:
                 backoff_state["skipped"] = backoff_state.get("skipped", 0) + 1
             delay = min(
@@ -4109,141 +4118,164 @@ class AppsManager:
         Args:
             application_id: The application Serve reports as UNHEALTHY
             application_info: Its tracking entry; the repair is recorded there as
-                ``serve_repair`` until the repair has lasted, or until a redeploy
+                ``serve_repair`` until it has lasted, or until a redeploy
             application_details: Its entry in Serve's instance details, or None if
                 they could not be read
             now: Current time
 
         Returns:
-            The reason for a redeploy, or None while Serve is left to repair it:
+            The reason for a redeploy, or None while Serve is left to repair it.
+            Each deployment is judged by its own replicas. One is beyond repair if
 
-            - every deployment has a running replica, so the application still
-              serves, with less capacity. For as long as that lasts;
-            - a deployment has none, but Serve has not used up
-              ``_SERVE_REPAIR_MAX_FAILED_STARTS`` per replica or
-              ``_SERVE_REPAIR_MAX_SECONDS``.
+            - it has no running replica now, and ``_SERVE_REPAIR_MAX_FAILED_STARTS``
+              replacements per replica have failed; or
+            - no replica of it has stayed up for ``_SERVE_REPAIR_LASTING_SECONDS``
+              in the last ``_SERVE_REPAIR_MAX_SECONDS``. That ends a slow start
+              that never finishes, and also a row of replacements that each run
+              for a moment, whether or not a turn of the monitor finds it down.
 
-            Each deployment is judged by its own replacements: when several are
-            down at once, one that is back says nothing about the others. A
-            replacement counts as failed if it is gone while its deployment is
-            down, also if it was running for a moment in between. The failed
-            starts and the clock begin again once the deployment has served for
-            ``_SERVE_REPAIR_LASTING_SECONDS``.
-
-            Unreadable details say neither, so only the time limit applies then.
+            Unreadable details say neither, so only that time limit applies then.
         """
         repair = application_info.setdefault(
             "serve_repair", {"deployments": {}, "unread_since": None, "logged": None}
         )
         # No deployments listed is not the same as none of them being down.
         deployments = (application_details or {}).get("deployments")
-        down: Dict[str, Dict[str, Any]] = {}
-        if deployments:
-            repair["unread_since"] = None
-            for name, deployment in deployments.items():
-                states = {
-                    replica.get("replica_id"): getattr(
-                        replica.get("state"), "value", replica.get("state")
-                    )
-                    for replica in deployment.get("replicas") or []
-                }
-                target = deployment.get("target_num_replicas")
-                record = repair["deployments"].setdefault(
-                    name,
-                    {"down_since": None, "up_since": None, "tried": set(), "failed": 0},
+        if not deployments:
+            if repair["unread_since"] is None:
+                repair["unread_since"] = now
+            unread_for = now - repair["unread_since"]
+            if unread_for >= _SERVE_REPAIR_MAX_SECONDS:
+                return (
+                    f"Ray Serve reports status UNHEALTHY, and its replicas could not "
+                    f"be read for {unread_for:.0f}s"
                 )
-                # PENDING_MIGRATION still serves, on a node that is about to go.
-                serving = {"RUNNING", "PENDING_MIGRATION"} & set(states.values())
-                if serving or target == 0:
-                    record["tried"] &= set(states)
-                    self._note_deployment_up(record, now)
-                    continue
-                record["up_since"] = None
-                if record["down_since"] is None:
-                    record["down_since"] = now
-                record["failed"] += len(record["tried"] - set(states))
-                record["tried"] = {
-                    replica_id
-                    for replica_id, state in states.items()
-                    if state == "STARTING" or replica_id in record["tried"]
-                }
-                record["limit"] = _SERVE_REPAIR_MAX_FAILED_STARTS * max(target or 1, 1)
-                down[name] = record
+            self._log_serve_repair(application_id, repair, None)
+            return None
 
-            if not down:
-                if repair["logged"] != "serving":
-                    repair["logged"] = "serving"
-                    self.logger.warning(
-                        f"Application '{application_id}' is UNHEALTHY, but every "
-                        f"deployment still has a running replica. Ray Serve replaces "
-                        f"the failed one; not redeploying, which would restart the "
-                        f"healthy replicas too."
-                    )
-                return None
-        elif repair["unread_since"] is None:
-            repair["unread_since"] = now
-
-        for name, record in sorted(down.items()):
-            if record["failed"] >= record["limit"]:
+        repair["unread_since"] = None
+        down = self._update_serve_repair(repair, deployments, now)
+        for name, record in sorted(repair["deployments"].items()):
+            if name in down and record["failed"] >= record["limit"]:
                 return (
                     f"Ray Serve reports status UNHEALTHY, '{name}' has no running "
                     f"replica, and {record['failed']} replacements of it failed"
                 )
-            if now - record["down_since"] >= _SERVE_REPAIR_MAX_SECONDS:
+            since = record["trouble_since"]
+            if since is not None and now - since >= _SERVE_REPAIR_MAX_SECONDS:
                 return (
-                    f"Ray Serve reports status UNHEALTHY, and '{name}' has had no "
-                    f"lasting running replica for {now - record['down_since']:.0f}s"
+                    f"Ray Serve reports status UNHEALTHY, and no replica of '{name}' "
+                    f"has stayed up in the last {now - since:.0f}s"
                 )
-        if not deployments and now - repair["unread_since"] >= (
-            _SERVE_REPAIR_MAX_SECONDS
-        ):
-            return (
-                f"Ray Serve reports status UNHEALTHY, and its replicas could not be "
-                f"read for {now - repair['unread_since']:.0f}s"
-            )
-        if repair["logged"] != "down":
-            repair["logged"] = "down"
-            what = (
-                f"no running replica in {sorted(down)}"
-                if down
-                else "its replicas could not be read"
-            )
-            self.logger.warning(
-                f"Application '{application_id}' is UNHEALTHY: {what}. Leaving the "
-                f"repair to Ray Serve for up to {_SERVE_REPAIR_MAX_FAILED_STARTS} "
-                f"failed starts per replica or {_SERVE_REPAIR_MAX_SECONDS:.0f}s "
-                f"before redeploying."
-            )
+        self._log_serve_repair(application_id, repair, down)
         return None
 
+    def _log_serve_repair(
+        self, application_id: str, repair: Dict[str, Any], down: Optional[List[str]]
+    ) -> None:
+        """Say once per situation why an UNHEALTHY application is left alone."""
+        situation = "serving" if down == [] else "down"
+        if repair["logged"] == situation:
+            return
+        repair["logged"] = situation
+        if situation == "serving":
+            self.logger.warning(
+                f"Application '{application_id}' is UNHEALTHY, but every deployment "
+                f"still has a running replica. Ray Serve replaces the failed one; not "
+                f"redeploying, which would restart the healthy replicas too."
+            )
+            return
+        what = f"no running replica in {down}" if down else "its replicas are unknown"
+        self.logger.warning(
+            f"Application '{application_id}' is UNHEALTHY: {what}. Leaving the repair "
+            f"to Ray Serve for up to {_SERVE_REPAIR_MAX_FAILED_STARTS} failed starts "
+            f"per replica or {_SERVE_REPAIR_MAX_SECONDS:.0f}s before redeploying."
+        )
+
     @staticmethod
-    def _note_deployment_up(record: Dict[str, Any], now: float) -> bool:
-        """Note that a deployment serves; begin anew once that has lasted.
+    def _update_serve_repair(
+        repair: Dict[str, Any], deployments: Dict[str, Any], now: float
+    ) -> List[str]:
+        """Bring the repair record up to date with one look at Serve's replicas.
 
         Returns:
-            Whether it has served for ``_SERVE_REPAIR_LASTING_SECONDS``.
+            The deployments that have no running replica now, sorted.
         """
-        if record["up_since"] is None:
-            record["up_since"] = now
-        if now - record["up_since"] < _SERVE_REPAIR_LASTING_SECONDS:
-            return False
-        record.update(down_since=None, tried=set(), failed=0)
-        return True
+        down = []
+        for name, deployment in deployments.items():
+            # A replica that Serve is stopping does not count as there.
+            states = {}
+            for replica in deployment.get("replicas") or []:
+                state = replica.get("state")
+                state = getattr(state, "value", state)
+                if state != "STOPPING":
+                    states[replica.get("replica_id")] = state
+            # PENDING_MIGRATION still serves, on a node that is about to go.
+            serving = {
+                replica_id
+                for replica_id, state in states.items()
+                if state in ("RUNNING", "PENDING_MIGRATION")
+            }
+            target = deployment.get("target_num_replicas")
+            is_down = not serving and target != 0
+            if is_down:
+                down.append(name)
+
+            first_look = name not in repair["deployments"]
+            record = repair["deployments"].setdefault(
+                name, {"trouble_since": None, "failed": 0, "replicas": {}}
+            )
+            record["limit"] = _SERVE_REPAIR_MAX_FAILED_STARTS * max(target or 1, 1)
+
+            known = record["replicas"]
+            for replica_id in set(known) - set(states):
+                gone = known.pop(replica_id)
+                # One that never ran, beside another that does, says nothing about
+                # whether the deployment can run.
+                if gone["replacement"] and (is_down or gone["up_since"] is not None):
+                    record["failed"] += 1
+            for replica_id in states:
+                replica = known.setdefault(
+                    replica_id,
+                    {
+                        "up_since": None,
+                        # What already ran when the trouble began is no replacement.
+                        "replacement": not (first_look and replica_id in serving),
+                    },
+                )
+                if replica_id in serving and replica["up_since"] is None:
+                    replica["up_since"] = now
+
+            lasting = [
+                known[replica_id]
+                for replica_id in serving
+                if now - known[replica_id]["up_since"] >= _SERVE_REPAIR_LASTING_SECONDS
+            ]
+            for replica in lasting:
+                replica["replacement"] = False
+            if lasting or target == 0:
+                record.update(trouble_since=None, failed=0)
+            elif record["trouble_since"] is None:
+                record["trouble_since"] = now
+        return sorted(down)
 
     def _note_serve_recovery(
-        self, application_info: Dict[str, Any], now: float
+        self,
+        application_info: Dict[str, Any],
+        application_details: Optional[Dict[str, Any]],
+        now: float,
     ) -> None:
-        """Forget the repair of an application that Serve reports as RUNNING, once
-        that has lasted. A replacement that breaks again soon is not a repair."""
+        """Follow the repair of an application that Serve reports as RUNNING, and
+        forget it once each deployment has a replica that stayed up."""
         repair = application_info.get("serve_repair")
-        if repair is None:
+        deployments = (application_details or {}).get("deployments")
+        if repair is None or not deployments:
             return
         repair["unread_since"] = None
-        lasted = [
-            self._note_deployment_up(record, now)
-            for record in repair["deployments"].values()
-        ]
-        if all(lasted):
+        self._update_serve_repair(repair, deployments, now)
+        if all(
+            record["trouble_since"] is None for record in repair["deployments"].values()
+        ):
             application_info.pop("serve_repair", None)
 
     async def _recover_from_controller_loss(self, application_ids: List[str]) -> bool:
