@@ -83,6 +83,18 @@ RECONNECT_BUDGET_S = 15.0
 # worker whose GCS has stopped answering, and cutting it is the point.
 CLUSTER_STATE_TIMEOUT_S = 20.0
 
+# Limits on calls into a Ray that this worker started itself (single-machine and SLURM).
+# Ray's client waits without a limit, and Ray retries a call to its Serve controller for
+# ever. Once the local node is gone, one such call stopped the whole monitoring loop.
+# An external cluster has no such limit on purpose: there a stuck loop stops the
+# heartbeat, and the liveness probe replaces the pod.
+#
+# Serve status and app handles answer in milliseconds; 60 s is three times the ceiling
+# above. serve.delete waits up to 60 s for the application to go (Ray's own limit), so it
+# gets twice that. Reads from the proxy actor use the ceiling above.
+LOCAL_RAY_CALL_TIMEOUT_S = 60.0
+LOCAL_RAY_DELETE_TIMEOUT_S = 120.0
+
 
 async def connect_with_retry(
     connect: Callable[[], Awaitable[T]],
