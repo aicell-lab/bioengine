@@ -30,7 +30,7 @@ class Store:
         self.files, self.times, self.clock = {}, {}, 0.0
         self.staged, self.announced = False, set()
         self.commits = self.listings = 0
-        self.uploads, self.reads = [], []
+        self.uploads, self.reads, self.link_calls = [], [], 0
         self.commit_fails = False
         self.unreadable, self.list_fails = set(), False
         self.lose_uploads = False
@@ -75,10 +75,16 @@ class Store:
         start = 0 if self.ignores_offset else offset
         return out[start : start + limit]
 
-    async def get_file(self, artifact_id=None, file_path=None):
+    async def get_file(self, artifact_id=None, file_path=None, silent=False):
         await asyncio.sleep(0)
-        self.reads.append(file_path)
-        return f"https://store.example/{file_path}"
+        self.link_calls += 1
+        if isinstance(file_path, str):
+            return f"https://store.example/{file_path}"
+        # As the server answers a list: all of them, or an error for all of them.
+        for path in file_path:
+            if path not in self.files:
+                raise FileNotFoundError(path)
+        return {path: f"https://store.example/{path}" for path in file_path}
 
     # -- the HTTP half --
     class _Reply:
@@ -100,6 +106,7 @@ class Store:
     async def get(self, url):
         await asyncio.sleep(0)
         path = url.split("example/")[1]
+        self.reads.append(path)
         if path in self.unreadable:
             return self._Reply(503)
         if path not in self.files:

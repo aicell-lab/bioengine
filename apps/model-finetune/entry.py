@@ -2659,9 +2659,13 @@ class EntryApp:
     RUNS_MIGRATE_CONCURRENCY = 4
 
     #: How many records a refresh downloads at once. One at a time took 269 s for
-    #: 360 records on a production instance. Kept small, because every download
-    #: also costs the shared server one call.
+    #: 360 records on a production instance. Kept small, because the shared server
+    #: carries every download too.
     RUNS_READ_CONCURRENCY = 8
+
+    #: How many download links one call asks for. A call per record was most of the
+    #: time a full read took.
+    RUNS_LINKS_PER_CALL = 100
 
     #: Seconds to wait after the commit before the first read-back. The ruling
     #: that shaped this asked for "a short settle"; the repair pass covers a
@@ -3064,15 +3068,39 @@ class EntryApp:
                 continue
             wanted.append(name)
 
+        # `silent`: this app reading its own records is not a download to count, and
+        # counting is a write on the server.
+        folder = training.run_record_dir(store)
+        links: Dict[str, str] = {}
+        for i in range(0, len(wanted), self.RUNS_LINKS_PER_CALL):
+            try:
+                links.update(
+                    await am.get_file(
+                        artifact_id=training.RUNS_ARTIFACT_ID,
+                        file_path=[
+                            f"{folder}/{name}"
+                            for name in wanted[i : i + self.RUNS_LINKS_PER_CALL]
+                        ],
+                        silent=True,
+                    )
+                )
+            except Exception as exc:
+                # One file that is gone since the listing fails the call for all of
+                # them, so each is asked for on its own below.
+                logger.info(
+                    f"no download links for a batch of run records "
+                    f"({type(exc).__name__}); asking one by one"
+                )
+
         limit = asyncio.Semaphore(max(1, int(self.RUNS_READ_CONCURRENCY)))
 
         async def _download(name: str) -> Optional[str]:
             """The record's text, or None when it could not be read."""
             async with limit:
                 try:
-                    url = await am.get_file(
-                        artifact_id=training.RUNS_ARTIFACT_ID,
-                        file_path=f"{training.run_record_dir(store)}/{name}",
+                    path = f"{folder}/{name}"
+                    url = links.get(path) or await am.get_file(
+                        artifact_id=training.RUNS_ARTIFACT_ID, file_path=path
                     )
                     resp = await self._http.get(url)
                     resp.raise_for_status()

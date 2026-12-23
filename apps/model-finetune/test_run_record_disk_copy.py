@@ -252,3 +252,27 @@ async def test_an_UNCHANGED_pass_does_not_write_the_copy(make, monkeypatch):
     for _ in range(3):
         await a.app._read_run_records()
     assert saves == []
+
+
+async def test_a_full_read_asks_for_the_LINKS_in_a_few_calls(make):
+    store = Store()
+    fill(store, 250)
+    a = make(store)
+    assert len(await a.app._read_run_records()) == 250
+    assert store.link_calls == 3
+
+
+async def test_a_record_that_VANISHES_after_the_listing_does_not_lose_the_others(make):
+    store = Store()
+    fill(store, 6)
+    a = make(store)
+    real = store.list_files
+
+    async def _list(**kwargs):
+        page = await real(**kwargs)
+        store.files.pop(f"{DIR}/{sid(2)}.json", None)
+        return page
+
+    store.list_files = _list
+    got = await a.app._read_run_records()
+    assert sorted(got) == [sid(k) for k in (0, 1, 3, 4, 5)]
