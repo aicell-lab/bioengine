@@ -3615,7 +3615,7 @@ class EntryDeployment:
         ),
         model_version: Optional[str] = Field(
             None,
-            description="Test this committed version of the model instead of the latest: the artifact's version name ('v0') or the model's own version ('0.1.0'). An unknown version is refused, never substituted. A pinned test is returned to the caller only: it is never published, and it never reuses a published report, because the collection holds one report per model, for its latest version. Cannot be combined with stage=True. What ran is reported under ``model`` in the report.",
+            description="Test this committed version of the model instead of the latest: the artifact's version name ('v0') or the model's own version ('0.1.0'). An unknown version is refused, never substituted. A pinned test is returned to the caller only: it is never published, and it never reuses a published report, because the collection holds one report per model, for its latest version. Cannot be combined with stage=True. What ran is reported under ``provenance.model`` in the report.",
         ),
         stage: Optional[bool] = Field(
             False,
@@ -5095,7 +5095,7 @@ class EntryDeployment:
         ),
         model_version: Optional[str] = Field(
             None,
-            description="Run this committed version of the model instead of the latest: the artifact's version name ('v0') or the model's own version ('0.1.0'). An unknown version is refused, never substituted. Whatever ran is reported under ``model`` in get_infer_status.",
+            description="Run this committed version of the model instead of the latest: the artifact's version name ('v0') or the model's own version ('0.1.0'). An unknown version is refused, never substituted. Whatever ran is reported under ``provenance.model`` in get_infer_status.",
         ),
         default_blocksize_parameter: Optional[int] = Field(
             None,
