@@ -277,22 +277,21 @@ async def test_a_bad_session_id_NEVER_REACHES_the_artifact(app):
 
 
 @pytest.mark.asyncio
-async def test_a_LOST_COMMIT_RACE_is_retried_once_and_then_given_up_on(app):
+async def test_a_LOST_COMMIT_RACE_is_retried_once_and_the_STORE_decides(app):
     """Two instances can hold `stage=True` on one artifact, and the first
     commit clears the single artifact-level flag -- so a commit can find
     nothing staged through no fault of this writer. The bytes are already
-    uploaded by then, so one retry and then the next poll."""
+    stored and readable by then (measured), so the record IS shared, and
+    calling it "not landed" is what made every pass re-push the history."""
     app._plant(S1)
     app._am._fail_commit_times = 1
     assert await app._persist_run_record(S1) is True
     assert [c[0] for c in app._am.calls].count("commit") == 2
 
     app._am._fail_commit_times = 5
-    app._runs_pushed.clear()
-    assert await app._persist_run_record(S1) is False, (
-        "a permanently failing commit must be reported as not landed, not "
-        "swallowed into a True that makes the sync skip it forever"
-    )
+    app._runs_pushed = {}
+    assert await app._persist_run_record(S1) is True
+    assert [c[0] for c in app._am.calls].count("commit") == 4, "tried twice, no more"
 
 
 @pytest.mark.asyncio
@@ -351,10 +350,11 @@ async def test_a_REFRESH_downloads_ONLY_the_records_that_changed(app):
     app._plant(S1)
     app._plant(S2)
     await app._sync_run_records()
+    pushed = len(app._am.get_file_calls())  # the push reads back what it wrote
 
     await app._read_run_records(max_age_s=0)
     first = len(app._am.get_file_calls())
-    assert first == 2, app._am.get_file_calls()
+    assert first - pushed == 2, app._am.get_file_calls()
 
     # Nothing changed: a refresh downloads nothing.
     await app._read_run_records(max_age_s=0)
