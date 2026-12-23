@@ -26,6 +26,7 @@ from bioengine import __version__
 from bioengine.apps.builder import AppBuilder
 from bioengine.apps.placement import describe_placement
 from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
+from bioengine.cluster.job_memory import ray_memory_of_job
 from bioengine.cluster.ray_cluster import RayCluster
 from bioengine.utils.registration_verdict import (
     RegistrationVerdict,
@@ -1410,6 +1411,7 @@ class AppsManager:
             ):
                 insufficient_resources = False
 
+        slurm_note = ""
         if self.ray_cluster.mode == "slurm" and insufficient_resources:
             # Check if additional SLURM workers can be created that meet the resource requirements
             # TODO: Remove resource check when SLURM workers can adjust resources dynamically
@@ -1433,11 +1435,20 @@ class AppsManager:
                 if node.get("slurm_job_id")
             }
             pending_worker_jobs = max(0, num_worker_jobs - len(registered_jobs))
-            if (
-                (
-                    num_worker_jobs < self.ray_cluster.slurm_workers.max_workers
-                    or pending_worker_jobs > 0
+            # A new job offers what its replica needs, up to all of it. One that is
+            # on the way was made for another request and may offer the usual share.
+            can_add_job = num_worker_jobs < self.ray_cluster.slurm_workers.max_workers
+            if not can_add_job:
+                default_memory_bytes, _ = ray_memory_of_job(default_memory_bytes)
+                slurm_note = (
+                    "\n  SLURM: this worker already has all of the "
+                    f"{self.ray_cluster.slurm_workers.max_workers} worker jobs it may "
+                    "have, so none can be started for this application. A job that was "
+                    "started for something else offers replicas up to "
+                    f"{default_memory_bytes / 1024**2:.0f} MiB."
                 )
+            if (
+                (can_add_job or pending_worker_jobs > 0)
                 and default_num_cpus >= required_resources["num_cpus"]
                 and default_num_gpus >= required_resources["num_gpus"]
                 and default_memory_bytes >= required_resources["memory"]
@@ -1452,6 +1463,7 @@ class AppsManager:
                     free_per_node,
                     proxy_memory_in_gb,
                 )
+                detail += slurm_note
                 self.logger.error(detail)
                 raise ValueError(detail)
             else:

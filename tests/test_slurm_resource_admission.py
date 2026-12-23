@@ -102,3 +102,28 @@ async def test_memory_up_to_one_default_job_is_accepted_and_more_is_refused():
         await AppsManager._check_resources(
             mgr, "app", {**REQUEST, "memory": default_job + 1}
         )
+
+
+JOB = 16 * 8 * 1024**3
+OFFERED = int(0.7 * JOB)  # by a job that was not started for a larger replica
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nodes", [{}, {"n1": _node("1", memory=OFFERED)}])
+async def test_the_last_job_is_not_counted_as_more_than_it_offers(nodes):
+    """Accepted, such a replica would wait for as long as that job runs."""
+    mgr = _Manager(nodes=nodes, num_worker_jobs=1, max_workers=1)
+    await AppsManager._check_resources(mgr, "app", {**REQUEST, "memory": OFFERED})
+    with pytest.raises(ValueError, match="all of the 1 worker jobs") as refusal:
+        await AppsManager._check_resources(
+            mgr, "app", {**REQUEST, "memory": OFFERED + 1}
+        )
+    assert f"up to {OFFERED / 1024**2:.0f} MiB" in str(refusal.value)
+
+
+@pytest.mark.asyncio
+async def test_a_large_replica_is_accepted_while_a_job_can_be_added():
+    """The new job is started for it and offers what it needs."""
+    nodes = {"n1": _node("1", memory=OFFERED)}
+    mgr = _Manager(nodes=nodes, num_worker_jobs=1, max_workers=2)
+    await AppsManager._check_resources(mgr, "app", {**REQUEST, "memory": JOB})

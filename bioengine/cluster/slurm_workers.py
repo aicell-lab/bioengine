@@ -1620,14 +1620,20 @@ class SlurmWorkers:
 
         account = await self._choose_account(stuck) if self.slurm_accounts else None
 
+        # Requests are covered by number, so a job can end up with another one of them
+        # than it was made for. Each job therefore offers what the largest needs that
+        # fits into it.
+        replica_sizes = [replica_memory for *_, replica_memory in chosen]
+
         # Update last scale up time
         self.last_scale_up_time = current_time
-        for slot, (
-            num_gpus,
-            num_cpus,
-            mem_in_gb_per_cpu,
-            replica_memory,
-        ) in enumerate(chosen[covering:][:n_submit], start=covering + 1):
+        for slot, (num_gpus, num_cpus, mem_in_gb_per_cpu, _) in enumerate(
+            chosen[covering:][:n_submit], start=covering + 1
+        ):
+            job_memory = int(num_cpus) * int(mem_in_gb_per_cpu) * 1024**3
+            replica_memory = max(
+                (size for size in replica_sizes if size <= job_memory), default=0
+            )
             self.logger.info(
                 f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to "
                 f"pending resources ({slot} of at most "

@@ -31,6 +31,11 @@ def _planned(command):
     return tuple(values)
 
 
+def test_ray_starts_with_the_smallest_object_store():
+    """Ray 2.55 refuses less than 75 MiB."""
+    assert OBJECT_STORE_MINIMUM >= 75 * 1024**2
+
+
 @pytest.mark.parametrize("gib", [4, 31, 256, 1000])
 def test_the_shares_leave_room_for_rays_own_processes(gib):
     replicas, object_store = ray_memory_of_job(gib * GIB)
@@ -173,7 +178,7 @@ def _asked_and_planned(script):
     return cpus * per_cpu * GIB, _planned(script)
 
 
-async def _submit_for(workers, monkeypatch, *requests):
+async def _submit_for(workers, monkeypatch, *requests, expected=None):
     """The scripts that one real scale-up turn submits for these pending replicas."""
     scripts = []
 
@@ -198,7 +203,7 @@ async def _submit_for(workers, monkeypatch, *requests):
     monkeypatch.setattr(workers, "_cancel_jobs", cancel)
     await workers._check_scale_up()
     tasks = set(workers.worker_creation_tasks)
-    while len(scripts) < len(requests):
+    while len(scripts) < (len(requests) if expected is None else expected):
         await asyncio.sleep(0.01)
     for task in tasks:
         task.cancel()
@@ -226,12 +231,38 @@ async def test_the_job_for_a_replica_has_room_for_it(tmp_path, monkeypatch, cpus
     assert replicas + object_store <= asked + spare
 
 
-async def test_each_job_has_room_for_its_own_replica(tmp_path, monkeypatch):
-    workers = _workers(tmp_path)
+async def test_any_job_has_room_for_any_of_the_replicas(tmp_path, monkeypatch):
+    """Ray decides which replica goes into which job."""
     requests = [_request(200), _request(10), _request(230)]
-    scripts = await _submit_for(workers, monkeypatch, *requests)
+    scripts = await _submit_for(_workers(tmp_path), monkeypatch, *requests)
+    offered = [_asked_and_planned(script)[1][0] for script in scripts]
+    assert offered == [230 * GIB] * 3
+
+
+async def test_a_replica_too_large_for_a_job_does_not_shrink_its_reserve(
+    tmp_path, monkeypatch
+):
+    requests = [_request(10), _request(300)]
+    scripts = await _submit_for(_workers(tmp_path), monkeypatch, *requests)
     offered = sorted(_asked_and_planned(script)[1][0] for script in scripts)
-    assert offered == [int(0.7 * DEFAULT_JOB * GIB), 200 * GIB, 230 * GIB]
+    assert offered == [int(0.7 * DEFAULT_JOB * GIB), 300 * GIB]
+
+
+@pytest.mark.parametrize("first, second", [(10, 200), (200, 10)])
+async def test_a_job_on_the_way_for_a_small_replica_costs_no_third_job(
+    tmp_path, monkeypatch, first, second
+):
+    """One job is on the way; the next one has to fit whichever is left."""
+    workers = _workers(tmp_path)
+    on_the_way = asyncio.create_task(asyncio.sleep(60))
+    workers.worker_creation_tasks = {on_the_way}
+    try:
+        scripts = await _submit_for(
+            workers, monkeypatch, _request(first), _request(second), expected=1
+        )
+    finally:
+        on_the_way.cancel()
+    assert [_asked_and_planned(script)[1][0] for script in scripts] == [200 * GIB]
 
 
 async def test_a_replica_above_a_default_job_gets_a_job_that_holds_it(
