@@ -8,6 +8,7 @@ the log said the job had "held no replica".
 
 import asyncio
 import copy
+import importlib
 import inspect
 import json
 import logging
@@ -175,9 +176,9 @@ def test_what_the_worker_decided_reaches_serve(tmp_path, monkeypatch, placement)
     from ray import serve
 
     (tmp_path / "head_preference_app.py").write_text(APP)
-    monkeypatch.setattr(
-        "bioengine._app.replica_init._ensure_source", lambda *a, **k: tmp_path
-    )
+    # Looked up as the code does it: other tests import this module afresh.
+    replica_init = importlib.import_module("bioengine._app.replica_init")
+    monkeypatch.setattr(replica_init, "_ensure_source", lambda *a, **k: tmp_path)
     monkeypatch.setattr(sys, "path", list(sys.path))
     submitted = []
     monkeypatch.setattr(serve, "run", lambda app, **kwargs: submitted.append(app))
@@ -457,14 +458,22 @@ async def test_a_release_under_way_is_not_reported_again(caplog):
 @needs_labels
 def test_giving_back_an_idle_gpu_job_does_not_interrupt_the_application():
     """Fails without the preference: the entry then sits in the idle job."""
-    run = subprocess.run(
-        [sys.executable, "-W", "ignore", "tests/_head_preference_cluster.py"],
-        cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT)},
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    # Other tests leave variables behind, among them a TMPDIR too long for the
+    # sockets of Ray.
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("BIOENGINE_", "RAY_"))
+    }
+    with tempfile.TemporaryDirectory(dir="/tmp") as temp_dir:
+        run = subprocess.run(
+            [sys.executable, "-W", "ignore", "tests/_head_preference_cluster.py"],
+            cwd=ROOT,
+            env={**env, "PYTHONPATH": str(ROOT), "TMPDIR": temp_dir},
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
     assert run.returncode == 0, run.stderr[-3000:]
     result = json.loads(run.stdout.strip().splitlines()[-1])
     # The control: with Ray's own placement the release does interrupt it.
