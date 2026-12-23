@@ -115,6 +115,20 @@ def _pinned(version: Optional[str]) -> Dict[str, str]:
     return {"version": version} if version else {}
 
 
+def rdf_version(text: str) -> Optional[str]:
+    """The top-level ``version`` of an RDF, as written.
+
+    Read without YAML's number rules, under which an unquoted ``1.10`` is ``1.1``.
+    """
+    rdf = yaml.load(text, Loader=yaml.BaseLoader)
+    version = rdf.get("version") if isinstance(rdf, dict) else None
+    return (
+        version
+        if isinstance(version, str) and version not in ("", "null", "~")
+        else None
+    )
+
+
 class ModelVersionError(ValueError):
     """A requested model version that the artifact does not have."""
 
@@ -133,13 +147,44 @@ class ModelCache:
         """
         return model_id if not version else f"{model_id}@{version}"
 
+    async def _read_version_identity(self, base: str, name: str) -> Dict:
+        """What the RDF FILE of one committed version says about itself.
+
+        ``{"rdf_version", "weights", "error"}``. Read from the file, not from the
+        artifact's manifest: published models exist whose manifest carries
+        another version than the RDF file that would run.
+        """
+        try:
+            for rdf_name in ("bioimageio.yaml", "rdf.yaml"):
+                r = await self._get_url_with_retry(
+                    url=f"{base}/files/{rdf_name}",
+                    params=artifact_params(False, name),
+                )
+                if r.status_code != 404:
+                    break
+            r.raise_for_status()
+            rdf = await asyncio.to_thread(yaml.safe_load, r.text) or {}
+            return {
+                "rdf_version": rdf_version(r.text),
+                "weights": {
+                    fmt: str(entry["sha256"])
+                    for fmt, entry in (rdf.get("weights") or {}).items()
+                    if isinstance(entry, dict) and entry.get("sha256")
+                },
+                "error": None,
+            }
+        except Exception as e:
+            return {"rdf_version": None, "weights": {}, "error": type(e).__name__}
+
     async def resolve_version(self, model_id: str, requested: str) -> Dict[str, str]:
         """Resolve a caller's version to the artifact's own version name.
 
-        Accepts the Hypha version name (``"v0"``) or the model's RDF/manifest
-        version (``"0.1.0"``). Returns ``{"hypha_version", "rdf_version"}``.
-        Raises :class:`ModelVersionError` naming what exists, never a guess:
-        a silently substituted version is exactly the failure this prevents.
+        A version name (``"v0"``) is exact. Anything else is taken as the model's
+        own version (``"0.1.0"``) and compared with the RDF file of every
+        committed version; it counts only if exactly one version carries it.
+        Returns ``{"hypha_version", "rdf_version"}``. Raises
+        :class:`ModelVersionError` naming what exists, never a guess: a silently
+        substituted version is exactly the failure this prevents.
         """
         base = f"https://hypha.aicell.io/bioimage-io/artifacts/{model_id}"
         response = await self._get_url_with_retry(url=base, params={"stage": "false"})
@@ -152,23 +197,48 @@ class ModelCache:
             if isinstance(v, dict) and v.get("version")
         ]
         requested = str(requested).strip()
-        available: Dict[str, Optional[str]] = {}
-        for name in names:
-            r = await self._get_url_with_retry(
-                url=base, params={"stage": "false", "version": name}
+        if requested in names:
+            found = await self._read_version_identity(base, requested)
+            return {"hypha_version": requested, "rdf_version": found["rdf_version"]}
+
+        limit = asyncio.Semaphore(8)
+
+        async def read(name: str) -> Dict:
+            async with limit:
+                return await self._read_version_identity(base, name)
+
+        found = dict(zip(names, await asyncio.gather(*(read(n) for n in names))))
+        matches = [n for n in names if found[n]["rdf_version"] == requested]
+        unread = [n for n in names if found[n]["error"]]
+        if len(matches) == 1 and not unread:
+            return {"hypha_version": matches[0], "rdf_version": requested}
+
+        def describe(name: str) -> str:
+            one = found[name]
+            if one["error"]:
+                return f"{name} (RDF not readable: {one['error']})"
+            weights = ", ".join(f"{f} {sha[:10]}" for f, sha in one["weights"].items())
+            return (
+                f"{name} (= {one['rdf_version'] or 'no version'}; weights sha256: "
+                f"{weights or 'not declared'})"
             )
-            rdf_version = None
-            if r.status_code == 200:
-                rdf_version = (r.json().get("manifest") or {}).get("version")
-                rdf_version = None if rdf_version is None else str(rdf_version)
-            available[name] = rdf_version
-            if requested in (name, rdf_version):
-                return {"hypha_version": name, "rdf_version": rdf_version}
-        listing = ", ".join(f"{n} (= {v})" for n, v in available.items()) or "none"
+
+        if len(matches) > 1:
+            raise ModelVersionError(
+                f"Version '{requested}' of model '{model_id}' is ambiguous: "
+                f"{len(matches)} committed versions carry it. Pass the version "
+                f"name instead: {'; '.join(describe(n) for n in matches)}."
+            )
+        if unread:
+            raise ModelVersionError(
+                f"Cannot tell which committed version of model '{model_id}' is "
+                f"'{requested}', because not every RDF could be read. Try again, "
+                f"or pass the version name: {'; '.join(describe(n) for n in names)}."
+            )
         raise ModelVersionError(
             f"Model '{model_id}' has no version '{requested}'. Available: "
-            f"{listing}. Give the version name ('v0') or the model's own "
-            "version ('0.1.0')."
+            f"{'; '.join(describe(n) for n in names) or 'none'}. Pass the version "
+            "name ('v0'), or the model's own version if only one carries it."
         )
 
     def __init__(
@@ -322,9 +392,10 @@ class ModelCache:
 
     async def _check_model_published_status(
         self, model_id: str, stage: bool, version: Optional[str] = None
-    ) -> None:
+    ) -> Optional[str]:
         """
         Check if a model is published by looking at its manifest status.
+        Returns the name of its newest committed version, or None.
 
         Behavior:
         - Retries with exponential backoff on transient errors.
@@ -372,6 +443,8 @@ class ModelCache:
                 f"Model '{model_id}' is not published (status='request-review'). "
                 f"Only published models are allowed."
             )
+        versions = [v for v in artifact.get("versions") or [] if isinstance(v, dict)]
+        return versions[-1].get("version") if versions else None
 
     async def _wait_for_download_completion(
         self, package_dir: Path, max_wait_time: int = 300
@@ -1166,8 +1239,9 @@ class ModelCache:
         """
 
         # Check if model is published
+        newest = None
         if not allow_unpublished:
-            await self._check_model_published_status(
+            newest = await self._check_model_published_status(
                 model_id, stage=stage, **_pinned(version)
             )
 
@@ -1179,6 +1253,7 @@ class ModelCache:
         # "skip"/"check" both go through _create_package (which fetches the
         # remote listing and updates stale files).
         if cache == "reuse" and await asyncio.to_thread(package_path.exists):
+            newest = None  # the files on disk may be of an older version
             logger.info(
                 f"♻️ Reusing cached package for '{model_id}' without a "
                 f"freshness check (cache='reuse')"
@@ -1195,4 +1270,5 @@ class ModelCache:
             package_path=package_path,
             latest_remote_modified=latest_remote_modified,
             replica_id=self.replica_id,
+            hypha_version=version or (None if stage else newest),
         )

@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import entry  # noqa: E402
 import runtime  # noqa: E402
+from test_model_version import InferSelf, call_infer  # noqa: E402
 
 _ENTRY_CLS = entry.EntryDeployment.func_or_class
 
@@ -232,51 +233,18 @@ def test_an_unreadable_requirements_file_is_none_with_a_reason():
 # --- infer(), end to end up to the dispatch ----------------------------------
 
 
-class _InferSelf:
-    """Just enough of the entry for ``infer()`` to stage and queue a job."""
-
-    def __init__(self, tmp_path):
-        self._inference_dir = tmp_path
-        self._infer_jobs = {}
-        self.persisted = []
-
-    def __getattr__(self, name):
-        attribute = getattr(_ENTRY_CLS, name)
-        return attribute.__get__(self) if callable(attribute) else attribute
-
-    async def _read_rdf_for_preflight(self, model_id, **kw):
-        return None, None
-
-    async def _unservable_environment_error(self, model_id, rdf):
-        return None
-
-    async def _persist_infer_job(self, job):
-        self.persisted.append(json.dumps(job["provenance"], allow_nan=False))
+class _InferSelf(InferSelf):
+    """Stops at the queue: the background run is not what is tested here."""
 
     async def _execute_infer(self, **kw):
         self.executed = kw
-
-
-def _infer(me, **kw):
-    args = dict(
-        weights_format=None,
-        model_version=None,
-        default_blocksize_parameter=None,
-        sample_id="sample",
-        cache="check",
-        preprocessing=None,
-        postprocessing=None,
-        return_download_url=False,
-    )
-    args.update(kw)
-    return _ENTRY_CLS.infer(me, **args)
 
 
 def test_infer_records_everything_but_the_data_and_who_asked(tmp_path):
     me = _InferSelf(tmp_path)
 
     async def go():
-        request_id = await _infer(
+        request_id = await call_infer(
             me,
             model_id="affable-shark",
             inputs=_BASE,
@@ -315,7 +283,7 @@ def test_the_event_loop_keeps_running_while_an_input_is_hashed(tmp_path, monkeyp
 
     async def go():
         call = asyncio.ensure_future(
-            _infer(_InferSelf(tmp_path), model_id="affable-shark", inputs=_BASE)
+            call_infer(_InferSelf(tmp_path), model_id="affable-shark", inputs=_BASE)
         )
         while not started.is_set():
             await asyncio.sleep(0.001)
@@ -375,39 +343,10 @@ def test_a_loaded_and_a_reused_child_both_report_their_format(tmp_path, monkeypa
         assert "runtime_completed_at" in state
 
 
-class _Package:
-    def __init__(self, root):
-        self.package_path = str(root)
-        self.source = str(root / "rdf.yaml")
-        self.latest_remote_modified = 1.0
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-
-class _ExecuteSelf(_InferSelf):
-    _execute_infer = _ENTRY_CLS._execute_infer
-
+class _ExecuteSelf(InferSelf):
     def __init__(self, tmp_path, fail=False):
         super().__init__(tmp_path)
         self.fail = fail
-        root = tmp_path / "package"
-        root.mkdir()
-        (root / "rdf.yaml").write_text("version: 0.2.0\nweights: {}\n")
-        self.model_cache = types.SimpleNamespace(get_model_package=self._package)
-        self.root = root
-
-    async def _package(self, **kw):
-        return _Package(self.root)
-
-    async def _localize_hf_weights(self, package, model_id):
-        return None
-
-    async def _note_unservable_environment(self, *args):
-        return None
 
     async def _dispatch_predict(self, request_id, **kw):
         if self.fail:
@@ -419,7 +358,7 @@ class _ExecuteSelf(_InferSelf):
 
 def _run_to_the_end(me):
     async def go():
-        request_id = await _infer(me, model_id="affable-shark", inputs=_BASE)
+        request_id = await call_infer(me, model_id="affable-shark", inputs=_BASE)
         await me._infer_jobs[request_id]["_task"]
         return me._infer_jobs[request_id]
 
@@ -442,3 +381,30 @@ def test_a_failed_run_keeps_its_record_and_says_no_format_was_reported(tmp_path)
     assert job["provenance"]["inputs"][0]["sha256"] == _callers_hash(_BASE)
     assert job["provenance"]["weights_format"]["run"] is None
     assert job["provenance"]["weights_format"]["reason"]
+
+
+def test_weights_fetched_on_the_first_run_are_hashed_from_the_local_file(tmp_path):
+    """The gated-weights download rewrites the RDF to point at the local copy.
+    Read before it, the record would name a URL and the declared hash, or none."""
+
+    class _Gated(_ExecuteSelf):
+        async def _localize_hf_weights(self, package, model_id):
+            (package.package_path / "w.pt").write_bytes(b"fetched")
+            Path(package.source).write_text(
+                "version: 0.2.0\nweights:\n  torchscript: {source: w.pt}\n"
+            )
+
+    weights = _run_to_the_end(_Gated(tmp_path))["provenance"]["model"]["weights"]
+    assert weights["torchscript"] == {
+        "source": "w.pt",
+        "sha256": hashlib.sha256(b"fetched").hexdigest(),
+        "local": True,
+    }
+
+
+def test_an_app_without_a_version_says_why_it_is_none(monkeypatch):
+    monkeypatch.delenv("HYPHA_ARTIFACT_VERSION", raising=False)
+    software = entry._software_record(None)
+    assert software["model_runner"] is None and software["model_runner_reason"]
+    monkeypatch.setenv("HYPHA_ARTIFACT_VERSION", "9.9.9")
+    assert "model_runner_reason" not in entry._software_record(None)
