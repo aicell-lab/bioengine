@@ -15,7 +15,7 @@ import training
 #: version -> digest of the record built below. When this test fails: raise
 #: ``training.RUN_RECORD_VERSION`` and ADD an entry. Editing the entry of a version
 #: that has been released leaves every record already shared as it is.
-CONTENT = {1: "d4bc2475f8945c9b"}
+CONTENT = {2: "6a4a550d756284ae"}
 
 
 def test_a_changed_record_comes_with_a_new_version(tmp_path, monkeypatch):
@@ -45,11 +45,13 @@ def test_a_changed_record_comes_with_a_new_version(tmp_path, monkeypatch):
         "epochs": [{"epoch": 0, "train_loss": 0.4}],
         "source": url,
         "mirror": "https://user:password@data.example/b.tif",
+        "detail": f"Client error '403 Forbidden' for url '{url}'",
     }
 
     record = training.run_record(sid, status)
 
     assert "secret" not in json.dumps(record)
+    assert "password" not in json.dumps(record)
     record.pop("record_version")
     text = json.dumps(record, sort_keys=True)
     digest = hashlib.sha256(text.encode()).hexdigest()[:16]

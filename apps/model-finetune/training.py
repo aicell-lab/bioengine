@@ -1150,25 +1150,48 @@ def run_record_dir(application_id: str) -> str:
 #: they are, with no error, also when the change was meant to take something private
 #: OUT of them. `test_run_record_shape.py` fails when the content changes and this
 #: does not.
-RUN_RECORD_VERSION = 1
+#: 2: credentials are also taken out of URLs inside a longer text, and
+#: ``user:password@`` out of any URL.
+RUN_RECORD_VERSION = 2
+
+
+#: A URL anywhere in a text, in the parts that matter here: scheme, credentials,
+#: host and path, query. Whitespace, quotes and angle brackets end it. The query is
+#: matched WITH an earlier redaction's marker, so redacting twice changes nothing.
+#: The scheme's length is bounded, or a long run of letters takes quadratic time.
+_URL_PARTS = re.compile(
+    r"""([a-z][a-z0-9+.\-]{0,20}://)([^\s/?#@'"<>]*@)?([^\s?'"<>]*)(\?(?:<redacted>|[^\s'"<>]*))?""",
+    re.IGNORECASE,
+)
 
 
 def redact_urls(value: Any) -> Any:
-    """Strip the query string from any http(s) URL, recursively.
+    """Take the credentials out of every URL in *value*, recursively.
 
     A run's params carry the image and label references it was given, and those
     can be PRESIGNED: the query string is the credential. A run record is meant
     to outlive the worker and be readable by whoever opens the run history, so
     it must not be the place a signature gets archived. The path is kept
-    because it identifies the object; only what authorises access is dropped.
+    because it identifies the object; only what authorises access is dropped:
+    the query string of an http(s) URL, and ``user:password@`` in front of any host.
+
+    A URL INSIDE A TEXT COUNTS TOO. An HTTP client quotes the whole URL in its
+    error, and that error becomes the status message of the failed run.
 
     Nothing else is filtered. The record is otherwise verbatim -- see
     :func:`run_record`.
     """
     if isinstance(value, str):
-        if value.startswith(("http://", "https://")) and "?" in value:
-            return value.split("?", 1)[0] + "?<redacted>"
-        return value
+        if "://" not in value:
+            return value
+
+        def _clean(match) -> str:
+            scheme, user, rest, query = match.groups()
+            if query and scheme.lower().endswith(("http://", "https://")):
+                query = "?<redacted>"
+            return f"{scheme}{'<redacted>@' if user else ''}{rest}{query or ''}"
+
+        return _URL_PARTS.sub(_clean, value)
     if isinstance(value, dict):
         return {k: redact_urls(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
