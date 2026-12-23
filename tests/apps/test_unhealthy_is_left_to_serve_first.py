@@ -1,0 +1,235 @@
+"""One unhealthy replica does not make the worker redeploy the whole application.
+
+Ray Serve reports an application as ``UNHEALTHY`` from the moment one replica
+fails its health check until the replacement runs, and it repairs that by itself.
+``monitor_applications`` used to redeploy on the first such observation. A
+redeploy replaces every replica, so the healthy ones and the entry went too, with
+the jobs running on them.
+
+Both halves have to hold at once: an application that still serves is left alone,
+and one that Serve cannot bring back is still redeployed. A fix that never
+redeploys satisfies the first alone.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from enum import Enum
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+import bioengine.apps.manager as manager_module
+from bioengine.apps.manager import (
+    _REDEPLOY_MAX_ATTEMPTS,
+    _SERVE_REPAIR_MAX_FAILED_STARTS,
+    _SERVE_REPAIR_MAX_SECONDS,
+    AppsManager,
+)
+
+APP_ID = "model-finetune"
+TICK = 10.0
+
+
+class _State(str, Enum):
+    """Serve's details carry an enum when they come as a model dump."""
+
+    RUNNING = "RUNNING"
+    STARTING = "STARTING"
+
+
+class _Monitor:
+    """The real ``monitor_applications`` on a simulated clock."""
+
+    def __init__(self, monkeypatch, auto_redeploy: bool = True) -> None:
+        self.now = 1_000_000.0
+        monkeypatch.setattr(manager_module.time, "time", lambda: self.now)
+        monkeypatch.setattr(
+            manager_module,
+            "_controller_is_missing_off_loop",
+            AsyncMock(return_value=False),
+        )
+        is_deployed = asyncio.Event()
+        is_deployed.set()
+        m = object.__new__(AppsManager)
+        m.logger = logging.getLogger("test.unhealthy")
+        m.server = None
+        m._redeploy_backoff = {}
+        m._missing_from_status = {}
+        m._deleted_pending_redeploy = set()
+        m._identity_warned = set()
+        m._last_controller_recovery = 0.0
+        self.info = {
+            "is_deployed": is_deployed,
+            "last_updated_at": 1.0,
+            "artifact_id": "bioimage-io/model-finetune",
+            "version": "1.0.0",
+            "auto_redeploy": auto_redeploy,
+            "entry_deployment_name": "Entry",
+            "built_app": SimpleNamespace(
+                spec={"entry_id": "entry:Entry", "classes": {}}
+            ),
+            "deployment_task": None,
+        }
+        m._deployed_applications = {APP_ID: self.info}
+        m.ray_cluster = MagicMock()
+        m.ray_cluster.check_connection = AsyncMock()
+        m.ray_cluster.call_with_reconnect = AsyncMock()
+        self.details = m.ray_cluster.proxy_actor_handle.get_serve_instance_details
+        self.details.remote = AsyncMock(return_value={})
+        m.ray_cluster.proxy_actor_handle.get_replica_identities.remote = AsyncMock(
+            return_value={}
+        )
+        m._deploy_application = AsyncMock()
+        self.manager = m
+
+    async def tick(
+        self, state: str, deployments: dict | None, targets: dict | None = None
+    ) -> int:
+        """One monitor turn. ``deployments`` maps a name to {replica id: state};
+        None means the details could not be read. Returns the redeploys so far."""
+        self.manager.ray_cluster.call_with_reconnect.return_value = SimpleNamespace(
+            applications={APP_ID: SimpleNamespace(status=SimpleNamespace(value=state))}
+        )
+        self.details.remote.return_value = (
+            {}
+            if deployments is None
+            else {
+                "applications": {
+                    APP_ID: {
+                        "deployments": {
+                            name: {
+                                "target_num_replicas": (targets or {}).get(
+                                    name, max(len(replicas), 1)
+                                ),
+                                "replicas": [
+                                    {"replica_id": rid, "state": s}
+                                    for rid, s in replicas.items()
+                                ],
+                            }
+                            for name, replicas in deployments.items()
+                        }
+                    }
+                }
+            }
+        )
+        await self.manager.monitor_applications()
+        await asyncio.sleep(0)
+        self.now += TICK
+        return self.manager._deploy_application.await_count
+
+
+@pytest.fixture
+def monitor(monkeypatch):
+    return _Monitor(monkeypatch)
+
+
+HEALTHY = {"Entry": {"e": "RUNNING"}, "ProxyDeployment": {"p": "RUNNING"}}
+
+
+async def test_one_bad_replica_among_healthy_ones_is_never_a_redeploy(monitor, caplog):
+    """The defect. Even if the replacement keeps failing for an hour: the other
+    replicas serve and work, and a redeploy would end that."""
+    with caplog.at_level(logging.WARNING, logger="test.unhealthy"):
+        for i in range(360):
+            runtime = {
+                "a": _State.RUNNING,
+                "b": _State.RUNNING,
+                f"new{i}": _State.STARTING,
+            }
+            assert await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": runtime}) == 0
+    # said once, not on every turn
+    said = [r for r in caplog.records if "not redeploying" in r.getMessage()]
+    assert len(said) == 1
+
+
+async def test_a_deployment_without_a_replica_gets_a_chance_and_then_a_redeploy(
+    monitor,
+):
+    """The other half. Every replacement dies in its constructor."""
+    redeploys = []
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS + 1):
+        redeploys.append(
+            await monitor.tick(
+                "UNHEALTHY", {**HEALTHY, "Runtime": {f"try{i}": "STARTING"}}
+            )
+        )
+    assert redeploys == [0] * _SERVE_REPAIR_MAX_FAILED_STARTS + [1]
+
+
+async def test_one_long_start_is_not_interrupted_before_the_time_limit(monitor):
+    """A replacement that loads a model for minutes. Redeploying begins it again."""
+    down = {**HEALTHY, "Runtime": {"slow": "STARTING"}}
+    turns = int(_SERVE_REPAIR_MAX_SECONDS / TICK)
+    for _ in range(turns):
+        assert await monitor.tick("UNHEALTHY", down) == 0
+    assert await monitor.tick("UNHEALTHY", down) == 1
+
+
+@pytest.mark.parametrize("deployments", [None, {}])
+async def test_unreadable_details_wait_for_the_time_limit(monitor, deployments):
+    """Neither "all serving" nor "down" can be claimed, so only time decides."""
+    for _ in range(int(_SERVE_REPAIR_MAX_SECONDS / TICK)):
+        assert await monitor.tick("UNHEALTHY", deployments) == 0
+    assert await monitor.tick("UNHEALTHY", deployments) == 1
+
+
+async def test_the_entry_alone_being_down_counts_as_down(monitor):
+    """Healthy runtimes nobody can reach are not a serving application."""
+    runtime = {"Runtime": {"a": "RUNNING", "b": "RUNNING"}}
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS):
+        await monitor.tick("UNHEALTHY", {**runtime, "Entry": {f"e{i}": "STARTING"}})
+    assert await monitor.tick("UNHEALTHY", {**runtime, "Entry": {"e": "STARTING"}}) == 1
+
+
+async def test_a_repair_in_between_starts_the_count_again(monitor):
+    for round_ in range(5):
+        for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS):
+            down = {**HEALTHY, "Runtime": {f"{round_}-{i}": "STARTING"}}
+            assert await monitor.tick("UNHEALTHY", down) == 0
+        serving = {**HEALTHY, "Runtime": {"ok": "RUNNING"}}
+        state = "RUNNING" if round_ % 2 else "UNHEALTHY"
+        assert await monitor.tick(state, serving) == 0
+
+
+async def test_after_a_redeploy_serve_gets_a_fresh_chance(monitor):
+    async def fail_starts(tag):
+        for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS + 1):
+            n = await monitor.tick(
+                "UNHEALTHY", {**HEALTHY, "Runtime": {f"{tag}{i}": "STARTING"}}
+            )
+        return n
+
+    assert await fail_starts("a") == 1
+    await monitor.tick("DEPLOYING", {**HEALTHY, "Runtime": {"n": "STARTING"}})
+    assert "serve_repair" not in monitor.info
+    down = {**HEALTHY, "Runtime": {"n": "STARTING"}}
+    assert await monitor.tick("UNHEALTHY", down) == 1
+
+
+async def test_a_deployment_scaled_to_zero_is_not_down(monitor):
+    """Autoscaling may keep a deployment at zero replicas on purpose."""
+    details = {**HEALTHY, "Runtime": {"a": "RUNNING"}, "Idle": {}}
+    for _ in range(90):
+        assert await monitor.tick("UNHEALTHY", details, targets={"Idle": 0}) == 0
+
+
+async def test_deploy_failed_is_still_redeployed_at_once(monitor):
+    """Serve has given up there, so there is nothing to wait for."""
+    assert await monitor.tick("DEPLOY_FAILED", {**HEALTHY, "Runtime": {}}) == 1
+
+
+async def test_an_app_that_stays_down_is_still_given_up_on(monitor):
+    """The bound on the number of redeploys holds for this route too."""
+    for i in range(2000):
+        await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {f"r{i}": "STARTING"}})
+    assert monitor.manager._deploy_application.await_count == _REDEPLOY_MAX_ATTEMPTS
+    assert monitor.info["auto_redeploy_exhausted_at"] is not None
+
+
+async def test_an_opted_out_app_is_not_redeployed(monkeypatch):
+    monitor = _Monitor(monkeypatch, auto_redeploy=False)
+    for i in range(100):
+        assert await monitor.tick("UNHEALTHY", {"Runtime": {f"r{i}": "STARTING"}}) == 0
