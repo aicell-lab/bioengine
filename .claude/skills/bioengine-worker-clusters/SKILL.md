@@ -124,6 +124,11 @@ agreement on a single run does not retire the problem.
   comments say they are coupled.
 - Record which helm revision you created, so the next reader can tell
   chart state from live state.
+- **Never roll `model-runner` back below 2.11.25**, by an app deploy or by a
+  helm revision that pins it. Deleting a version of a Hypha artifact moved
+  the later versions onto each other's files, so those version numbers can
+  serve another version's code. Do not delete the old versions to tidy up:
+  that would move the newer ones too.
 
 ## Don'ts
 
