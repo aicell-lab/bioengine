@@ -540,13 +540,28 @@ def _record_digest(record: Any) -> str:
     return json.dumps(json.loads(json.dumps(record)), sort_keys=True)
 
 
-def _record_time(record: Any) -> float:
-    """When the run last wrote its status; 0 when the record does not say."""
-    status = record.get("status") if isinstance(record, dict) else None
-    value = status.get("updated_at") if isinstance(status, dict) else None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return 0.0
-    return float(value)
+def _record_rank(record: Any) -> tuple:
+    """Which of two different copies of one run is kept: the larger rank.
+
+    The time the run last wrote its status, then the record's format version, then
+    the content itself. The last one says nothing about which copy is better. It is
+    there because every instance has to reach the SAME answer, also after a
+    restart, or two of them overwrite each other in turn.
+    """
+
+    def _number(value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0.0
+        return float(value)
+
+    record = record if isinstance(record, dict) else {}
+    status = record.get("status")
+    updated = status.get("updated_at") if isinstance(status, dict) else None
+    return (
+        _number(updated),
+        _number(record.get("record_version")),
+        _record_digest(record),
+    )
 
 
 def _write_file_atomic(path: Path, content: bytes) -> None:
@@ -2532,6 +2547,10 @@ class EntryApp:
     #: next pass, so a large backlog cannot hold the artifact's stage for minutes.
     RUNS_MAX_PER_PASS = 100
 
+    #: How often one batch may stage the artifact, the first time included. Each
+    #: commit by another instance costs a batch one more.
+    RUNS_STAGES_PER_BATCH = 5
+
     #: How stale a cached copy of the shared history may be before a listing
     #: refreshes it. The sync loop refreshes it unconditionally each pass, so
     #: this only bounds the gap for a listing that arrives between passes.
@@ -2660,21 +2679,43 @@ class EntryApp:
         limit = asyncio.Semaphore(max(1, int(self.RUNS_MIGRATE_CONCURRENCY)))
         problem: Optional[str] = None
 
+        async def _put(sid: str) -> None:
+            # Nothing between the two calls: a file announced and not yet uploaded
+            # is what fails another instance's commit.
+            url = await am.put_file(
+                artifact, file_path=training.run_record_path(sid, store)
+            )
+            resp = await self._http.put(
+                url, content=_json.dumps(records[sid]).encode("utf-8")
+            )
+            resp.raise_for_status()
+
+        staging = asyncio.Lock()
+        stages = 1
+
         async def _upload(sid: str) -> Optional[str]:
+            """The error, or None. ANOTHER INSTANCE'S COMMIT CAN CLEAR THE STAGE
+            HALFWAY through this batch, so a failed upload stages again and tries
+            once more. Uploads that fail together share one new stage, and a batch
+            stages at most RUNS_STAGES_PER_BATCH times, so a store that refuses
+            everything is not asked once per record."""
+            nonlocal stages
             async with limit:
+                seen = stages
                 try:
-                    # Nothing between the two calls: a file announced and not yet
-                    # uploaded is what fails another instance's commit.
-                    url = await am.put_file(
-                        artifact, file_path=training.run_record_path(sid, store)
-                    )
-                    resp = await self._http.put(
-                        url, content=_json.dumps(records[sid]).encode("utf-8")
-                    )
-                    resp.raise_for_status()
+                    return await _put(sid)
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                try:
+                    async with staging:
+                        if stages == seen:
+                            if stages >= self.RUNS_STAGES_PER_BATCH:
+                                return error
+                            stages += 1
+                            await am.edit(artifact_id=artifact, stage=True)
+                    return await _put(sid)
                 except Exception as exc:
                     return f"{type(exc).__name__}: {str(exc)[:160]}"
-            return None
 
         async def _held(sid: str) -> bool:
             async with limit:
@@ -2961,13 +3002,12 @@ class EntryApp:
         history. The store is listed once per pass, and only records that changed
         are downloaded (:meth:`_read_run_records`).
 
-        THE NEWER OF TWO DIFFERENT COPIES WINS, by the status document's
-        ``updated_at``. Two instances can hold the same run, one of them an older
-        copy: pushing "whatever differs from the store" would have them overwrite
-        each other for ever, and could replace a finished run with an earlier
-        state of it. So an older copy is never pushed, and a newer one that was
-        overwritten is pushed again. With equal times the local copy is pushed
-        once, which is how a change of the record's format gets out.
+        THE NEWER OF TWO DIFFERENT COPIES WINS (:func:`_record_rank`). Two instances
+        can hold the same run, one of them an older copy: pushing "whatever differs
+        from the store" would have them overwrite each other for ever, and could
+        replace a finished run with an earlier state of it. So an older copy is
+        never pushed, and a newer one that was overwritten is pushed again. Every
+        status write moves the time forward, so a run's own changes always win.
 
         A record whose stored copy could not be read is left alone: an unread copy
         is neither a match nor proof that there is none. When the store cannot be
@@ -2993,12 +3033,12 @@ class EntryApp:
 
         due: Dict[str, Dict[str, Any]] = {}
         settled: Dict[str, str] = {}
-        waiting = 0
+        unshared = waiting = 0
         for sid, record in local.items():
             digest = _record_digest(record)
             known = self._runs_pushed.get(sid) == digest
             if sid in self._runs_unread:
-                waiting += not known
+                unshared += not known
                 continue
             held = stored.get(sid)
             if held is None:
@@ -3006,21 +3046,26 @@ class EntryApp:
             elif _record_digest(held) == digest:
                 needed = False
             else:
-                ours, theirs = _record_time(record), _record_time(held)
-                needed = ours > theirs or (ours == theirs and not known)
+                needed = _record_rank(record) > _record_rank(held)
             if not needed:
                 settled[sid] = digest
-            elif self._run_record_waits(sid) or len(due) >= self.RUNS_MAX_PER_PASS:
+            elif self._run_record_waits(sid):
+                unshared += 1
+            elif len(due) >= self.RUNS_MAX_PER_PASS:
                 waiting += 1
             else:
                 due[sid] = record
         self._runs_pushed = {**self._runs_pushed, **settled}
         landed = await self._share_run_records(due)
-        return {
+        counts = {
             "pushed": len(landed),
-            "unchanged": len(local) - len(due) - waiting,
-            "failed": failed + waiting + len(due) - len(landed),
+            "unchanged": len(local) - len(due) - unshared - waiting,
+            "failed": failed + unshared + len(due) - len(landed),
         }
+        if waiting:
+            # Next in line, not in trouble: a backlog must not read as failures.
+            counts["waiting"] = waiting
+        return counts
 
     async def _runs_sync_loop(self) -> None:
         """The poll clause 3 is measured against.

@@ -205,7 +205,12 @@ async def test_many_records_share_ONE_commit_and_a_backlog_is_capped(make):
     a.app.RUNS_MAX_PER_PASS = 20
     for k in range(50):
         a.plant(k)
-    assert await a.sync() == {"pushed": 20, "unchanged": 0, "failed": 30}
+    assert await a.sync() == {
+        "pushed": 20,
+        "unchanged": 0,
+        "failed": 0,
+        "waiting": 30,
+    }
     assert store.commits == 1
     await a.sync()
     await a.sync()
@@ -327,13 +332,34 @@ async def test_a_store_that_cannot_be_listed_whole_is_not_written_to(make, how):
     assert (await a.sync())["pushed"] == 1
 
 
-async def test_a_file_that_is_not_a_record_is_replaced(make):
+@pytest.mark.parametrize("read_before", [False, True])
+async def test_a_file_that_is_not_a_record_is_replaced(make, read_before):
+    """Also when this replica holds a good copy from before the file went bad: its
+    cache must not vouch for a file it has just read and found broken."""
     store = Store()
     a = make(store)
     a.plant(0)
+    if read_before:
+        await a.sync()
+        await a.sync()
+        a.app._runs_pushed = {}
     store.write(f"{DIR}/{sid(0)}.json", "{not json")
     assert (await a.sync())["pushed"] == 1
     assert store.status(sid(0))["status"] == "COMPLETED"
+
+
+async def test_a_record_found_in_the_store_stays_DELETED_when_deleted_there(make):
+    """Found to match after a restart counts as shared, as pushing it does. So an
+    operator who removes a run from the shared history does not see it return."""
+    store = Store()
+    a = make(store)
+    a.plant(0)
+    await a.sync()
+    a.restart()
+    await a.sync()
+    del store.files[f"{DIR}/{sid(0)}.json"]
+    assert (await a.sync())["pushed"] == 0
+    assert store.files == {}
 
 
 # ── two instances, one store ─────────────────────────────────────────────────
@@ -373,6 +399,87 @@ async def test_TWO_INSTANCES_lose_nothing_and_settle(make):
     assert (len(store.uploads), store.commits) == (uploads, commits)
 
 
+@pytest.mark.parametrize("many,few", [(20, 3), (3, 20), (40, 1)])
+async def test_a_SMALL_batch_does_not_stop_a_LARGE_one_halfway(make, many, few):
+    """The small batch commits first and clears the one stage flag they share.
+    The large one stages again and finishes, instead of leaving the rest of its
+    records to wait out the retry delay."""
+    store = Store()
+    a, b = make(store, "a"), make(store, "b")
+    for k in range(many):
+        a.plant(k)
+    for k in range(few):
+        b.plant(100 + k)
+
+    def _records(inst):
+        inst.use()
+        return {d.name: training.run_record(d.name) for d in inst.root.iterdir()}
+
+    ra, rb = _records(a), _records(b)
+    la, lb = await asyncio.gather(
+        a.app._share_run_records(ra), b.app._share_run_records(rb)
+    )
+    assert (la, lb) == (set(ra), set(rb))
+    assert len(store.files) == many + few
+
+
+async def _count_stages(make, before_put):
+    """How often a batch of 30 stages when *before_put(store, n)* runs before the
+    n-th upload is announced."""
+    store = Store()
+    a = make(store)
+    for k in range(30):
+        a.plant(k)
+    stages, puts, edit, put_file = [], [], store.edit, store.put_file
+
+    async def _edit(**kwargs):
+        stages.append(1)
+        await edit(**kwargs)
+
+    async def _put_file(*args, **kwargs):
+        puts.append(1)
+        before_put(store, len(puts))
+        return await put_file(*args, **kwargs)
+
+    store.edit, store.put_file = _edit, _put_file
+    pushed = (await a.sync())["pushed"]
+    return pushed, len(stages)
+
+
+async def test_uploads_that_lose_the_stage_TOGETHER_stage_once_more(make):
+    def _cleared_once(store, n):
+        if n == 10:
+            store.staged = False
+
+    assert await _count_stages(make, _cleared_once) == (30, 2)
+
+
+async def test_a_store_that_refuses_every_upload_is_staged_a_BOUNDED_number_of_times(
+    make,
+):
+    def _always_cleared(store, n):
+        store.staged = False
+
+    limit = entry.EntryApp.func_or_class.RUNS_STAGES_PER_BATCH
+    assert await _count_stages(make, _always_cleared) == (0, limit)
+
+
+async def test_a_stage_that_is_ALWAYS_refused_is_not_asked_for_per_record(make):
+    store = Store()
+    a = make(store)
+    for k in range(30):
+        a.plant(k)
+    asked = []
+
+    async def _refused(**kwargs):
+        asked.append(1)
+        raise PermissionError("no")
+
+    store.edit = _refused
+    assert (await a.sync())["pushed"] == 0
+    assert len(asked) == 2
+
+
 async def test_an_OLDER_copy_never_replaces_a_newer_one(make):
     store = Store()
     a, b = make(store, "a"), make(store, "b")
@@ -397,17 +504,53 @@ async def test_a_newer_copy_that_was_OVERWRITTEN_comes_back(make):
     assert store.status(sid(0))["status"] == "COMPLETED"
 
 
-async def test_equal_times_and_different_content_are_pushed_ONCE(make):
-    """Two versions of the app writing the same run in two formats must not take
-    turns for ever."""
+@pytest.mark.parametrize("first", ["a", "b"])
+async def test_equal_times_and_different_content_SETTLE_also_after_restarts(
+    make, first
+):
+    """Both instances pick the same winner, whoever pushed first."""
     store = Store()
     a, b = make(store, "a"), make(store, "b")
-    a.plant(0, note="format a")
-    b.plant(0, note="format b")
-    for _ in range(4):
-        await a.sync()
-        await b.sync()
-    assert len(store.uploads) == 2
+    for k in range(6):
+        a.plant(k, note=f"a{k}")
+        b.plant(k, note=f"b{k}")
+    order = (a, b) if first == "a" else (b, a)
+    for _ in range(2):
+        for inst in order:
+            await inst.sync()
+    settled = dict(store.files)
+    uploads, commits = len(store.uploads), store.commits
+    assert uploads <= 12, "at most one push per instance and run"
+    for _ in range(3):
+        for inst in order:
+            inst.restart()
+        for inst in order:
+            await inst.sync()
+    assert (len(store.uploads), store.commits) == (uploads, commits)
+    assert store.files == settled
+
+
+async def test_a_NEWER_FORMAT_of_the_same_run_gets_out_and_stays(make, monkeypatch):
+    """An upgraded instance rewrites the old-format copy, and one still on the old
+    version does not turn it back."""
+    store = Store()
+    a, b = make(store, "a"), make(store, "b")
+    for k in range(12):
+        a.plant(k)
+        b.plant(k)
+        # Content that would WIN a comparison by content alone, so only the format
+        # version can let the new copy through.
+        params = a.root / sid(k) / "training_params.json"
+        params.write_text(json.dumps({"n_epochs": 9}))
+    await a.sync()
+    old = training.RUN_RECORD_VERSION
+    monkeypatch.setattr(training, "RUN_RECORD_VERSION", old + 1)
+    assert (await b.sync())["pushed"] == 12
+    monkeypatch.setattr(training, "RUN_RECORD_VERSION", old)
+    a.restart()
+    assert (await a.sync())["pushed"] == 0
+    versions = {json.loads(t)["record_version"] for t in store.files.values()}
+    assert versions == {old + 1}
 
 
 async def test_another_instances_unfinished_upload_does_not_unshare_mine(make):

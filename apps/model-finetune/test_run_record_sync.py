@@ -322,7 +322,12 @@ async def test_a_CHANGED_record_is_pushed_again_even_without_a_status_transition
     sync keyed on the status string would never share it."""
     app._plant(S1, status="TRAINING")
     await app._sync_run_records()
-    app._plant(S1, status="TRAINING", epochs=[{"epoch": 0, "train_loss": 0.4}])
+    app._plant(
+        S1,
+        status="TRAINING",
+        updated_at=1,  # every status write moves it, see training.write_status
+        epochs=[{"epoch": 0, "train_loss": 0.4}],
+    )
     counts = await app._sync_run_records()
     assert counts["pushed"] == 1, counts
     written = json.loads(app._am.files[f"runs/{APP}/{S1}.json"])
