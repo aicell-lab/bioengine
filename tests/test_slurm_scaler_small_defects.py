@@ -276,8 +276,8 @@ async def _release(nodes, min_workers, power=None, age=0, ages=None, closing=())
     w._note_gpu_release = lambda node_id, *args: noted.append(node_id)
     await w._check_scale_down(probe_gpus=True)
     await asyncio.gather(*w.worker_deletion_tasks.values())
-    # The churn brake hears of every node that is given back, and of no other.
-    assert set(noted) == set(closed)
+    # The churn brake hears of every GPU node that is given back, and of no other.
+    assert set(noted) == {node for node in closed if nodes[node]["total_gpu"]}
     return closed
 
 

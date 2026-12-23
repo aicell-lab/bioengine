@@ -207,6 +207,21 @@ apptainer exec \
     --head-num-gpus 1
 ```
 
+### Restarting after a crash
+
+A single-machine worker runs its own Ray cluster. If that cluster dies, the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and ends with an error, usually after 3 to 5 minutes, or after about one minute if Ray's control store died. Give the container a restart policy, so that it starts again by itself:
+
+```bash
+docker run -d --restart on-failure --name bioengine-worker ... \
+  ghcr.io/aicell-lab/bioengine-worker:latest \
+  python -m bioengine.worker --mode single-machine --token-file /path/to/token ...
+```
+
+- `--restart` replaces `--rm`; Docker refuses the two together.
+- The worker must find its token without asking, see [Supplying the token](#supplying-the-token).
+- Apps from `--startup-applications` are deployed again. Apps that you deployed by hand are not.
+- `bioengine worker start` sets no restart policy. After such an exit, start the worker again yourself.
+
 ### Key parameters
 
 | Parameter | Default | Description |
@@ -391,9 +406,12 @@ the proxy and replicas that ask for no CPU fit on the head.
 Ray books memory on the head up to 70 % of what the head's job may use. Set
 `--head-memory-in-gb` to change that.
 
+<<<<<<< HEAD
 `--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
 the site's power policy is about to cancel is released regardless.
 
+=======
+>>>>>>> origin/main
 > **Work the worker cannot see.** If a method starts work in the background and returns
 > before that work is done, no request is running any more. While such work does not use the
 > GPU, the node can be released under it. Keep the call open until the work is finished.
