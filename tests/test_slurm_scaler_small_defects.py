@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import itertools
 import logging
 import sys
 import time
@@ -48,7 +49,7 @@ async def _add(monkeypatch, turns, cancel_answers=()):
     """Run the real ``_add_worker`` over ``turns``, each (SLURM's jobs, Ray's nodes).
 
     Returns the node and the attempts to cancel. ``cancel_answers`` are what the first
-    attempts raise; after them it works.
+    attempts raise or return; after them it works.
     """
     turns = iter(turns)
     now = {}
@@ -77,10 +78,10 @@ async def _add(monkeypatch, turns, cancel_answers=()):
 
     async def cancel(job_ids):
         cancelled.extend(job_ids)
-        error = next(answers, None)
-        if error:
-            raise error
-        return job_ids
+        answer = next(answers, job_ids)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
     monkeypatch.setattr(
         slurm_workers_module, "asyncio", SimpleNamespace(**vars(asyncio))
@@ -157,6 +158,16 @@ async def test_a_job_that_is_gone_is_not_cancelled_again(monkeypatch):
     assert await _add(monkeypatch, GIVEN_UP, [ValueError()]) == (None, ["7"])
 
 
+async def test_a_job_still_listed_after_the_cancel_is_cancelled_again(monkeypatch):
+    """SLURM took the cancel, but the job outlived the grace period."""
+    assert await _add(monkeypatch, GIVEN_UP, [[], []]) == (None, ["7"] * 3)
+
+
+async def test_no_result_for_a_job_that_is_gone_is_enough(monkeypatch):
+    turns = [(QUEUED, EMPTY), ({}, EMPTY)]
+    assert await _add(monkeypatch, turns, [[]] * 3) == (None, ["7"])
+
+
 async def test_a_job_that_cannot_be_cancelled_is_named(monkeypatch, caplog):
     failures = [RuntimeError("socket timed out")] * (CANCEL_ATTEMPTS + 5)
     with caplog.at_level(logging.ERROR):
@@ -205,6 +216,9 @@ async def test_a_failing_squeue_is_logged_once(monkeypatch, caplog):
 # --------------------------------------------------------------------------- #
 
 
+NEAR_DEADLINE = 3590  # of a grace period of 3600 s
+
+
 def _node(i, used_gpu=0):
     return {
         "slurm_job_id": str(i),
@@ -215,7 +229,9 @@ def _node(i, used_gpu=0):
     }
 
 
-async def _release(nodes, min_workers, power=None, age=0, ages=None, closing=()):
+async def _release(
+    nodes, min_workers, power=None, age=0, ages=None, closing=(), history=(400, 200, 0)
+):
     """One real scale-down turn over ``nodes``; returns the nodes given back."""
     w = SlurmWorkers.__new__(SlurmWorkers)
     now = time.time()
@@ -234,7 +250,7 @@ async def _release(nodes, min_workers, power=None, age=0, ages=None, closing=())
     w.grace_period = 60
     w.ray_cluster = SimpleNamespace(
         status={"nodes": nodes, "cluster": {}},
-        cluster_status_history={now - t: {"nodes": nodes} for t in (400, 200, 0)},
+        cluster_status_history={now - t: {"nodes": nodes} for t in history},
         monitoring_interval_seconds=60,
     )
     w.worker_deletion_tasks = {node: asyncio.sleep(0) for node in closing}
@@ -292,13 +308,57 @@ async def test_min_workers_is_kept_when_all_are_idle(min_workers, power, used_gp
     assert len(closed) == len(set(closed)) == expected
 
 
-async def test_the_two_kinds_of_idle_node_share_the_limit():
-    nodes = {"empty": _node(1), "parked-1": _node(2, 1), "parked-2": _node(3, 1)}
-    closed = await _release(nodes, min_workers=1)
-    assert len(closed) == 2 and "empty" in closed
+def _in_every_order(**nodes):
+    return [
+        pytest.param(dict(order), id="-".join(name for name, _ in order))
+        for order in itertools.permutations(nodes.items())
+    ]
 
 
-NEAR_DEADLINE = 3590  # of a grace period of 3600 s
+MIXED = _in_every_order(empty=_node(1), parked_1=_node(2, 1), parked_2=_node(3, 1))
+
+
+@pytest.mark.parametrize("nodes", MIXED)
+@pytest.mark.parametrize("min_workers", [1, 2])
+async def test_an_empty_node_goes_before_an_unused_replica(nodes, min_workers):
+    """The replica would have to start again, and the empty node costs the same."""
+    closed = await _release(nodes, min_workers)
+    assert len(closed) == 3 - min_workers and "empty" in closed
+
+
+@pytest.mark.parametrize(
+    "nodes",
+    _in_every_order(
+        gpu=_node(1, used_gpu=1), cpu_only={**_node(2), "used_cpu": 1}, empty=_node(3)
+    ),
+)
+async def test_a_node_that_became_empty_a_moment_ago_goes_first_too(nodes):
+    """Its GPU was unused for long enough, its reservation is gone only since then."""
+    assert await _release(nodes, min_workers=2, history=(100, 0)) == ["empty"]
+
+
+@pytest.mark.parametrize("nodes", MIXED)
+async def test_an_empty_node_without_a_gpu_goes_first_too(nodes):
+    """Only the check of the reservations sees it, not the one of the GPUs."""
+    nodes = {**nodes, "empty": {**nodes["empty"], "total_gpu": 0}}
+    assert await _release(nodes, min_workers=2) == ["empty"]
+
+
+@pytest.mark.parametrize(
+    "nodes",
+    _in_every_order(
+        old=_node(1, used_gpu=1), empty=_node(2), cpu_only={**_node(3), "used_cpu": 1}
+    ),
+)
+@pytest.mark.parametrize(
+    "min_workers, left",
+    [(0, set()), (1, {"cpu_only"}), (2, {"cpu_only", "empty"})],
+)
+async def test_the_order_under_a_power_policy(nodes, min_workers, left):
+    """The deadline, then nothing on it, then a replica without a GPU."""
+    ages = {"old": NEAR_DEADLINE}
+    closed = await _release(nodes, min_workers, power=90.0, ages=ages)
+    assert set(nodes) - set(closed) == left
 
 
 @pytest.mark.parametrize("n_nodes, min_workers", [(3, 2), (2, 1), (3, 3), (1, 1)])
