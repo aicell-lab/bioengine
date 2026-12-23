@@ -1,0 +1,5 @@
+# numpy and scipy are inherited from the worker image (numpy 1.x); do not pin them
+# here, or a numpy 2.x overlay breaks the image's compiled modules.
+tifffile==2024.8.30
+Pillow==10.4.0
+imagecodecs==2024.9.22
