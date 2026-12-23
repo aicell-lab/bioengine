@@ -526,13 +526,12 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "--enable-gpu-churn-brake",
         action="store_true",
         help="Opt-in: stop re-provisioning a GPU worker for a replica that was "
-        "given one and never used it. --mode slurm only. OFF by default and "
-        "expected to stay off: the evidence that a GPU went unused is a single "
-        "instantaneous power sample per monitoring turn, so a call that starts "
-        "and finishes between two samples is never seen. For an interactive app "
-        "that is the normal case, and with this on such an app waits at least "
-        "twice --scale-down-threshold-seconds for its next GPU instead of about "
-        "one turn. Turn it on only where every deployment is long-running.",
+        "given one and never used it. --mode slurm only. OFF by default: such a "
+        "replica then waits at least twice --scale-down-threshold-seconds for "
+        "its next GPU instead of about one turn. A GPU counts as used if it drew "
+        "power, or if a request ran or finished on its node. Work an application "
+        "starts in the background, and leaves running after its call has "
+        "returned, is not seen while the GPU is idle.",
     )
     ray_autoscaling_group.add_argument(
         "--gpu-min-power-watts",

@@ -100,6 +100,11 @@ def _worker(clock, sampler, *, policy, threshold=600, tau=300.0):
         # power at the floor is busy.
         return util > 0 or watts >= slurm_workers_module.GPU_BUSY_POWER_WATTS
 
+    async def serve_replicas_by_node():
+        # Without the policy the idle rule also asks Serve. No replicas here, so
+        # these traces stay about the hardware reading alone.
+        return {}
+
     async def read_gpu_power(node_id, job_id):
         return sampler.read()
 
@@ -110,6 +115,8 @@ def _worker(clock, sampler, *, policy, threshold=600, tau=300.0):
         }
 
     w._sample_gpu_is_busy = sample_gpu_is_busy
+    w._serve_replicas_by_node = serve_replicas_by_node
+    w.serve_requests_seen = {}
     w._read_gpu_power = read_gpu_power
     w.get_job_status = get_job_status
     return w
