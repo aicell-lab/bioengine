@@ -364,8 +364,9 @@ released once none of them has held for the whole threshold:
 - a GPU of the job is working.
 
 If one of these cannot be read, the node is kept. A replica whose `__init__` never finishes
-therefore keeps its node until you stop the application or the job reaches its time limit. When the node of a deployed application is
-released, its replica stops, and the application asks for a new GPU job at once.
+therefore keeps its node until you stop the application or the job reaches its time limit.
+When the node of a deployed application is released, its replica stops, and the application
+asks for a new GPU job at once.
 
 > **Work the worker cannot see.** If a method starts work in the background and returns
 > before that work is done, no request is running any more. While such work does not use the
