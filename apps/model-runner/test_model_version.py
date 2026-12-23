@@ -9,6 +9,7 @@ weights, without raising.
 """
 
 import asyncio
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -197,8 +198,6 @@ def test_an_unquoted_version_is_not_read_as_a_number():
     ],
 )
 def test_positional_callers_from_before_the_pin_still_bind_the_same(method, before):
-    import inspect
-
     names = list(inspect.signature(getattr(_ENTRY_CLS, method)).parameters)
     names = [n for n in names if n not in ("self", "context")]
     assert names == before.split() + ["model_version"]
@@ -248,8 +247,10 @@ class InferSelf:
         self.ran = []
 
     def __getattr__(self, name):
-        attribute = getattr(_ENTRY_CLS, name)
-        return attribute.__get__(self) if callable(attribute) else attribute
+        # As Python would bind it: a method to self, a staticmethod to nothing.
+        attribute = inspect.getattr_static(_ENTRY_CLS, name)
+        bind = getattr(type(attribute), "__get__", None)
+        return bind(attribute, self, _ENTRY_CLS) if bind else attribute
 
     async def _read_rdf_for_preflight(self, model_id, **kw):
         return None, None
