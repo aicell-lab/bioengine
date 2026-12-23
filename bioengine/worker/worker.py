@@ -66,8 +66,8 @@ _REGISTRATION_FLAP_THRESHOLD = 5
 # rebuild.
 _DISCONNECT_TIMEOUT_S = 5.0
 
-# How long the Ray that a single-machine worker started itself may be gone before the
-# worker exits. "Gone" is proven by the missing process, not by a slow answer, and Ray
+# How long the Ray that a worker started itself (single machine or SLURM) may be gone
+# before the worker exits. "Gone" is proven by the missing process, not by a slow answer, and Ray
 # does not start that process again; the time only leaves room for a stop in progress.
 _LOCAL_RAY_LOST_EXIT_S = 180.0
 
@@ -1932,8 +1932,7 @@ class BioEngineWorker:
         """Notice that the Ray this worker started itself is gone for good.
 
         Raises:
-            LocalRayLostError: On a single machine, once it has been gone for
-                ``_LOCAL_RAY_LOST_EXIT_S``.
+            LocalRayLostError: Once it has been gone for ``_LOCAL_RAY_LOST_EXIT_S``.
         """
         if getattr(self.ray_cluster, "mode", None) not in ("single-machine", "slurm"):
             return
@@ -1944,30 +1943,45 @@ class BioEngineWorker:
 
         if not self._local_ray_loss_logged:
             self._local_ray_loss_logged = True
-            ending = (
-                f"The worker exits with an error in {_LOCAL_RAY_LOST_EXIT_S:.0f}s, so "
-                "that its restart policy can start it again."
-                if getattr(self.ray_cluster, "mode", None) == "single-machine"
-                else "Restart the worker."
-            )
+            # A SLURM job may go on for a while, but nobody can reach its app any more.
             self.logger.error(
                 "The Ray cluster of this worker is gone: its raylet or its GCS server "
-                f"no longer runs, and Ray starts neither again. No app can run. {ending}"
+                "no longer runs, and Ray starts neither again. The apps cannot be "
+                "reached and no app can be deployed. The worker exits with an error in "
+                f"{_LOCAL_RAY_LOST_EXIT_S:.0f}s, so that it can be started again."
             )
-        if (
-            self.ray_cluster.mode == "single-machine"
-            and lost_for >= _LOCAL_RAY_LOST_EXIT_S
-        ):
+        if lost_for >= _LOCAL_RAY_LOST_EXIT_S:
             raise LocalRayLostError(
                 f"The Ray cluster of this worker has been gone for {lost_for:.0f}s."
             )
 
+    async def _describe_jobs_left_behind(self) -> str:
+        """Name the SLURM jobs that this worker leaves when it exits. Empty elsewhere."""
+        if self.ray_cluster.mode != "slurm":
+            return ""
+        try:
+            status = await asyncio.wait_for(
+                self.ray_cluster.slurm_workers.get_job_status(),
+                timeout=_LOST_RAY_CLEANUP_TIMEOUT_S,
+            )
+            jobs = [j["job_id"] for j in status["running"] + status["queued"]]
+        except Exception as e:
+            return f" Its SLURM jobs could not be listed: {e!r}."
+        if not jobs:
+            return " No SLURM jobs of this worker could be listed."
+        return f" It leaves these SLURM jobs: {', '.join(jobs)}."
+
     async def _exit_after_lost_ray(self, lost: Exception) -> None:
-        """End the process with an error, so that a restart policy starts it again.
+        """End the process with an error, so that it can be started again.
+
+        On a single machine the container's restart policy does that. On SLURM the end of
+        this job lets a queued successor start, and the launcher script cancels the
+        worker's other jobs.
 
         The normal shutdown calls into Ray and would wait for an answer that never comes.
         """
-        self.logger.error(f"{lost} Exiting with code 1.")
+        self.logger.error(f"{lost} Cleaning up before the exit.")
+        jobs = await self._describe_jobs_left_behind()
 
         async def clean_up():
             if self.server:
@@ -1980,6 +1994,7 @@ class BioEngineWorker:
                 await asyncio.wait_for(step(), timeout=_LOST_RAY_CLEANUP_TIMEOUT_S)
             except Exception as e:
                 self.logger.error(f"Cleanup before the exit failed: {e!r}")
+        self.logger.error(f"{lost}{jobs} Exiting with code 1.")
         logging.shutdown()
         os._exit(1)
 
@@ -1996,7 +2011,7 @@ class BioEngineWorker:
         manager, …) are treated as transient: the loop logs, sleeps with
         exponential backoff capped at ``backoff_max_seconds``, then retries.
         Only an explicit ``stop()`` or an OS signal ends the worker, with one
-        exception: a single-machine worker whose own Ray is gone exits, see
+        exception: a worker whose own Ray is gone exits, see
         ``_check_local_ray``. Hypha's own websocket reconnect logic recovers
         transparently once the server returns, so a multi-hour outage no
         longer brings every BioEngine worker down with it.

@@ -17,6 +17,7 @@ time, Ray's accounting lag, or node startup — all of which make the real loop
 """
 
 import inspect
+import asyncio
 import logging
 import time
 from types import SimpleNamespace
@@ -585,6 +586,7 @@ async def test_the_reset_runs_before_the_scale_down_cooldown_can_skip_it():
     class _Quiet:
         def __init__(self):
             self.logger = logger
+            self.gpu_min_power_watts = None
             self.min_workers = 0
             self.scale_down_check_interval = CHECK_INTERVAL
             self.last_scale_down_check = time.time()  # cooldown NOT elapsed
@@ -856,6 +858,7 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
             self.submitted_accounts = {}
 
         _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+        _cancel_given_up_job = SlurmWorkers._cancel_given_up_job
 
         def _create_sbatch_script(self, **kwargs):
             return "/tmp/does-not-matter.sh"
@@ -863,10 +866,10 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
         async def _submit_job(self, script, delete_script=True):
             return "7654321"
 
-        async def _get_job_ids(self):
+        async def _get_jobs(self):
             # Stop the join wait immediately: this case is about the record
             # written before the wait, not about the wait.
-            return []
+            return {}
 
         async def _cancel_jobs(self, job_ids):
             self.cancelled = list(job_ids)
@@ -1054,11 +1057,12 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
         async def _submit_job(self, script, delete_script=True):
             return "7654321"
 
-        async def _get_job_ids(self):
+        async def _get_jobs(self):
             # The submitted job and one still queued; the two dead ones are
             # gone from SLURM. Returning the submitted job keeps the loop past
             # its "no longer running" check and into the prune.
-            return ["7654321", "still-queued"]
+            job = {"state": "PENDING", "runtime": "0:00"}
+            return {"7654321": job, "still-queued": job}
 
         async def _cancel_jobs(self, job_ids):
             self.cancelled = list(job_ids)
@@ -1067,7 +1071,8 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
             async def _get_cluster_state_bounded(self):
                 # No node carries the job, so the loop goes round again -- the
                 # prune has already run by then, which is what is asserted.
-                raise RuntimeError("stop the join wait here")
+                # Cancelled, because the wait goes on after a read that failed.
+                raise asyncio.CancelledError("stop the join wait here")
 
         ray_cluster = _NoNodes()
 

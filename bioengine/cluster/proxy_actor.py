@@ -611,6 +611,14 @@ class BioEngineProxyActor:
             from ray.autoscaler.v2.sdk import get_cluster_status
 
             summary = get_cluster_status(self.gcs_address).resource_demands
+            requests = [
+                (dict(request.bundle), int(request.count))
+                for demand in (
+                    *summary.ray_task_actor_demand,
+                    *summary.placement_group_demand,
+                )
+                for request in demand.bundles_by_count
+            ]
         except Exception as e:
             # Read on every poll, so say it once per outage, not every time.
             log = logger.debug if self._demand_view_failing else logger.warning
@@ -624,23 +632,15 @@ class BioEngineProxyActor:
         self._demand_view_failing = False
 
         demands: List[Dict[str, Any]] = []
-        for demand in [
-            *summary.ray_task_actor_demand,
-            *summary.placement_group_demand,
-        ]:
-            for request in demand.bundles_by_count:
-                bundle = dict(request.bundle)
-                # Same rule as _get_pending_actors: a request for no CPU, GPU or
-                # memory (a router actor, a probe pinned to one node) never
-                # needs a new worker node.
-                if not any(
-                    float(bundle.get(key, 0) or 0) > 0
-                    for key in ("CPU", "GPU", "memory")
-                ):
-                    continue
-                demands.extend(
-                    {"required_resources": dict(bundle)} for _ in range(request.count)
-                )
+        for bundle, count in requests:
+            # Same rule as _get_pending_actors: a request for no CPU, GPU or
+            # memory (a router actor, a probe pinned to one node) never
+            # needs a new worker node.
+            if not any(
+                float(bundle.get(key, 0) or 0) > 0 for key in ("CPU", "GPU", "memory")
+            ):
+                continue
+            demands.extend({"required_resources": dict(bundle)} for _ in range(count))
         return demands
 
     def _get_pending_tasks(self) -> List[Dict[str, Any]]:

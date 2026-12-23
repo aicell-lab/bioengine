@@ -118,7 +118,12 @@ def main():
     add_job("job-3")
     placed = [deploy("preferred", prefer=True) for _ in range(3)]
     result["preferred"] = {"placed": placed, **release_idle_job("preferred")}
-    print(json.dumps(result))
+    print(json.dumps(result), flush=True)
+
+    # Left to the interpreter, this can end in exit code 1 after a good result: seen
+    # where /dev/shm is small, as in a container started without --shm-size.
+    ray.shutdown()
+    cluster.shutdown()
 
 
 if __name__ == "__main__":
