@@ -349,7 +349,8 @@ MICROSAM = TrainerSpec(
             FEATURE_AUTOMATIC_SEGMENTATION,
         }
     ),
-    training_params=_COMMON_PARAMS + ("n_objects_per_batch", "patch_size"),
+    training_params=_COMMON_PARAMS
+    + ("n_objects_per_batch", "patch_size", "pad_to_patch"),
     # torch_em writes <dir>/checkpoints/<name>/best.pt
     checkpoint_relpath="checkpoints/{session_id}/best.pt",
     local_gpu=True,
@@ -686,6 +687,15 @@ class BuiltinTrainer(Trainer):
         # built-ins train from the same on-disk pair layout.
         import training
 
+        # micro-sam only: cellpose tiles by train_tile_size, and padding its
+        # images would change what it trains on. Passed only when on, so the
+        # default call is exactly the one made before the option existed.
+        pad = (
+            {"pad_to_patch": True}
+            if params.get("pad_to_patch") is True
+            and "pad_to_patch" in self.spec.training_params
+            else {}
+        )
         return await asyncio.to_thread(
             training.materialize_pairs,
             session_id,
@@ -693,6 +703,7 @@ class BuiltinTrainer(Trainer):
             val,
             params["val_fraction"],
             params["patch_shape"],
+            **pad,
         )
 
     async def train(self, *, session_id, model_type, params) -> Any:
