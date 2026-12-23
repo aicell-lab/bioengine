@@ -354,10 +354,10 @@ The script handles container image download (via Singularity/Apptainer), Ray clu
 |-----------|-------------|
 | `--workspace-dir PATH` | Shared filesystem path used by all nodes |
 | `--image IMAGE` | Container image for worker jobs |
-| `--default-num-gpus N` | GPUs requested per SLURM job |
+| `--default-num-gpus N` | GPUs requested per SLURM job, as a minimum (default 1) |
 | `--default-num-cpus N` | CPUs requested per SLURM job |
 | `--default-mem-in-gb-per-cpu GB` | Memory per CPU for SLURM jobs |
-| `--default-time-limit HH:MM:SS` | Time limit per worker job |
+| `--default-time-limit HH:MM:SS` | Time limit per worker job, see [below](#what-the-time-limit-of-a-job-means) |
 | `--min-workers N` | Minimum number of worker nodes |
 | `--max-workers N` | Maximum number of worker nodes |
 | `--further-slurm-args ...` | Extra arguments passed to `sbatch` |
@@ -370,6 +370,23 @@ Monitor submitted jobs with `squeue -u $USER`.
 
 A job that runs for 15 minutes without joining the cluster is cancelled, and a new one is
 submitted if the work is still waiting.
+
+An application that needs no GPU gets a job with one all the same, if it does not fit on the head: `--default-num-gpus` applies to every job.
+
+#### What the time limit of a job means
+
+SLURM ends a worker job at `--default-time-limit`, also while an application is working in it. The worker does not move the work and cannot save it. A long run, such as a training, has to fit into the time that is left in its job, or has to save checkpoints that it can continue from. The application itself starts again in a new job.
+
+If the worker itself runs in a SLURM job, that job has a time limit too. At its end the launcher script cancels the worker jobs, and by default SLURM allows only 30 seconds for that. Ask for the end signal earlier, here 3 minutes before the limit, and pass it on to the launcher:
+
+```bash
+#SBATCH --signal=B:TERM@180
+
+bash start_hpc_worker.sh --mode slurm ... &
+launcher=$!
+trap 'kill -TERM $launcher; wait $launcher' TERM
+wait $launcher
+```
 
 #### When an idle worker job is released
 
