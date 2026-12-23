@@ -37,14 +37,12 @@ GPU = {"CPU": 1.0, "GPU": 1.0}
 
 
 def _scaler(pending_view):
-    """A real ``SlurmWorkers`` with the state ``_check_scale_up`` reads.
-
-    Carries the single-task field the scale-up code reads, so it is a
-    faithful stand-in on main as well, where ``demands`` is simply ignored.
-    """
+    """A real ``SlurmWorkers`` with the state ``_check_scale_up`` reads."""
     w = SlurmWorkers.__new__(SlurmWorkers)
     w.logger = logger
-    w.worker_creation_task = None
+    w.worker_creation_tasks = set()
+    w.max_pending_workers = 4
+    w.slurm_accounts = []
     w.last_scale_up_time = 0
     w.scale_up_cooldown = 60
     w.max_workers = 16
@@ -110,6 +108,13 @@ async def test_an_unplaced_request_still_brings_its_node():
     submitted = await _turn(_scaler(_view(actors=[GPU, GPU], demands=[GPU])))
     assert len(submitted) == 1
     assert submitted[0]["num_gpus"] == 1
+
+
+async def test_parallel_submission_counts_only_unplaced_requests():
+    """Four replicas pending, two of them building on nodes they already have:
+    two jobs in one turn, not four."""
+    submitted = await _turn(_scaler(_view(actors=[GPU] * 4, demands=[GPU] * 2)))
+    assert len(submitted) == 2
 
 
 async def test_without_the_demand_view_the_lists_still_decide():

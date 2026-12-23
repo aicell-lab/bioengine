@@ -175,6 +175,9 @@ class RayCluster:
         gpu_min_power_watts: Optional[float] = None,
         gpu_power_ema_seconds: float = 300.0,
         gpu_power_grace_seconds: float = 3600.0,
+        max_pending_workers: int = 4,
+        slurm_accounts: Optional[List[str]] = None,
+        account_overflow_after_seconds: int = 1800,
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -254,6 +257,15 @@ class RayCluster:
             gpu_power_ema_seconds: Time constant of that average. Default 300.
             gpu_power_grace_seconds: Time after a job starts during which the
                 site does not cancel it. Default 3600.
+            max_pending_workers: Most SLURM worker jobs pending at once; the
+                scaler submits one per pending request, in parallel, up to
+                this, for each of ``slurm_accounts``. Default 4. ``slurm``
+                mode only.
+            slurm_accounts: Ordered SLURM accounts for worker jobs; a job
+                spills over to the next account when one of the worker's jobs
+                has waited on the previous one longer than
+                ``account_overflow_after_seconds`` (default 1800). Default None:
+                the account comes from ``further_slurm_args``.
             log_file: File path for logging output. Uses console if None.
             debug: Enable debug-level logging. Default False.
 
@@ -482,6 +494,11 @@ class RayCluster:
                         ),
                         "gpu_power_ema_seconds": float(gpu_power_ema_seconds),
                         "gpu_power_grace_seconds": float(gpu_power_grace_seconds),
+                        "max_pending_workers": int(max_pending_workers),
+                        "slurm_accounts": list(slurm_accounts or []),
+                        "account_overflow_after_seconds": int(
+                            account_overflow_after_seconds
+                        ),
                         "log_file": log_file,
                         "debug": bool(debug),
                     }

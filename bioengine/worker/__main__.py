@@ -562,6 +562,35 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "leaves it alone (default 3600, NSC's one hour). From shortly before then, "
         "a job below the floor is released at once.",
     )
+    ray_autoscaling_group.add_argument(
+        "--max-pending-workers",
+        type=int,
+        metavar="COUNT",
+        help="--mode slurm only: most worker jobs submitted and not yet started at "
+        "once (default 4). The worker submits one job per pending resource "
+        "request, in parallel, up to this many, so several GPUs are queued for "
+        "at the same time instead of one after another. With several "
+        "--slurm-accounts the limit holds for each account: jobs that have waited "
+        "past --account-overflow-after-seconds stay queued and make room for as "
+        "many on the next account. Keep it within each account's queue limit.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--slurm-accounts",
+        type=lambda value: [a.strip() for a in value.split(",") if a.strip()],
+        metavar="ACCOUNT[,ACCOUNT...]",
+        help="--mode slurm only: comma-separated SLURM accounts for worker jobs, in "
+        "order of preference. A job goes to the first account unless one of this "
+        "worker's jobs has waited there longer than "
+        "--account-overflow-after-seconds, and then to the next. Do not also "
+        "put --account/-A in --further-slurm-args.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--account-overflow-after-seconds",
+        type=int,
+        metavar="SECONDS",
+        help="With --slurm-accounts: how long a worker job may wait on one account "
+        "before new jobs go to the next (default 1800).",
+    )
 
     return parser
 
