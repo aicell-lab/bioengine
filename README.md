@@ -107,7 +107,7 @@ docker build \
     -t bioengine-worker:<bioengine-version>-ray2.54.1 .
 ```
 
-Both paths produce equivalent images. The active Ray version is exposed inside the image as `$BIOENGINE_RAY_VERSION` for diagnostics. The supported Ray range is `>=2.33.0, <3.0.0` (set in `pyproject.toml`).
+Both paths produce equivalent images. The active Ray version is exposed inside the image as `$BIOENGINE_RAY_VERSION` for diagnostics. The supported Ray range is `>=2.53.0, <3.0.0` (set in `pyproject.toml`).
 
 See [Deployment Guide](docs/deployment-guide.md) for full instructions for all modes.
 

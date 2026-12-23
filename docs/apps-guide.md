@@ -34,7 +34,7 @@ BioEngine applications run on Ray Serve, providing scalable, distributed computi
 BioEngine applications require only a lightweight set of dependencies:
 
 - **Python**: ≥3.11 (must match Ray cluster version)
-- **Ray**: ≥2.33.0 with client and serve components
+- **Ray**: ≥2.53.0 with client and serve components
 - **Hypha-RPC**: ≥0.21.11
 - **Pydantic**: ≥2.11.0  
 - **HTTPx**: ≥0.28.1
