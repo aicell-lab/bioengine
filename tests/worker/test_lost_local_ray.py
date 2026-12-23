@@ -185,6 +185,52 @@ def test_nothing_is_claimed_about_processes_that_were_never_found():
     assert _cluster().local_ray_lost_seconds() is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["single-machine", "slurm", "external-cluster"])
+async def test_a_starting_cluster_remembers_its_own_processes(
+    ray_processes, mode, monkeypatch
+):
+    cluster = _cluster(mode)
+    cluster.is_ready = asyncio.Event()
+
+    async def nothing(*_):
+        return None
+
+    for name in ("_start_cluster", "_connect_to_cluster", "monitor_cluster"):
+        monkeypatch.setattr(cluster, name, nothing, raising=False)
+    for name in ("_set_head_node_address", "_set_serve_http_url"):
+        monkeypatch.setattr(cluster, name, lambda: None, raising=False)
+    raylet, gcs = (psutil.Process(p.pid) for p in ray_processes)
+    cluster._find_cluster_processes = lambda: [[raylet], [], [gcs]]
+
+    await cluster.start()
+    assert cluster.local_ray_lost_seconds() is None
+    ray_processes[0].kill()
+    ray_processes[0].wait()
+    noticed = cluster.local_ray_lost_seconds() is not None
+    assert noticed is (mode != "external-cluster")
+
+
+@pytest.mark.asyncio
+async def test_the_rest_of_a_lost_ray_is_removed(ray_processes, tmp_path):
+    """Without a call into Ray, which would never return."""
+    cluster = _with_processes(ray_processes)
+    cluster.is_ready = asyncio.Event()
+    cluster.is_ready.set()
+    cluster.lock_file = tmp_path / "bioengine.lock"
+    cluster.lock_file.touch()
+    withdrawn = []
+    cluster._withdraw_host_census = lambda: withdrawn.append(1)
+    gcs = psutil.Process(ray_processes[1].pid)
+    cluster._find_cluster_processes = lambda: [[], [], [gcs]]
+
+    await cluster.discard_lost_local_ray()
+
+    assert not gcs.is_running()
+    assert not cluster.lock_file.exists() and not cluster.is_ready.is_set()
+    assert withdrawn
+
+
 # --- the worker -------------------------------------------------------------------------
 
 
@@ -225,8 +271,8 @@ class _Exited(BaseException):
     pass
 
 
-async def _run_loop(worker, monkeypatch, steps, seconds=5):
-    """Run the real monitoring loop with these steps in place of the real ones."""
+def _start_loop(worker, monkeypatch, steps) -> asyncio.Task:
+    """Start the real monitoring loop with these steps in place of the real ones."""
 
     async def nothing():
         return None
@@ -257,11 +303,8 @@ async def _run_loop(worker, monkeypatch, steps, seconds=5):
         return None
 
     worker._cleanup = cleaned
-    await asyncio.wait_for(
-        worker._create_monitoring_task(
-            backoff_initial_seconds=0, backoff_max_seconds=0
-        ),
-        seconds,
+    return asyncio.create_task(
+        worker._create_monitoring_task(backoff_initial_seconds=0, backoff_max_seconds=0)
     )
 
 
@@ -285,12 +328,12 @@ async def test_the_loop_ends_the_process_with_an_error(ray_processes, monkeypatc
     ray_processes[1].wait()
 
     with pytest.raises(_Exited):
-        await _run_loop(worker, monkeypatch, {})
+        await asyncio.wait_for(_start_loop(worker, monkeypatch, {}), 5)
     assert codes == [1]
 
 
 @pytest.mark.asyncio
-async def test_a_stuck_step_does_not_stop_the_loop(monkeypatch):
+async def test_a_stuck_step_does_not_stop_the_loop(monkeypatch, caplog):
     worker = _worker(_cluster())
     monkeypatch.setattr(worker_module, "_MONITORING_STEP_TIMEOUT_S", 0.05)
     later = []
@@ -303,7 +346,25 @@ async def test_a_stuck_step_does_not_stop_the_loop(monkeypatch):
         if len(later) == 2:
             worker.is_ready.clear()
 
-    await _run_loop(
-        worker, monkeypatch, {"cluster": stuck, "applications": applications}
-    )
+    steps = {"cluster": stuck, "applications": applications}
+    await asyncio.wait_for(_start_loop(worker, monkeypatch, steps), 5)
     assert len(later) == 2
+    assert "did not finish within" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_arrives_as_a_step_ends_is_not_lost(monkeypatch):
+    """``stop()`` cancels the loop once. A lost cancel means a worker that never stops."""
+    worker = _worker(_cluster())
+    running = {}
+
+    async def step():
+        if not running.get("sent"):
+            running["sent"] = True
+            asyncio.get_running_loop().call_soon(running["loop"].cancel)
+
+    running["loop"] = _start_loop(worker, monkeypatch, {"cluster": step})
+    done, _ = await asyncio.wait({running["loop"]}, timeout=5)
+
+    worker.is_ready.clear()  # ends the loop in any case
+    assert running.get("sent") and done

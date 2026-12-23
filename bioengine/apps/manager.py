@@ -212,8 +212,10 @@ async def _read_proxy_actor(ray_cluster, reference):
     if getattr(ray_cluster, "mode", None) not in ("single-machine", "slurm"):
         return await reference
     try:
-        return await asyncio.wait_for(reference, timeout=CLUSTER_STATE_TIMEOUT_S)
-    except asyncio.TimeoutError as exc:
+        # Not ``wait_for``: on Python 3.11 it can drop a cancel, see the monitoring loop.
+        async with asyncio.timeout(CLUSTER_STATE_TIMEOUT_S):
+            return await reference
+    except TimeoutError as exc:
         raise RuntimeError(
             f"The Ray proxy actor did not answer within {CLUSTER_STATE_TIMEOUT_S:.0f}s."
         ) from exc

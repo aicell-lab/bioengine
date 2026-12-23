@@ -106,7 +106,9 @@ class LocalRayLostError(RuntimeError):
 
 # A call that ran into its limit leaves a blocked thread behind, because a thread cannot
 # be cancelled. This many may be left. After that, one new call per interval is tried, so
-# that a Ray which answers again is noticed, up to the maximum.
+# that a Ray which answers again is noticed, up to the maximum. This holds for calls one
+# after the other, as in the monitoring loop. Calls that run at the same time are not
+# held back, because none of them has reached its limit yet.
 _ABANDONED_CALLS_FREE = 4
 _ABANDONED_CALLS_MAX = 20
 _ABANDONED_CALL_RETRY_S = 300.0

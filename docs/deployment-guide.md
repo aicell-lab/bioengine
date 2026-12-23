@@ -209,7 +209,7 @@ apptainer exec \
 
 ### Restarting after a crash
 
-A single-machine worker runs its own Ray cluster. If that cluster dies, the worker cannot bring it back: it logs `The Ray cluster of this worker is gone` and exits with code 1 after 3 to 5 minutes. Give the container a restart policy, so that it starts again by itself:
+A single-machine worker runs its own Ray cluster. If that cluster dies, the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and ends with an error, usually after 3 to 5 minutes, or after about one minute if Ray's control store died. Give the container a restart policy, so that it starts again by itself:
 
 ```bash
 docker run -d --restart on-failure --name bioengine-worker ... \

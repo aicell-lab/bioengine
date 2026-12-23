@@ -1995,8 +1995,9 @@ class BioEngineWorker:
         any monitoring step (Hypha reconnect, Ray client, Serve status, apps
         manager, …) are treated as transient: the loop logs, sleeps with
         exponential backoff capped at ``backoff_max_seconds``, then retries.
-        It never self-terminates the worker — only an explicit ``stop()`` /
-        OS signal does. Hypha's own websocket reconnect logic recovers
+        Only an explicit ``stop()`` or an OS signal ends the worker, with one
+        exception: a single-machine worker whose own Ray is gone exits, see
+        ``_check_local_ray``. Hypha's own websocket reconnect logic recovers
         transparently once the server returns, so a multi-hour outage no
         longer brings every BioEngine worker down with it.
 
@@ -2069,7 +2070,17 @@ class BioEngineWorker:
 
                     async def _step(name, coro):
                         try:
-                            await asyncio.wait_for(coro, timeout=step_timeout)
+                            # Not ``wait_for``: on Python 3.11 it drops a cancel that
+                            # arrives as the step ends, and ``stop()`` cancels once.
+                            try:
+                                async with asyncio.timeout(step_timeout) as limit:
+                                    await coro
+                            except TimeoutError as exc:
+                                if not limit.expired():
+                                    raise
+                                raise TimeoutError(
+                                    f"did not finish within {step_timeout:.0f}s"
+                                ) from exc
                         except (asyncio.CancelledError, LocalRayLostError):
                             raise
                         except Exception as step_exc:
@@ -2163,7 +2174,7 @@ class BioEngineWorker:
                             f"Monitoring degraded for "
                             f"{self._monitor_consecutive_errors} consecutive ticks — "
                             f"get_status now reports the worker not-ready. The loop "
-                            f"keeps retrying; nothing restarts it automatically."
+                            f"keeps retrying."
                         )
                     await asyncio.sleep(backoff)
 
