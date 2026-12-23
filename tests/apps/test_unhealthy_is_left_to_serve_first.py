@@ -184,14 +184,88 @@ async def test_the_entry_alone_being_down_counts_as_down(monitor):
     assert await monitor.tick("UNHEALTHY", {**runtime, "Entry": {"e": "STARTING"}}) == 1
 
 
-async def test_a_repair_in_between_starts_the_count_again(monitor):
+async def test_two_deployments_down_and_one_recovers_first(monitor):
+    """A node dies and takes both with it. The runtimes are back while the entry
+    is still in its slow first start. No start failed, so nothing is redeployed
+    over the replicas Serve has just repaired."""
+    entry = {"ProxyDeployment": {"p": "RUNNING"}, "Entry": {"e": "STARTING"}}
+    runtime = {"a": "STARTING", "b": "STARTING", "c": "STARTING"}
+    assert await monitor.tick("UNHEALTHY", {**entry, "Runtime": runtime}) == 0
+    for up in ({"a"}, {"a", "b"}, {"a", "b", "c"}):
+        now = {k: "RUNNING" if k in up else "STARTING" for k in runtime}
+        assert await monitor.tick("UNHEALTHY", {**entry, "Runtime": now}) == 0
+    for _ in range(40):
+        assert await monitor.tick("UNHEALTHY", {**entry, "Runtime": now}) == 0
+    assert monitor.info["serve_repair"]["deployments"]["Entry"]["failed"] == 0
+
+
+async def test_two_deployments_down_and_the_other_one_really_fails(monitor):
+    """The control for the case above: the runtimes are back, but the entry dies
+    in its constructor each time."""
+    runtime = {"Runtime": {"a": "RUNNING", "b": "RUNNING"}}
+    await monitor.tick("UNHEALTHY", {"Runtime": {"a": "STARTING"}, "Entry": {}})
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS):
+        n = await monitor.tick("UNHEALTHY", {**runtime, "Entry": {f"e{i}": "STARTING"}})
+        assert n == 0
+    assert await monitor.tick("UNHEALTHY", {**runtime, "Entry": {"e": "STARTING"}}) == 1
+
+
+async def test_the_budget_is_per_replica(monitor):
+    """Three replicas that fail together are one failed try, not three."""
+    down = {**HEALTHY}
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS):
+        down["Runtime"] = {f"{k}{i}": "STARTING" for k in "abc"}
+        assert await monitor.tick("UNHEALTHY", down) == 0
+    down["Runtime"] = {f"{k}-last": "STARTING" for k in "abc"}
+    assert await monitor.tick("UNHEALTHY", down) == 1
+
+
+async def test_replacements_that_run_only_for_a_moment_are_failed_ones(monitor):
+    """Each replacement starts, runs briefly and fails its health check again, and
+    Serve never reports the application as RUNNING in between. That is not a
+    repair, so it must not go on for ever."""
+    redeploys = []
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS + 1):
+        for state in ("STARTING", "STARTING", "RUNNING"):
+            down = {**HEALTHY, "Runtime": {f"r{i}": state}}
+            redeploys.append(await monitor.tick("UNHEALTHY", down))
+    assert redeploys.index(1) == 3 * _SERVE_REPAIR_MAX_FAILED_STARTS
+
+
+async def test_a_failure_while_the_deployment_serves_is_not_held_against_it(monitor):
+    """A second replica of the deployment keeps failing while the first serves.
+    When the first one goes too, Serve gets its whole budget, not the rest."""
+    await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"x": "STARTING"}})
+    for i in range(10):
+        runtime = {"a": "RUNNING", f"b{i}": "STARTING"}
+        assert await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": runtime}) == 0
+    for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS):
+        down = {**HEALTHY, "Runtime": {f"c{i}": "STARTING"}}
+        assert await monitor.tick("UNHEALTHY", down) == 0
+
+
+async def test_the_time_limit_counts_one_outage_not_the_sum(monitor):
+    """Down for most of the limit, back for a moment, down again: the clock runs
+    from the second outage."""
+    slow = {**HEALTHY, "Runtime": {"a": "STARTING"}}
+    nearly = int(_SERVE_REPAIR_MAX_SECONDS / TICK) - 5
+    for _ in range(nearly):
+        assert await monitor.tick("UNHEALTHY", slow) == 0
+    await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"a": "RUNNING"}})
+    for _ in range(nearly):
+        assert (
+            await monitor.tick("UNHEALTHY", {**HEALTHY, "Runtime": {"b": "STARTING"}})
+            == 0
+        )
+
+
+async def test_the_count_starts_again_once_the_application_is_running(monitor):
     for round_ in range(5):
         for i in range(_SERVE_REPAIR_MAX_FAILED_STARTS):
             down = {**HEALTHY, "Runtime": {f"{round_}-{i}": "STARTING"}}
             assert await monitor.tick("UNHEALTHY", down) == 0
         serving = {**HEALTHY, "Runtime": {"ok": "RUNNING"}}
-        state = "RUNNING" if round_ % 2 else "UNHEALTHY"
-        assert await monitor.tick(state, serving) == 0
+        assert await monitor.tick("RUNNING", serving) == 0
 
 
 async def test_after_a_redeploy_serve_gets_a_fresh_chance(monitor):
