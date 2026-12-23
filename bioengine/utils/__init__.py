@@ -22,6 +22,8 @@ from .logger import (
 )
 from .network import (
     CLUSTER_STATE_TIMEOUT_S,
+    LOCAL_RAY_CALL_TIMEOUT_S,
+    LOCAL_RAY_DELETE_TIMEOUT_S,
     RECONNECT_BUDGET_S,
     STARTUP_CONNECT_BUDGET_S,
     acquire_free_port,
