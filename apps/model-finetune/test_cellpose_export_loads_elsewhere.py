@@ -16,6 +16,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 import export_worker_cellpose as worker
 
@@ -40,19 +41,25 @@ def test_the_packaged_model_code_imports_NOTHING_of_this_app():
     assert not imported & (own | {"."})
 
 
-def test_the_package_takes_ANY_size_and_the_output_follows_the_input(monkeypatch):
+def _rdf(monkeypatch) -> dict:
+    """The description the exporter writes. It asks torch for nothing but its version."""
     fake = type(sys)("torch")
     fake.__version__ = "2.7.1"
     monkeypatch.setitem(sys.modules, "torch", fake)
-    rdf = worker._build_rdf("n", "d", None, "BSD-3-Clause", 30.0, None)
-    size = lambda t: {
-        a["id"]: a["size"] for a in t["axes"] if a.get("id")
-    }  # noqa: E731
-    assert size(rdf["inputs"][0]) == {
+    return worker._build_rdf("n", "d", None, "BSD-3-Clause", 30.0, None)
+
+
+def _sizes(tensor) -> dict:
+    return {a["id"]: a["size"] for a in tensor["axes"] if a.get("id")}
+
+
+def test_the_package_takes_ANY_size_and_the_output_follows_the_input(monkeypatch):
+    rdf = _rdf(monkeypatch)
+    assert _sizes(rdf["inputs"][0]) == {
         "y": {"min": 16, "step": 1},
         "x": {"min": 16, "step": 1},
     }
-    assert size(rdf["outputs"][0]) == {
+    assert _sizes(rdf["outputs"][0]) == {
         "y": {"tensor_id": "input", "axis_id": "y"},
         "x": {"tensor_id": "input", "axis_id": "x"},
     }
@@ -115,10 +122,15 @@ def check(tmp_path, monkeypatch):
     package = tmp_path / "package"
     package.mkdir()
 
-    def _run(model_code, shape=(256, 256)):
+    def _run(model_code, shape=(256, 256), **declare):
         np.save(package / "input_sample.npy", np.ones((1, 3, *shape), "float32"))
         (package / "model.py").write_text(model_code)
-        (package / "rdf.yaml").write_text("type: model")
+        rdf = _rdf(monkeypatch)
+        for tensor in rdf["inputs"] + rdf["outputs"]:
+            for axis in tensor["axes"]:
+                key = f"{tensor['id']}_{axis.get('id')}"
+                axis["size"] = declare.get(key, axis.get("size"))
+        (package / "rdf.yaml").write_text(yaml.safe_dump(rdf))
         return worker._check_outside_the_app(package / "rdf.yaml")
 
     return _run
@@ -146,6 +158,35 @@ def test_a_package_that_fails_on_a_LARGER_image_is_refused(check):
             "    if x.shape[-1] != 256: raise ValueError('only 256')\n"
             "    return x[:, 0]"
         )
+
+
+SAME = {"tensor_id": "input", "axis_id": "y"}
+
+
+@pytest.mark.parametrize(
+    "declare, named",
+    [
+        (
+            dict.fromkeys(["input_y", "input_x", "masks_y", "masks_x"], 256),
+            "y of 'input'",
+        ),
+        ({"input_y": 256}, "y of 'input' as 256"),
+        ({"input_x": 256}, "x of 'input' as 256"),
+        ({"masks_y": 256}, "y of 'masks' as 256"),
+        ({"masks_x": 256}, "x of 'masks' as 256"),
+        ({"input_y": {"min": 336, "step": 1}}, "y of 'input'"),
+        ({"input_x": {"min": 16, "step": 32}}, "x of 'input'"),
+        ({"masks_x": SAME}, "x of 'masks'"),
+        ({"masks_y": {**SAME, "offset": 8}}, "y of 'masks'"),
+    ],
+)
+def test_a_package_that_DECLARES_a_size_the_image_does_not_have_is_refused(
+    check, declare, named
+):
+    """The second half of the defect. The network takes the image all the same, so
+    only the declaration tells that a consumer will fail on it."""
+    with pytest.raises(RuntimeError, match=f"the package declares {named}"):
+        check(GOOD, **declare)
 
 
 def test_an_output_of_ANOTHER_SIZE_is_refused(check):

@@ -228,6 +228,7 @@ def _same_as_input(axis: str) -> dict:
 _OUTSIDE_CHECK = """
 import importlib.util, json, os, sys
 import numpy as np
+import yaml
 
 rdf, names = sys.argv[1], json.loads(sys.argv[2])
 seen = [n for n in names if importlib.util.find_spec(n)]
@@ -264,6 +265,34 @@ with create_prediction_pipeline(descr) as pipeline:
 (out,) = result.members.values()
 if tuple(out.data.shape) != (1, H, W):
     raise SystemExit(f"an image of {H} x {W} px came back as {tuple(out.data.shape)}")
+
+
+# That the network took the image does not say that the PACKAGE allows it: this call
+# ignores the declared sizes, and a consumer goes by them.
+def allows(size, n, given):
+    if isinstance(size, dict) and "min" in size:
+        return n >= size["min"] and (n - size["min"]) % size["step"] == 0
+    if isinstance(size, dict) and set(size) == {"tensor_id", "axis_id"}:
+        return n == given.get((size["tensor_id"], size["axis_id"]))
+    return n == size
+
+
+with open(rdf, encoding="utf-8") as f:
+    declared = yaml.safe_load(f)
+used, given = {"y": H, "x": W}, {}
+for tensor in declared["inputs"] + declared["outputs"]:
+    for axis in tensor["axes"]:
+        n = used.get(axis.get("id"))
+        if n is None:
+            continue
+        if not allows(axis["size"], n, given):
+            raise SystemExit(
+                f"the package declares {axis['id']} of '{tensor['id']}' as "
+                f"{axis['size']}, which does not allow an image of {H} x {W} px"
+            )
+        given[(tensor["id"], axis["id"])] = n
+if len(given) != 4:
+    raise SystemExit(f"y and x of one input and one output expected, found {sorted(given)}")
 print("OUTSIDE_OK", H, W, int(out.data.max()))
 """
 
@@ -274,7 +303,8 @@ def _check_outside_the_app(rdf: Path, timeout: float = 1800.0) -> str:
     The check used to run in this process, next to the app's modules. A package that
     imported one of them passed here and loaded nowhere else, for a month. So it runs
     in a new process, from an empty folder and without the app on the path, and it
-    also runs one image that is larger than the sample and not square. Raises with
+    also runs one image that is larger than the sample and not square, and holds that
+    image and its result against the sizes the package declares. Raises with
     the reason when anything fails: an export must not be READY then.
     """
     app = HERE.resolve()
