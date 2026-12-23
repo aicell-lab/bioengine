@@ -4713,7 +4713,7 @@ class AppsManager:
         ),
         version: str = Field(
             ...,
-            description="Pre-release version to delete. Its tag must contain 'dev' (e.g. '1.2.3-dev1') — released versions are immutable and cannot be deleted through this method. It must also be the artifact's newest committed version, because deleting it would otherwise corrupt every version committed after it.",
+            description="Pre-release version to delete. Its tag must contain 'dev' (e.g. '1.2.3-dev1') — released versions are immutable and cannot be deleted through this method. It must also be the artifact's newest committed version, because deleting it would otherwise corrupt every version committed after it. Prefer to keep pre-releases: even after deleting the newest version, the next upload contains its leftover files (amun-ai/hypha#1072).",
         ),
         context: Dict[str, Any] = Field(
             ...,
@@ -4723,12 +4723,13 @@ class AppsManager:
         """
         Delete a single PRE-RELEASE version of an application artifact.
 
-        For the dev-iteration workflow: iterate on 'X.Y.Z-devN' pre-releases,
-        drop the throwaway pre-releases with this method, and only then publish
-        the verified bundle as 'X.Y.Z'. Only versions whose tag contains 'dev'
-        are deletable, so released versions stay permanent; the version must not
-        be currently deployed on this worker; and nothing may have been committed
-        after it, so delete pre-releases newest-first and before the release.
+        Not part of the normal workflow: publish 'X.Y.Z' and leave its
+        'X.Y.Z-devN' pre-releases in place. A deleted version leaves its files
+        behind, and the next upload then contains them (amun-ai/hypha#1072).
+
+        Only versions whose tag contains 'dev' are deletable, so released
+        versions stay permanent; the version must not be currently deployed on
+        this worker; and nothing may have been committed after it.
 
         Args:
             artifact_id: The artifact whose version to delete (current workspace).
@@ -4794,8 +4795,7 @@ class AppsManager:
                     f"{len(later)} version(s) were committed after it "
                     f"({', '.join(later)}), and deleting it would make each of them "
                     f"serve the preceding version's files under its own label, with "
-                    f"no error anywhere. Delete versions newest-first, and drop "
-                    f"pre-releases before publishing the release that follows them."
+                    f"no error anywhere. Leave the version in place."
                 )
 
         await self.artifact_manager.delete(artifact_id, version=version)
