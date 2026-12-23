@@ -96,7 +96,151 @@ def unknown_model_error(model_id: str) -> "UnknownModelError":
     )
 
 
+def artifact_params(stage: bool, version: Optional[str] = None) -> Dict[str, str]:
+    """Query params for one artifact request. A pinned version is always a
+    COMMITTED version, so ``version`` is sent with ``stage=false``."""
+    if version:
+        return {"stage": "false", "version": version}
+    return {"stage": str(stage).lower()}
+
+
+def _pinned(version: Optional[str]) -> Dict[str, str]:
+    """``{"version": v}`` when pinned, else ``{}``.
+
+    Spread into internal calls so an UNPINNED call passes exactly the
+    arguments it passed before versions existed: the cache's collaborators
+    (and the test doubles standing in for them) never see a new keyword
+    unless a version was actually asked for.
+    """
+    return {"version": version} if version else {}
+
+
+def rdf_version(text: str) -> Optional[str]:
+    """The top-level ``version`` of an RDF, as written.
+
+    Read without YAML's number rules, under which an unquoted ``1.10`` is ``1.1``.
+    """
+    rdf = yaml.load(text, Loader=yaml.BaseLoader)
+    version = rdf.get("version") if isinstance(rdf, dict) else None
+    return (
+        version
+        if isinstance(version, str) and version not in ("", "null", "~")
+        else None
+    )
+
+
+class ModelVersionError(ValueError):
+    """A requested model version that the artifact does not have."""
+
+
 class ModelCache:
+    @staticmethod
+    def package_key(model_id: str, version: Optional[str] = None) -> str:
+        """The cache directory name for one model version.
+
+        Unpinned stays the bare alias, byte-identical to the layout every
+        existing replica already reads and writes, so a call without a version
+        behaves exactly as before. A pinned version gets its own directory,
+        ``<alias>@<hypha-version>``: without it, pinning v0 after v1 was cached
+        would let the freshness check "update" one directory back and forth
+        between two versions' files. ``@`` never occurs in an alias.
+        """
+        return model_id if not version else f"{model_id}@{version}"
+
+    async def _read_version_identity(self, base: str, name: str) -> Dict:
+        """What the RDF FILE of one committed version says about itself.
+
+        ``{"rdf_version", "weights", "error"}``. Read from the file, not from the
+        artifact's manifest: published models exist whose manifest carries
+        another version than the RDF file that would run.
+        """
+        try:
+            for rdf_name in ("bioimageio.yaml", "rdf.yaml"):
+                r = await self._get_url_with_retry(
+                    url=f"{base}/files/{rdf_name}",
+                    params=artifact_params(False, name),
+                )
+                if r.status_code != 404:
+                    break
+            r.raise_for_status()
+            rdf = await asyncio.to_thread(yaml.safe_load, r.text) or {}
+            return {
+                "rdf_version": rdf_version(r.text),
+                "weights": {
+                    fmt: str(entry["sha256"])
+                    for fmt, entry in (rdf.get("weights") or {}).items()
+                    if isinstance(entry, dict) and entry.get("sha256")
+                },
+                "error": None,
+            }
+        except Exception as e:
+            return {"rdf_version": None, "weights": {}, "error": type(e).__name__}
+
+    async def resolve_version(self, model_id: str, requested: str) -> Dict[str, str]:
+        """Resolve a caller's version to the artifact's own version name.
+
+        A version name (``"v0"``) is exact. Anything else is taken as the model's
+        own version (``"0.1.0"``) and compared with the RDF file of every
+        committed version; it counts only if exactly one version carries it.
+        Returns ``{"hypha_version", "rdf_version"}``. Raises
+        :class:`ModelVersionError` naming what exists, never a guess: a silently
+        substituted version is exactly the failure this prevents.
+        """
+        base = f"https://hypha.aicell.io/bioimage-io/artifacts/{model_id}"
+        response = await self._get_url_with_retry(url=base, params={"stage": "false"})
+        if is_artifact_absent(response):
+            raise unknown_model_error(model_id)
+        response.raise_for_status()
+        names = [
+            v.get("version")
+            for v in (response.json().get("versions") or [])
+            if isinstance(v, dict) and v.get("version")
+        ]
+        requested = str(requested).strip()
+        if requested in names:
+            found = await self._read_version_identity(base, requested)
+            return {"hypha_version": requested, "rdf_version": found["rdf_version"]}
+
+        limit = asyncio.Semaphore(8)
+
+        async def read(name: str) -> Dict:
+            async with limit:
+                return await self._read_version_identity(base, name)
+
+        found = dict(zip(names, await asyncio.gather(*(read(n) for n in names))))
+        matches = [n for n in names if found[n]["rdf_version"] == requested]
+        unread = [n for n in names if found[n]["error"]]
+        if len(matches) == 1 and not unread:
+            return {"hypha_version": matches[0], "rdf_version": requested}
+
+        def describe(name: str) -> str:
+            one = found[name]
+            if one["error"]:
+                return f"{name} (RDF not readable: {one['error']})"
+            weights = ", ".join(f"{f} {sha[:10]}" for f, sha in one["weights"].items())
+            return (
+                f"{name} (= {one['rdf_version'] or 'no version'}; weights sha256: "
+                f"{weights or 'not declared'})"
+            )
+
+        if len(matches) > 1:
+            raise ModelVersionError(
+                f"Version '{requested}' of model '{model_id}' is ambiguous: "
+                f"{len(matches)} committed versions carry it. Pass the version "
+                f"name instead: {'; '.join(describe(n) for n in matches)}."
+            )
+        if unread:
+            raise ModelVersionError(
+                f"Cannot tell which committed version of model '{model_id}' is "
+                f"'{requested}', because not every RDF could be read. Try again, "
+                f"or pass the version name: {'; '.join(describe(n) for n in names)}."
+            )
+        raise ModelVersionError(
+            f"Model '{model_id}' has no version '{requested}'. Available: "
+            f"{'; '.join(describe(n) for n in names) or 'none'}. Pass the version "
+            "name ('v0'), or the model's own version if only one carries it."
+        )
+
     def __init__(
         self,
         cache_size_in_gb: float,
@@ -246,9 +390,12 @@ class ModelCache:
                     else:
                         raise e
 
-    async def _check_model_published_status(self, model_id: str, stage: bool) -> None:
+    async def _check_model_published_status(
+        self, model_id: str, stage: bool, version: Optional[str] = None
+    ) -> Optional[str]:
         """
         Check if a model is published by looking at its manifest status.
+        Returns the name of its newest committed version, or None.
 
         Behavior:
         - Retries with exponential backoff on transient errors.
@@ -259,10 +406,10 @@ class ModelCache:
         artifact_url = f"https://hypha.aicell.io/bioimage-io/artifacts/{model_id}"
 
         response = await self._get_url_with_retry(
-            url=artifact_url, params={"stage": str(stage).lower()}
+            url=artifact_url, params=artifact_params(stage, version)
         )
 
-        if response.status_code == 404 and stage:
+        if response.status_code == 404 and stage and not version:
             logger.warning(
                 f"⚠️ Staged version not found for model '{model_id}', trying committed version..."
             )
@@ -296,6 +443,8 @@ class ModelCache:
                 f"Model '{model_id}' is not published (status='request-review'). "
                 f"Only published models are allowed."
             )
+        versions = [v for v in artifact.get("versions") or [] if isinstance(v, dict)]
+        return versions[-1].get("version") if versions else None
 
     async def _wait_for_download_completion(
         self, package_dir: Path, max_wait_time: int = 300
@@ -607,14 +756,16 @@ class ModelCache:
                 logger.warning(f"⚠️ Could not free enough space, proceeding anyway")
                 return
 
-    async def _fetch_file_list(self, model_id: str, stage: bool = False) -> List[dict]:
+    async def _fetch_file_list(
+        self, model_id: str, stage: bool = False, version: Optional[str] = None
+    ) -> List[dict]:
         """Fetch the list of files for a model from the bioimage.io artifacts API."""
         files_url = f"https://hypha.aicell.io/bioimage-io/artifacts/{model_id}/files/"
         response = await self._get_url_with_retry(
-            url=files_url, params={"stage": str(stage).lower()}
+            url=files_url, params=artifact_params(stage, version)
         )
 
-        if response.status_code == 404 and stage:
+        if response.status_code == 404 and stage and not version:
             # If staged version doesn't exist, try with stage=false
             logger.warning(
                 f"⚠️ Staged file list not found for model '{model_id}', trying committed version..."
@@ -687,6 +838,7 @@ class ModelCache:
         model_dir: Path,
         file_meta: dict,
         stage: bool = False,
+        version: Optional[str] = None,
     ):
         """Download a single file for a model."""
         import aiofiles
@@ -698,10 +850,10 @@ class ModelCache:
         await asyncio.to_thread(file_path.parent.mkdir, parents=True, exist_ok=True)
 
         response = await self._get_url_with_retry(
-            url=file_url, params={"stage": str(stage).lower()}
+            url=file_url, params=artifact_params(stage, version)
         )
 
-        if response.status_code == 404 and stage:
+        if response.status_code == 404 and stage and not version:
             # If staged version doesn't exist, try with stage=false
             response = await self._get_url_with_retry(
                 url=file_url, params={"stage": "false"}
@@ -726,6 +878,7 @@ class ModelCache:
         stage: bool = False,
         check_newer_files: bool = True,
         file_list: Optional[List[dict]] = None,
+        version: Optional[str] = None,
     ):
         """Download all files for a model using concurrent downloads."""
         import aiofiles
@@ -741,7 +894,9 @@ class ModelCache:
 
         # Use provided file list or fetch it if not provided
         if file_list is None:
-            file_list = await self._fetch_file_list(model_id, stage=stage)
+            file_list = await self._fetch_file_list(
+                model_id, stage=stage, **_pinned(version)
+            )
         remote_files = self._tracked_remote_files(file_list)
 
         # Get local files (excluding metadata files)
@@ -766,7 +921,7 @@ class ModelCache:
                 files_to_download.append(meta)
 
         tasks = [
-            self._download_file(model_id, model_dir, f, stage=stage)
+            self._download_file(model_id, model_dir, f, stage=stage, **_pinned(version))
             for f in files_to_download
         ]
         results = await asyncio.gather(*tasks)
@@ -786,7 +941,9 @@ class ModelCache:
             "skipped": list(remote_file_names - {name for name, _ in results}),
         }
 
-    async def _create_package(self, model_id: str, stage: bool) -> None:
+    async def _create_package(
+        self, model_id: str, stage: bool, version: Optional[str] = None
+    ) -> None:
         """
         Create or update a model package in the cache directory.
 
@@ -796,13 +953,16 @@ class ModelCache:
         """
         import aiofiles
 
-        package_dir = self.cache_dir / model_id
-        downloading_marker = self.cache_dir / f".downloading_{model_id}.lock"
+        key = self.package_key(model_id, version)
+        package_dir = self.cache_dir / key
+        downloading_marker = self.cache_dir / f".downloading_{key}.lock"
 
         # Fetch file list once at the beginning
         file_list = None
         try:
-            file_list = await self._fetch_file_list(model_id, stage=stage)
+            file_list = await self._fetch_file_list(
+                model_id, stage=stage, **_pinned(version)
+            )
         except UnknownModelError:
             # Pass straight through. Wrapping it produced a self-contradicting
             # message and put the download-type exception back on test()'s path.
@@ -895,6 +1055,7 @@ class ModelCache:
                 "start_time": time.time(),
                 "model_id": model_id,
                 "stage": stage,
+                "version": version,
             }
             async with aiofiles.open(downloading_marker, "x") as f:
                 await f.write(json.dumps(lock_data, indent=2))
@@ -940,8 +1101,7 @@ class ModelCache:
 
             # Create temporary download directory
             temp_download_dir = (
-                self.cache_dir
-                / f".temp_{model_id}_{int(lock_data['start_time'] * 1000000)}"
+                self.cache_dir / f".temp_{key}_{int(lock_data['start_time'] * 1000000)}"
             )
 
             await asyncio.to_thread(temp_download_dir.mkdir)
@@ -987,6 +1147,7 @@ class ModelCache:
                 stage=stage,
                 check_newer_files=True,  # Always check for newer files when updating
                 file_list=file_list,  # Pass the file list we fetched at the beginning
+                **_pinned(version),
             )
 
             logger.info(
@@ -1002,7 +1163,7 @@ class ModelCache:
             if await asyncio.to_thread(package_dir.exists):
                 # For updates: move existing dir away, move temp dir to final location, then remove old dir
                 backup_dir = (
-                    self.cache_dir / f".backup_{model_id}_{int(time.time() * 1000000)}"
+                    self.cache_dir / f".backup_{key}_{int(time.time() * 1000000)}"
                 )
                 await asyncio.to_thread(package_dir.rename, backup_dir)
                 await asyncio.to_thread(temp_download_dir.rename, package_dir)
@@ -1067,6 +1228,7 @@ class ModelCache:
         stage: bool,
         allow_unpublished: bool,
         cache: str = "check",
+        version: Optional[str] = None,
     ) -> "BioimageioPackage":
         """Get a cached model package, honoring the ``cache`` policy.
 
@@ -1077,10 +1239,13 @@ class ModelCache:
         """
 
         # Check if model is published
+        newest = None
         if not allow_unpublished:
-            await self._check_model_published_status(model_id, stage=stage)
+            newest = await self._check_model_published_status(
+                model_id, stage=stage, **_pinned(version)
+            )
 
-        package_path = self.cache_dir / model_id
+        package_path = self.cache_dir / self.package_key(model_id, version)
         if cache == "skip" and await asyncio.to_thread(package_path.exists):
             await self._remove_package(package_path)
 
@@ -1088,12 +1253,13 @@ class ModelCache:
         # "skip"/"check" both go through _create_package (which fetches the
         # remote listing and updates stale files).
         if cache == "reuse" and await asyncio.to_thread(package_path.exists):
+            newest = None  # the files on disk may be of an older version
             logger.info(
                 f"♻️ Reusing cached package for '{model_id}' without a "
                 f"freshness check (cache='reuse')"
             )
         else:
-            await self._create_package(model_id, stage=stage)
+            await self._create_package(model_id, stage=stage, **_pinned(version))
 
         # Get latest tracked remote last-modified time from .file_metadata.json
         latest_remote_modified = await self._get_latest_remote_modified_time(
@@ -1104,4 +1270,5 @@ class ModelCache:
             package_path=package_path,
             latest_remote_modified=latest_remote_modified,
             replica_id=self.replica_id,
+            hypha_version=version or (None if stage else newest),
         )

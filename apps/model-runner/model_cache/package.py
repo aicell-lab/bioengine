@@ -30,11 +30,15 @@ class BioimageioPackage:
         package_path: Path,
         latest_remote_modified: float,
         replica_id: str,
+        hypha_version: Optional[str] = None,
     ) -> None:
         self.package_path = package_path
         self.source = self._resolve_source(package_path)
         self.latest_remote_modified = latest_remote_modified
         self.replica_id = replica_id
+        # The artifact version these files are: the pinned one, or the newest
+        # committed one when the package was checked. None if nobody looked.
+        self.hypha_version = hypha_version
         self._lock_file: Optional[Path] = None
 
     @staticmethod

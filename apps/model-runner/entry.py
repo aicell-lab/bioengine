@@ -43,7 +43,12 @@ from pydantic import Field
 from bioengine import __version__
 
 from model_cache import BioimageioPackage, ModelCache
-from model_cache.cache import is_artifact_absent, unknown_model_error
+from model_cache.cache import (
+    artifact_params,
+    is_artifact_absent,
+    rdf_version,
+    unknown_model_error,
+)
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     SINGLE_INPUT_KEY,
@@ -1874,6 +1879,11 @@ class EntryDeployment:
             # replica replacement. The caller polling after a replacement is exactly
             # the caller who needs to know their job was never checked.
             "checks_skipped": None,
+            # What produced the result. ``model`` inside it is set at submit (the
+            # version asked for and resolved) and completed once the package is
+            # on disk (the RDF's version and each weights file's sha256).
+            # Persisted, so a poll after a replica replacement still has it.
+            "provenance": None,
             # Background asyncio.Task handle for ``cancel_request``. Never
             # surfaced in the progress dict.
             "_task": None,
@@ -2146,6 +2156,9 @@ class EntryDeployment:
         # before this field existed is merged onto the skeleton on recovery.
         if job.get("checks_skipped"):
             progress["checks_skipped"] = job["checks_skipped"]
+        # TOP LEVEL for the same reason: it describes the request, not an output.
+        if job.get("provenance"):
+            progress["provenance"] = job["provenance"]
         return progress
 
     # === Conda env name computation (matches bioimageio.core) ===
@@ -2579,6 +2592,74 @@ class EntryDeployment:
     # prepares artifacts on the shared PVC-backed HOME, the RuntimeDeployment
     # subprocess consumes them.
     _HF_WEIGHTS_DIRNAME = ".hf_weights"
+
+    #: Per-package memo of weights-file hashes, so a 1.2 GB file is hashed
+    #: once per download rather than once per call. Dot-prefixed, so the
+    #: package's own file sync (which skips dot files) leaves it alone.
+    _WEIGHTS_SHA_MEMO = ".weights_sha256.json"
+
+    async def _served_model_identity(
+        self, package, newest_version: Optional[str] = None
+    ) -> dict:
+        """The artifact version, RDF version and each weights file's sha256.
+
+        Read from the package that is about to run, never from the request, so
+        it reports what actually served the call. A weights ``source`` that is
+        a URL (not a file in the package) is reported with the RDF's declared
+        sha256 and ``"local": False``.
+        """
+        package_dir = Path(package.package_path)
+        text = await asyncio.to_thread(Path(package.source).read_text)
+        rdf = await asyncio.to_thread(yaml.safe_load, text) or {}
+        memo_path = package_dir / self._WEIGHTS_SHA_MEMO
+
+        def _hash_all() -> dict:
+            try:
+                memo = json.loads(memo_path.read_text())
+            except (OSError, ValueError):
+                memo = {}
+            weights = {}
+            for fmt, entry in (rdf.get("weights") or {}).items():
+                if not isinstance(entry, dict):
+                    continue
+                source = str(entry.get("source") or "")
+                local = package_dir / source
+                if not source or "://" in source or not local.is_file():
+                    weights[fmt] = {
+                        "source": source,
+                        "sha256": entry.get("sha256"),
+                        "local": False,
+                    }
+                    continue
+                st = local.stat()
+                stamp = [st.st_size, st.st_mtime]
+                cached = memo.get(source)
+                if not (isinstance(cached, dict) and cached.get("stamp") == stamp):
+                    cached = {"stamp": stamp, "sha256": self._sha256_file(local)}
+                    memo[source] = cached
+                weights[fmt] = {
+                    "source": source,
+                    "sha256": cached["sha256"],
+                    "local": True,
+                }
+            try:
+                memo_path.write_text(json.dumps(memo))
+            except OSError:
+                pass
+            return weights
+
+        weights = await asyncio.to_thread(_hash_all)
+        name = getattr(package, "hypha_version", None) or newest_version
+        return {
+            "hypha_version": name,
+            **(
+                {}
+                if name
+                else {"hypha_version_reason": "not checked: staged, or cache='reuse'"}
+            ),
+            "rdf_version": rdf_version(text),
+            "weights": weights,
+        }
 
     @staticmethod
     def _sha256_file(path: Path) -> str:
@@ -3305,6 +3386,10 @@ class EntryDeployment:
             False,
             description="Whether to get RDF from the staged version of the model (True) or the committed version (False)",
         ),
+        model_version: Optional[str] = Field(
+            None,
+            description="Read the RDF of this committed version instead of the latest: the artifact's version name ('v0', exact and recommended) or the model's own version ('0.1.0', refused with the candidates listed if several versions carry it). Ignores ``stage``.",
+        ),
     ) -> Dict[str, Union[str, int, float, List, Dict]]:
         """
         Retrieve the Resource Description Framework (RDF) metadata for a bioimage.io model.
@@ -3318,7 +3403,15 @@ class EntryDeployment:
             RuntimeError: If download fails
         """
         model_id = self._normalize_model_id(model_id)
-        logger.info(f"📋 Downloading RDF for model '{model_id}' (stage={stage}).")
+        hypha_version = None
+        if model_version:
+            hypha_version = (
+                await self.model_cache.resolve_version(model_id, model_version)
+            )["hypha_version"]
+        logger.info(
+            f"📋 Downloading RDF for model '{model_id}' (stage={stage}, "
+            f"version={hypha_version or 'latest'})."
+        )
 
         # Prefer the new ``bioimageio.yaml`` name; fall back to legacy ``rdf.yaml``.
         response = None
@@ -3328,9 +3421,9 @@ class EntryDeployment:
                 f"{self.server_url}/bioimage-io/artifacts/{model_id}/files/{rdf_name}"
             )
             response = await self.model_cache._get_url_with_retry(
-                rdf_url, params={"stage": str(stage).lower()}
+                rdf_url, params=artifact_params(stage, hypha_version)
             )
-            if response.status_code == 404 and stage:
+            if response.status_code == 404 and stage and not hypha_version:
                 # If staged version doesn't exist, try with stage=false
                 logger.warning(
                     f"⚠️ Staged RDF not found for model '{model_id}', trying committed version..."
@@ -3472,7 +3565,22 @@ class EntryDeployment:
         fully-qualified id would repeat it and 404 as a bare "File not found".
         """
         prefix = f"{self._MODELS_WORKSPACE}/"
-        return model_id[len(prefix) :] if model_id.startswith(prefix) else model_id
+        model_id = model_id[len(prefix) :] if model_id.startswith(prefix) else model_id
+        # The id is pasted into the artifact URL PATH. A '?' or '#' there turns
+        # the rest of the URL into a query or fragment: measured on 2.11.29,
+        # get_model_rdf('idealistic-eagle?version=v0') fetched the artifact's
+        # JSON record instead of its RDF and returned it as an RDF with no
+        # version and no weights, without raising. ':' and '@' are what a
+        # caller writes when they mean a version, which is model_version.
+        bad = sorted({c for c in model_id if c in "?#:@%" or c.isspace()})
+        if bad:
+            raise ValueError(
+                f"Model id {model_id!r} contains {', '.join(repr(c) for c in bad)}, "
+                "which a model id never does. Give the bare alias "
+                "('affable-shark'); to choose a version, pass model_version="
+                "'v0' or the model's own version ('0.1.0')."
+            )
+        return model_id
 
     @staticmethod
     def _rdf_file_source(field: Any) -> Optional[str]:
@@ -3530,6 +3638,10 @@ class EntryDeployment:
             "and bypasses cached test results; 'reuse' trusts the local cache "
             "as-is with no freshness round-trip. A cached report that records a "
             "run which did not happen is re-derived regardless of this setting.",
+        ),
+        model_version: Optional[str] = Field(
+            None,
+            description="Test this committed version of the model instead of the latest: the artifact's version name ('v0', exact and recommended) or the model's own version ('0.1.0', refused with the candidates listed if several versions carry it). An unknown version is refused, never substituted. A pinned test is returned to the caller only: it is never published, and it never reuses a published report, because the collection holds one report per model, for its latest version. Cannot be combined with stage=True. What ran is reported under ``provenance.model`` in the report.",
         ),
         context=None,
     ) -> str:
@@ -3602,6 +3714,18 @@ class EntryDeployment:
             returned via ``get_test_status``.
         """
         model_id = self._normalize_model_id(model_id)
+        # Resolved BEFORE anything is queued, so an unknown version is the
+        # caller's error now, not a failed run later.
+        resolved_version = None
+        if model_version:
+            if stage:
+                raise ValueError(
+                    "model_version names a committed version, so it cannot be "
+                    "combined with stage=True (which tests the staged edits)."
+                )
+            resolved_version = await self.model_cache.resolve_version(
+                model_id, model_version
+            )
 
         # Resolve the default (None) env from the model's prior report for the
         # matching slot: a model last tested in its custom env re-tests custom,
@@ -3632,6 +3756,8 @@ class EntryDeployment:
                     custom_environment=custom_environment,
                     cache=cache,
                     caller=caller,
+                    resolved_version=resolved_version,
+                    requested_version=model_version or None,
                 )
                 self._update_test_job(job, state="completed", result=report)
             except Exception as exc:
@@ -3654,6 +3780,8 @@ class EntryDeployment:
         custom_environment: bool,
         cache: str,
         caller: Optional[Dict[str, Any]] = None,
+        resolved_version: Optional[Dict[str, str]] = None,
+        requested_version: Optional[str] = None,
     ) -> dict:
         """Run the full test pipeline for a scheduled run and return the report.
 
@@ -3694,11 +3822,16 @@ class EntryDeployment:
 
         self._update_test_job(job, state="model_download")
         # Get model package with access tracking
+        pinned_version = (resolved_version or {}).get("hypha_version")
+        # Only for the record: which version an unpinned test is about to fetch.
+        newest = None if stage else (model_artifact.get("versions") or [None])[-1]
+        newest_version = newest.get("version") if isinstance(newest, dict) else newest
         package = await self.model_cache.get_model_package(
             model_id=model_id,
             stage=stage,
             allow_unpublished=True,
             cache=cache,
+            **({"version": pinned_version} if pinned_version else {}),
         )
 
         # Silent fallback: models that declare no custom env yaml (no
@@ -3819,7 +3952,14 @@ class EntryDeployment:
 
             # Fall back to the published report in the collection when the
             # local cache is absent (evicted / fresh package download).
-            if should_run_test and cache != "skip" and not local_report_stale:
+            # A pinned run never reuses the collection's report: that report
+            # is for the latest version, not the one asked for.
+            if (
+                should_run_test
+                and cache != "skip"
+                and not local_report_stale
+                and not pinned_version
+            ):
                 model_alias = model_id.rsplit("/", 1)[-1]
                 published = await self._read_published_report(model_alias, stage)
                 if published and self._report_is_current(
@@ -3880,7 +4020,10 @@ class EntryDeployment:
                     # to be real. If the second run fails too we publish it, but
                     # do not trust it as the cached answer: a wedged GPU node
                     # fails both attempts identically.
-                    if self._compute_report_score(test_report) == 0.0:
+                    if (
+                        self._compute_report_score(test_report) == 0.0
+                        and not pinned_version
+                    ):
                         prior = await self._read_published_report(
                             model_id.rsplit("/", 1)[-1], stage
                         )
@@ -4056,7 +4199,13 @@ class EntryDeployment:
             # the model is broken. Publishing it would overwrite the model's
             # durable public verdict with an artefact of our infrastructure.
             published = False
-            if not report_is_trustworthy:
+            if pinned_version:
+                logger.info(
+                    f"📌 Not publishing the report for '{model_id}': it tests "
+                    f"pinned version {pinned_version!r}, and the collection "
+                    "holds the latest version's report. Returned to the caller."
+                )
+            elif not report_is_trustworthy:
                 logger.warning(
                     f"⚠️ Not publishing the fallback report for '{model_id}': "
                     "the test did not run, so it is not a verdict on the model."
@@ -4071,6 +4220,26 @@ class EntryDeployment:
             else:
                 published = await self._upload_test_report(model_id, stage, test_report)
             test_report["published"] = published
+
+        # What ran, read off the package that was tested: the same shape as
+        # infer's ``provenance`` (RDF version and each weights file's sha256).
+        try:
+            test_report["provenance"] = {
+                "model": {
+                    "model_id": model_id,
+                    "requested_version": requested_version,
+                    "hypha_version": pinned_version,
+                    "rdf_version": (resolved_version or {}).get("rdf_version"),
+                    **await self._served_model_identity(
+                        package, None if cache == "reuse" else newest_version
+                    ),
+                }
+            }
+        except Exception as ident_error:  # pragma: no cover - defensive
+            logger.warning(
+                f"⚠️ Could not read the tested model identity for '{model_id}': "
+                f"{type(ident_error).__name__}: {ident_error}"
+            )
 
         return test_report
 
@@ -4607,7 +4776,9 @@ class EntryDeployment:
         logger.info(f"✅ Presigned upload URL generated for '{file_path}'.")
         return {"upload_url": upload_url, "file_path": file_path}
 
-    async def _read_rdf_for_preflight(self, model_id: str) -> tuple:
+    async def _read_rdf_for_preflight(
+        self, model_id: str, model_version: Optional[str] = None
+    ) -> tuple:
         """Read the RDF the two ``infer`` pre-checks share. Returns
         ``(model_rdf, checks_skipped)``.
 
@@ -4634,7 +4805,13 @@ class EntryDeployment:
             attempts += 1
             try:
                 model_rdf = await asyncio.wait_for(
-                    self.get_model_rdf(model_id=model_id),
+                    (
+                        self.get_model_rdf(
+                            model_id=model_id, model_version=model_version
+                        )
+                        if model_version
+                        else self.get_model_rdf(model_id=model_id)
+                    ),
                     timeout=attempt_timeout,
                 )
                 if not isinstance(model_rdf, dict):
@@ -4970,6 +5147,10 @@ class EntryDeployment:
             "RECOMMENDED FOR HTTP CALLERS: a raw ndarray cannot be JSON-encoded, so over the HTTP route an inline array result fails to encode; this flag is the documented way to get a result you can fetch. The service cannot tell an HTTP caller from an RPC one, so it cannot do this for you. "
             "Leaving it False returns small arrays inline, unchanged. A result that would not fit in ONE RPC message is returned as URLs regardless of this flag, because an inline result that large does not come back over the RPC transport at all. The limit is hypha_rpc's: a message is sent whole only up to CHUNK_SIZE + 1024 = 263,168 bytes, and the encoded result has to fit inside that along with the message frame.",
         ),
+        model_version: Optional[str] = Field(
+            None,
+            description="Run this committed version of the model instead of the latest: the artifact's version name ('v0', exact and recommended) or the model's own version ('0.1.0', refused with the candidates listed if several versions carry it). An unknown version is refused, never substituted. Whatever ran is reported under ``provenance.model`` in get_infer_status.",
+        ),
     ) -> str:
         """
         Submit an inference request and return a ``request_id`` immediately.
@@ -5030,7 +5211,18 @@ class EntryDeployment:
                 provided but the resource does not exist or has expired.
         """
         model_id = self._normalize_model_id(model_id)
-        logger.info(f"🤖 Queuing inference for model '{model_id}'...")
+        # Resolved BEFORE anything is queued, so an unknown version is the
+        # caller's error now, not a failed job later.
+        resolved_version = None
+        if model_version:
+            resolved_version = await self.model_cache.resolve_version(
+                model_id, model_version
+            )
+        hypha_version = (resolved_version or {}).get("hypha_version")
+        logger.info(
+            f"🤖 Queuing inference for model '{model_id}' "
+            f"(version={hypha_version or 'latest'})..."
+        )
 
         # Resolve any URL or temporary file path strings to numpy
         # arrays BEFORE handing off — matches the user's spec ("save
@@ -5091,7 +5283,11 @@ class EntryDeployment:
         # (1,2,256,256) crop, all three inside one ~5-minute window. So the read is
         # retried once, and when BOTH attempts fail the fact is recorded on the job
         # and surfaced by ``get_infer_status`` as ``checks_skipped``.
-        model_rdf, checks_skipped = await self._read_rdf_for_preflight(model_id)
+        model_rdf, checks_skipped = await (
+            self._read_rdf_for_preflight(model_id, model_version=hypha_version)
+            if hypha_version
+            else self._read_rdf_for_preflight(model_id)
+        )
         if isinstance(model_rdf, dict) and not (
             default_blocksize_parameter is not None or _rdf_is_cellpose(model_rdf)
         ):
@@ -5123,7 +5319,15 @@ class EntryDeployment:
         # 38.5 s for naked-rabbit, after the queue wait, with the cause buried
         # in a wrapped stderr tail. Refusing here costs none of
         # that and names what the user can do instead.
-        unservable_error = await self._unservable_environment_error(model_id, model_rdf)
+        # Both sources of this refusal describe the LATEST version (its test
+        # report, and a record keyed by model id), so they say nothing about a
+        # pinned older one. Skipped when pinned: it fails open, like the RDF
+        # pre-check above, rather than refusing one version for another's fault.
+        unservable_error = (
+            None
+            if hypha_version
+            else await self._unservable_environment_error(model_id, model_rdf)
+        )
         if unservable_error:
             logger.info(
                 f"⛔ Refusing inference for '{model_id}' before queueing: "
@@ -5138,6 +5342,19 @@ class EntryDeployment:
         # the caller's first poll still serves the fact that nothing was checked.
         if checks_skipped:
             job["checks_skipped"] = checks_skipped
+        job["provenance"] = {
+            "model": {
+                "model_id": model_id,
+                "requested_version": model_version or None,
+                "hypha_version": hypha_version,
+                "rdf_version": (resolved_version or {}).get("rdf_version"),
+                **(
+                    {}
+                    if hypha_version
+                    else {"hypha_version_reason": "the model was not fetched yet"}
+                ),
+            }
+        }
         request_id = job["job_id"]
         request_dir = self._inference_dir / request_id
         input_dir = request_dir / "input"
@@ -5169,6 +5386,7 @@ class EntryDeployment:
                 default_blocksize_parameter=default_blocksize_parameter,
                 sample_id=sample_id,
                 cache=cache,
+                model_version=hypha_version,
                 overrides={
                     "preprocessing": preprocessing or {},
                     "postprocessing": postprocessing or {},
@@ -5358,6 +5576,7 @@ class EntryDeployment:
         sample_id: Optional[str],
         cache: str,
         overrides: Dict[str, Dict[str, Optional[dict]]],
+        model_version: Optional[str] = None,
     ) -> None:
         """Background inference driver — model download → runtime dispatch.
 
@@ -5388,8 +5607,26 @@ class EntryDeployment:
                 stage=False,
                 allow_unpublished=False,
                 cache=cache,
+                **({"version": model_version} if model_version else {}),
             )
             async with package:
+                # What ran, read off the package that is about to run: the RDF's
+                # own version and the sha256 of each weights file on disk.
+                try:
+                    provenance = dict(job.get("provenance") or {})
+                    asked = dict(provenance.get("model") or {"model_id": model_id})
+                    asked.pop("hypha_version_reason", None)
+                    provenance["model"] = {
+                        **asked,
+                        **await self._served_model_identity(package),
+                    }
+                    job["provenance"] = provenance
+                    await self._persist_infer_job(job)
+                except Exception as ident_error:  # pragma: no cover - defensive
+                    logger.warning(
+                        f"⚠️ Could not read the served model identity for "
+                        f"{request_id!r}: {type(ident_error).__name__}: {ident_error}"
+                    )
                 logger.info(
                     f"📍 Model source for request {request_id!r}: "
                     f"{package.source} "
@@ -5443,9 +5680,12 @@ class EntryDeployment:
             # bookkeeping cannot change what the caller is told about their own
             # run, which is already decided.
             try:
-                await self._note_unservable_environment(
-                    model_id, failed_rdf_path, failed_remote_modified, str(exc)
-                )
+                # Never for a pinned version: the record is keyed by model id
+                # and is read as a verdict on the LATEST version.
+                if not model_version:
+                    await self._note_unservable_environment(
+                        model_id, failed_rdf_path, failed_remote_modified, str(exc)
+                    )
             except Exception as note_error:  # pragma: no cover - defensive
                 logger.warning(
                     f"⚠️ Could not record the environment failure for "
@@ -5671,7 +5911,28 @@ class EntryDeployment:
                 "attempts": int,
                 "seconds":  float,  # total across attempts
               },
+              "provenance": {       # what produced the result
+                "model": {
+                  "model_id":          str,
+                  "requested_version": str | None,  # ``model_version`` as passed
+                  "hypha_version":     str | None,  # artifact version that ran;
+                                      # None, with ``hypha_version_reason``, if
+                                      # cache="reuse" skipped the look-up
+                  "rdf_version":       str | None,  # the model's own version
+                  "weights": {      # per weights format the model ships
+                    "<format>": {"source": str, "sha256": str, ...},
+                  },                # present once the model is on disk
+                },
+              },
             }
+
+        To repeat a result, pass ``provenance.model.hypha_version`` as
+        ``model_version`` and compare the weights' sha256: a version name can
+        move if somebody deletes a version. ``rdf_version`` is information only,
+        because several versions of a model may carry the same one.
+
+        ``provenance`` is top level, never inside ``result``. Save it with the
+        result if you need it later: it is kept only as long as the job is.
 
         ``checks_skipped`` is **absent** on the normal path and is never nested
         inside ``result``. ``infer`` pre-checks two things before queueing — that
