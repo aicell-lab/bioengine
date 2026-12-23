@@ -46,6 +46,7 @@ from model_cache import BioimageioPackage, ModelCache
 from model_cache.cache import (
     artifact_params,
     is_artifact_absent,
+    rdf_version,
     unknown_model_error,
 )
 from runtime import (
@@ -2597,8 +2598,10 @@ class EntryDeployment:
     #: package's own file sync (which skips dot files) leaves it alone.
     _WEIGHTS_SHA_MEMO = ".weights_sha256.json"
 
-    async def _served_model_identity(self, package) -> dict:
-        """The RDF version and each weights file's sha256, as on disk.
+    async def _served_model_identity(
+        self, package, newest_version: Optional[str] = None
+    ) -> dict:
+        """The artifact version, RDF version and each weights file's sha256.
 
         Read from the package that is about to run, never from the request, so
         it reports what actually served the call. A weights ``source`` that is
@@ -2606,9 +2609,8 @@ class EntryDeployment:
         sha256 and ``"local": False``.
         """
         package_dir = Path(package.package_path)
-        rdf = await asyncio.to_thread(
-            lambda: yaml.safe_load(Path(package.source).read_text()) or {}
-        )
+        text = await asyncio.to_thread(Path(package.source).read_text)
+        rdf = await asyncio.to_thread(yaml.safe_load, text) or {}
         memo_path = package_dir / self._WEIGHTS_SHA_MEMO
 
         def _hash_all() -> dict:
@@ -2647,9 +2649,15 @@ class EntryDeployment:
             return weights
 
         weights = await asyncio.to_thread(_hash_all)
-        version = rdf.get("version")
+        name = getattr(package, "hypha_version", None) or newest_version
         return {
-            "rdf_version": None if version is None else str(version),
+            "hypha_version": name,
+            **(
+                {}
+                if name
+                else {"hypha_version_reason": "not checked: staged, or cache='reuse'"}
+            ),
+            "rdf_version": rdf_version(text),
             "weights": weights,
         }
 
@@ -3380,7 +3388,7 @@ class EntryDeployment:
         ),
         model_version: Optional[str] = Field(
             None,
-            description="Read the RDF of this committed version instead of the latest: the artifact's version name ('v0') or the model's own version ('0.1.0'). Ignores ``stage``.",
+            description="Read the RDF of this committed version instead of the latest: the artifact's version name ('v0', exact and recommended) or the model's own version ('0.1.0', refused with the candidates listed if several versions carry it). Ignores ``stage``.",
         ),
     ) -> Dict[str, Union[str, int, float, List, Dict]]:
         """
@@ -3613,10 +3621,6 @@ class EntryDeployment:
             description="Unique identifier of the bioimage.io model to test, either the "
             "bare alias ('ambitious-ant') or fully qualified ('bioimage-io/ambitious-ant')",
         ),
-        model_version: Optional[str] = Field(
-            None,
-            description="Test this committed version of the model instead of the latest: the artifact's version name ('v0') or the model's own version ('0.1.0'). An unknown version is refused, never substituted. A pinned test is returned to the caller only: it is never published, and it never reuses a published report, because the collection holds one report per model, for its latest version. Cannot be combined with stage=True. What ran is reported under ``provenance.model`` in the report.",
-        ),
         stage: Optional[bool] = Field(
             False,
             description="Whether to test the staged version of the model (True) or the committed version (False). The report is published to the matching slot: staged/ or published/.",
@@ -3634,6 +3638,10 @@ class EntryDeployment:
             "and bypasses cached test results; 'reuse' trusts the local cache "
             "as-is with no freshness round-trip. A cached report that records a "
             "run which did not happen is re-derived regardless of this setting.",
+        ),
+        model_version: Optional[str] = Field(
+            None,
+            description="Test this committed version of the model instead of the latest: the artifact's version name ('v0', exact and recommended) or the model's own version ('0.1.0', refused with the candidates listed if several versions carry it). An unknown version is refused, never substituted. A pinned test is returned to the caller only: it is never published, and it never reuses a published report, because the collection holds one report per model, for its latest version. Cannot be combined with stage=True. What ran is reported under ``provenance.model`` in the report.",
         ),
         context=None,
     ) -> str:
@@ -3815,6 +3823,9 @@ class EntryDeployment:
         self._update_test_job(job, state="model_download")
         # Get model package with access tracking
         pinned_version = (resolved_version or {}).get("hypha_version")
+        # Only for the record: which version an unpinned test is about to fetch.
+        newest = None if stage else (model_artifact.get("versions") or [None])[-1]
+        newest_version = newest.get("version") if isinstance(newest, dict) else newest
         package = await self.model_cache.get_model_package(
             model_id=model_id,
             stage=stage,
@@ -4219,7 +4230,9 @@ class EntryDeployment:
                     "requested_version": requested_version,
                     "hypha_version": pinned_version,
                     "rdf_version": (resolved_version or {}).get("rdf_version"),
-                    **await self._served_model_identity(package),
+                    **await self._served_model_identity(
+                        package, None if cache == "reuse" else newest_version
+                    ),
                 }
             }
         except Exception as ident_error:  # pragma: no cover - defensive
@@ -5093,10 +5106,6 @@ class EntryDeployment:
             None,
             description='Preferred model weights format ("pytorch_state_dict", "torchscript", "onnx", "tensorflow_saved_model"). If None, automatically selects best available.',
         ),
-        model_version: Optional[str] = Field(
-            None,
-            description="Run this committed version of the model instead of the latest: the artifact's version name ('v0') or the model's own version ('0.1.0'). An unknown version is refused, never substituted. Whatever ran is reported under ``provenance.model`` in get_infer_status.",
-        ),
         default_blocksize_parameter: Optional[int] = Field(
             None,
             description="Override default tiling block size for memory management. Larger values use more memory but may be faster. Only applicable for models supporting tiled inference.",
@@ -5137,6 +5146,10 @@ class EntryDeployment:
             description="If True, each array in the output is saved to a .npy file in S3 and the output value is a presigned download URL (str) instead of the raw np.ndarray. The URL is valid for 1 hour and is RE-SIGNED automatically if you poll after it expires, so a long-lived poll loop keeps working. "
             "RECOMMENDED FOR HTTP CALLERS: a raw ndarray cannot be JSON-encoded, so over the HTTP route an inline array result fails to encode; this flag is the documented way to get a result you can fetch. The service cannot tell an HTTP caller from an RPC one, so it cannot do this for you. "
             "Leaving it False returns small arrays inline, unchanged. A result that would not fit in ONE RPC message is returned as URLs regardless of this flag, because an inline result that large does not come back over the RPC transport at all. The limit is hypha_rpc's: a message is sent whole only up to CHUNK_SIZE + 1024 = 263,168 bytes, and the encoded result has to fit inside that along with the message frame.",
+        ),
+        model_version: Optional[str] = Field(
+            None,
+            description="Run this committed version of the model instead of the latest: the artifact's version name ('v0', exact and recommended) or the model's own version ('0.1.0', refused with the candidates listed if several versions carry it). An unknown version is refused, never substituted. Whatever ran is reported under ``provenance.model`` in get_infer_status.",
         ),
     ) -> str:
         """
@@ -5335,6 +5348,11 @@ class EntryDeployment:
                 "requested_version": model_version or None,
                 "hypha_version": hypha_version,
                 "rdf_version": (resolved_version or {}).get("rdf_version"),
+                **(
+                    {}
+                    if hypha_version
+                    else {"hypha_version_reason": "the model was not fetched yet"}
+                ),
             }
         }
         request_id = job["job_id"]
@@ -5596,8 +5614,10 @@ class EntryDeployment:
                 # own version and the sha256 of each weights file on disk.
                 try:
                     provenance = dict(job.get("provenance") or {})
+                    asked = dict(provenance.get("model") or {"model_id": model_id})
+                    asked.pop("hypha_version_reason", None)
                     provenance["model"] = {
-                        **(provenance.get("model") or {"model_id": model_id}),
+                        **asked,
                         **await self._served_model_identity(package),
                     }
                     job["provenance"] = provenance
@@ -5895,7 +5915,9 @@ class EntryDeployment:
                 "model": {
                   "model_id":          str,
                   "requested_version": str | None,  # ``model_version`` as passed
-                  "hypha_version":     str | None,  # artifact version, if pinned
+                  "hypha_version":     str | None,  # artifact version that ran;
+                                      # None, with ``hypha_version_reason``, if
+                                      # cache="reuse" skipped the look-up
                   "rdf_version":       str | None,  # the model's own version
                   "weights": {      # per weights format the model ships
                     "<format>": {"source": str, "sha256": str, ...},
@@ -5903,6 +5925,11 @@ class EntryDeployment:
                 },
               },
             }
+
+        To repeat a result, pass ``provenance.model.hypha_version`` as
+        ``model_version`` and compare the weights' sha256: a version name can
+        move if somebody deletes a version. ``rdf_version`` is information only,
+        because several versions of a model may carry the same one.
 
         ``provenance`` is top level, never inside ``result``. Save it with the
         result if you need it later: it is kept only as long as the job is.
