@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
 import logging
 import re
 import subprocess
@@ -1083,6 +1085,114 @@ async def describe_artifact_state(
     )
 
 
+# Files of a version downloaded at once to hash them, and attempts per file.
+_SNAPSHOT_CONCURRENCY = 16
+_SNAPSHOT_ATTEMPTS = 3
+
+
+async def list_version_files(
+    artifact_manager: ObjectProxy, artifact_id: str, version: str
+) -> Dict[str, Optional[int]]:
+    """
+    List every file of ONE version of an artifact, as ``{path: size}``.
+
+    ``version`` is required on purpose. Without it Hypha answers for the newest
+    COMMITTED version even while a new one is staged, and acting on that answer
+    is how an upload came to delete files from a published version. Use
+    ``version="stage"`` for the open stage.
+
+    Hypha lists a single directory level, so this walks into subdirectories.
+
+    Args:
+        artifact_manager: Hypha artifact manager service instance
+        artifact_id: The artifact ID
+        version: The version to list, or ``"stage"``
+    """
+    files: Dict[str, Optional[int]] = {}
+    pending = [""]
+    while pending:
+        directory = pending.pop()
+        kwargs = {"dir_path": directory} if directory else {}
+        entries = await artifact_manager.list_files(
+            artifact_id, version=version, **kwargs
+        )
+        for entry in entries:
+            path = f"{directory}/{entry['name']}" if directory else entry["name"]
+            if entry.get("type") == "directory":
+                pending.append(path)
+            else:
+                files[path] = entry.get("size")
+    return files
+
+
+async def snapshot_version(
+    artifact_manager: ObjectProxy, artifact_id: str, version: str
+) -> Dict[str, Optional[str]]:
+    """
+    Read one committed version back as ``{path: sha256}``.
+
+    A file that is listed but still cannot be fetched after a few attempts maps
+    to ``None``. That is not raised, because a version that was already damaged
+    must not block the upload that supersedes it.
+    """
+    paths = list(await list_version_files(artifact_manager, artifact_id, version))
+    if not paths:
+        return {}
+    # A list of paths is answered in one call, which is most of the time saved here.
+    urls = await artifact_manager.get_file(
+        artifact_id, file_path=paths, version=version
+    )
+    limit = asyncio.Semaphore(_SNAPSHOT_CONCURRENCY)
+
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(60.0), follow_redirects=True
+    ) as client:
+
+        async def fetch(path: str) -> str:
+            sha256 = hashlib.sha256()
+            async with client.stream("GET", urls[path]) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    sha256.update(chunk)
+            return sha256.hexdigest()
+
+        async def digest(path: str) -> Tuple[str, Optional[str]]:
+            async with limit:
+                for attempt in range(_SNAPSHOT_ATTEMPTS):
+                    try:
+                        return path, await fetch(path)
+                    except Exception:
+                        await asyncio.sleep(attempt)
+                return path, None
+
+        return dict(await asyncio.gather(*(digest(path) for path in paths)))
+
+
+def describe_snapshot_change(
+    before: Dict[str, Optional[str]], after: Dict[str, Optional[str]]
+) -> str:
+    """
+    Name what differs between two snapshots of one version; empty if nothing does.
+
+    A file that was already unreadable ``before`` has no hash to compare, so only
+    its disappearance counts.
+    """
+    common = [path for path in before if path in after and before[path] is not None]
+    changes = {
+        "missing": set(before) - set(after),
+        "added": set(after) - set(before),
+        "no longer readable": {path for path in common if after[path] is None},
+        "with different content": {
+            path for path in common if after[path] not in (None, before[path])
+        },
+    }
+    return "; ".join(
+        f"{len(paths)} {kind} ({', '.join(sorted(paths))})"
+        for kind, paths in changes.items()
+        if paths
+    )
+
+
 async def create_application_from_files(
     artifact_manager: ObjectProxy,
     files: List[Dict[str, Any]],
@@ -1101,13 +1211,13 @@ async def create_application_from_files(
     When updating an existing artifact, this function will:
     1. Validate the manifest (must have type='ray-serve')
     2. Add 'created_by' field to the manifest with the provided user_id
-    3. Upload all files from the provided files list
-    4. Only if all uploads succeed, remove any files that existed in the artifact
-       before but are not in the new files list
+    3. Upload all files from the provided files list into a new, staged version
+    4. Only if all uploads succeed, remove files an earlier FAILED upload left in
+       that stage, then commit
+    5. Read the previously newest version back and raise if the upload changed it
 
-    This ensures the artifact contains exactly the files specified in the files list,
-    with no orphaned files from previous versions. The removal of old files only
-    happens after all new files are successfully uploaded to prevent data loss.
+    A new version starts empty, so it holds exactly the files in the files list.
+    Files of earlier versions are never touched: committed versions are immutable.
 
     Args:
         artifact_manager: Hypha artifact manager service instance
@@ -1126,7 +1236,8 @@ async def create_application_from_files(
     Raises:
         ValueError: If manifest is missing, invalid, type is not 'ray-serve',
                    or artifact ID format is incorrect
-        RuntimeError: If artifact creation, file upload, or commit fails
+        RuntimeError: If artifact creation, file upload, or commit fails, or if the
+                   previously newest version is not intact after the commit
 
     Example:
         files = [
@@ -1169,17 +1280,39 @@ async def create_application_from_files(
         permissions=permissions,
     )
 
-    # Get existing files if artifact already exists (to remove old files later)
-    existing_files = set()
-    try:
-        files_list = await artifact_manager.list_files(artifact.id)
-        existing_files = {file.name for file in files_list}
+    # Files already in the STAGE, which only a failed earlier upload leaves behind:
+    # `edit(version="new")` starts empty on a clean artifact, but keeps what an open
+    # stage already holds, and those files would be committed with this upload.
+    #
+    # The version must be named. Without it Hypha lists the newest COMMITTED version,
+    # and `remove_file` on a name that is not staged deletes it from that version.
+    # Not caught: an unknown leftover would be published in an immutable version.
+    leftover_files = set(
+        await list_version_files(artifact_manager, artifact.id, "stage")
+    )
+    if leftover_files:
         logger.info(
-            f"Found {len(existing_files)} existing files in artifact '{artifact.id}'"
+            f"The stage of '{artifact.id}' already holds {len(leftover_files)} file(s) "
+            f"from an earlier upload that did not complete"
         )
-    except Exception as e:
-        # Artifact might be new, so no existing files
-        logger.debug(f"Could not list existing files (artifact may be new): {e}")
+
+    # What the newest published version holds, to prove below that it was not touched.
+    previous_version = None
+    if versions_at_stage:
+        published = await artifact_manager.read(artifact.id)
+        previous_version = latest_committed_version({"versions": published.versions})
+    previous_files = {}
+    if previous_version is not None:
+        previous_files = await snapshot_version(
+            artifact_manager, artifact.id, previous_version
+        )
+        unreadable = sorted(p for p, sha in previous_files.items() if sha is None)
+        if unreadable:
+            logger.warning(
+                f"{len(unreadable)} file(s) of '{artifact.id}' version "
+                f"'{previous_version}' could not be read BEFORE this upload: "
+                f"{', '.join(unreadable)}"
+            )
 
     # Upload all files - track success
     new_files = set()
@@ -1226,12 +1359,13 @@ async def create_application_from_files(
             f"{_collision_hint(upload_errors)}"
         )
 
-    # Only remove old files if all new files were successfully uploaded
-    files_to_remove = existing_files - new_files
+    # Only names listed in the stage: removing any other name would reach through to
+    # the newest committed version.
+    files_to_remove = leftover_files - new_files
     removal_errors = []
     if files_to_remove:
         logger.info(
-            f"Removing {len(files_to_remove)} old files that are no longer present"
+            f"Removing {len(files_to_remove)} staged file(s) that are not in this upload"
         )
         for file_name in files_to_remove:
             try:
@@ -1249,7 +1383,7 @@ async def create_application_from_files(
     #
     # This used to log "Continuing anyway..." at WARNING and commit regardless. A committed
     # artifact version is IMMUTABLE and is exactly what a deploy runs, so that published a
-    # version holding a mix of this upload's files and leftovers from the previous one —
+    # version holding a mix of this upload's files and leftovers from an earlier one —
     # permanently, under a version string that will never again mean anything else. A warning
     # is not a remedy for a thing that cannot be undone.
     #
@@ -1284,5 +1418,29 @@ async def create_application_from_files(
         version=application_manifest.get("version"),
         logger=logger,
     )
+
+    # A committed version is what a pinned deploy runs, so an upload that altered one
+    # must not report success. The new version is already published at this point, and
+    # the message says so.
+    if previous_version is not None:
+        published_note = (
+            f"'{artifact.id}' version '{application_manifest.get('version')}' was "
+            f"published, but the previously newest version '{previous_version}'"
+        )
+        try:
+            files_now = await snapshot_version(
+                artifact_manager, artifact.id, previous_version
+            )
+        except Exception as e:
+            raise RuntimeError(
+                f"{published_note} could not be read back, so whether it is intact is "
+                f"UNKNOWN: {e}. Check its files; do not repeat this upload."
+            )
+        change = describe_snapshot_change(previous_files, files_now)
+        if change:
+            raise RuntimeError(
+                f"{published_note} is not what it was before this upload: {change}. "
+                f"Do not deploy '{previous_version}' until those files are restored."
+            )
 
     return artifact.id
