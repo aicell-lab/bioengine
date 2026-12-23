@@ -1089,6 +1089,10 @@ async def describe_artifact_state(
 _SNAPSHOT_CONCURRENCY = 16
 _SNAPSHOT_ATTEMPTS = 3
 
+# Entries asked for per listing. The server cuts a listing at its ``limit`` (1000 by
+# default) without saying so, so a full page means there may be another.
+_LIST_PAGE_SIZE = 1000
+
 
 async def list_version_files(
     artifact_manager: ObjectProxy, artifact_id: str, version: str
@@ -1101,7 +1105,8 @@ async def list_version_files(
     is how an upload came to delete files from a published version. Use
     ``version="stage"`` for the open stage.
 
-    Hypha lists a single directory level, so this walks into subdirectories.
+    Hypha lists a single directory level, in pages, so this walks into
+    subdirectories and reads every page.
 
     Args:
         artifact_manager: Hypha artifact manager service instance
@@ -1113,9 +1118,18 @@ async def list_version_files(
     while pending:
         directory = pending.pop()
         kwargs = {"dir_path": directory} if directory else {}
-        entries = await artifact_manager.list_files(
-            artifact_id, version=version, **kwargs
-        )
+        entries = []
+        while True:
+            page = await artifact_manager.list_files(
+                artifact_id,
+                version=version,
+                limit=_LIST_PAGE_SIZE,
+                offset=len(entries),
+                **kwargs,
+            )
+            entries.extend(page)
+            if len(page) < _LIST_PAGE_SIZE:
+                break
         for entry in entries:
             path = f"{directory}/{entry['name']}" if directory else entry["name"]
             if entry.get("type") == "directory":
@@ -1174,16 +1188,17 @@ def describe_snapshot_change(
     """
     Name what differs between two snapshots of one version; empty if nothing does.
 
-    A file that was already unreadable ``before`` has no hash to compare, so only
-    its disappearance counts.
+    A file without a hash in either snapshot could not be read, which does not show
+    that it changed, so only its disappearance counts.
     """
-    common = [path for path in before if path in after and before[path] is not None]
+    common = set(before) & set(after)
     changes = {
         "missing": set(before) - set(after),
         "added": set(after) - set(before),
-        "no longer readable": {path for path in common if after[path] is None},
         "with different content": {
-            path for path in common if after[path] not in (None, before[path])
+            path
+            for path in common
+            if None not in (before[path], after[path]) and before[path] != after[path]
         },
     }
     return "; ".join(
@@ -1286,33 +1301,52 @@ async def create_application_from_files(
     #
     # The version must be named. Without it Hypha lists the newest COMMITTED version,
     # and `remove_file` on a name that is not staged deletes it from that version.
-    # Not caught: an unknown leftover would be published in an immutable version.
-    leftover_files = set(
-        await list_version_files(artifact_manager, artifact.id, "stage")
-    )
+    # A failure here stops the upload: an unknown leftover would be published in an
+    # immutable version, and an unread previous version could not be checked below.
+    previous_version = None
+    previous_files = {}
+    reading = "the files already staged"
+    try:
+        leftover_files = set(
+            await list_version_files(artifact_manager, artifact.id, "stage")
+        )
+        # What the newest published version holds, to prove below that it was not
+        # touched.
+        if versions_at_stage:
+            reading = "the newest published version"
+            published = await artifact_manager.read(artifact.id)
+            previous_version = latest_committed_version(
+                {"versions": published.versions}
+            )
+        if previous_version is not None:
+            previous_files = await snapshot_version(
+                artifact_manager, artifact.id, previous_version
+            )
+    except Exception as e:
+        state = await describe_artifact_state(
+            artifact_manager=artifact_manager,
+            artifact_id=artifact.id,
+            versions_at_stage=versions_at_stage,
+            logger=logger,
+        )
+        raise RuntimeError(
+            f"Upload of '{artifact.id}' stopped before any file was uploaded, because "
+            f"{reading} could not be read: {e}. The stage it opened is still OPEN; "
+            f"uploading again uses it. {state}"
+        )
     if leftover_files:
         logger.info(
             f"The stage of '{artifact.id}' already holds {len(leftover_files)} file(s) "
             f"from an earlier upload that did not complete"
         )
 
-    # What the newest published version holds, to prove below that it was not touched.
-    previous_version = None
-    if versions_at_stage:
-        published = await artifact_manager.read(artifact.id)
-        previous_version = latest_committed_version({"versions": published.versions})
-    previous_files = {}
-    if previous_version is not None:
-        previous_files = await snapshot_version(
-            artifact_manager, artifact.id, previous_version
+    unreadable = sorted(path for path, sha in previous_files.items() if sha is None)
+    if unreadable:
+        logger.warning(
+            f"{len(unreadable)} file(s) of '{artifact.id}' version "
+            f"'{previous_version}' could not be read BEFORE this upload: "
+            f"{', '.join(unreadable)}"
         )
-        unreadable = sorted(p for p, sha in previous_files.items() if sha is None)
-        if unreadable:
-            logger.warning(
-                f"{len(unreadable)} file(s) of '{artifact.id}' version "
-                f"'{previous_version}' could not be read BEFORE this upload: "
-                f"{', '.join(unreadable)}"
-            )
 
     # Upload all files - track success
     new_files = set()
@@ -1427,20 +1461,37 @@ async def create_application_from_files(
             f"'{artifact.id}' version '{application_manifest.get('version')}' was "
             f"published, but the previously newest version '{previous_version}'"
         )
+        error = None
+        files_now = {}
         try:
             files_now = await snapshot_version(
                 artifact_manager, artifact.id, previous_version
             )
         except Exception as e:
-            raise RuntimeError(
-                f"{published_note} could not be read back, so whether it is intact is "
-                f"UNKNOWN: {e}. Check its files; do not repeat this upload."
-            )
-        change = describe_snapshot_change(previous_files, files_now)
+            error = str(e)
+        change = (
+            describe_snapshot_change(previous_files, files_now) if not error else ""
+        )
+        # Readable before the upload and not now: an outage looks exactly like this, so
+        # it is not reported as a change.
+        lost = sorted(
+            path
+            for path, sha in previous_files.items()
+            if sha is not None and path in files_now and files_now[path] is None
+        )
+        if lost:
+            error = f"{len(lost)} file(s) could not be read back: {', '.join(lost)}"
         if change:
             raise RuntimeError(
                 f"{published_note} is not what it was before this upload: {change}. "
                 f"Do not deploy '{previous_version}' until those files are restored."
+                + (f" Besides, {error}." if error else "")
+            )
+        if error:
+            raise RuntimeError(
+                f"{published_note} could not be read back completely, so whether it is "
+                f"intact is UNKNOWN: {error}. Nothing was seen to have changed. Check "
+                f"its files again later; do not repeat this upload."
             )
 
     return artifact.id

@@ -8,7 +8,8 @@ committed version, and ``remove_file`` on a name that is not staged removes it f
 ``_Hypha`` below models what was measured against a live server in a throwaway workspace:
 
   * ``list_files`` with no version lists the newest COMMITTED version, also while staged, and
-    ``version="stage"`` lists the stage; both return ONE directory level;
+    ``version="stage"`` lists the stage; both return ONE directory level, and at most ``limit``
+    entries (1000 unless asked otherwise) from ``offset`` on, without saying that it cut;
   * ``edit(version="new")`` starts an empty stage, but keeps the files of a stage that an
     earlier, failed upload left open;
   * ``remove_file`` removes a staged file from the stage only, and falls through to the newest
@@ -80,7 +81,9 @@ class _Hypha:
         self.stage = self.stage or {}
         return _Artifact(artifact_id, [])
 
-    async def list_files(self, artifact_id=None, dir_path=None, version=None, **kw):
+    async def list_files(
+        self, artifact_id=None, dir_path=None, version=None, limit=1000, offset=0
+    ):
         files = self._version(version)
         prefix = f"{dir_path}/" if dir_path else ""
         entries = {}
@@ -92,7 +95,8 @@ class _Hypha:
                     if rest
                     else {"name": name, "type": "file", "size": len(content)}
                 )
-        return [_Entry(entry) for entry in entries.values()]
+        page = list(entries.values())[offset : offset + limit]
+        return [_Entry(entry) for entry in page]
 
     async def put_file(self, artifact_id=None, file_path=None, **kw):
         if file_path in self.fail_put:
@@ -277,11 +281,63 @@ async def test_a_previous_version_that_changed_fails_the_upload(
 
 
 @pytest.mark.asyncio
-async def test_a_file_that_becomes_unreadable_fails_the_upload(published) -> None:
-    published.on_commit = lambda: published.unreadable.add(("1.0.0", "app.py"))
+async def test_an_outage_after_the_commit_is_unknown_not_damage(published) -> None:
+    """Nothing was shown to have changed, and "restore those files" would send someone to
+    overwrite files that are intact."""
+    published.on_commit = lambda: published.unreadable.update(
+        ("1.0.0", path) for path in published.versions["1.0.0"]
+    )
 
-    with pytest.raises(RuntimeError, match=r"1 no longer readable \(app\.py\)"):
+    with pytest.raises(RuntimeError) as raised:
         await _upload(published, "1.1.0", **V1)
+
+    text = str(raised.value)
+    assert "UNKNOWN" in text and "'1.1.0' was published" in text
+    assert "app.py" in text
+    assert "restore" not in text and "not what it was" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_real_change_is_named_even_if_another_file_is_unreadable(
+    published,
+) -> None:
+    def _damage():
+        published.versions["1.0.0"].pop("weights.py")
+        published.unreadable.add(("1.0.0", "app.py"))
+
+    published.on_commit = _damage
+
+    with pytest.raises(RuntimeError) as raised:
+        await _upload(published, "1.1.0", **V1)
+
+    text = str(raised.value)
+    assert "1 missing (weights.py)" in text and "restored" in text
+    assert "could not be read back: app.py" in text
+
+
+@pytest.mark.asyncio
+async def test_the_newest_of_several_versions_is_the_one_compared(published) -> None:
+    """1.0.0 is older than the version an upload can reach, so watching it proves nothing."""
+    published.versions["1.1.0"] = {
+        "manifest.yaml": _manifest("1.1.0").encode(),
+        "helper.py": b"h",
+    }
+    published.on_commit = lambda: published.versions["1.1.0"].pop("helper.py")
+
+    with pytest.raises(RuntimeError, match=r"1 missing \(helper\.py\)"):
+        await _upload(published, "1.2.0", **V1)
+
+
+@pytest.mark.asyncio
+async def test_more_leftovers_than_one_listing_returns_are_all_removed(
+    published,
+) -> None:
+    """The server cuts a listing at 1000 entries and does not say so."""
+    published.stage = {f"old/{i:04d}.py": b"x" for i in range(2300)}
+
+    await _upload(published, "1.1.0", **{"app.py": "one, edited"})
+
+    assert set(published.versions["1.1.0"]) == {"manifest.yaml", "app.py"}
 
 
 @pytest.mark.asyncio
@@ -323,6 +379,28 @@ async def test_an_unreadable_stage_stops_the_upload(published, monkeypatch) -> N
 
     monkeypatch.setattr(published, "list_files", _list)
 
-    with pytest.raises(RuntimeError, match="listing timed out"):
+    with pytest.raises(RuntimeError, match="listing timed out") as raised:
         await _upload(published, "1.1.0", **V1)
+    assert list(published.versions) == ["1.0.0"]
+    assert "stage it opened is still OPEN" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_previous_version_names_the_open_stage(
+    published, monkeypatch
+) -> None:
+    """An open stage makes a pinned deploy resolve to the published version, so whoever gets
+    this error has to be told that one was left behind."""
+
+    async def _down(*a, **kw):
+        raise RuntimeError("get_file timed out")
+
+    monkeypatch.setattr(published, "get_file", _down)
+
+    with pytest.raises(RuntimeError, match="get_file timed out") as raised:
+        await _upload(published, "1.1.0", **V1)
+
+    text = str(raised.value)
+    assert "stage it opened is still OPEN" in text
+    assert "before any file was uploaded" in text
     assert list(published.versions) == ["1.0.0"]
