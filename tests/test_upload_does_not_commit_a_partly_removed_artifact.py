@@ -66,11 +66,6 @@ class _Artifact:
         self.parent_id = parent_id
 
 
-class _File:
-    def __init__(self, name):
-        self.name = name
-
-
 class _FakeArtifactManager:
     """Enough of the Hypha artifact manager for this path, and it RECORDS the calls.
 
@@ -86,7 +81,9 @@ class _FakeArtifactManager:
         # a version history. Every fake here used to return no versions, which for the removal
         # path is a state real Hypha does not produce — and that unrealism is exactly what hid
         # "a version exists" being read as "this attempt published something".
-        self.versions = [{"version": v} for v in versions]
+        self.versions = [
+            {"version": v, "created_at": i} for i, v in enumerate(versions)
+        ]
         self.put_files = []
         self.removed = []
         self.commits = []
@@ -107,8 +104,13 @@ class _FakeArtifactManager:
     async def create(self, *a, **kw):
         return _Artifact("ws/my-app")
 
-    async def list_files(self, artifact_id=None, **kw):
-        return [_File(n) for n in self.existing]
+    async def list_files(self, artifact_id=None, version=None, **kw):
+        # `existing` is what the STAGE already holds. The listing must name a version: this
+        # fake used to answer the same for all of them, which hid that the uploader was
+        # reading, and then deleting from, the published one.
+        assert version is not None, "listed without naming a version"
+        names = self.existing if version == "stage" else []
+        return [{"name": n, "type": "file", "size": 1} for n in names]
 
     async def put_file(self, artifact_id=None, file_path=None, **kw):
         self.put_files.append(file_path)
@@ -180,7 +182,7 @@ async def _upload(manager):
 async def test_a_removal_failure_is_NOT_committed() -> None:
     """The defect: a stale file that could not be removed was published anyway.
 
-    `stale.py` exists on the artifact and is absent from the new file set, so it must go. The
+    `stale.py` is in the stage and is absent from the new file set, so it must go. The
     removal fails. Committing here publishes an immutable version containing both the new files
     and `stale.py`, which is the "committed, mixed artifact" measured in the field — and which
     cannot be corrected afterwards, only superseded.
