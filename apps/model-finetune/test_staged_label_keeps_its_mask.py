@@ -130,7 +130,9 @@ class _Replica:
         # it, and a stub without one would not exercise that.
         return f"{_BASE}{file_path}?X-Amz-Signature=stub"
 
-    async def _load_image_from_source(self, source: str, raw: bool = False):
+    async def _load_image_from_source(
+        self, source: str, raw: bool = False, is_label: bool = False
+    ):
         """Stubbed at the transport only, with the real signature.
 
         ``raw`` matters: the staged-bundle read goes through this method rather
