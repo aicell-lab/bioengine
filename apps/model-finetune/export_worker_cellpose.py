@@ -12,8 +12,8 @@ CPDINO backbone from the session's ``model_type``.
 Two deliberate departures from ``apps/cellpose-finetuning``'s exporter:
   * ``output_sample.npy`` is a **real forward pass** of the wrapper (CPU,
     float32), not the ground-truth annotation — so the package self-validates.
-  * we run ``bioimageio.core.test_model`` on the built package and **fail the
-    export** unless it passes. The RDF kwargs therefore bake ``gpu=False,
+  * we run ``bioimageio.core.test_model`` on the built package, in a process that
+    cannot import this app, and **fail the export** unless it passes. The RDF kwargs therefore bake ``gpu=False,
     use_bfloat16=False`` for a deterministic CPU reproduction (integer masks →
     exact match). GPU serving of the checkpoint bypasses this RDF entirely
     (``CellposeRuntime`` loads the weights via ``CellposeModel`` directly).
@@ -23,8 +23,11 @@ artifact the caller owns.
 """
 
 import json
+import os
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -211,6 +214,96 @@ def _authors(raw):
     return out or [{"name": "BioEngine user"}]
 
 
+# Cellpose cuts an image into its own tiles and joins the flows before it separates
+# the objects, so the whole image goes in at once. A fixed size made the consumer cut
+# the image instead, and a fixed OUTPUT size made every image above it fail.
+ANY_SIZE = {"min": 16, "step": 1}
+
+
+def _same_as_input(axis: str) -> dict:
+    return {"tensor_id": "input", "axis_id": axis}
+
+
+# Run in a process of its own, see _check_outside_the_app.
+_OUTSIDE_CHECK = """
+import importlib.util, json, os, sys
+import numpy as np
+
+rdf, names = sys.argv[1], json.loads(sys.argv[2])
+seen = [n for n in names if importlib.util.find_spec(n)]
+if seen:
+    raise SystemExit(f"this check can see the app's own modules {seen}, so it proves nothing")
+
+from bioimageio.core import create_prediction_pipeline, load_model_description, test_model
+from bioimageio.core.digest_spec import create_sample_for_model
+
+summary = test_model(rdf)
+if summary.status != "passed":
+    try:
+        # The reasons themselves: the formatted report is long, and its end says little.
+        detail = "\\n".join(
+            f"{d.name}: {e.msg}"
+            for d in summary.details
+            if d.status != "passed"
+            for e in d.errors
+        )
+    except Exception:
+        detail = ""
+    detail = detail or summary.format()
+    raise SystemExit(f"bioimageio test_model did not pass (status={summary.status}):\\n{detail[:2500]}")
+
+descr = load_model_description(rdf)
+sample = np.load(os.path.join(os.path.dirname(rdf), "input_sample.npy"))
+h, w = sample.shape[-2:]
+H, W = max(h, 256) + 64, max(w, 256) + 32
+image = np.pad(sample, ((0, 0), (0, 0), (0, H - h), (0, W - w)), mode="wrap")
+with create_prediction_pipeline(descr) as pipeline:
+    result = pipeline.predict_sample_without_blocking(
+        create_sample_for_model(descr, inputs=image, sample_id="larger")
+    )
+(out,) = result.members.values()
+if tuple(out.data.shape) != (1, H, W):
+    raise SystemExit(f"an image of {H} x {W} px came back as {tuple(out.data.shape)}")
+print("OUTSIDE_OK", H, W, int(out.data.max()))
+"""
+
+
+def _check_outside_the_app(rdf: Path, timeout: float = 1800.0) -> str:
+    """Load and run the package where none of the app's files can be imported.
+
+    The check used to run in this process, next to the app's modules. A package that
+    imported one of them passed here and loaded nowhere else, for a month. So it runs
+    in a new process, from an empty folder and without the app on the path, and it
+    also runs one image that is larger than the sample and not square. Raises with
+    the reason when anything fails: an export must not be READY then.
+    """
+    app = HERE.resolve()
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CUDA_VISIBLE_DEVICES": ""}
+    path = [
+        p
+        for p in env.pop("PYTHONPATH", "").split(os.pathsep)
+        if p and Path(p).resolve() != app
+    ]
+    if path:
+        env["PYTHONPATH"] = os.pathsep.join(path)
+    own = sorted(p.stem for p in app.glob("*.py"))
+    with tempfile.TemporaryDirectory() as empty:
+        done = subprocess.run(
+            [sys.executable, "-c", _OUTSIDE_CHECK, str(rdf.resolve()), json.dumps(own)],
+            cwd=empty,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    if done.returncode != 0 or "OUTSIDE_OK" not in done.stdout:
+        raise RuntimeError(
+            "the package does not work outside this app, so it is not offered: "
+            f"{(done.stderr or done.stdout).strip()[-3000:]}"
+        )
+    return done.stdout.strip().splitlines()[-1]
+
+
 def _build_rdf(
     name,
     description,
@@ -218,8 +311,6 @@ def _build_rdf(
     license_id,
     diam_mean,
     provenance,
-    input_shape,
-    output_shape,
     model_type="cpsam",
     cell_diameters=None,
 ):
@@ -251,8 +342,8 @@ def _build_rdf(
                 "axes": [
                     {"type": "batch"},
                     {"type": "channel", "channel_names": ["r", "g", "b"]},
-                    {"size": int(input_shape[1]), "id": "y", "type": "space"},
-                    {"size": int(input_shape[2]), "id": "x", "type": "space"},
+                    {"size": dict(ANY_SIZE), "id": "y", "type": "space"},
+                    {"size": dict(ANY_SIZE), "id": "x", "type": "space"},
                 ],
                 "test_tensor": {"source": "input_sample.npy"},
             }
@@ -262,8 +353,8 @@ def _build_rdf(
                 "id": "masks",
                 "axes": [
                     {"type": "batch"},
-                    {"size": int(output_shape[0]), "id": "y", "type": "space"},
-                    {"size": int(output_shape[1]), "id": "x", "type": "space"},
+                    {"size": _same_as_input("y"), "id": "y", "type": "space"},
+                    {"size": _same_as_input("x"), "id": "x", "type": "space"},
                 ],
                 "test_tensor": {"source": "output_sample.npy"},
             }
@@ -443,8 +534,6 @@ def main(session_id: str, export_dir: str) -> None:
         license_id,
         diam_mean,
         provenance,
-        input_sample.shape[1:],
-        output_sample.shape[1:],
         model_type=model_type,
         cell_diameters=cell_diameters,
     )
@@ -455,19 +544,7 @@ def main(session_id: str, export_dir: str) -> None:
     except Exception as e:  # cover is best-effort
         print(f"cover skipped: {e}", flush=True)
 
-    from bioimageio.core import test_model
-
-    summary = test_model(pkg_dir / "rdf.yaml")
-    status = getattr(summary, "status", None)
-    if status != "passed":
-        detail = ""
-        try:
-            detail = summary.format()
-        except Exception:
-            detail = str(status)
-        raise RuntimeError(
-            f"bioimageio test_model did not pass (status={status}):\n{detail[-3000:]}"
-        )
+    print(_check_outside_the_app(pkg_dir / "rdf.yaml"), flush=True)
 
     zip_path = (
         export_path / f"{name.strip().lower().replace(' ', '-') or 'cellpose-sam'}.zip"
@@ -493,7 +570,7 @@ def main(session_id: str, export_dir: str) -> None:
         "model_type": model_type,
         # Raw cellpose checkpoint, resumable via start_training(init_checkpoint=...).
         "resume_checkpoint_file": "model_weights.pth",
-        "test_model_status": status,
+        "test_model_status": "passed",
         "build_seconds": round(time.time() - t0, 1),
     }
     (export_path / "export_result.json").write_text(json.dumps(result))
