@@ -12,7 +12,8 @@ import json
 
 import training
 
-#: version -> digest of the record built below. When this test fails: raise
+#: version -> digest of the record built below, from version 2 on: version 1 is older
+#: than this test and was never pinned. When this test fails: raise
 #: ``training.RUN_RECORD_VERSION`` and ADD an entry. Editing the entry of a version
 #: that has been released leaves every record already shared as it is.
 CONTENT = {2: "6a4a550d756284ae"}

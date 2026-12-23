@@ -1155,14 +1155,40 @@ def run_record_dir(application_id: str) -> str:
 RUN_RECORD_VERSION = 2
 
 
-#: A URL anywhere in a text, in the parts that matter here: scheme, credentials,
-#: host and path, query. Whitespace, quotes and angle brackets end it. The query is
-#: matched WITH an earlier redaction's marker, so redacting twice changes nothing.
-#: The scheme's length is bounded, or a long run of letters takes quadratic time.
-_URL_PARTS = re.compile(
-    r"""([a-z][a-z0-9+.\-]{0,20}://)([^\s/?#@'"<>]*@)?([^\s?'"<>]*)(\?(?:<redacted>|[^\s'"<>]*))?""",
-    re.IGNORECASE,
-)
+# WHAT IS TAKEN OUT DOES NOT DEPEND ON WHERE A URL ENDS. File names hold spaces and
+# apostrophes, and so can a query, so a pattern for "the whole URL" stops early and
+# leaves the signature behind it. In a text that has an http(s) URL anywhere, every
+# "?" with something attached to it goes, and every "&name=value" or "#name=value".
+# That can cost a word of an error message, the safe side to be wrong on. Still
+# missed: in a longer text, what follows a space inside one value ("?key=a secret").
+_HTTP_URL = re.compile(r"https?://", re.IGNORECASE)
+_ATTACHED_QUERY = re.compile(r"\?(\S+)")
+_LOOSE_PARAMETER = re.compile(r"([&#;])[^\s&#;=]+=\S*")
+#: ``user:password@`` up to the LAST "@" before the path. The second form is one cut
+#: off in front of its "@" by a length limit; a port is digits only and is kept.
+_USER_PART = re.compile(r"://[^\s/?#]*@")
+_CUT_USER_PART = re.compile(r"://[^\s/?#@:]+:(?!\d*\W*$)[^\s/?#@]*$")
+
+
+def _redact_text(text: str) -> str:
+    if "://" not in text:
+        return text
+    # FIRST: a password can hold "&x=", and the rules below would eat its "@".
+    text = _USER_PART.sub("://<redacted>@", text)
+    if _HTTP_URL.match(text) and "?" in text:
+        # The whole value is a URL: nothing after the first "?" is kept.
+        text = text.split("?", 1)[0] + "?<redacted>"
+    elif _HTTP_URL.search(text):
+
+        def _query(match) -> str:
+            # Closing punctuation belongs to the sentence, not to the query.
+            query = match[1].rstrip("'\"),.;:]")
+            return "?" + ("<redacted>" if query else "") + match[1][len(query) :]
+
+        text = _ATTACHED_QUERY.sub(_query, text)
+    if _HTTP_URL.search(text):
+        text = _LOOSE_PARAMETER.sub(r"\1<redacted>", text)
+    return _CUT_USER_PART.sub("://<redacted>", text)
 
 
 def redact_urls(value: Any) -> Any:
@@ -1182,16 +1208,7 @@ def redact_urls(value: Any) -> Any:
     :func:`run_record`.
     """
     if isinstance(value, str):
-        if "://" not in value:
-            return value
-
-        def _clean(match) -> str:
-            scheme, user, rest, query = match.groups()
-            if query and scheme.lower().endswith(("http://", "https://")):
-                query = "?<redacted>"
-            return f"{scheme}{'<redacted>@' if user else ''}{rest}{query or ''}"
-
-        return _URL_PARTS.sub(_clean, value)
+        return _redact_text(value)
     if isinstance(value, dict):
         return {k: redact_urls(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
