@@ -488,9 +488,6 @@ class SlurmWorkers:
         #: node_id -> first time the node was seen, the age fallback when
         #: ``squeue`` cannot report the job's elapsed time
         self.gpu_node_first_seen = {}
-        #: node_id -> GPUs Ray had reserved on it at the previous check, to see
-        #: a replica newly placed on a node that was idle
-        self.gpu_node_used_gpu = {}
 
         # Initialize state variables
         self.last_scale_up_time = 0
@@ -1538,8 +1535,9 @@ class SlurmWorkers:
         release takes (one monitoring turn plus the cancellation grace period),
         falls below the floor. A low job is released:
 
-        - at once, if its age plus that lead time reaches the site's grace
-          period, because from then on the site may cancel it at any check;
+        - at once, if it is so close to the site's grace period that a slow
+          release would only just end it in time, because after that the site
+          may cancel it at any check;
         - otherwise, only if it holds no replica, after it has been empty and
           low for ``scale_down_threshold``: the ordinary idle release. This one
           is skipped when ``deadline_only`` is set, which the caller does while
@@ -1563,6 +1561,12 @@ class SlurmWorkers:
         floor = self.gpu_min_power_watts
         tau = self.gpu_power_ema_seconds
         lead_time = self.scale_down_check_interval + self.grace_period
+        # How long before the site's grace period a low job must be decided on, so
+        # that the slowest release still ends it in time: a turn may just have
+        # missed the mark and the next one may run late, and ``_close_worker``
+        # waits up to ``grace_period`` for Ray to stop and again for the node to
+        # leave before it cancels the job.
+        deadline_lead = 2 * self.scale_down_check_interval + 2 * self.grace_period
 
         # Job age as the site counts it: time since the job STARTED, not since
         # its node joined Ray, which is later by the container's start-up.
@@ -1594,7 +1598,6 @@ class SlurmWorkers:
             occupied = used_gpu > 0
             if occupied:
                 self.gpu_power_low_since.pop(node_id, None)
-            self.gpu_node_used_gpu[node_id] = used_gpu
             reading = await self._read_gpu_power(node_id, job_id)
             sample_age = reading.get("sample_age") if reading else None
             if (
@@ -1629,12 +1632,17 @@ class SlurmWorkers:
             age = elapsed_by_job.get(job_id)
             if age is None:
                 age = now - first_seen
-            near_deadline = age + lead_time >= self.gpu_power_grace_seconds
+                self.logger.warning(
+                    f"SLURM did not report the age of job '{job_id}'; counting "
+                    f"{age:.0f}s from when this worker first saw it, which is too "
+                    "young if the worker was restarted since"
+                )
+            near_deadline = age + deadline_lead >= self.gpu_power_grace_seconds
             low_for = now - low_since
 
             if near_deadline:
                 reason = (
-                    f"job age {age:.0f}s is within {lead_time:.0f}s of the site's "
+                    f"job age {age:.0f}s is within {deadline_lead:.0f}s of the site's "
                     f"{self.gpu_power_grace_seconds:.0f}s grace period"
                 )
             elif not deadline_only and low_for > self.scale_down_threshold:
@@ -1658,7 +1666,6 @@ class SlurmWorkers:
             self.gpu_power_samplers,
             self.gpu_power_low_since,
             self.gpu_node_first_seen,
-            self.gpu_node_used_gpu,
         ):
             for node_id in set(state) - set(worker_nodes):
                 state.pop(node_id)

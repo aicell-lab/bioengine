@@ -28,6 +28,8 @@ TURN = 60  # monitoring turn, seconds
 SAMPLE = 5  # sampler interval, seconds
 FLOOR = 90.0  # the floor quoted in NSC's cancellation mails
 GRACE = 3600.0  # NSC: jobs younger than one hour are exempt
+# Two turns, and two waits of ``grace_period`` (60 s) in ``_close_worker``.
+DEADLINE_LEAD = 2 * TURN + 2 * 60
 
 
 class _Clock:
@@ -90,7 +92,6 @@ def _worker(clock, sampler, *, policy, threshold=600, tau=300.0):
     w.gpu_power_samplers = {}
     w.gpu_power_low_since = {}
     w.gpu_node_first_seen = {}
-    w.gpu_node_used_gpu = {}
     w.trace_now = None  # (utilization, watts) the instantaneous probe sees
 
     async def sample_gpu_is_busy(job_id):
@@ -436,7 +437,7 @@ async def test_a_node_holding_a_replica_is_kept_until_the_deadline(monkeypatch):
     restarts the replica elsewhere -- measured, every ~10 min -- while the site
     would not act until the hour. So it is kept until the deadline rule."""
     released_at = await _replay_occupancy(monkeypatch, lambda t: True, minutes=70)
-    assert released_at == GRACE - 2 * TURN
+    assert released_at == GRACE - DEADLINE_LEAD
 
 
 async def test_a_replica_placed_on_a_long_idle_node_is_not_taken_down(monkeypatch):
@@ -445,7 +446,7 @@ async def test_a_replica_placed_on_a_long_idle_node_is_not_taken_down(monkeypatc
     released_at = await _replay_occupancy(
         monkeypatch, lambda t: t >= 9 * 60, minutes=70
     )
-    assert released_at == GRACE - 2 * TURN
+    assert released_at == GRACE - DEADLINE_LEAD
 
 
 async def test_an_empty_node_is_released_after_the_threshold_counted_from_empty(
@@ -458,3 +459,47 @@ async def test_an_empty_node_is_released_after_the_threshold_counted_from_empty(
     )
     assert released_at is not None
     assert 20 * 60 + 600 <= released_at <= 20 * 60 + 600 + 2 * TURN
+
+
+async def test_the_slowest_release_still_beats_the_site(monkeypatch):
+    """The turn at which the deadline rule fires is not when the job is gone.
+
+    Find the oldest age at which a low job is still kept, then let everything
+    that follows take its full time: the next turn comes up to a turn late, and
+    ``_close_worker`` waits ``grace_period`` for Ray to stop and again for the
+    node to leave before it calls ``scancel``. That must be before the site may
+    cancel the job itself.
+    """
+
+    async def released(age):
+        clock = _Clock(T0)
+        monkeypatch.setattr(slurm_workers_module.time, "time", clock)
+        sampler = _make_sampler(clock)
+        w = _worker(clock, sampler, policy=True)
+        clock.now = T0 + age
+        sampler.ingest("0, 58.0", clock.now)
+        return bool(await w._find_power_policy_nodes(_node(), deadline_only=True))
+
+    ages = range(2400, 3601, 5)
+    last_kept = max([age for age in ages if not await released(age)])
+    next_turn = last_kept + 2 * TURN
+    scancel_at = next_turn + 60 + 60
+    assert scancel_at <= GRACE
+
+
+async def test_a_job_missing_from_squeue_is_reported(monkeypatch, caplog):
+    """Its age then counts from when this worker first saw the node, which is
+    too young after a restart, so the deadline may come too late."""
+    clock = _Clock(T0 + 600)
+    monkeypatch.setattr(slurm_workers_module.time, "time", clock)
+    sampler = _make_sampler(clock)
+    sampler.ingest("0, 58.0", clock.now)
+    w = _worker(clock, sampler, policy=True)
+
+    async def get_job_status():
+        return {"queued": [], "running": []}
+
+    w.get_job_status = get_job_status
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        await w._find_power_policy_nodes(_node(), deadline_only=True)
+    assert "age of job '1'" in caplog.text

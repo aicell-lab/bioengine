@@ -542,8 +542,9 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "whose moving-average power per GPU falls below it (NSC Berzelius "
         "documents 100). When set, each GPU job's power is averaged every few "
         "seconds and the job is released before the site would cancel it; GPU "
-        "utilization above 0 no longer counts as busy. Unset by default, which "
-        "keeps the instantaneous idle check.",
+        "utilization above 0 no longer counts as busy. A GPU that does not report "
+        "its power (a MIG instance) is then never released for being idle. Unset "
+        "by default, which keeps the instantaneous idle check.",
     )
     ray_autoscaling_group.add_argument(
         "--gpu-power-ema-seconds",
