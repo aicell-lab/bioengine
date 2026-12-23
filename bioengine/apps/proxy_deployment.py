@@ -534,6 +534,37 @@ class ProxyDeployment:
         """Return non-secret application metadata used for worker recovery."""
         return self.app_data
 
+    async def request_reregistration(self, reason: str = "") -> Dict[str, Any]:
+        """Rebuild the Hypha client and register again, at the worker's request.
+
+        Called by the worker (through the Serve handle, never over Hypha) once
+        Hypha has answered "Service not found" for this proxy's service several
+        times in a row over minutes while this replica is alive. That is the case
+        this replica's own probe cannot repair: when the probe keeps timing out it
+        deliberately does nothing, and a client Hypha has evicted cannot be trusted
+        to report its own eviction.
+
+        A full rebuild rather than the in-place re-assert: the in-place path exists
+        so a registration that might still be fine is never torn down, and the
+        worker only asks after Hypha has definitively answered that it is gone, so
+        there is nothing left to protect. Takes effect on the next maintenance tick.
+        Does nothing while the sibling gate holds the service down on purpose.
+        """
+        if not self.entry_deployment_ready:
+            logger.info(
+                f"Re-registration of '{self.application_id}' requested but not "
+                f"applied: the service is deregistered on purpose (a sibling "
+                f"deployment is not serviceable). Reason given: {reason}"
+            )
+            return {"accepted": False, "reason": "entry deployment not ready"}
+        logger.warning(
+            f"⚠️ Re-registration of '{self.application_id}' requested by the "
+            f"worker: {reason}. Rebuilding the Hypha client on the next tick."
+        )
+        self._connection_lost = True
+        self._next_register_at = 0.0
+        return {"accepted": True}
+
     # ===== Usage Accounting =====
     # The proxy is the only place every Hypha-exposed call to every app passes
     # through, and the only one holding the caller context, so it is where a

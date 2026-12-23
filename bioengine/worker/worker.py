@@ -414,8 +414,11 @@ def probe_failure_message(service_id: str, error: BaseException) -> str:
 
 # What ``get_status`` tells a caller who is not a worker admin.
 #
-# The worker service is registered public and this is its health surface, so it
-# has to keep answering without a token. The deployed Kubernetes *startup*
+# The worker service is registered public by default and this is its health
+# surface, so it has to keep answering without a token. (Under
+# ``--service-visibility protected`` Hypha refuses a tokenless call before it
+# reaches this method, so a worker launched that way needs a probe that does not
+# curl ``get_status`` without a token.) The deployed Kubernetes *startup*
 # probe curls it and greps ``is_ready``: gating the method fails every worker's
 # startup for 18 x 30 s and then crash-loops it permanently. Only the startup
 # probe — the deployed liveness probe reads the monitoring loop's heartbeat file
@@ -583,6 +586,7 @@ class BioEngineWorker:
         mode: Literal["single-machine", "slurm", "external-cluster"],
         admin_users: Optional[List[str]] = None,
         enable_access_requests: bool = False,
+        service_visibility: Literal["public", "protected"] = "public",
         workspace_dir: Union[str, Path] = f"{os.environ['HOME']}/.bioengine",
         ray_workspace_dir: Optional[Union[str, Path]] = None,
         startup_applications: Optional[List[dict]] = None,
@@ -640,6 +644,13 @@ class BioEngineWorker:
                         non-admin can ask to become an admin of this worker. Off by
                         default — turning it on puts a method on the public worker
                         service that an unauthenticated caller can invoke.
+            service_visibility: Hypha visibility of the worker service, "public"
+                        (default; listed to and readable by every client, anonymous
+                        included) or "protected" (only members of the worker's
+                        workspace can see or call it). "protected" limits every
+                        method, admin ones included: an admin_users entry who is
+                        not a workspace member cannot reach the worker, and a
+                        tokenless get_status (a curl startup probe) is refused.
             workspace_dir: Directory path for temporary files, Ray data storage, and worker state.
                       Must be accessible and have sufficient space for Ray operations.
             ray_workspace_dir: Directory path for Ray cluster workspace when connecting to an external
@@ -733,6 +744,12 @@ class BioEngineWorker:
         self._load_persisted_admin_users()
 
         self.enable_access_requests = enable_access_requests
+        if service_visibility not in ("public", "protected"):
+            raise ValueError(
+                f"service_visibility must be 'public' or 'protected', "
+                f"got {service_visibility!r}"
+            )
+        self.service_visibility = service_visibility
         self._access_requests_file = self.workspace_dir / "access_requests.json"
         self._access_requests = self._load_access_requests()
 
@@ -1549,7 +1566,7 @@ class BioEngineWorker:
                 "type": "bioengine-worker",
                 "description": description,
                 "config": {
-                    "visibility": "public",
+                    "visibility": self.service_visibility,
                     "require_context": True,
                 },
                 **worker_services,

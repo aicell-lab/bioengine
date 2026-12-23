@@ -3496,6 +3496,162 @@ def add_label(
     return metadata
 
 
+def set_label_description(
+    metadata: Dict[str, Any], name: str, description: Any
+) -> Dict[str, Any]:
+    """Replace the description of an EXISTING label, in place.
+
+    Refuses an unknown label with the stable ``unknown_label`` code rather than
+    creating one: creating is ``create_label``'s job and needs its own name
+    check, and an edit that silently created a label on a typo would add a
+    label the owner never asked for.
+    """
+    if not isinstance(description, str):
+        raise ValueError("description must be a string.")
+    if len(description) > MAX_LABEL_DESCRIPTION_CHARS:
+        raise ValueError(
+            f"{REFUSED_DESCRIPTION_TOO_LONG}: a label description is at most "
+            f"{MAX_LABEL_DESCRIPTION_CHARS} characters, got {len(description)}."
+        )
+    for label in metadata.get("labels", []) or []:
+        if label.get("name") == name:
+            label["description"] = description
+            return metadata
+    raise ValueError(
+        f"{REFUSED_UNKNOWN_LABEL}: Unknown label '{name}' on this dataset."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Example annotations per label (label_<name>/examples.json)
+# ---------------------------------------------------------------------------
+#
+# An EXAMPLE is a saved annotation a data owner points annotators at: "this is
+# what an ER looks like". It is a POINTER, not a copy. Each entry names the
+# exact saved pair (the png and geojson of one timestamp), so a later save of
+# the same image writes a new timestamp and does not change what the example
+# shows. Unmarking deletes the pointer and nothing else; the annotation it
+# pointed at is untouched, because it is still somebody's real annotation.
+
+# Owner decision on the parent request: at most 3 examples per label.
+MAX_LABEL_EXAMPLES = 3
+
+# A description is shown as one line under a label name. The cap is generous
+# for that and stops a client storing an arbitrary blob in the record.
+MAX_LABEL_DESCRIPTION_CHARS = 1000
+
+REFUSED_TOO_MANY_EXAMPLES = "too_many_examples"
+REFUSED_ANNOTATION_NOT_FOUND = "annotation_not_found"
+REFUSED_DESCRIPTION_TOO_LONG = "description_too_long"
+
+_PATH_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def label_examples_path(label: str) -> str:
+    return f"{label_folder(label)}/examples.json"
+
+
+def is_safe_path_component(value: Any) -> bool:
+    """One directory or file name: no slash, no dot-dot, nothing a key can be
+    aimed with. Used for the annotator folder a caller names."""
+    return (
+        isinstance(value, str)
+        and bool(_PATH_COMPONENT_RE.match(value))
+        and value not in (".", "..")
+    )
+
+
+def example_entry(
+    label: str,
+    user_folder: str,
+    stem: str,
+    timestamp: str,
+    marked_by: Optional[str],
+    marked_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """The stored pointer for one example. ``png`` and ``geojson`` are full
+    artifact paths so a page can fetch them without rebuilding the layout."""
+    base = f"{label_folder(label)}/{user_folder}/{stem}-{timestamp}"
+    return {
+        "stem": stem,
+        "user_folder": user_folder,
+        "timestamp": timestamp,
+        "png": f"{base}.png",
+        "geojson": f"{base}.geojson",
+        "marked_by": marked_by,
+        "marked_at": marked_at or now_iso(),
+    }
+
+
+def parse_label_examples(doc: Any) -> List[Dict[str, Any]]:
+    """The example entries of an ``examples.json`` document, oldest first.
+
+    Tolerant on read: an absent or malformed document is no examples, and an
+    entry missing its file paths is dropped, because the index must render even
+    if one entry was written by a broken client.
+    """
+    if not isinstance(doc, dict):
+        return []
+    out = []
+    for e in doc.get("examples") or []:
+        if (
+            isinstance(e, dict)
+            and isinstance(e.get("png"), str)
+            and isinstance(e.get("geojson"), str)
+            and isinstance(e.get("stem"), str)
+        ):
+            out.append(e)
+    return out
+
+
+def _same_example(a: Mapping, b: Mapping) -> bool:
+    return a.get("png") == b.get("png")
+
+
+def add_label_example(
+    doc: Any, entry: Dict[str, Any], *, cap: int = MAX_LABEL_EXAMPLES
+) -> tuple:
+    """``(new_doc, added)``. Marking the same saved pair twice is a no-op
+    (``added`` False) rather than a second slot; a NEW pair past *cap* raises
+    with the stable ``too_many_examples`` code."""
+    examples = parse_label_examples(doc)
+    if any(_same_example(e, entry) for e in examples):
+        return {"examples": examples}, False
+    if len(examples) >= cap:
+        raise ValueError(
+            f"{REFUSED_TOO_MANY_EXAMPLES}: this label already has {len(examples)} "
+            f"examples, the maximum is {cap}. Unmark one before marking another."
+        )
+    return {"examples": examples + [dict(entry)]}, True
+
+
+def remove_label_example(doc: Any, png_path: str) -> tuple:
+    """``(new_doc, removed)``. Removes the pointer only; unmarking something
+    that is not marked is a no-op, so a retried unmark cannot fail."""
+    examples = parse_label_examples(doc)
+    kept = [e for e in examples if e.get("png") != png_path]
+    return {"examples": kept}, len(kept) != len(examples)
+
+
+def public_example_view(entry: Mapping, *, with_location: bool) -> Dict[str, Any]:
+    """What a page is told about one example.
+
+    ``marked_by`` is never included: it is the raw account id of the manager
+    who marked it, and nothing a page does needs it.
+
+    ``user_folder`` and the two paths are derived from the ANNOTATOR's account
+    id (``user-github-12345``). They are included only *with_location*, which
+    callers set for annotators and above: an annotator has to fetch the files,
+    and a presigned read URL carries the same key in its path, so withholding
+    the folder from them would hide nothing. A ``public`` visitor gets the
+    stem and the timestamps only.
+    """
+    keys = ("stem", "timestamp", "marked_at")
+    if with_location:
+        keys += ("user_folder", "png", "geojson")
+    return {k: entry.get(k) for k in keys}
+
+
 # ---------------------------------------------------------------------------
 # Per-label users.json (sanitized-id -> {id, email})
 # ---------------------------------------------------------------------------

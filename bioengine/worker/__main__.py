@@ -147,6 +147,25 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "service that any logged-in caller on the Hypha server can invoke.",
     )
     core_group.add_argument(
+        "--service-visibility",
+        type=str,
+        choices=["public", "protected"],
+        default="public",
+        metavar="VISIBILITY",
+        help="Hypha visibility of the worker service: 'public' (default) or 'protected'. "
+        "A public worker is listed to every client of the Hypha server, including "
+        "anonymous ones, and anyone can call its read-only methods such as 'get_status' "
+        "and 'get_app_status'. A protected worker is visible and callable only by "
+        "members of its own workspace, which suits an internal worker. That limit "
+        "applies to every method, so under 'protected' an --admin-users entry who is "
+        "not a workspace member cannot control the worker, and --enable-access-requests "
+        "only reaches workspace members. It also refuses a tokenless call to "
+        "'get_status', so a startup or liveness probe that curls it without a token "
+        "fails: switch the probe to the heartbeat file or give it a token first. "
+        "Deployed apps register their own services, which stay public; their callers "
+        "are limited by each app's authorized_users.",
+    )
+    core_group.add_argument(
         "--workspace-dir",
         type=str,
         metavar="PATH",
@@ -514,6 +533,63 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "that is the normal case, and with this on such an app waits at least "
         "twice --scale-down-threshold-seconds for its next GPU instead of about "
         "one turn. Turn it on only where every deployment is long-running.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--gpu-min-power-watts",
+        type=float,
+        metavar="WATTS",
+        help="Opt-in, --mode slurm only: the floor of a site that cancels GPU jobs "
+        "whose moving-average power per GPU falls below it (NSC Berzelius "
+        "documents 100). When set, each GPU job's power is averaged every few "
+        "seconds and the job is released before the site would cancel it; GPU "
+        "utilization above 0 no longer counts as busy. A GPU that does not report "
+        "its power (a MIG instance) is then never released for being idle. Unset "
+        "by default, which keeps the instantaneous idle check.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--gpu-power-ema-seconds",
+        type=float,
+        metavar="SECONDS",
+        help="Time constant of the moving average used with --gpu-min-power-watts "
+        "(default 300). If the site does not publish its own, a shorter value "
+        "releases earlier, which is the safe direction.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--gpu-power-grace-seconds",
+        type=float,
+        metavar="SECONDS",
+        help="With --gpu-min-power-watts: how long after a job starts the site "
+        "leaves it alone (default 3600, NSC's one hour). From shortly before then, "
+        "a job below the floor is released at once.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--max-pending-workers",
+        type=int,
+        metavar="COUNT",
+        help="--mode slurm only: most worker jobs submitted and not yet started at "
+        "once (default 4). The worker submits one job per pending resource "
+        "request, in parallel, up to this many, so several GPUs are queued for "
+        "at the same time instead of one after another. With several "
+        "--slurm-accounts the limit holds for each account: jobs that have waited "
+        "past --account-overflow-after-seconds stay queued and make room for as "
+        "many on the next account. Keep it within each account's queue limit.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--slurm-accounts",
+        type=lambda value: [a.strip() for a in value.split(",") if a.strip()],
+        metavar="ACCOUNT[,ACCOUNT...]",
+        help="--mode slurm only: comma-separated SLURM accounts for worker jobs, in "
+        "order of preference. A job goes to the first account unless one of this "
+        "worker's jobs has waited there longer than "
+        "--account-overflow-after-seconds, and then to the next. Do not also "
+        "put --account/-A in --further-slurm-args.",
+    )
+    ray_autoscaling_group.add_argument(
+        "--account-overflow-after-seconds",
+        type=int,
+        metavar="SECONDS",
+        help="With --slurm-accounts: how long a worker job may wait on one account "
+        "before new jobs go to the next (default 1800).",
     )
 
     return parser

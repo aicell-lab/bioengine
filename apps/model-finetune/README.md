@@ -1,4 +1,4 @@
-# BioImageIO Fine-tune (μSAM + Cellpose) 🔬
+# Model Fine-tune (μSAM + Cellpose) 🔬
 
 Serves [micro-sam](https://github.com/computational-cell-analytics/micro-sam)
 (μSAM) for microscopy segmentation and interactive annotation, and adds in-app
@@ -268,6 +268,13 @@ launch instead of OOMing mid-train.
   low-contrast fluorescence. Returns `{ok, train_pair_count, train_pair_ok,
   val_pair_count, pairs:[...], message, train_images?, train_labels?, ...}`.
 - **`get_training_status(session_id)`** → `{status, elapsed_s, n_epochs, n_epochs_completed, n_epochs_completed_basis, checkpoint_available, message, ...}`. `status` ∈ `PREPARING | TRAINING | COMPLETED | FAILED | STOPPED`. `n_epochs` is the requested count; `n_epochs_completed` is how many actually ran (updated live during training) — for micro-SAM this can be below `n_epochs` when early stopping fires, so a COMPLETED run with `n_epochs_completed < n_epochs` is expected, not a truncation. **`n_epochs_completed_basis` tells you which kind of number that is**, because the two backends produce different kinds under one name: `measured` (micro-SAM — read from torch_em's per-epoch `latest.pt`, an observation that can disagree with the request) versus `floor_if_completed` (cellpose — `train_seg` has no early stopping and only checkpoints after the full loop, so on COMPLETED the count *equals* `n_epochs` and is a guaranteed lower bound, **not** a measurement that the epochs ran; cellpose exposes no per-epoch counter). Do not read a `floor_if_completed` value as evidence of how long the run ran — it can only ever equal the request. A terminal status carries `terminated_by` (`child` | `supervisor` | `user_stop` | `entry`) recording who wrote it; the child's outcome overrides a bystander's premature terminal, while a user stop is never overwritten by a late completion. For runs that predate this field, retrospective recovery starts by matching an absent `end_time`. Recovering the *epoch count* from there is **micro-SAM only** — read the host-mount `train.log` for its "Finished training after N epochs" line; cellpose's `train_seg` emits no such line. Recovering only the *yes/no* — did the trainer outlive its terminal record — is backend-independent and needs no log parsing: a newest-checkpoint mtime (`latest.pt`/`best.pt`) later than the last `status.json` write means the run kept training past a bystander's premature terminal. Both signals read host-mount files, so neither is reachable through an RPC handle — which is why `n_epochs_completed` is surfaced in status going forward. A COMPLETED cellpose status also carries `metrics_requested` (the normalised selection, so you can tell what was actually computed from what you asked for) plus one field per selected metric. `"loss"` → `train_losses`/`test_losses`, per-epoch, with `test_losses` entries `null` for epochs where `train_seg` skipped validation (it validates only on its `validation_interval` cadence and reports `0.0` off-cadence; a real segmentation loss is never exactly `0.0`, so those are surfaced as `null` rather than as a loss of zero). `"pixel"` → `pixel_metrics` (`{n_val, n_true, n_pred, pixel_accuracy, precision, recall, f1, iou}`) — a foreground/background scorecard pooled over the validation split, **not** an instance metric: a high `iou` there says nothing about whether touching cells were separated. `"instance"` → `instance_metrics` (`{n_val, n_true, n_pred, thresholds, mean_ap, f1, tp, fp, fn}`, the last six keyed by IoU threshold `"0.5"`/`"0.75"`/`"0.9"`) — `mean_ap` is averaged over images, `f1` is micro-averaged from pooled `tp`/`fp`/`fn` so one sparse image cannot outweigh a crowded one. Both held-out metrics are best-effort: if the eval cannot run, the field carries `{error}` and the training run still reports COMPLETED, because a checkpoint that exists must not be reported as a failure over an unscored metric. Note that when no `val_images` are supplied and the train/val split cannot produce a held-out set, status carries `val_reused_train: true` — the validation metrics are then measured on training data and are not a generalisation estimate.
+- **Channels, in `get_training_status`.** micro-SAM takes images of 1 or 3 channels.
+  For any other count it trains on channel 1 only, and `channels_message` says how many
+  images that applied to and how many channels were ignored. Inference does the same and
+  says so in the app log. Cellpose is given every channel. A multi-channel TIFF is read
+  whole up to 8 channels; one with more pages than that, or with pages labelled as z or
+  time, is read as its first page. A label TIFF is always read as its first page: its
+  pages are separate masks, not channels.
 - **Contention, in `get_training_status`.** `slot_busy` is true when all training
   slots were held at the moment this one started, and `slot_busy_message` says
   so in words. It answers "was my run sharing a worker?", which `status` cannot answer
@@ -723,7 +730,7 @@ published contract and are only ever added to, never renamed:
 | `trainer_unreachable` | an external trainer's service could not be found |
 | `trainer_ambiguous` | an external trainer matches services on different Ray clusters, or matches that do not report a head address |
 | `trainer_config_invalid` | `MODEL_FINETUNE_TRAINERS` / `..._ALLOWLIST` is malformed (fails the deployment) |
-| `feature_unsupported` | the trainer lacks the feature the call needs; the message also carries `[feature:<name>]` (`embedding`, `onnx_decoder`, `automatic_segmentation`, `pool_contribution`, `base_checkpoint_preflight`), so a page can tell which |
+| `feature_unsupported` | the trainer lacks the feature the call needs; the message also carries `[feature:<name>]` (`embedding`, `onnx_decoder`, `automatic_segmentation`, `pool_contribution`, `base_checkpoint_preflight`, `ignore_mask`), so a page can tell which |
 | `fixed_tile_size` | the model type accepts only one `train_tile_size` |
 | `no_gpu` | the trainer's runtime has no GPU |
 | `insufficient_gpu_memory` | the GPU is smaller than the model type needs |
@@ -734,9 +741,14 @@ published contract and are only ever added to, never renamed:
 | `trainer_status_invalid` | an external trainer's `status` answer had no valid state word (recorded on the run) |
 | `trainer_no_checkpoint` | an external trainer answered `COMPLETED` without a `checkpoint` (recorded on the run) |
 | `annotation_only_regions` | a GeoJSON label holds only region features (`properties.kind == "region"`), so there is no object to train on |
+| `ignore_mask_missing` | the run was prepared with an ignore mask and the mask for an image could not be read back |
+| `ignore_mask_shape_mismatch` | an ignore mask does not match the shape of the label it belongs to |
+| `ignore_mask_dtype_invalid` | an ignore mask is neither a boolean array nor an integer array holding only 0 and 1. A float mask, a 255-valued PNG or a label image passed by mistake is refused rather than thresholded, because guessing what it meant decides which pixels are trained |
+| `ignore_mask_not_applied` | the trainer was asked to honour an ignore mask and could not confirm it did, so the run is refused rather than reported as masked training that did not happen |
 
-The last four are not raised by `start_training`. They appear in a run's
-`message` (`get_training_status`), where the same pattern finds them.
+Every code in that last group also carries `[feature:ignore_mask]`, and so does the `feature_unsupported` refusal a backend without the capability gives, so one `[feature:…]` read tells a page that a refusal is about ignored pixels whichever of the five it is.
+
+`trainer_lost_run`, `trainer_status_invalid`, `trainer_no_checkpoint` and `ignore_mask_not_applied` are not raised by `start_training`. They appear in a run's `message` (`get_training_status`), where the same pattern finds them.
 
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 

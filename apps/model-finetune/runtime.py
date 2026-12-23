@@ -693,13 +693,24 @@ class RuntimeApp:
 
     @staticmethod
     def _to_image_format(array: np.ndarray) -> np.ndarray:
-        """Coerce input to HxWx3 uint8 RGB, as the SAM image encoder expects."""
+        """Coerce input to HxWx3 uint8 RGB, as the SAM image encoder expects.
+
+        An image with any other channel count gives its FIRST channel, as in
+        training (``training.first_channel_unless_rgb``), and the log says so."""
+        import training
+
         if not isinstance(array, np.ndarray):
             array = np.asarray(array)
+        if array.ndim == 3 and array.shape[0] < min(array.shape[1:]):
+            array = np.transpose(array, [1, 2, 0])
+        array, ignored = training.first_channel_unless_rgb(array)
+        if ignored:
+            logger.warning(
+                f"micro-SAM takes 1 or 3 channels; used channel 1 of {ignored + 1} "
+                f"and ignored the other {ignored}."
+            )
         if array.ndim == 2:
             array = np.concatenate([array[..., None]] * 3, axis=-1)
-        elif array.ndim == 3 and array.shape[0] == 3:
-            array = np.transpose(array, [1, 2, 0])
         if array.ndim != 3 or array.shape[-1] != 3:
             raise ValueError(
                 f"Invalid input image of shape {array.shape}. Expected 2D (HxW) "

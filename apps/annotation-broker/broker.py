@@ -194,6 +194,10 @@ class AnnotationBroker:
         # read per dataset between them rather than K. Same shape as
         # `_image_manifest_locks`, and the reason is the same.
         self._public_card_locks: Dict[str, asyncio.Lock] = {}
+        # One lock per (dataset, label) around the examples.json read-modify-write.
+        # Enough because the broker runs exactly one replica (max_replicas: 1);
+        # without it two managers marking at once could both read 2 and write 3.
+        self._label_example_locks: Dict[tuple, asyncio.Lock] = {}
         self._image_manifest_locks: Dict[str, asyncio.Lock] = {}
 
     @bioengine.async_init
@@ -1730,6 +1734,27 @@ class AnnotationBroker:
                 "Only managers or the annotation's author may delete an annotation."
             )
         base = f"{core.label_folder(label)}/{user_folder}/{stem}-{timestamp}"
+        # An example pointing at this save would keep one of the label's 3
+        # slots and serve annotators a pair that no longer exists. Unmark it
+        # BEFORE removing the files: if the examples cannot be read, the delete
+        # is refused with nothing changed, rather than leaving a dangling
+        # pointer behind a delete that succeeded.
+        unmarked = False
+        if core.is_safe_path_component(
+            user_folder
+        ) and not core.stem_can_aim_a_storage_key(stem):
+            async with self._label_example_lock(artifact_id, label):
+                current = await self._read_label_examples_for_write(artifact_id, label)
+                if current is not None:
+                    doc, unmarked = core.remove_label_example(current, f"{base}.png")
+                    if unmarked:
+
+                        async def _write_examples():
+                            await self._write_json_file(
+                                artifact_id, core.label_examples_path(label), doc
+                            )
+
+                        await self._ensure_staged(artifact_id, _write_examples)
         removed = []
         for ext in ("png", "geojson"):
             path = f"{base}.{ext}"
@@ -1747,7 +1772,7 @@ class AnnotationBroker:
         if not removed:
             raise ValueError(f"No annotation files found for {base}.*")
         await self._apply_permissions(artifact_id, meta)
-        return {"deleted": removed}
+        return {"deleted": removed, "unmarked_example": unmarked}
 
     @bioengine.method(context=True)
     async def delete_label(
@@ -3839,6 +3864,255 @@ class AnnotationBroker:
         return meta
 
     @bioengine.method(context=True)
+    async def update_label_description(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        name: str = Field(..., description="Name of an existing label."),
+        description: str = Field(
+            ..., description="New human-readable description (may be empty)."
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Change an existing label's description (manager or owner).
+
+        Updates BOTH places the description lives: the broker record's
+        ``labels`` entry (what ``get_dataset`` and ``get_dataset_index`` serve)
+        and ``label_<name>/metadata.json`` (what ``create_label`` wrote). The
+        file keeps its ``created_at`` and gains ``updated_at``. Refuses an
+        unknown label with ``unknown_label`` rather than creating it."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "manager")
+        self._require_label(meta, name)
+
+        def _set(record):
+            core.set_label_description(record, name, description)
+            return record
+
+        meta = core.update_metadata(artifact_id, _set, root=STATE_ROOT)
+
+        async def _put_label_metadata():
+            path = core.label_metadata_path(name)
+            current = await self._read_json_file(artifact_id, path, None)
+            doc = dict(current) if isinstance(current, dict) else {"name": name}
+            doc["name"] = name
+            doc["description"] = description
+            doc["updated_at"] = core.now_iso()
+            await self._write_json_file(artifact_id, path, doc)
+
+        await self._ensure_staged(artifact_id, _put_label_metadata)
+        return meta
+
+    def _label_example_lock(self, artifact_id: str, label: str) -> asyncio.Lock:
+        key = (artifact_id, label)
+        lock = self._label_example_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._label_example_locks[key] = lock
+        return lock
+
+    async def _read_label_examples_for_write(self, artifact_id: str, label: str) -> Any:
+        """The current ``examples.json`` of *label*, or ``None`` when it does
+        not exist -- and a REFUSAL when the answer is not known.
+
+        `_read_json_file` returns its default both for an absent file and for a
+        read that failed, so a read-modify-write built on it alone would turn
+        one failed read into "no examples" and overwrite the real list. The
+        listing tells the two apart, and only a COMPLETE listing without the
+        file counts as "absent"; an incomplete one refuses.
+        """
+        # ALL pages: `list_files` answers one page (1000 by default), and a
+        # label folder holds one directory per annotator, so a single call
+        # could miss examples.json and this would overwrite the real list.
+        entries, complete = await self._list_files_all(
+            artifact_id, core.label_folder(label)
+        )
+        names = {e.get("name") if isinstance(e, dict) else str(e) for e in entries}
+        if "examples.json" not in names:
+            if not complete:
+                raise RuntimeError(
+                    f"Could not list the whole folder of label '{label}', so its "
+                    "examples are not known and nothing was changed. Retry."
+                )
+            return None
+        doc = await self._read_json_file(
+            artifact_id, core.label_examples_path(label), _UNREADABLE
+        )
+        if doc is _UNREADABLE:
+            raise RuntimeError(
+                f"The examples of label '{label}' exist but could not be read, so "
+                "nothing was changed. Retry."
+            )
+        return doc
+
+    def _example_target(self, user_folder: Any, stem: Any, timestamp: Any) -> None:
+        if not core.is_safe_path_component(user_folder):
+            raise ValueError(f"Invalid annotator folder {user_folder!r}.")
+        if core.stem_can_aim_a_storage_key(stem):
+            raise ValueError(
+                f"{core.REFUSED_UNKNOWN_IMAGE_STEM}: Invalid image stem {stem!r}."
+            )
+        if not isinstance(timestamp, str) or not core.is_valid_timestamp(timestamp):
+            raise ValueError(
+                f"Invalid timestamp {timestamp!r}; expected YYYYMMDD-HHMMSS."
+            )
+
+    @bioengine.method(context=True)
+    async def mark_label_example(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        label: str = Field(..., description="Label the annotation belongs to."),
+        user_folder: str = Field(
+            ..., description="Annotator folder of the save, e.g. 'user-github-12345'."
+        ),
+        stem: str = Field(..., description="Image stem the annotation belongs to."),
+        timestamp: str = Field(
+            ..., description="Timestamp of the save pair (YYYYMMDD-HHMMSS)."
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Mark one saved annotation (its png + geojson pair) as an EXAMPLE of
+        *label* (manager or owner). At most 3 per label: a fourth is refused
+        with ``too_many_examples``. The pair must exist, or the call is
+        refused with ``annotation_not_found``. Marking an already-marked pair
+        changes nothing and reports ``added: false``. No annotation file is
+        written; only ``label_<label>/examples.json``."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, caller, _role = self._require_role(context, artifact_id, "manager")
+        self._require_label(meta, label)
+        self._example_target(user_folder, stem, timestamp)
+        entry = core.example_entry(
+            label, user_folder, stem, timestamp, caller.get("id") or caller.get("email")
+        )
+
+        # The pair has to be there: an example pointing at nothing would show
+        # annotators a broken image, and the caller would not find out.
+        # ALL pages: an annotator folder holds two files per save, so an
+        # active annotator passes one 1000-entry page within 500 saves, and a
+        # pair past it would be refused as absent.
+        listing, complete = await self._list_files_all(
+            artifact_id, f"{core.label_folder(label)}/{user_folder}"
+        )
+        present = {e.get("name") if isinstance(e, dict) else str(e) for e in listing}
+        wanted = {f"{stem}-{timestamp}.png", f"{stem}-{timestamp}.geojson"}
+        if not wanted <= present:
+            if not complete:
+                raise RuntimeError(
+                    "Could not list the whole annotator folder, so the "
+                    "annotation could not be checked and nothing was marked. "
+                    "Retry."
+                )
+            raise ValueError(
+                f"{core.REFUSED_ANNOTATION_NOT_FOUND}: no saved annotation "
+                f"{stem}-{timestamp} (png and geojson) for label '{label}' in "
+                f"'{user_folder}'."
+            )
+
+        async with self._label_example_lock(artifact_id, label):
+            current = await self._read_label_examples_for_write(artifact_id, label)
+            doc, added = core.add_label_example(current, entry)
+            if added:
+
+                async def _write():
+                    await self._write_json_file(
+                        artifact_id, core.label_examples_path(label), doc
+                    )
+
+                await self._ensure_staged(artifact_id, _write)
+        return {
+            "added": added,
+            "examples": [
+                core.public_example_view(e, with_location=True) for e in doc["examples"]
+            ],
+        }
+
+    @bioengine.method(context=True)
+    async def unmark_label_example(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        label: str = Field(..., description="Label the example belongs to."),
+        user_folder: str = Field(..., description="Annotator folder of the save."),
+        stem: str = Field(..., description="Image stem of the example."),
+        timestamp: str = Field(
+            ..., description="Timestamp of the save pair (YYYYMMDD-HHMMSS)."
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Stop using one saved annotation as an example of *label* (manager
+        or owner). Removes the pointer from ``examples.json`` and touches no
+        annotation file. Unmarking something that is not marked changes
+        nothing and reports ``removed: false``."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "manager")
+        self._require_label(meta, label)
+        self._example_target(user_folder, stem, timestamp)
+        png = core.example_entry(label, user_folder, stem, timestamp, None)["png"]
+
+        async with self._label_example_lock(artifact_id, label):
+            current = await self._read_label_examples_for_write(artifact_id, label)
+            doc, removed = core.remove_label_example(current, png)
+            if removed:
+
+                async def _write():
+                    await self._write_json_file(
+                        artifact_id, core.label_examples_path(label), doc
+                    )
+
+                await self._ensure_staged(artifact_id, _write)
+        return {
+            "removed": removed,
+            "examples": [
+                core.public_example_view(e, with_location=True) for e in doc["examples"]
+            ],
+        }
+
+    @bioengine.method(context=True)
+    async def get_label_example_urls(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        label: str = Field(..., description="Label whose examples to fetch."),
+        context=None,
+    ) -> List[Dict[str, Any]]:
+        """Presigned GET URLs for every example of *label* (at most 3), for
+        the annotation page's "what this label looks like" panel. Annotator or
+        above: a read URL names the annotator's folder in its key, which a
+        public visitor is not shown."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "annotator")
+        self._require_label(meta, label)
+        doc = await self._read_json_file(
+            artifact_id, core.label_examples_path(label), None
+        )
+        out = []
+        for e in core.parse_label_examples(doc):
+            view = core.public_example_view(e, with_location=True)
+            view["png_read_url"] = await self._am.get_file(
+                artifact_id=artifact_id, file_path=e["png"], stage=True
+            )
+            view["geojson_read_url"] = await self._am.get_file(
+                artifact_id=artifact_id, file_path=e["geojson"], stage=True
+            )
+            out.append(view)
+        return out
+
+    async def _label_examples_by_name(
+        self, artifact_id: str, label_names: List[str], *, with_location: bool
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Each label's examples, read concurrently. A label whose file is
+        absent or unreadable has none, so the index still renders."""
+
+        async def _one(name: str):
+            doc = await self._read_json_file(
+                artifact_id, core.label_examples_path(name), None
+            )
+            return name, [
+                core.public_example_view(e, with_location=with_location)
+                for e in core.parse_label_examples(doc)
+            ]
+
+        pairs = await asyncio.gather(*(_one(n) for n in label_names))
+        return dict(pairs)
+
+    @bioengine.method(context=True)
     async def get_dataset_index(
         self,
         artifact_id: str = Field(..., description="Dataset artifact id."),
@@ -3964,10 +4238,22 @@ class AnnotationBroker:
                         stem: {"latest_ts": pairs[stem]["timestamp"]} for stem in pairs
                     }
 
+        # Each label's EXAMPLES (pointers only; URLs via get_label_example_urls),
+        # so the page can show them and leave them out of that label's
+        # progress. One small read per label, concurrent.
+        label_list = [dict(l) for l in meta.get("labels", []) or []]
+        examples = await self._label_examples_by_name(
+            artifact_id,
+            [l["name"] for l in label_list if l.get("name")],
+            with_location=core.role_at_least(role, "annotator"),
+        )
+        for l in label_list:
+            l["examples"] = examples.get(l.get("name"), [])
+
         return {
             "images": images,
             "embeddings": embeddings,
-            "labels": meta.get("labels", []),
+            "labels": label_list,
             "my_annotations": my_annotations,
             "role": role,
         }

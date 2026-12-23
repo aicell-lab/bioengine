@@ -59,6 +59,62 @@ def _method_of(cls, name: str, instance):
     return getattr(cls, name).__get__(instance)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_id, expected_env",
+    [
+        # A Cellpose-3 model: ``infer`` serves it in the cellpose3 venv, so the
+        # default-environment smoke test must run there too. Live D3 run on
+        # #1102: without this, famous-fish's inference_check failed with
+        # "ImportError: Failed to import model.py" under the runtime's
+        # Cellpose 4, and the report path would refuse a model infer serves.
+        ("bioimage-io/famous-fish", "cellpose3"),
+        ("famous-fish", "cellpose3"),
+        # The control: every other model is served in the runtime's own venv.
+        ("bioimage-io/stupendous-sheep", None),
+    ],
+)
+async def test_the_runtime_test_is_told_the_venv_infer_serves_the_model_in(
+    tmp_path, monkeypatch, model_id, expected_env
+):
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
+    harness = _Harness(
+        _write_rdf(tmp_path, declares_env=True), report=dict(_PASSING_REPORT)
+    )
+    _, coro = _run(harness, custom_environment=True, model_id=model_id)
+
+    await coro
+
+    assert len(harness.runtime.calls) == 1
+    assert harness.runtime.calls[0]["python_env"] == expected_env
+    assert harness.runtime.calls[0]["python_env"] == entry._python_env_for(model_id)
+
+
+@pytest.mark.asyncio
+async def test_the_re_run_before_a_zero_score_uses_the_same_venv(tmp_path, monkeypatch):
+    """``_execute_test`` re-runs a test once when it would drop a passing
+    published verdict to zero. Both runs must measure the same venv."""
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
+    failing = {
+        "name": "bioimageio validation",
+        "status": "failed",
+        "details": [{"name": "reproduce test outputs", "status": "failed"}],
+        "env": [],
+    }
+    harness = _Harness(_write_rdf(tmp_path, declares_env=True), report=failing)
+
+    async def _prior(model_alias, stage):
+        return dict(_PASSING_REPORT)
+
+    harness._read_published_report = _prior
+    _, coro = _run(harness, custom_environment=True, model_id="bioimage-io/famous-fish")
+
+    await coro
+
+    assert len(harness.runtime.calls) == 2
+    assert [c["python_env"] for c in harness.runtime.calls] == ["cellpose3"] * 2
+
+
 # --- fixtures: an RDF that declares a custom env, and one that does not ---
 
 
@@ -407,3 +463,78 @@ async def test_a_failure_inside_the_try_is_rendered_as_a_report_about_the_model(
     assert harness.runtime.calls == []
     # An untrustworthy report is never published, whatever the caller's grant.
     assert report["published"] is False
+
+
+# --- row 1687: an env that cannot be BUILT is not a model failure -----------
+
+
+async def test_an_env_build_failure_is_reported_as_one_not_as_the_model(
+    tmp_path, monkeypatch
+):
+    """romantic-sheep's report said only "mamba env create failed" inside a
+    traceback, which reads as the model failing. A build failure now carries
+    an ``environment_build`` block and a first detail that says the model was
+    not tested."""
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
+    harness = _Harness(
+        _write_rdf(tmp_path, declares_env=True), report=dict(_PASSING_REPORT)
+    )
+    harness.prebuild_error = entry.EnvBuildError(
+        "mamba env create failed for weight format 'pytorch_state_dict' "
+        "(env 1387bb03): error: command 'g++' failed",
+        weight_format="pytorch_state_dict",
+        env_name="1387bb03",
+    )
+    _, coro = _run(harness, custom_environment=True, model_id="bioimage-io/w")
+    report = await coro
+
+    assert report["status"] == "failed"
+    build = report["environment_build"]
+    assert build["status"] == "failed"
+    assert build["weight_format"] == "pytorch_state_dict"
+    assert build["env_name"] == "1387bb03"
+    assert "g++" in build["error"]
+    first = report["details"][0]
+    assert first["name"] == "environment build"
+    assert "not a model failure" in first["errors"][0]["msg"]
+    assert harness.runtime.calls == []
+
+
+async def test_any_other_failure_still_has_no_environment_build_block(
+    tmp_path, monkeypatch
+):
+    """Control: only an EnvBuildError is named as one."""
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
+    harness = _Harness(
+        _write_rdf(tmp_path, declares_env=True), report=dict(_PASSING_REPORT)
+    )
+    harness.prebuild_error = RuntimeError("something else")
+    _, coro = _run(harness, custom_environment=True, model_id="bioimage-io/w")
+    report = await coro
+    assert "environment_build" not in report
+    assert len(report["details"]) == 1
+
+
+async def test_a_custom_env_report_names_the_python_its_env_resolved_to(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
+    harness = _Harness(
+        _write_rdf(tmp_path, declares_env=True), report=dict(_PASSING_REPORT)
+    )
+    meta = {
+        "pytorch_state_dict": {
+            "env_name": "abc",
+            "python_cap": "python bound 'python>=3.11' was open; capped to 'python>=3.11,<3.13'",
+            "python": "3.12.8",
+        }
+    }
+
+    async def prebuild(**kwargs):
+        kwargs["job"]["custom_env"] = meta
+        return []
+
+    harness._prebuild_conda_envs = prebuild
+    _, coro = _run(harness, custom_environment=True, model_id="bioimage-io/w")
+    report = await coro
+    assert report["custom_env"] == meta

@@ -662,6 +662,32 @@ def _read_pip(name: str) -> List[str]:
 CUSTOM_ENV_PYDANTIC_PIN = "pydantic<2.14"
 
 
+def _alt_venv_dirname(name: str, requirements: bytes) -> str:
+    """Directory name of an alternate inference venv, keyed on its requirements.
+
+    The venv lives on the shared HOME and is reused for as long as its ``.ready``
+    marker exists. Keyed on the name alone, a venv built from an older
+    requirements file was reused FOREVER: fixing the file (#1502, a pydantic
+    bound) changed nothing on any HOME that already held a broken venv. Keyed on
+    the requirements, a changed set builds a new venv beside the old one, and a
+    warm child still running from the old directory is never pulled out from
+    under itself. The old directory is left for a later cleanup.
+
+    Only the requirement lines count: comments, blank lines and surrounding
+    whitespace are dropped before hashing, so editing the file's prose does not
+    force a multi-gigabyte rebuild on every HOME.
+    """
+    import hashlib
+
+    lines = []
+    for raw in requirements.decode("utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            lines.append(line)
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    return f"{name}-{digest[:12]}"
+
+
 def _is_pydantic_req(dep) -> bool:
     """True if ``dep`` pins the ``pydantic`` distribution itself.
 
@@ -713,6 +739,220 @@ def resolve_conda_binary() -> Optional[str]:
     return None
 
 
+#: Exclusive upper bound put on a custom env's ``python`` when the env leaves
+#: it open (``python``, ``python>=3.11``) or does not name python at all.
+#:
+#: Measured 2026-12-22 (row 1687): conda-forge's newest python is 3.15, so an
+#: open bound solved to 3.15. ``fill-voids`` (pulled by cellpose) and the
+#: ``pydantic-core`` that ``CUSTOM_ENV_PYDANTIC_PIN`` selects (2.46.5) publish
+#: no cp315 wheels, pip fell back to building them from source, and the runner
+#: image has no C++ compiler. So a model that declared nothing wrong failed to
+#: build its environment.
+#:
+#: 3.13 (exclusive) means 3.12, the newest minor the zoo's common stacks all
+#: ship wheels for: tensorflow 2.16 stops at 3.12, while torch, pydantic-core
+#: 2.46.5 and fill-voids go further. Whether a spec is capped is decided by what
+#: it ADMITS (see ``cap_open_python``): any spec that admits nothing at or above
+#: the cap (an exact or minor-level pin under it, ``<3.12``) is returned
+#: byte-identical, so its env-name hash stays the same. A spec whose own upper
+#: end lies above the cap (``>=3.10,<3.14``, ``<=3.13``) IS capped and its hash
+#: changes.
+CUSTOM_ENV_PYTHON_CAP = "3.13"
+
+
+def _python_dep_parts(dep) -> Optional[tuple]:
+    """``(name_part, spec, bracket)`` when ``dep`` is the conda ``python``
+    package, else None.
+
+    ``name_part`` keeps a channel qualifier (``conda-forge::python``). ``spec``
+    is the version spec, from either the plain form (``python>=3.11``,
+    ``python 3.10.*``) or the bracket form (``python[version='>=3.11']``);
+    ``bracket`` says which form it came from, so a rewrite keeps the form.
+    """
+    if not isinstance(dep, str):
+        return None
+    chan, sep, bare = dep.rpartition("::")
+    m = re.match(r"^\s*python(?![\w.-])\s*(.*)$", bare)
+    if not m:
+        return None
+    rest = m.group(1).strip()
+    b = re.match(r"^\[\s*version\s*=\s*['\"]?([^'\"\]]*)['\"]?\s*\]$", rest)
+    if b:
+        return (chan + sep + "python", b.group(1).strip(), True)
+    if rest.startswith("["):
+        return None  # another bracket key: not ours to reinterpret
+    return (chan + sep + "python", rest, False)
+
+
+def _vtuple(text: str) -> Optional[tuple]:
+    parts = text.strip().split(".")
+    try:
+        return tuple(int(p) for p in parts)
+    except ValueError:
+        return None
+
+
+def _vcmp(a: tuple, b: tuple) -> int:
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return (a > b) - (a < b)
+
+
+def _clause_admits(clause: str, v: tuple) -> Optional[bool]:
+    """Whether conda version clause ``clause`` admits version ``v``; ``None``
+    when the clause is not understood (the caller then leaves the env alone)."""
+    clause = clause.strip()
+    if clause in ("", "*", "=*", "==*"):
+        return True
+    m = re.match(r"^(>=|<=|==|!=|~=|>|<|=)?\s*([0-9][0-9.]*)(\.\*|\*)?$", clause)
+    if not m:
+        return None
+    op, ver, star = m.group(1) or "", m.group(2).rstrip("."), m.group(3)
+    t = _vtuple(ver)
+    if t is None:
+        return None
+    prefix = v[: len(t)] == t
+    if op in ("", "=") or (op == "==" and star):
+        return prefix  # fuzzy: "3.10", "=3.10", "3.10.*", "=3"
+    if op == "==":
+        return _vcmp(v, t) == 0
+    if op == "!=":
+        return not prefix if star else _vcmp(v, t) != 0
+    if op == "~=":
+        return _vcmp(v, t) >= 0 and v[: len(t) - 1] == t[:-1]
+    c = _vcmp(v, t)
+    return {">=": c >= 0, ">": c > 0, "<=": c <= 0, "<": c < 0}[op]
+
+
+def _spec_admits(spec: str, v: tuple) -> Optional[bool]:
+    """Conda version spec: ``|`` is OR, ``,`` is AND (``,`` binds tighter)."""
+    any_true = False
+    for alt in spec.split("|"):
+        ok = True
+        for clause in alt.split(","):
+            r = _clause_admits(clause, v)
+            if r is None:
+                return None
+            ok = ok and r
+        any_true = any_true or ok
+    return any_true
+
+
+#: Versions a spec is probed with: every 3.x minor from 3.0 to 3.30 at patch
+#: 0, 5 and 99, plus 4.0.0. "Open" means the spec admits one at or above the
+#: cap; "satisfiable under the cap" means it admits one below it.
+_PROBE_VERSIONS = [(3, m, p) for m in range(0, 31) for p in (0, 5, 99)] + [(4, 0, 0)]
+
+
+def _python_spec_admits_cap(spec: str, cap_minor: int) -> tuple:
+    """``(admits_at_or_above_cap, admits_below_cap)``, or ``(None, None)`` when
+    the spec cannot be read.
+
+    The probes are the fixed grid PLUS every version literal written in the
+    spec, so an exact pin like ``==3.13.2`` is seen even though the grid only
+    holds patches 0, 5 and 99 (review round 2). No invented neighbours: a
+    "3.12.100" probe would call ``>3.12.99`` satisfiable under the cap and cap
+    it into a spec no real python meets.
+    """
+    above = below = False
+    extra = []
+    for lit in re.findall(r"\d+(?:\.\d+)+", spec):
+        t = _vtuple(lit)
+        if t:
+            extra.append(t)
+    for v in _PROBE_VERSIONS + extra:
+        r = _spec_admits(spec, v)
+        if r is None:
+            return None, None
+        if r and (v[0] > 3 or v[1] >= cap_minor):
+            above = True
+        if r and v[0] == 3 and v[1] < cap_minor:
+            below = True
+    return above, below
+
+
+def cap_open_python(dependencies: List) -> tuple:
+    """``(dependencies, note)`` with an open python bound capped below
+    :data:`CUSTOM_ENV_PYTHON_CAP`; ``note`` is ``None`` when nothing applies.
+
+    "Open" is decided by what the spec ADMITS, not by its syntax (review
+    round 1 on row 1687): ``python``, ``>=3.11``, ``>=3.10,<4``, ``~=3.10``,
+    ``=3``, ``3.*``, ``=*`` and the bracket form all admit 3.13+ and are
+    capped. A spec that admits nothing at or above the cap (``=3.11``,
+    ``==3.10.4``, ``3.10.*``, ``<3.12``) is returned byte-identical, so its
+    env-name hash and its cached build are unchanged.
+
+    A spec that admits NOTHING below the cap (``>=3.13``) is left alone: capping
+    it would make the env unsolvable. The note then says the requested minimum
+    is above the supported cap, so a build failure there is legible (lead
+    ruling, row 1687). A spec this cannot read is left alone with no note.
+    An env naming no python gets ``python<cap`` (conda would solve newest).
+    """
+    cap = CUSTOM_ENV_PYTHON_CAP
+    cap_minor = int(cap.split(".")[1])
+    out: List = []
+    note = None
+    seen = False
+    for dep in dependencies:
+        parts = _python_dep_parts(dep)
+        if parts is None:
+            out.append(dep)
+            continue
+        seen = True
+        name, spec, bracket = parts
+        above, below = _python_spec_admits_cap(spec, cap_minor)
+        if not above:  # None (unreadable) or bounded under the cap
+            out.append(dep)
+            continue
+        if "|" in spec:
+            # Alternatives are not rewritten: "(=3.12|3.13),<3.13" is rejected
+            # by micromamba ('Version spec "" is an incorrect expression') while
+            # the original solves (review round 2). Left as declared, said so.
+            out.append(dep)
+            note = (
+                f"python bound {dep!r} admits a python at or above the supported "
+                f"cap (<{cap}) but uses alternatives ('|'), which are not "
+                "rewritten; left unchanged"
+            )
+            continue
+        if not below:
+            out.append(dep)
+            kind = (
+                "requests a minimum"
+                if re.search(r"(^|[ ,])>", spec)
+                else "pins a python"
+            )
+            note = (
+                f"python bound {dep!r} {kind} at or above the supported cap "
+                f"(<{cap}); left unchanged, so the env may resolve a python some "
+                "packages publish no wheels for"
+            )
+            continue
+        trivial = spec.strip() in ("", "*", "=*", "==*")
+        # Measured: micromamba solves "python~=3.10,<3.13" to 3.15.3 (it does
+        # not combine "~=" with a following clause), while ">=3.10,<3.13"
+        # gives 3.12.16. An open "~=X.Y" admits ">=X.Y" within 3.x, and the cap
+        # is tighter than its own upper end, so ">=" is the same set here.
+        spec = re.sub(r"~=\s*", ">=", spec)
+        if trivial:
+            capped = f"<{cap}"
+        else:
+            capped = f"{spec},<{cap}"
+        if bracket:
+            new = f"{name}[version='{capped}']"
+        else:
+            # "python 3.*" keeps its space: "python3.*" is a different name.
+            sep = "" if capped[0] in "<>=!~" else " "
+            new = f"{name}{sep}{capped}"
+        out.append(new)
+        note = f"python bound {dep!r} was open; capped to {new!r}"
+    if not seen:
+        out.insert(0, f"python<{cap}")
+        note = f"no python was declared; added 'python<{cap}'"
+    return out, note
+
+
 def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
     """Return ``conda_env`` with ``bioimageio.core``/``.spec`` pinned to the
     given versions in its pip section, and ``pydantic`` bounded; the model's
@@ -758,6 +998,8 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
         if _is_pydantic_req(dep):
             continue
         kept.append(dep)
+
+    kept, _ = cap_open_python(kept)
 
     pip = [
         p
@@ -834,6 +1076,75 @@ def _declared_weight_formats(rdf_path: str) -> Optional[str]:
         return ",".join(names) or None
     except Exception:
         return None
+
+
+def rdf_declares_own_environment(rdf: Optional[dict]) -> bool:
+    """True iff any weight-format entry declares an authored dependency file,
+    in either spec dialect.
+
+    **This is the one definition of "the model declares its own environment",
+    and it is a question about the MODEL, not about the caller.** Both
+    deployments read it: ``RuntimeDeployment`` stamps the answer onto every
+    test report, and ``EntryDeployment`` uses it to decide whether a
+    ``custom_environment=True`` test can mean anything and whether an
+    ``infer`` refusal is entitled to say the model declares an environment of
+    its own. Deciding it from the caller's ``custom_environment`` flag instead
+    made the report assert a false claim about any model tested with the flag
+    set that declares no dependency file.
+
+    The RDF is read as raw YAML rather than through ``bioimageio.spec``, so
+    both dialects appear verbatim and BOTH must be handled:
+
+    * v0.5 — ``dependencies: {source: environment.yaml, ...}``
+    * v0.4 — ``dependencies: "conda:environment.yaml"``, a
+      ``"<manager>:<path>"`` string
+
+    Matching only the v0.5 mapping silently denied every v0.4 model its
+    declared environment: 9 of the zoo's models use the string form
+    (7 ``conda:environment.yaml``, 1 ``conda:dependencies.yaml``, 1
+    ``pip:./requirements.txt``). ``stupendous-sheep`` is one, which is why a
+    ``custom_environment=True`` test on it came back stamped
+    ``test_environment=standard`` in ~90s, too fast to have solved an env.
+
+    When False, ``bioimageio.spec.get_conda_env`` builds a framework-default
+    env from the framework name alone. Those defaults are frequently
+    unsolvable in practice — the classic example is ``pytorch_state_dict``
+    without deps, where ``mkl==2024.*`` is pinned against ``pytorch<1.14``
+    which requires ``mkl<2023``. ``_execute_test`` uses this to force
+    ``custom_environment=False`` silently rather than surfacing a confusing
+    mamba-solve failure to the caller.
+    """
+    weights = (rdf or {}).get("weights") or {}
+    if not isinstance(weights, dict):
+        return False
+    for wf in weights.values():
+        if not isinstance(wf, dict):
+            continue
+        deps = wf.get("dependencies")
+        if isinstance(deps, dict) and deps.get("source"):
+            return True
+        # v0.4: "<manager>:<path>". Require a non-empty path so a bare
+        # "conda:" does not read as a declaration.
+        if isinstance(deps, str) and deps.partition(":")[2].strip():
+            return True
+    return False
+
+
+def model_declares_own_environment(rdf_path: str) -> bool:
+    """:func:`rdf_declares_own_environment` for an RDF still on disk.
+
+    Unreadable or unparseable answers False — the same direction every other
+    RDF-derived guard in this bundle fails: a model whose RDF cannot be read
+    is not accused of declaring anything.
+    """
+    try:
+        import yaml
+
+        with open(rdf_path, "r") as f:
+            rdf = yaml.safe_load(f)
+    except Exception:
+        return False
+    return rdf_declares_own_environment(rdf if isinstance(rdf, dict) else None)
 
 
 class _PeakGpuMemorySampler:
@@ -1022,6 +1333,26 @@ class _PeakGpuMemorySampler:
             "exclusive": None,
             "upper_bound": True,
         }
+
+
+def _venv_build_failed_check(python_env: Optional[str]) -> dict:
+    """``inference_check`` for a test whose alternate venv could not be built.
+
+    The smoke test was NOT run, so this records no measurement of the model.
+    The message is fixed text on purpose: a pip build failure's stderr can
+    contain ``ModuleNotFoundError:`` (a failed sdist build), and the report path
+    refuses ``infer`` on any dependency marker in this field. Quoting the build
+    error would publish a one-off build failure as "the runner's environment
+    lacks a module" and refuse a servable model for everyone (review round 3 on
+    #1102). The full error is in the replica log.
+    """
+    return {
+        "status": "failed",
+        "error": (
+            f"inference smoke test not run: the {python_env} venv this model is "
+            "served in could not be built on this replica (see the replica log)"
+        ),
+    }
 
 
 @bioengine.app(
@@ -1548,7 +1879,7 @@ class RuntimeDeployment:
                 [sys.executable, "-c", script, str(rdf_path), summary_path],
                 capture_output=True,
                 text=True,
-                env=self._safe_subprocess_env(),
+                env=self._inference_child_env(None),
             )
             # Route child stdio through the replica's logger so
             # bioimageio's own log lines (progress, per-weight-format
@@ -1575,6 +1906,7 @@ class RuntimeDeployment:
         self,
         rdf_path: str,
         custom_environment: bool = False,
+        python_env: Optional[str] = None,
     ) -> dict:
         """Test model inference.
 
@@ -1589,7 +1921,32 @@ class RuntimeDeployment:
         creation uses ``mamba`` (via a swapping ``run_command``); envs
         are pre-built and cached on the shared PVC by the EntryDeployment
         (LRU-evicted under a size ceiling), not removed per call.
+
+        ``python_env`` names the venv ``infer()`` serves this model in (the
+        entry's ``_python_env_for``), and the default-environment inference
+        smoke test runs under that same interpreter. Without it the smoke
+        test would measure a venv ``infer()`` never uses for the model: the
+        Cellpose-3 models fail to import under the runtime's Cellpose 4, the
+        report records an ``ImportError``, and the report-path refusal then
+        refuses a model ``infer()`` serves (live D3 run on #1102,
+        famous-fish).
         """
+        # Build the alternate venv BEFORE taking the lock, as ``infer`` does:
+        # a multi-gigabyte build touches no GPU and must not hold it. A failed
+        # build is NOT retried: the smoke test resolves its interpreter through
+        # ``_ensure_alt_venv`` too, and would rebuild (up to ~50 min of pip)
+        # while holding the card (review round 3 on #1102). The smoke test is
+        # skipped instead and recorded as not run (``_venv_build_failed_check``).
+        venv_build_failed = False
+        if python_env:
+            try:
+                await asyncio.to_thread(self._ensure_alt_venv, python_env)
+            except Exception as e:
+                venv_build_failed = True
+                logger.warning(
+                    f"⚠️ [test] Building the {python_env} venv for the "
+                    f"inference smoke test failed; the smoke test is skipped: {e}"
+                )
         # GPU serialisation: ``max_ongoing_requests=10`` allows requests
         # to queue at the replica so the autoscaler sees them, but only
         # one may hold the GPU at a time.
@@ -1645,24 +2002,38 @@ class RuntimeDeployment:
                 # to confirm it actually runs where infer() will serve it.
                 # Fully guarded — any failure is recorded as a report field,
                 # never propagated, so it cannot fail the test itself.
-                # A model that declares its own environment does so because the
-                # runner venv lacks its dependencies, so this check would fail on an
-                # import every time and report nothing about the model (#0079).
-                if custom_environment:
-                    # ``error`` rather than a new key because that is the field the
-                    # website renders in its failure dialog; leaving it null blanks
-                    # the message the user sees.
-                    inference_check = {
-                        "status": "skipped",
-                        "error": (
-                            "model declares its own environment; the "
-                            "default-environment check does not apply"
-                        ),
-                    }
+                #
+                # IT RUNS FOR EVERY MODEL, including one that declares its own
+                # conda environment. It used to be SKIPPED for those, on the
+                # reasoning that "a model that declares its own environment
+                # does so because the runner venv lacks its dependencies, so
+                # this check would fail on an import every time and report
+                # nothing about the model". That reasoning is refuted
+                # by measurement: of the 12 published zoo models
+                # that declare an environment and carried the skip, 10 run in
+                # the default environment anyway — four measured directly
+                # (famous-fish, happy-elephant, merry-gorilla,
+                # thoughtful-chipmunk, all completed) and six covered by
+                # standard-environment test reports from 2026-09-01 that
+                # passed. Only stupendous-sheep (empanada) and naked-rabbit
+                # (sam3) actually fail. So the declaration predicts nothing
+                # about the default environment, and skipping the one check
+                # that would have told them apart is what let the runner
+                # offer a model it cannot serve and then crash 14-38 s into
+                # the call.
+                #
+                # The field answers "can model-runner serve this model", which
+                # is a question about the pair (model, this runtime) and is
+                # DISTINCT from "is this model sound", the question a check in
+                # the model's declared environment answers. They are
+                # two fields, not one; this one is always the DEFAULT
+                # environment, whatever ``custom_environment`` was.
+                if venv_build_failed:
+                    inference_check = _venv_build_failed_check(python_env)
                 else:
                     try:
                         inference_check = await asyncio.to_thread(
-                            self._run_inference_smoke_test, rdf_path
+                            self._run_inference_smoke_test, rdf_path, python_env
                         )
                     except Exception as e:  # pragma: no cover - defensive backstop
                         inference_check = {
@@ -1674,6 +2045,12 @@ class RuntimeDeployment:
 
             if isinstance(test_report, dict):
                 test_report["inference_check"] = inference_check
+                # Read off the RDF, never off ``custom_environment``: the flag
+                # is what the caller asked for, this field is a claim about the
+                # model, and a refusal message downstream quotes it.
+                test_report["declares_own_environment"] = (
+                    model_declares_own_environment(rdf_path)
+                )
                 test_report["replica_accelerator"] = self._get_accelerator_name()
                 # Absent when it could not be measured — never 0, which would
                 # read as "needs no GPU memory", and never "cpu", which would
@@ -1696,10 +2073,13 @@ class RuntimeDeployment:
             )
             return test_report
 
-    def _run_inference_smoke_test(self, rdf_path: str) -> dict:
-        """Run the model on its own declared test input in THIS replica's
-        active venv (the default environment ``infer()`` serves in) and
-        report whether it produced output.
+    def _run_inference_smoke_test(
+        self, rdf_path: str, python_env: Optional[str] = None
+    ) -> dict:
+        """Run the model on its own declared test input under the interpreter
+        ``infer()`` serves it with (``_interpreter(python_env)``: the replica's
+        active venv, or the named alternate venv) and report whether it
+        produced output.
 
         A *runs-at-all* check in the default env — distinct from the
         reproducibility test, which may run in the model's declared conda
@@ -1730,10 +2110,10 @@ class RuntimeDeployment:
         )
         try:
             result = subprocess.run(
-                [sys.executable, "-c", script, rdf_path],
+                [self._interpreter(python_env), "-c", script, rdf_path],
                 capture_output=True,
                 text=True,
-                env=self._safe_subprocess_env(),
+                env=self._inference_child_env(python_env),
                 timeout=600,
             )
         except subprocess.TimeoutExpired:
@@ -1811,7 +2191,7 @@ class RuntimeDeployment:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             pass_fds=(w_fd,),
-            env=self._safe_subprocess_env(),
+            env=self._inference_child_env(python_env),
             text=True,
         )
         os.close(w_fd)
@@ -1956,7 +2336,7 @@ class RuntimeDeployment:
 
         root = Path(os.environ.get("HOME", "/tmp")) / ".model-runner-envs"
         root.mkdir(parents=True, exist_ok=True)
-        target = root / name
+        target = root / _alt_venv_dirname(name, req.read_bytes())
         python = target / "bin" / "python"
         if (target / ".ready").exists():
             return str(python)
@@ -2005,6 +2385,99 @@ class RuntimeDeployment:
             (target / ".ready").write_text("")
             logger.info(f"✅ [{name}] Inference venv ready at {target}")
         return str(python)
+
+    def _ensure_nodeps_overlay(self) -> Optional[str]:
+        """Directory of ``requirements-runtime-nodeps.txt``, installed once with
+        ``--no-deps``, or ``None`` when there is nothing to install or it could
+        not be built.
+
+        These are packages whose DECLARED dependencies cannot be resolved
+        against the runtime's pins (empanada-dl declares ``numpy==1.22``) but
+        whose imported code needs nothing the runtime lacks. They go into a
+        separate ``--target`` directory on the shared HOME, keyed on the
+        requirement lines like the alternate venvs, rather than into the
+        replica's venv: the venv is Ray's shared runtime_env and is not this
+        deployment's to modify.
+
+        FAILS OPEN. A failed build logs and returns ``None``; every model that
+        does not import these packages runs exactly as before, and one that
+        does fails the way it did before this existed.
+        """
+        import fcntl
+        import shutil
+        import subprocess
+        import sys
+
+        req = Path(__file__).parent / "requirements-runtime-nodeps.txt"
+        if not req.exists():
+            return None
+        cached = getattr(self, "_nodeps_overlay", None)
+        if cached is not None:
+            return cached or None
+        root = Path(os.environ.get("HOME", "/tmp")) / ".model-runner-envs"
+        target = root / _alt_venv_dirname("nodeps", req.read_bytes())
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            if not (target / ".ready").exists():
+                with open(root / ".nodeps.lock", "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    if not (target / ".ready").exists():
+                        if target.exists():
+                            shutil.rmtree(target, ignore_errors=True)
+                        logger.info(
+                            f"📦 [nodeps] Installing --no-deps overlay at {target}"
+                        )
+                        subprocess.run(
+                            [
+                                sys.executable,
+                                "-m",
+                                "pip",
+                                "install",
+                                "--no-deps",
+                                "--target",
+                                str(target),
+                                "-r",
+                                str(req),
+                            ],
+                            check=True,
+                            capture_output=True,
+                            text=True,
+                            timeout=600,
+                        )
+                        (target / ".ready").write_text("")
+                        logger.info(f"✅ [nodeps] Overlay ready at {target}")
+        except Exception as e:
+            err = getattr(e, "stderr", None) or str(e)
+            logger.warning(
+                f"⚠️ [nodeps] Could not build the --no-deps overlay ({type(e).__name__}: "
+                f"{str(err)[-500:]}); models that need it will fail as before."
+            )
+            shutil.rmtree(target, ignore_errors=True)
+            self._nodeps_overlay = ""
+            return None
+        self._nodeps_overlay = str(target)
+        return self._nodeps_overlay
+
+    def _inference_child_env(self, python_env: Optional[str]) -> Dict[str, str]:
+        """Environment of an inference child: the scrubbed env, plus the
+        ``--no-deps`` overlay on ``PYTHONPATH`` when the child runs in the
+        DEFAULT environment. An alternate venv (``python_env``) gets nothing
+        added: its interpreter is a different stack, and the overlay was
+        measured against this one.
+
+        APPENDED to ``PYTHONPATH``, not prepended, so the overlay can only
+        supply a module the environment lacks and never shadow one it has.
+        """
+        env = self._safe_subprocess_env()
+        if python_env:
+            return env
+        overlay = self._ensure_nodeps_overlay()
+        if overlay:
+            existing = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = (
+                f"{existing}{os.pathsep}{overlay}" if existing else overlay
+            )
+        return env
 
     async def predict_from_disk(
         self,

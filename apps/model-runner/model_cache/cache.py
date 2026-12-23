@@ -639,6 +639,40 @@ class ModelCache:
 
         return response.json()
 
+    @staticmethod
+    def _tracked_remote_files(file_list: List[dict]) -> Dict[str, dict]:
+        """The files of an artifact that make up its cached package, by name.
+
+        ONE definition, because the package's version is derived from it:
+        ``.file_metadata.json`` records exactly these files' ``last_modified``
+        and :meth:`_get_latest_remote_modified_time` takes their max.
+        :meth:`remote_package_version` must compute the same number from the
+        server, or a version read remotely never equals one read from disk.
+        ``test_report.json`` is excluded because ``test()`` rewrites it.
+        """
+        return {
+            f["name"]: f
+            for f in file_list
+            if f.get("type") == "file" and f.get("name") != "test_report.json"
+        }
+
+    async def remote_package_version(self, model_id: str) -> float:
+        """The COMMITTED package's version as the server has it now, or ``0.0``.
+
+        The same quantity as :meth:`_get_latest_remote_modified_time` reads
+        off a cached package -- the newest ``last_modified`` among the
+        tracked files -- but fetched from the artifact's file list rather than
+        read from disk, so it moves when the author re-uploads even if this
+        replica never downloads the new version. One HTTP request; raises
+        whatever :meth:`_fetch_file_list` raises.
+        """
+        file_list = await self._fetch_file_list(model_id, stage=False)
+        tracked = self._tracked_remote_files(file_list)
+        return max(
+            (float(f.get("last_modified") or 0.0) for f in tracked.values()),
+            default=0.0,
+        )
+
     async def _calculate_remote_model_size(self, file_list: List[dict]) -> int:
         """Calculate the total size of a model from its file list."""
         total_size = 0
@@ -708,11 +742,7 @@ class ModelCache:
         # Use provided file list or fetch it if not provided
         if file_list is None:
             file_list = await self._fetch_file_list(model_id, stage=stage)
-        remote_files = {
-            f["name"]: f
-            for f in file_list
-            if f["type"] == "file" and f["name"] != "test_report.json"
-        }
+        remote_files = self._tracked_remote_files(file_list)
 
         # Get local files (excluding metadata files)
         all_files = await asyncio.to_thread(lambda: list(model_dir.glob("*")))
@@ -795,11 +825,7 @@ class ModelCache:
 
             # Check if files need updating by comparing with remote file list
             try:
-                remote_files = {
-                    f["name"]: f
-                    for f in file_list
-                    if f["type"] == "file" and f["name"] != "test_report.json"
-                }
+                remote_files = self._tracked_remote_files(file_list)
 
                 # Get local file metadata
                 meta_path = package_dir / ".file_metadata.json"

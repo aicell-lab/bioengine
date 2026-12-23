@@ -97,6 +97,16 @@ Substitute your own secret name and key. `items` maps a key in the Secret to a f
 >
 > **Redeploy any app that was deployed while the wildcard was in effect.** The admin list is injected into each app's `authorized_users` once, at deploy time, so an app deployed under a wildcard admin list has `*` baked into its own rules — and a rule that already contains `*` is left alone by later injection, including the re-injection that happens when the worker recovers running apps after a restart. Those apps therefore stay callable by anyone after this upgrade, even though the worker itself no longer honours the wildcard. Upgrading the worker does not fix them; redeploying them does.
 
+### Who can see the worker
+
+`--service-visibility` sets the Hypha visibility of the worker service. The default, `public`, lists the worker to every client of the Hypha server, anonymous ones included, and lets anyone call its read-only methods such as `get_status` and `get_app_status`. That is what a worker offered to the community wants. An internal worker, one that should only serve its own team, starts with `--service-visibility protected`: only members of the worker's workspace can then find it or call any of its methods, and it no longer shows up when the public workers are listed.
+
+`protected` limits **every** method, admin ones included. A user named in `--admin-users` who is not a member of the worker's workspace is refused before the admin check runs, so they lose control of the worker; make every admin a workspace member first. Likewise `--enable-access-requests` only reaches workspace members.
+
+> **A tokenless health probe breaks under `protected`.** The Kubernetes startup probe, and the manifests the website's worker guide generates, curl `get_status` without a token. A protected worker refuses that call, so such a pod never passes its startup probe and is restarted in a loop. Before switching a Kubernetes worker to `protected`, change its probes to read the heartbeat file (`python -m bioengine.heartbeat`) or give them a token. Workers started by SLURM or by hand have no such probe and are not affected.
+
+The option covers the worker service only. Each deployed app registers its own services, and those are always public: an app on a protected worker can still be listed by anyone, and who may call it is decided by the `authorized_users` it was deployed with.
+
 ### Letting users ask for access
 
 `--enable-access-requests` is off by default. Turning it on adds two public methods to the worker service — `request_admin_access`, which any logged-in caller may invoke, and `get_admin_access_request`, which returns only the caller's own request — plus `list_access_requests` and `resolve_access_request` for admins. With the flag off none of the four is registered, so there is no request surface at all.
@@ -209,6 +219,7 @@ apptainer exec \
 | `--token-file` | — | File holding the Hypha authentication token — see [Supplying the token](#supplying-the-token) |
 | `--token` | prompt | Hypha authentication token, visible in the process table — see [Supplying the token](#supplying-the-token) |
 | `--admin-users` | current user | Space-separated emails; `*` is not honoured — see [Who can control the worker](#who-can-control-the-worker) |
+| `--service-visibility` | `public` | `public` or `protected` — see [Who can see the worker](#who-can-see-the-worker) |
 | `--enable-access-requests` | off | Let non-admins ask to become admins — see [Letting users ask for access](#letting-users-ask-for-access) |
 | `--client-id` | auto | Unique service identifier |
 

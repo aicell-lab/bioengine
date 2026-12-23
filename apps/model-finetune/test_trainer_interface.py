@@ -194,8 +194,8 @@ async def test_each_BUILT_IN_trains_through_prepare_data_and_train(
     # behaviour is covered elsewhere and needs tifffile, which this image lacks.
     laid_out = []
 
-    def _materialize(sid, train, val, val_fraction, patch_shape):
-        laid_out.append((sid, len(train), patch_shape))
+    def _materialize(sid, train, val, val_fraction, patch_shape, one_or_three_channels):
+        laid_out.append((sid, len(train), patch_shape, one_or_three_channels))
         return {
             "patch_shape": patch_shape,
             "train_images": ["i"],
@@ -224,8 +224,9 @@ async def test_each_BUILT_IN_trains_through_prepare_data_and_train(
     )
     assert training.read_status(sid)["status"] == "COMPLETED", training.read_status(sid)
     assert stage_spy == [(trainer, "prepare_data"), (trainer, "train")]
-    assert laid_out == [(sid, 1, (16, 16))]
     on_microsam = trainer.startswith("microsam")
+    # Only micro-SAM is limited to 1 or 3 channels.
+    assert laid_out == [(sid, 1, (16, 16), on_microsam)]
     composed = inst.runtime if on_microsam else inst.cellpose_runtime
     other = inst.cellpose_runtime if on_microsam else inst.runtime
     # The runtime is asked in its own model type: the interactive trainer's
@@ -1050,10 +1051,20 @@ def test_a_REGION_feature_is_neither_drawn_nor_given_an_id(caplog):
     # Nothing of the region is labelled except where an object sits on it.
     assert not (region & ~_object_footprint(48)).__and__(objects).any()
     assert mask[36, 36] == 0 and mask[2, 2] == 0
-    logged = [r for r in caplog.records if "region" in r.getMessage()]
-    assert len(logged) == 1 and "1" in logged[0].getMessage(), [
-        r.getMessage() for r in caplog.records
-    ]
+    # A region used to be SKIPPED and counted in one log line. It is now DRAWN,
+    # into the ignore mask rather than into the labels, so the count is gone and
+    # what replaces it is the mask itself -- a stronger statement than the log
+    # was, and the one a trainer actually reads.
+    ignored = training.ignore_mask_of(mask)
+    assert ignored is not None, "a payload with a region must carry an ignore mask"
+    assert ignored.shape == mask.shape, (ignored.shape, mask.shape)
+    # Inside the region but on no object: annotated, so NOT ignored.
+    assert not ignored[2, 2] and not ignored[36, 36]
+    # Outside every region and every object: nobody looked at it, so ignored.
+    assert ignored[44, 44]
+    # And the labels are still 0 there, which is exactly why reading the mask is
+    # load-bearing: 0 alone cannot tell "background" from "never annotated".
+    assert mask[44, 44] == 0
 
 
 def _object_footprint(n):
@@ -1162,7 +1173,7 @@ async def test_an_interactive_run_tells_the_subprocess_to_skip_the_decoder(
     monkeypatch.setattr(
         training,
         "materialize_pairs",
-        lambda sid, t, v, f, ps: {
+        lambda sid, t, v, f, ps, one_or_three_channels: {
             "patch_shape": ps,
             "train_images": ["i"],
             "train_labels": ["l"],
