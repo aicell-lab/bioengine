@@ -40,6 +40,10 @@ GPU_PROBE_TIMEOUT_SECONDS = 30
 # an unbounded loop to a handful of submissions.
 GPU_CHURN_BACKOFF_MAX_SECONDS = 3600
 
+# Root of each worker job's Ray temp dir; the job id is appended. Shared by the
+# job script and the scoped stop below, which finds a job's processes by it.
+RAY_JOB_TEMP_ROOT = "/tmp/ray-"
+
 # Job-script fragment that gives each worker job its own Ray ports and temp dir.
 # A GPU node on an HPC site usually runs several jobs at once -- several of this
 # worker's own 1-GPU jobs, or other users' Ray -- and they share one network
@@ -50,10 +54,6 @@ GPU_CHURN_BACKOFF_MAX_SECONDS = 3600
 # exiting after 38 s. Each port is drawn at random and checked free on this
 # node; the temp dir is per job so two raylets never share a session directory.
 # Plain bash on purpose: it runs on the compute node before the container.
-# Root of each worker job's Ray temp dir; the job id is appended. Shared by the
-# job script and the scoped stop below, which finds a job's processes by it.
-RAY_JOB_TEMP_ROOT = "/tmp/ray-"
-
 RAY_PORT_SELECTION = r"""
 RAY_PORTS_TAKEN=" "
 RAY_NODE_IP=$(hostname -i 2>/dev/null | awk '{print $1}')
@@ -95,6 +95,9 @@ echo "Ray ports:$RAY_PORTS_TAKEN temp dir: $RAY_TEMP_DIR"
 # share the PID namespace, so it killed the neighbour job's raylet and the
 # replica on it. Runs detached, after a short pause, so the task that starts it
 # can return before its own process is stopped with the rest of the job.
+# It does not end the job: `ray start --block` names the temp dir without the
+# trailing slash and is left alone. `_close_worker` cancels the job right after,
+# and must keep doing so, or the job would hold its node until its time limit.
 SCOPED_RAY_STOP = r"""
 import os, signal, sys, time
 marker = sys.argv[1]
