@@ -105,7 +105,6 @@ def _fake_build(calls):
             target = Path(cmd[3])
             (target / "bin").mkdir(parents=True, exist_ok=True)
             (target / "bin" / "python").write_text("")
-            (target / "bin" / "pip").write_text("")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     return _run
@@ -143,3 +142,42 @@ def test_a_fixed_requirements_file_builds_a_new_venv_on_a_home_that_has_one(
     assert second != first
     assert len(calls) == n_first + 2
     assert Path(first).exists(), "a venv a warm child may still run from was removed"
+
+
+def test_the_venv_builds_under_a_long_path_with_a_pipe_in_it(tmp_path, monkeypatch):
+    """A real build, nothing stubbed. An app's HOME contains its workspace name,
+    and a personal workspace is ``ws-user-<provider>|<id>``. For a path too long
+    for a ``#!`` line, pip writes its script as a shell launcher that does not
+    quote the interpreter, so the shell read the ``|`` as a pipe: no Cellpose-3
+    model could run on any worker in such a workspace."""
+    import zipfile
+
+    code = tmp_path / "code"
+    code.mkdir()
+    home = tmp_path / ("ws-user-provider|12345678-" + "x" * 100) / "home"
+    home.mkdir(parents=True)
+    wheel = tmp_path / "tiny_probe-1.0-py3-none-any.whl"
+    info = "tiny_probe-1.0.dist-info"
+    with zipfile.ZipFile(wheel, "w") as z:
+        z.writestr("tiny_probe.py", "VALUE = 42\n")
+        z.writestr(
+            f"{info}/METADATA",
+            "Metadata-Version: 2.1\nName: tiny-probe\nVersion: 1.0\n",
+        )
+        z.writestr(
+            f"{info}/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: t\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        z.writestr(f"{info}/RECORD", "")
+    (code / "requirements-cellpose3.txt").write_text(f"--no-index\n{wheel}\n")
+    monkeypatch.setattr(runtime, "__file__", str(code / "runtime.py"))
+    monkeypatch.setenv("HOME", str(home))
+
+    python = _Builder()._ensure_alt_venv("cellpose3")
+    assert len(python) > 127 and "|" in python, "the path must be one that broke"
+    out = subprocess.run(
+        [python, "-c", "import tiny_probe; print(tiny_probe.VALUE)"],
+        capture_output=True,
+        text=True,
+    )
+    assert out.stdout.strip() == "42", out.stderr
