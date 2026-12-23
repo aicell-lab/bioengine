@@ -1132,6 +1132,74 @@ def record_store_id() -> Optional[str]:
     return raw
 
 
+def run_record_cache_path() -> Path:
+    """Where an instance keeps its copy of the shared run history.
+
+    Beside the session store and not inside it, where every entry is a run.
+    """
+    return sessions_root().parent / "shared_run_records.json"
+
+
+def load_run_record_cache(application_id: str) -> Dict[str, Any]:
+    """``{file name: ((size, last_modified), record)}`` as last saved, or ``{}``.
+
+    A COPY, NEVER A SOURCE: the caller uses an entry only when the store still
+    lists that file with the same size and time. A missing or damaged file, or one
+    written for another deployment, artifact or layout, is an empty answer, so the
+    caller reads the store as if there had been no copy. Never raises.
+    """
+    try:
+        doc = json.loads(run_record_cache_path().read_text(encoding="utf-8"))
+        if doc["for"] != [RUN_RECORD_CACHE_LAYOUT, RUNS_ARTIFACT_ID, application_id]:
+            return {}
+        return {
+            name: ((size, modified), record)
+            for name, (size, modified, record) in doc["records"].items()
+            if isinstance(record, dict)
+        }
+    except Exception:
+        return {}
+
+
+def save_run_record_cache(application_id: str, records: Dict[str, Any]) -> bool:
+    """Replace the copy in one step. False, with a log line, when it cannot.
+
+    Written under a temporary name and renamed, so a stop halfway leaves the
+    previous copy and never half a file. Readable by the app's user only: it holds
+    the runs of every user of this deployment.
+    """
+    tmp = None
+    try:
+        path = run_record_cache_path()
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "for": [RUN_RECORD_CACHE_LAYOUT, RUNS_ARTIFACT_ID, application_id],
+                    "records": {
+                        name: [*stamp, record]
+                        for name, (stamp, record) in records.items()
+                    },
+                },
+                f,
+            )
+        os.replace(tmp, path)
+        return True
+    except Exception as exc:
+        print(
+            "[model-finetune] the copy of the shared run history could not be "
+            f"saved ({type(exc).__name__}: {str(exc)[:160]}); the next start reads "
+            "every record from the store again",
+            flush=True,
+        )
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
 def run_record_dir(application_id: str) -> str:
     """The directory holding one deployment's records."""
     if not _APPLICATION_ID_PATTERN.match(application_id or ""):
@@ -1153,6 +1221,10 @@ def run_record_dir(application_id: str) -> str:
 #: 2: credentials are also taken out of URLs inside a longer text, and
 #: ``user:password@`` out of any URL.
 RUN_RECORD_VERSION = 2
+
+#: The layout of the copy on disk (:func:`save_run_record_cache`). A copy with another
+#: value is ignored.
+RUN_RECORD_CACHE_LAYOUT = 1
 
 
 # WHAT IS TAKEN OUT DOES NOT DEPEND ON WHERE A URL ENDS. File names hold spaces and
