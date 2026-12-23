@@ -1143,6 +1143,13 @@ def run_record_dir(application_id: str) -> str:
     ).rsplit("/", 1)[0]
 
 
+#: RAISE THIS WHENEVER WHAT A RECORD CONTAINS CHANGES: a field added to or removed
+#: from the config, a different redaction, a new top-level key. A finished run keeps
+#: its time for ever, so for an already shared record this number is the only thing
+#: that says the new copy is the better one. Without it the stored copies can stay as
+#: they are, with no error, also when the change was meant to take something private
+#: OUT of them. `test_run_record_shape.py` fails when the content changes and this
+#: does not.
 RUN_RECORD_VERSION = 1
 
 
