@@ -2261,6 +2261,19 @@ def get_export(export_id: str) -> Dict[str, Any]:
         rec["status"] = "FAILED"
         rec["message"] = "failed"
         rec["error"] = "the export was interrupted before the package was staged"
+    # The same sweep for a push started with `start_push_export`: only the
+    # replica that runs it heartbeats `push_updated_at`, so a push whose replica
+    # died would otherwise poll at PUSHING forever.
+    if rec and rec.get("push_status") == "PUSHING":
+        ts = rec.get("push_updated_at")
+        quiet = (
+            time.time() - ts
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool)
+            else float("inf")
+        )
+        if quiet > STATUS_STALE_SECONDS:
+            rec["push_status"] = "FAILED"
+            rec["push_error"] = "the push was interrupted before every file landed"
     return rec
 
 
