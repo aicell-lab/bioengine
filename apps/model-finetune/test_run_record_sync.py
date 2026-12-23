@@ -135,7 +135,12 @@ class FakeAM:
         return out[start : start + served]
 
     async def get_file(self, artifact_id=None, file_path=None, **kw):
-        self.calls.append(("get_file", artifact_id, file_path))
+        # A list of paths is answered in one call, with a link for each.
+        many = not isinstance(file_path, str)
+        for path in file_path if many else [file_path]:
+            self.calls.append(("get_file", artifact_id, path))
+        if many:
+            return {p: f"https://download.example/{p}" for p in file_path}
         return f"https://download.example/{file_path}"
 
     # -- helpers for the tests --------------------------------------------

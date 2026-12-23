@@ -333,13 +333,13 @@ curl -sL "https://hypha.aicell.io/bioimage-io/artifacts/<name>/files/<file>?vers
    # Production — pinned via the startup-app list in kth-k8s / denbi-k8s
    # values.yaml. Untouched during dev.
    {"artifact_id": "bioimage-io/model-runner",
-    "application_id": "model-runner", "version": "1.14.0", ...}
+    "application_id": "model-runner", "version": "<current release>", ...}
 
    # Dev — deployed manually, side-by-side, same artifact, new version
    await worker.deploy_app(
        artifact_id="bioimage-io/model-runner",
        application_id="model-runner-dev",   # ← distinct
-       version="1.15.0",                    # ← new
+       version="<new version>",             # ← new
        hypha_token=os.environ["BIOIMAGE_IO_TOKEN"],
    )
    ```

@@ -141,6 +141,13 @@ agreement on a single run does not retire the problem.
   pinned there. A pinned-but-stale version has already rolled an app back
   six published releases. Before a roll, read the live versions from
   `get_app_status` and make the pins match.
+- **Never roll `model-runner` back below 2.11.25**, by an app deploy or by a
+  helm revision that pins it. Deleting a version of a Hypha artifact moved
+  the later versions onto each other's files, so those version numbers can
+  serve another version's code. Do not delete the old versions to tidy up:
+  that would move the newer ones too.
+  Before a `helm upgrade`, compare the version the chart pins with the
+  version that runs: a chart copy that is behind can pin one of these.
 - **Do not infer `disable_gpu` from `num_gpus`.** They are independent:
   `gpu_enabled` is permission, `num_gpus` is what the app's manifest
   requests. Read `gpu_enabled` from `get_app_status`.
