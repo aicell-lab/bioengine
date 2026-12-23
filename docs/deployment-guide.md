@@ -407,7 +407,9 @@ Ray books memory on the head up to 70 % of what the head's job may use. Set
 `--head-memory-in-gb` to change that.
 
 `--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
-the site's power policy is about to cancel is released regardless.
+the site's power policy is about to cancel is released regardless, also when that leaves fewer.
+The worker submits a new job only when work is waiting, such as the replica that ran there. It
+does not fill up to the minimum by itself.
 
 > **Work the worker cannot see.** If a method starts work in the background and returns
 > before that work is done, no request is running any more. While such work does not use the
