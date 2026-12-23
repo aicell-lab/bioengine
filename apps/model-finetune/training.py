@@ -2878,7 +2878,10 @@ def count_region_features(payload: Any) -> int:
 
 
 def _to_hwc_or_hw(image: np.ndarray) -> np.ndarray:
-    if image.ndim == 3 and image.shape[0] in (1, 3) and image.shape[-1] not in (1, 3):
+    # A leading axis smaller than BOTH others is channels, whatever its length. The
+    # rule used to be membership in (1, 3), so a (2, H, W) image fell straight
+    # through and was trained on as a 2-pixel-high image with W channels.
+    if image.ndim == 3 and image.shape[0] < min(image.shape[1:]):
         image = np.transpose(image, (1, 2, 0))
     if image.ndim == 3 and image.shape[-1] == 1:
         image = image[..., 0]
@@ -2995,6 +2998,8 @@ def materialize_pairs(
             val = list(train)
             val_reused_train = True
 
+    image_sizes: List[Tuple[int, int]] = []
+
     def dump(split, pairs):
         img_dir = sdir / "data" / split / "images"
         lbl_dir = sdir / "data" / split / "labels"
@@ -3007,6 +3012,7 @@ def materialize_pairs(
         for i, (im, lb) in enumerate(pairs):
             ign = ignore_mask_of(lb)
             im = _to_hwc_or_hw(np.asarray(im))
+            image_sizes.append(im.shape[:2])
             lb = coerce_label_array(np.asarray(lb)).astype(np.uint16)
             ip = img_dir / f"{i:04d}.tif"
             lp = lbl_dir / f"{i:04d}.tif"
@@ -3033,8 +3039,10 @@ def materialize_pairs(
     elif manifest.exists():
         manifest.unlink()
 
-    min_h = min(np.asarray(im).shape[0] for im, _ in train + val)
-    min_w = min(np.asarray(im).shape[1] for im, _ in train + val)
+    # The size of the image AS WRITTEN: read off the raw array, a channel-first
+    # (C, H, W) image clamped the patch to C pixels.
+    min_h = min(h for h, _ in image_sizes)
+    min_w = min(w for _, w in image_sizes)
     ph = (min(patch_shape[0], min_h), min(patch_shape[1], min_w))
 
     return {
