@@ -57,6 +57,7 @@ from runtime import (
     cap_open_python,
     pin_bioimageio_conda_env,
     rdf_declares_own_environment,
+    requirements_digest,
     resolve_conda_binary,
 )
 
@@ -111,6 +112,123 @@ def _python_env_for(model_id: str) -> Optional[str]:
     if model_id.rsplit("/", 1)[-1] in CELLPOSE3_MODELS:
         return "cellpose3"
     return None
+
+
+def _software_record(python_env: Optional[str]) -> dict:
+    """The software side of ``provenance``: versions and the environment.
+
+    ``requirements_sha256`` covers the requirement lines this app declares for
+    the environment the model ran in. It does not cover packages those lines
+    pull in without a pin.
+    """
+    files = (
+        [f"requirements-{python_env}.txt"]
+        if python_env
+        else ["requirements-runtime.txt", "requirements-runtime-nodeps.txt"]
+    )
+    environment: dict = {"name": python_env or "default"}
+    try:
+        here = Path(__file__).parent
+        environment["requirements_sha256"] = requirements_digest(
+            b"\n".join((here / name).read_bytes() for name in files)
+        )
+    except Exception as e:
+        environment["requirements_sha256"] = None
+        environment["reason"] = f"could not be read: {type(e).__name__}"
+    version = os.environ.get("HYPHA_ARTIFACT_VERSION")
+    return {
+        "model_runner": version,
+        **(
+            {}
+            if version
+            else {"model_runner_reason": "the app was deployed without a version"}
+        ),
+        "bioengine": __version__,
+        "environment": environment,
+    }
+
+
+def _array_sha256(array: np.ndarray) -> str:
+    """sha256 of the array's values in C order.
+
+    Equal to ``hashlib.sha256(np.ascontiguousarray(x)).hexdigest()``, which is
+    what a caller can compute on their own copy, but without that call's second
+    full copy of an array that is not C-contiguous.
+    """
+    import hashlib
+
+    if array.dtype.hasobject:
+        # Its buffer holds memory addresses: a hash that no one can reproduce.
+        raise TypeError("an object array has no reproducible bytes")
+    digest = hashlib.sha256()
+
+    def add(block: np.ndarray) -> None:
+        # Copied a block at a time. ``np.nditer`` would also bound the copy, but
+        # it holds the GIL: 17 s for 1 GB, with other callers stalled meanwhile.
+        if block.flags.c_contiguous or block.nbytes <= 64 * 1024 * 1024:
+            digest.update(np.ascontiguousarray(block))
+        elif len(block) > 1:
+            half = len(block) // 2
+            add(block[:half])
+            add(block[half:])
+        else:
+            add(block[0])
+
+    add(array)
+    return digest.hexdigest()
+
+
+def _inputs_record(inputs: Dict[str, np.ndarray]) -> List[dict]:
+    """One entry per input tensor, as received: never the data or its URL.
+
+    ``name`` is ``None`` for a single input passed without a name.
+    """
+    record = []
+    for key, array in inputs.items():
+        entry: dict = {
+            "name": None if key == SINGLE_INPUT_KEY else key,
+            "shape": [int(n) for n in array.shape],
+            "dtype": str(array.dtype),
+        }
+        try:
+            entry["sha256"] = _array_sha256(array)
+        except Exception as e:
+            entry["sha256"] = None
+            entry["reason"] = f"could not be hashed: {type(e).__name__}"
+        record.append(entry)
+    return record
+
+
+def _settings_record(**settings: Any) -> dict:
+    """The settings the caller changed. One left at its default is absent.
+
+    Copied through JSON, because the job record is saved as JSON: a value JSON
+    cannot hold must cost its own entry, not the whole saved job.
+    """
+    record: dict = {}
+    for name, value in settings.items():
+        if value is None or value == {}:
+            continue
+        try:
+            record[name] = json.loads(json.dumps(value, allow_nan=False))
+        except (TypeError, ValueError) as e:
+            record[name] = None
+            record.setdefault("reasons", {})[
+                name
+            ] = f"could not be saved as JSON: {type(e).__name__}"
+    return record
+
+
+def _note_weights_format_run(job: dict, state: Optional[dict]) -> None:
+    """Copy the format the inference child loaded from ``state.json`` to the job."""
+    record = (job.get("provenance") or {}).get("weights_format")
+    if not record or not state or "weights_format_run" not in state:
+        return
+    record["run"] = state["weights_format_run"]
+    if record["run"] is None:
+        record["reason"] = state.get("weights_format_reason")
+    else:
+        record.pop("reason", None)
 
 
 def _read_pip(name: str) -> List[str]:
@@ -1987,6 +2105,7 @@ class EntryDeployment:
             job["state"] = "completed"
             job["completed_at"] = float(runtime_completed_at)
             job["result"] = None
+            _note_weights_format_run(job, state)
         else:
             job["state"] = "failed"
             job["completed_at"] = time.time()
@@ -3974,8 +4093,24 @@ class EntryDeployment:
                     should_run_test = False
                     should_cache_report = True
 
+            # A reused report was produced by whatever ran it, which it does not
+            # record, so this runner must not put its own versions on it.
+            test_software: dict = {
+                "model_runner": None,
+                "bioengine": None,
+                "environment": None,
+                "reason": "the report was reused, not produced by this run",
+            }
+
             # Run the test unless we already accepted a cached result
             if should_run_test:
+                test_software = _software_record(_python_env_for(model_id))
+                if custom_environment:
+                    test_software["environment"] = {
+                        "name": "custom",
+                        "requirements_sha256": None,
+                        "reason": "built from the environment the model declares",
+                    }
                 tested_at = time.time()
                 needed_envs: List[str] = []
                 try:
@@ -4233,7 +4368,8 @@ class EntryDeployment:
                     **await self._served_model_identity(
                         package, None if cache == "reuse" else newest_version
                     ),
-                }
+                },
+                "software": test_software,
             }
         except Exception as ident_error:  # pragma: no cover - defensive
             logger.warning(
@@ -5353,7 +5489,20 @@ class EntryDeployment:
                     if hypha_version
                     else {"hypha_version_reason": "the model was not fetched yet"}
                 ),
-            }
+            },
+            "software": await asyncio.to_thread(
+                _software_record, _python_env_for(model_id)
+            ),
+            "weights_format": {
+                "requested": weights_format,
+                "run": None,
+                "reason": "no finished run has reported it",
+            },
+            "settings": _settings_record(
+                preprocessing=preprocessing,
+                postprocessing=postprocessing,
+                default_blocksize_parameter=default_blocksize_parameter,
+            ),
         }
         request_id = job["job_id"]
         request_dir = self._inference_dir / request_id
@@ -5369,7 +5518,12 @@ class EntryDeployment:
             for key, arr in inputs.items():
                 np.save(str(input_dir / f"{key}.npy"), arr)
 
-        await asyncio.to_thread(_save_inputs)
+        # Hashed beside the write, in a second thread: hashlib releases the GIL,
+        # so neither the event loop nor the write waits for it.
+        _, job["provenance"]["inputs"] = await asyncio.gather(
+            asyncio.to_thread(_save_inputs),
+            asyncio.to_thread(_inputs_record, inputs),
+        )
         logger.info(
             f"💾 Staged {len(inputs)} input tensor(s) for request "
             f"{request_id!r} at {input_dir}"
@@ -5610,6 +5764,20 @@ class EntryDeployment:
                 **({"version": model_version} if model_version else {}),
             )
             async with package:
+                logger.info(
+                    f"📍 Model source for request {request_id!r}: "
+                    f"{package.source} "
+                    f"(latest_remote_modified: {package.latest_remote_modified})"
+                )
+                failed_rdf_path = package.source
+                failed_remote_modified = package.latest_remote_modified
+
+                # Package preparation: fetch any gated huggingface.co weight
+                # source with the HF token and repoint the RDF at the local
+                # copy, so the infer subprocess loads it offline without the
+                # token.
+                await self._localize_hf_weights(package, model_id)
+
                 # What ran, read off the package that is about to run: the RDF's
                 # own version and the sha256 of each weights file on disk.
                 try:
@@ -5627,20 +5795,6 @@ class EntryDeployment:
                         f"⚠️ Could not read the served model identity for "
                         f"{request_id!r}: {type(ident_error).__name__}: {ident_error}"
                     )
-                logger.info(
-                    f"📍 Model source for request {request_id!r}: "
-                    f"{package.source} "
-                    f"(latest_remote_modified: {package.latest_remote_modified})"
-                )
-                failed_rdf_path = package.source
-                failed_remote_modified = package.latest_remote_modified
-
-                # Package preparation: fetch any gated huggingface.co weight
-                # source with the HF token and repoint the RDF at the local
-                # copy, so the infer subprocess loads it offline without the
-                # token.
-                await self._localize_hf_weights(package, model_id)
-
                 # Move to ``running`` before the RPC. The RPC itself
                 # may queue at the runtime router; the poll refines
                 # ``running_ts`` from the state.json marker, and
@@ -5659,6 +5813,9 @@ class EntryDeployment:
                     python_env=_python_env_for(model_id),
                 )
 
+            _note_weights_format_run(
+                job, await asyncio.to_thread(self._read_runtime_state_file, request_id)
+            )
             self._update_infer_job(job, state="completed")
             # Persist BEFORE logging success: from here on the outputs are
             # on disk and the record that points at them must be too, or a
@@ -5923,6 +6080,24 @@ class EntryDeployment:
                     "<format>": {"source": str, "sha256": str, ...},
                   },                # present once the model is on disk
                 },
+                "software": {
+                  "model_runner": str | None,       # version of this app
+                  "bioengine":    str,
+                  "environment":  {                 # where the model ran
+                    "name": str,                    # "default" or "cellpose3"
+                    "requirements_sha256": str,     # of the declared requirements
+                  },
+                },
+                "weights_format": {
+                  "requested": str | None,          # as passed
+                  "run":       str | None,          # the one that was loaded
+                },
+                "inputs": [       # one per tensor, before any preprocessing
+                  {"name": str | None, "shape": [int], "dtype": str,
+                   "sha256": str},
+                ],
+                "settings": {},   # only what the caller changed: preprocessing,
+                                  # postprocessing, default_blocksize_parameter
               },
             }
 
@@ -5932,7 +6107,14 @@ class EntryDeployment:
         because several versions of a model may carry the same one.
 
         ``provenance`` is top level, never inside ``result``. Save it with the
-        result if you need it later: it is kept only as long as the job is.
+        result if you need it later: it is kept only as long as the job is. A
+        value that could not be read is None with a reason beside it. The input
+        itself, its URL, the ``sample_id`` and who asked are never recorded; the
+        names you give the inputs and the override values you pass are. To check
+        an input
+        ``x`` against its hash::
+
+            hashlib.sha256(np.ascontiguousarray(x)).hexdigest()
 
         ``checks_skipped`` is **absent** on the normal path and is never nested
         inside ``result``. ``infer`` pre-checks two things before queueing — that
