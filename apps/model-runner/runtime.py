@@ -25,7 +25,7 @@ import re
 import shutil
 import time
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Union
 
 import bioengine
 
@@ -84,6 +84,36 @@ DINO_BLOCK_SIZE = 384
 
 def _proc_id(op):
     return str(getattr(op, "id", None) or getattr(op, "name", ""))
+
+
+def _weights_format_run(adapter, weights, requested):
+    # Which weights format core loaded, as (format, reason). Core does not say:
+    # it tries the formats in its own order and keeps the first whose adapter it
+    # can build, so the adapter it kept is the evidence. One Keras adapter class
+    # serves three formats; if the model ships more than one of those, the class
+    # alone cannot tell them apart and the answer is None, never a guess.
+    served = {
+        "PytorchModelAdapter": ("pytorch_state_dict",),
+        "TorchscriptModelAdapter": ("torchscript",),
+        "ONNXModelAdapter": ("onnx",),
+        "TensorflowModelAdapter": ("tensorflow_saved_model_bundle",),
+        "KerasModelAdapter": (
+            "tensorflow_saved_model_bundle",
+            "keras_v3",
+            "keras_hdf5",
+        ),
+    }
+    name = type(adapter).__name__
+    if name not in served:
+        return None, "unknown model adapter " + name
+    formats = [
+        wf
+        for wf in served[name]
+        if getattr(weights, wf, None) is not None and requested in (None, wf)
+    ]
+    if len(formats) == 1:
+        return formats[0], None
+    return None, name + " could have loaded any of " + repr(formats)
 
 
 def _apply_overrides(descr, overrides):
@@ -357,7 +387,20 @@ pipeline = create_prediction_pipeline(
     **blocksize_kwargs,
 )
 pipeline.load()
-_respond({"status": "ready"})
+# Never let the record break a prediction: ``_adapter`` is private to core.
+try:
+    format_run, format_reason = _weights_format_run(
+        pipeline._adapter, model_description.weights, lp["weights_format"]
+    )
+except Exception as e:
+    format_run, format_reason = None, "could not be read: " + type(e).__name__
+_respond(
+    {
+        "status": "ready",
+        "weights_format_run": format_run,
+        "weights_format_reason": format_reason,
+    }
+)
 
 for line in sys.stdin:
     line = line.strip()
@@ -662,6 +705,23 @@ def _read_pip(name: str) -> List[str]:
 CUSTOM_ENV_PYDANTIC_PIN = "pydantic<2.14"
 
 
+def requirements_digest(requirements: bytes) -> str:
+    """sha256 of the requirement lines of a requirements file.
+
+    Only the requirement lines count: comments, blank lines and surrounding
+    whitespace are dropped before hashing, so editing the file's prose does not
+    read as a different environment.
+    """
+    import hashlib
+
+    lines = []
+    for raw in requirements.decode("utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            lines.append(line)
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
 def _alt_venv_dirname(name: str, requirements: bytes) -> str:
     """Directory name of an alternate inference venv, keyed on its requirements.
 
@@ -673,19 +733,10 @@ def _alt_venv_dirname(name: str, requirements: bytes) -> str:
     warm child still running from the old directory is never pulled out from
     under itself. The old directory is left for a later cleanup.
 
-    Only the requirement lines count: comments, blank lines and surrounding
-    whitespace are dropped before hashing, so editing the file's prose does not
+    Hashed by ``requirements_digest``, so editing the file's prose does not
     force a multi-gigabyte rebuild on every HOME.
     """
-    import hashlib
-
-    lines = []
-    for raw in requirements.decode("utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if line:
-            lines.append(line)
-    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
-    return f"{name}-{digest[:12]}"
+    return f"{name}-{requirements_digest(requirements)[:12]}"
 
 
 def _is_pydantic_req(dep) -> bool:
@@ -1463,7 +1514,9 @@ class RuntimeDeployment:
         return Path(os.environ["HOME"]) / self._INFERENCE_DIR_NAME
 
     @staticmethod
-    def _write_state_file(state_path: Path, state: Dict[str, float]) -> None:
+    def _write_state_file(
+        state_path: Path, state: Dict[str, Union[float, str, None]]
+    ) -> None:
         """Write ``state.json`` atomically via rename so the entry
         never observes a half-written file when polling.
         """
@@ -2216,7 +2269,8 @@ class RuntimeDeployment:
         }
 
         ready = resp.readline()
-        if not ready or json.loads(ready).get("status") != "ready":
+        answer = json.loads(ready) if ready else {}
+        if answer.get("status") != "ready":
             tail_str = "\n".join(tail)[-800:]
             self._evict_warm()
             shutil.rmtree(lp_dir, ignore_errors=True)
@@ -2225,6 +2279,10 @@ class RuntimeDeployment:
             raise RuntimeError(
                 f"Inference child failed to load model (stderr tail: {tail_str!r})"
             )
+        # Kept with the child, so a reused one still reports what it loaded.
+        self._warm["loaded"] = {
+            k: answer.get(k) for k in ("weights_format_run", "weights_format_reason")
+        }
         shutil.rmtree(lp_dir, ignore_errors=True)
 
     def _send_predict(
@@ -2547,7 +2605,7 @@ class RuntimeDeployment:
         #
         # The same dict is carried through the two later writes so neither drops
         # this key.
-        state: Dict[str, float] = {"runtime_received_at": time.time()}
+        state: Dict[str, Union[float, str, None]] = {"runtime_received_at": time.time()}
         await asyncio.to_thread(self._write_state_file, state_file, state)
 
         # Build the alternate venv BEFORE taking the lock. It touches no GPU,
@@ -2655,5 +2713,6 @@ class RuntimeDeployment:
                 f"GPU: {gpu_after / (1024 * 1024):.2f} MB"
             )
 
+            state.update((self._warm or {}).get("loaded") or {})
             state["runtime_completed_at"] = time.time()
             await asyncio.to_thread(self._write_state_file, state_file, state)
