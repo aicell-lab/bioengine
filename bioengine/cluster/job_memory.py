@@ -19,8 +19,3 @@ OBJECT_STORE_SHARE = 0.1
 def ray_memory_of_job(job_bytes: int) -> Tuple[int, int]:
     """The bytes for replicas and for the object store in a job of this size."""
     return int(job_bytes * REPLICA_SHARE), int(job_bytes * OBJECT_STORE_SHARE)
-
-
-def job_memory_for(replica_bytes: float) -> float:
-    """The size of the job in which this much is left for replicas."""
-    return replica_bytes / REPLICA_SHARE

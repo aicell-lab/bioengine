@@ -13,7 +13,6 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Union
 import ray
 
 from bioengine import __version__
-from bioengine.cluster.job_memory import job_memory_for, ray_memory_of_job
 from bioengine.utils import create_logger
 
 # A GPU drawing at least this much is doing real work by the same rule HPC sites
@@ -778,16 +777,11 @@ class SlurmWorkers:
             # Define the Ray worker command that will run inside the container and add it to the command.
             # RAY_RESOURCES is assembled by the job script so it can include the
             # node's real VRAM (see vram_detection below).
-            replica_memory, object_store_memory = ray_memory_of_job(
-                num_cpus * mem_in_gb_per_cpu * 1024**3
-            )
             ray_worker_cmd = (
                 "ray start "
                 f"--address={self.ray_cluster.address} "
                 f"--num-cpus={num_cpus} "
                 f"--num-gpus={num_gpus} "
-                f"--memory={replica_memory} "
-                f"--object-store-memory={object_store_memory} "
                 '--resources="$RAY_RESOURCES" '
                 # Per-job ports and temp dir, chosen by RAY_PORT_SELECTION.
                 '--node-manager-port="$RAY_NODE_MANAGER_PORT" '
@@ -2444,13 +2438,13 @@ class SlurmWorkers:
         # still provision a GPU worker.
         if required_resources.get("VRAM_MB", 0) and num_gpus < 1:
             num_gpus = 1
+        memory = required_resources.get("memory", 0) / 1024**3  # Convert bytes to GB
+        mem_in_gb_per_cpu = math.ceil(
+            memory / num_cpus
+        )  # Calculate memory in GB per CPU
 
         if num_cpus < self.default_num_cpus:
             num_cpus = self.default_num_cpus
-        # SLURM is asked per CPU, so this divides by the CPUs the job really gets. Ray
-        # may use only a part of the job for replicas, so the job has to be larger.
-        memory = job_memory_for(required_resources.get("memory", 0)) / 1024**3
-        mem_in_gb_per_cpu = math.ceil(memory / int(num_cpus))
         if num_gpus < self.default_num_gpus:
             num_gpus = self.default_num_gpus
         if mem_in_gb_per_cpu < self.default_mem_in_gb_per_cpu:

@@ -376,6 +376,15 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "default is 70%% of the memory the head's job may use.",
     )
     ray_cluster_group.add_argument(
+        "--head-object-store-memory-in-gb",
+        type=float,
+        metavar="GB",
+        help="Shared memory in GB for the objects that Ray passes between processes on the "
+        "head node. Objects beyond it are written to disk. If not specified, Ray decides "
+        "by the memory of the whole machine; in SLURM mode the default is 10%% of the "
+        "memory the head's job may use.",
+    )
+    ray_cluster_group.add_argument(
         "--head-memory-budget-fraction",
         type=float,
         metavar="FRACTION",

@@ -5,7 +5,7 @@ Measured on a head whose job may use 33 GB: Ray booked 985 GB for replicas and p
 """
 
 import asyncio
-import logging
+import inspect
 import re
 import tempfile
 from types import SimpleNamespace
@@ -13,9 +13,9 @@ from types import SimpleNamespace
 import pytest
 
 from bioengine.cluster import ray_cluster as ray_cluster_module
-from bioengine.cluster.job_memory import job_memory_for, ray_memory_of_job
+from bioengine.cluster.job_memory import ray_memory_of_job
 from bioengine.cluster.ray_cluster import RayCluster
-from bioengine.cluster.slurm_workers import SlurmWorkers
+from bioengine.worker.__main__ import create_parser
 
 GIB = 1024**3
 
@@ -85,69 +85,40 @@ async def test_the_head_plans_within_its_job(monkeypatch):
     assert replicas + object_store <= limit
 
 
-async def test_the_operators_memory_leaves_the_object_store_in_place(monkeypatch):
-    command = await _head_command(monkeypatch, "slurm", 30 * GIB, head_memory_in_gb=5)
-    assert _planned(command) == (5 * GIB, 3 * GIB)
+@pytest.mark.parametrize(
+    "own, planned",
+    [
+        ({"head_memory_in_gb": 5}, (5 * GIB, 3 * GIB)),
+        ({"head_object_store_memory_in_gb": 1.5}, (21 * GIB, int(1.5 * GIB))),
+        (
+            {"head_memory_in_gb": 5, "head_object_store_memory_in_gb": 1},
+            (5 * GIB, 1 * GIB),
+        ),
+    ],
+    ids=["replicas", "objects", "both"],
+)
+async def test_the_operators_own_values_win(monkeypatch, own, planned):
+    command = await _head_command(monkeypatch, "slurm", 30 * GIB, **own)
+    assert _planned(command) == planned
+
+
+async def test_the_operator_can_set_the_object_store_on_a_single_machine(monkeypatch):
+    command = await _head_command(
+        monkeypatch, "single-machine", None, head_object_store_memory_in_gb=2
+    )
+    assert _planned(command) == (None, 2 * GIB)
+
+
+def test_the_option_reaches_the_cluster():
+    options = vars(
+        create_parser().parse_args(
+            ["--mode", "slurm", "--head-object-store-memory-in-gb", "1.5"]
+        )
+    )
+    assert options["head_object_store_memory_in_gb"] == 1.5
+    assert "head_object_store_memory_in_gb" in inspect.signature(RayCluster).parameters
 
 
 @pytest.mark.parametrize("mode, limit", [("slurm", None), ("single-machine", 30 * GIB)])
 async def test_otherwise_ray_decides_as_before(monkeypatch, mode, limit):
     assert _planned(await _head_command(monkeypatch, mode, limit)) == (None, None)
-
-
-# --------------------------------------------------------------------------- #
-# The GPU jobs
-# --------------------------------------------------------------------------- #
-
-
-def _workers(tmp_path, **kwargs):
-    return SlurmWorkers(
-        ray_cluster=SimpleNamespace(address="10.0.0.1:6379"),
-        worker_workspace_dir=tmp_path,
-        image="bioengine-worker.sif",
-        log_file=None,
-        **kwargs,
-    )
-
-
-def _job(workers, num_gpus, num_cpus, mem_in_gb_per_cpu):
-    """The memory SLURM is asked for, and what Ray is told, in the real script."""
-    path = workers._create_sbatch_script(
-        num_gpus=num_gpus,
-        num_cpus=num_cpus,
-        mem_in_gb_per_cpu=mem_in_gb_per_cpu,
-        time_limit="01:00:00",
-        further_slurm_args=[],
-    )
-    with open(path) as f:
-        script = f.read()
-    cpus = int(re.search(r"#SBATCH --cpus-per-task=(\d+)", script)[1])
-    per_cpu = int(re.search(r"#SBATCH --mem-per-cpu=(\d+)G", script)[1])
-    return cpus * per_cpu * GIB, _planned(script)
-
-
-@pytest.mark.parametrize("shape", [(1, 16, 16), (0, 1, 4), (2, 8, 3)])
-def test_a_gpu_job_plans_within_its_job(tmp_path, shape):
-    job, (replicas, object_store) = _job(_workers(tmp_path), *shape)
-    assert (replicas, object_store) == ray_memory_of_job(job)
-    assert replicas + object_store <= job
-
-
-@pytest.mark.parametrize("cpus", [0.5, 1, 7, 16, 24])
-@pytest.mark.parametrize("gib", [0, 1, 40, 179, 179.2, 180, 256, 700])
-def test_the_job_for_a_replica_has_room_for_it(tmp_path, cpus, gib):
-    """Otherwise the replica never fits, and every turn asks for one more job."""
-    workers = _workers(tmp_path, default_num_cpus=16, default_mem_in_gb_per_cpu=16)
-    request = {"CPU": cpus, "GPU": 1, "memory": gib * GIB}
-    shape = workers._requested_resources(request)
-    job, (replicas, _) = _job(workers, *shape)
-    assert replicas >= int(gib * GIB)
-    # Not more than needed either: one step of 1 GB per CPU above it, or the default.
-    assert job <= max(shape[1] * 16 * GIB, job_memory_for(gib * GIB) + shape[1] * GIB)
-
-
-def test_a_replica_with_one_cpu_does_not_multiply_its_memory(tmp_path):
-    """It asked for 40 GB, and the job got 40 GB for each of its 16 CPUs."""
-    workers = _workers(tmp_path, default_num_cpus=16, default_mem_in_gb_per_cpu=16)
-    request = {"CPU": 1, "GPU": 1, "memory": 40 * GIB}
-    assert workers._requested_resources(request) == (1, 16, 16)

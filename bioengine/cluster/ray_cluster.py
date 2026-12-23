@@ -202,6 +202,7 @@ class RayCluster:
         head_num_cpus: int = 0,
         head_num_gpus: int = 0,
         head_memory_in_gb: Optional[int] = None,
+        head_object_store_memory_in_gb: Optional[float] = None,
         head_memory_budget_fraction: float = 0.9,
         # `None` means "not passed", which is NOT the same as `DEFAULT_RUNTIME_ENV_PIP_CACHE_SIZE_GB`
         # and is why this default is not that number: the two have to be told apart so the worker
@@ -261,6 +262,8 @@ class RayCluster:
             head_num_gpus: Number of GPUs for head node (single-machine mode). Default 0.
             head_memory_in_gb: Memory limit for head node in GB. If not set, Ray will auto-detect available memory;
                 in SLURM mode it is a share of what the job may use.
+            head_object_store_memory_in_gb: Size of Ray's object store on the head node in GB, with the same
+                default. Objects beyond it are written to disk.
             head_memory_budget_fraction: Fraction of the host's MemTotal that the head
                 memory reservation plus the memory already held by other tenants of the
                 host may occupy before a startup warning is logged. Default 0.9. Set to
@@ -488,11 +491,12 @@ class RayCluster:
                     "workers elsewhere and are unaffected."
                 )
 
-            head_object_store_memory = None
             if self.mode == "slurm":
-                share, head_object_store_memory = self._head_memory_of_job()
+                replicas_in_gb, object_store_in_gb = self._head_memory_of_job()
                 if head_memory_in_gb is None:
-                    head_memory_in_gb = share
+                    head_memory_in_gb = replicas_in_gb
+                if head_object_store_memory_in_gb is None:
+                    head_object_store_memory_in_gb = object_store_in_gb
 
             # Set cluster configuration
             self.ray_cluster_config.update(
@@ -505,7 +509,7 @@ class RayCluster:
                         if head_memory_in_gb is not None
                         else None
                     ),
-                    "head_object_store_memory": head_object_store_memory,
+                    "head_object_store_memory_in_gb": head_object_store_memory_in_gb,
                     "head_memory_budget_fraction": float(head_memory_budget_fraction),
                     "force_clean_up": bool(force_clean_up),
                 }
@@ -1073,11 +1077,11 @@ class RayCluster:
             return None
         return mems[0]
 
-    def _head_memory_of_job(self) -> Tuple[Optional[int], Optional[int]]:
+    def _head_memory_of_job(self) -> Tuple[Optional[int], Optional[float]]:
         """What Ray may use on the head of a SLURM cluster, see job_memory.py.
 
-        Returns the memory for replicas in GB and the object store in bytes, or None
-        for both, and with it Ray's own guess, if the job has no limit.
+        Returns the memory for replicas and for the object store in GB, or None for
+        both, and with it Ray's own guess, if the job has no limit.
         """
         limit = cgroup_memory_limit()
         if limit is None:
@@ -1085,11 +1089,12 @@ class RayCluster:
         replicas, object_store = ray_memory_of_job(limit)
         memory_in_gb = max(1, int(replicas / 1024**3))
         self.logger.info(
-            f"This job may use {limit / 1024**3:.1f} GB of memory. On the head node Ray "
-            f"books at most {memory_in_gb} GB of it for replicas (--head-memory-in-gb "
-            f"changes that) and {object_store / 1024**3:.1f} GB for its object store."
+            f"This job may use {limit / 1024**3:.1f} GB of memory. By default Ray books "
+            f"at most {memory_in_gb} GB of it on the head node for replicas "
+            f"(--head-memory-in-gb) and uses {object_store / 1024**3:.1f} GB for its "
+            "object store (--head-object-store-memory-in-gb)."
         )
-        return memory_in_gb, object_store
+        return memory_in_gb, object_store / 1024**3
 
     def _check_head_memory_budget(self) -> None:
         """Log a warning if the head memory reservation does not fit the host.
@@ -1254,8 +1259,11 @@ class RayCluster:
                 memory_limit = self.ray_cluster_config["head_memory_in_gb"] * 1024**3
                 args.append(f"--memory={memory_limit}")
 
-            object_store_memory = self.ray_cluster_config["head_object_store_memory"]
-            if object_store_memory is not None:
+            object_store_in_gb = self.ray_cluster_config[
+                "head_object_store_memory_in_gb"
+            ]
+            if object_store_in_gb is not None:
+                object_store_memory = int(object_store_in_gb * 1024**3)
                 args.append(f"--object-store-memory={object_store_memory}")
 
             # Advertise real VRAM as a custom resource so apps declaring
