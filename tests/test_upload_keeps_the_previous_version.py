@@ -1,0 +1,328 @@
+"""An upload must not alter any version that is already published.
+
+Uploading an app with FEWER files than its newest version used to delete the missing files
+from that newest version. The uploader stages with ``edit(version="new")`` and then listed the
+artifact's files WITHOUT a version to find stale ones. Hypha answers that with the newest
+committed version, and ``remove_file`` on a name that is not staged removes it from there.
+
+``_Hypha`` below models what was measured against a live server in a throwaway workspace:
+
+  * ``list_files`` with no version lists the newest COMMITTED version, also while staged, and
+    ``version="stage"`` lists the stage; both return ONE directory level;
+  * ``edit(version="new")`` starts an empty stage, but keeps the files of a stage that an
+    earlier, failed upload left open;
+  * ``remove_file`` removes a staged file from the stage only, and falls through to the newest
+    committed version when the name is not staged.
+
+``test_the_model_reproduces_the_damage`` drives that last point directly, so the model cannot
+quietly become too kind to show the defect.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+
+import pytest
+
+from bioengine.utils import artifact_utils
+from bioengine.utils.artifact_utils import create_application_from_files
+
+
+def _manifest(version: str) -> str:
+    return (
+        "name: My App\n"
+        "id: my-app\n"
+        'id_emoji: "🧪"\n'
+        "description: a test app\n"
+        "type: ray-serve\n"
+        "entry: my_app.deployment:MyApp\n"
+        "format_version: 0.6.0\n"
+        f"version: {version}\n"
+    )
+
+
+class _Artifact:
+    def __init__(self, artifact_id, versions):
+        self.id = artifact_id
+        self.config = {"permissions": {"*": "r"}}
+        self.parent_id = "ws/applications"
+        self.type = "application"
+        self.versions = versions
+
+
+class _Entry(dict):
+    """Entries of the real client answer both ``entry["name"]`` and ``entry.name``."""
+
+    __getattr__ = dict.__getitem__
+
+
+class _Hypha:
+    """The artifact manager and the file store behind its URLs, for one artifact."""
+
+    def __init__(self):
+        self.versions = {}  # version -> {path: bytes}, oldest first
+        self.stage = None
+        self.unreadable = set()  # (version, path) whose GET fails
+        self.on_commit = None
+        self.fail_put = set()
+
+    # -- the surface the uploader calls
+    async def read(self, artifact_id=None, **kw):
+        versions = [
+            {"version": v, "created_at": i} for i, v in enumerate(self.versions)
+        ]
+        return _Artifact(artifact_id, versions)
+
+    async def edit(self, artifact_id=None, version=None, stage=None, **kw):
+        assert version == "new" and stage is True
+        self.stage = self.stage or {}
+        return _Artifact(artifact_id, [])
+
+    async def list_files(self, artifact_id=None, dir_path=None, version=None, **kw):
+        files = self._version(version)
+        prefix = f"{dir_path}/" if dir_path else ""
+        entries = {}
+        for path, content in files.items():
+            if path.startswith(prefix):
+                name, _, rest = path[len(prefix) :].partition("/")
+                entries[name] = (
+                    {"name": name, "type": "directory"}
+                    if rest
+                    else {"name": name, "type": "file", "size": len(content)}
+                )
+        return [_Entry(entry) for entry in entries.values()]
+
+    async def put_file(self, artifact_id=None, file_path=None, **kw):
+        if file_path in self.fail_put:
+            raise RuntimeError("upload stream reset")
+        return f"mem://stage/{file_path}"
+
+    async def get_file(self, artifact_id=None, file_path=None, version=None, **kw):
+        assert isinstance(file_path, list)
+        return {path: f"mem://{version}/{path}" for path in file_path}
+
+    async def remove_file(self, artifact_id=None, file_path=None, **kw):
+        if self.stage is not None and file_path in self.stage:
+            del self.stage[file_path]
+        else:
+            self._version(None).pop(file_path, None)
+
+    async def commit(self, artifact_id=None, version=None, **kw):
+        self.versions[version], self.stage = self.stage, None
+        if self.on_commit:
+            self.on_commit()
+
+    # -- the model
+    def _version(self, version):
+        if version == "stage":
+            return self.stage or {}
+        if version is None:
+            version = list(self.versions)[-1]
+        return self.versions[version]
+
+    def hashes(self, version):
+        return {
+            path: hashlib.sha256(content).hexdigest()
+            for path, content in self.versions[version].items()
+        }
+
+
+@pytest.fixture
+def hypha(monkeypatch):
+    server = _Hypha()
+
+    class _Response:
+        def __init__(self, content=None):
+            self.content = content
+
+        def raise_for_status(self):
+            if self.content is None:
+                raise RuntimeError("404 Not Found")
+
+        async def aiter_bytes(self):
+            yield self.content
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _Client:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def put(self, url, data=None, content=None):
+            body = content if content is not None else data
+            path = url.removeprefix("mem://stage/")
+            server.stage[path] = body.encode() if isinstance(body, str) else body
+            return _Response(b"")
+
+        def stream(self, method, url):
+            version, _, path = url.removeprefix("mem://").partition("/")
+            if (version, path) in server.unreadable:
+                return _Response(None)
+            return _Response(server.versions[version].get(path))
+
+    async def _no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr(artifact_utils.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(asyncio, "sleep", _no_wait)
+    return server
+
+
+async def _upload(server, version, **files):
+    contents = {"manifest.yaml": _manifest(version), **files}
+    return await create_application_from_files(
+        artifact_manager=server,
+        files=[{"name": n, "content": c, "type": "text"} for n, c in contents.items()],
+        workspace="ws",
+        user_id="someone",
+        logger=logging.getLogger("test.upload"),
+    )
+
+
+V1 = {"app.py": "one", "weights.py": "two", "frontend/index.html": "three"}
+
+
+@pytest.fixture
+def published(hypha):
+    """1.0.0, published, with a file in a subdirectory."""
+    hypha.versions["1.0.0"] = {
+        "manifest.yaml": _manifest("1.0.0").encode(),
+        **{path: content.encode() for path, content in V1.items()},
+    }
+    return hypha
+
+
+@pytest.mark.asyncio
+async def test_the_model_reproduces_the_damage(published) -> None:
+    """Positive control: removing an unstaged name damages the committed version."""
+    await published.edit(artifact_id="ws/my-app", version="new", stage=True)
+    await published.remove_file("ws/my-app", file_path="weights.py")
+
+    assert "weights.py" not in published.versions["1.0.0"]
+
+
+@pytest.mark.asyncio
+async def test_a_smaller_upload_leaves_the_previous_version_whole(published) -> None:
+    before = published.hashes("1.0.0")
+
+    await _upload(published, "1.1.0", **{"app.py": "one, edited"})
+
+    lost = set(before) - set(published.versions["1.0.0"])
+    assert not lost, f"uploading 1.1.0 removed {sorted(lost)} from the PUBLISHED 1.0.0"
+    assert published.hashes("1.0.0") == before
+    assert set(published.versions["1.1.0"]) == {"manifest.yaml", "app.py"}
+
+
+@pytest.mark.asyncio
+async def test_leftovers_of_a_failed_upload_are_not_published(published) -> None:
+    """The case where something IS stale, so "never remove anything" is not the fix.
+
+    The failed attempt leaves ``weights.py`` and a nested file staged, both names 1.0.0 also
+    has. The retry does not contain them: they must not reach 1.1.0, nor leave 1.0.0.
+    """
+    before = published.hashes("1.0.0")
+    published.fail_put = {"app.py"}
+    with pytest.raises(RuntimeError, match="app.py"):
+        await _upload(published, "1.1.0", **V1)
+    assert set(published.stage) == {
+        "manifest.yaml",
+        "weights.py",
+        "frontend/index.html",
+    }
+
+    published.fail_put = set()
+    await _upload(published, "1.1.0", **{"app.py": "one, edited"})
+
+    assert set(published.versions["1.1.0"]) == {"manifest.yaml", "app.py"}
+    assert published.hashes("1.0.0") == before
+
+
+@pytest.mark.parametrize(
+    "damage, expected",
+    [
+        (lambda v1: v1.pop("weights.py"), "1 missing (weights.py)"),
+        (
+            lambda v1: v1.update({"frontend/index.html": b"other"}),
+            "1 with different content (frontend/index.html)",
+        ),
+        (lambda v1: v1.update({"new.py": b"x"}), "1 added (new.py)"),
+    ],
+    ids=["missing", "changed", "added"],
+)
+@pytest.mark.asyncio
+async def test_a_previous_version_that_changed_fails_the_upload(
+    published, damage, expected
+) -> None:
+    """Whatever alters it, the upload must not report success."""
+    published.on_commit = lambda: damage(published.versions["1.0.0"])
+
+    with pytest.raises(RuntimeError) as raised:
+        await _upload(published, "1.1.0", **V1)
+
+    text = str(raised.value)
+    assert expected in text
+    assert "'1.0.0'" in text and "'1.1.0' was published" in text
+
+
+@pytest.mark.asyncio
+async def test_a_file_that_becomes_unreadable_fails_the_upload(published) -> None:
+    published.on_commit = lambda: published.unreadable.add(("1.0.0", "app.py"))
+
+    with pytest.raises(RuntimeError, match=r"1 no longer readable \(app\.py\)"):
+        await _upload(published, "1.1.0", **V1)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_back_says_the_new_version_is_published(published) -> None:
+    """Otherwise the caller repeats the upload and is refused for reusing the version."""
+
+    async def _down(*a, **kw):
+        raise RuntimeError("listing timed out")
+
+    published.on_commit = lambda: setattr(published, "list_files", _down)
+
+    with pytest.raises(RuntimeError) as raised:
+        await _upload(published, "1.1.0", **V1)
+
+    text = str(raised.value)
+    assert "'1.1.0' was published" in text and "UNKNOWN" in text
+    assert "listing timed out" in text
+
+
+@pytest.mark.asyncio
+async def test_an_already_damaged_version_can_still_be_superseded(published) -> None:
+    """A file unreadable BEFORE the upload is not something this upload did."""
+    published.unreadable.add(("1.0.0", "weights.py"))
+
+    await _upload(published, "1.1.0", **V1)
+
+    assert "1.1.0" in published.versions
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_stage_stops_the_upload(published, monkeypatch) -> None:
+    """Leftovers that cannot be listed cannot be removed, and would be published."""
+    listing = published.list_files
+
+    async def _list(artifact_id=None, version=None, **kw):
+        if version == "stage":
+            raise RuntimeError("listing timed out")
+        return await listing(artifact_id, version=version, **kw)
+
+    monkeypatch.setattr(published, "list_files", _list)
+
+    with pytest.raises(RuntimeError, match="listing timed out"):
+        await _upload(published, "1.1.0", **V1)
+    assert list(published.versions) == ["1.0.0"]
