@@ -406,12 +406,9 @@ the proxy and replicas that ask for no CPU fit on the head.
 Ray books memory on the head up to 70 % of what the head's job may use. Set
 `--head-memory-in-gb` to change that.
 
-<<<<<<< HEAD
 `--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
 the site's power policy is about to cancel is released regardless.
 
-=======
->>>>>>> origin/main
 > **Work the worker cannot see.** If a method starts work in the background and returns
 > before that work is done, no request is running any more. While such work does not use the
 > GPU, the node can be released under it. Keep the call open until the work is finished.
