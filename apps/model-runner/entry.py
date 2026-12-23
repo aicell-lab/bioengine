@@ -53,6 +53,7 @@ from runtime import (
     SINGLE_INPUT_KEY,
     RuntimeDeployment,
     model_declares_own_environment,
+    cap_open_python,
     pin_bioimageio_conda_env,
     rdf_declares_own_environment,
     resolve_conda_binary,
@@ -60,6 +61,21 @@ from runtime import (
 
 logger = logging.getLogger("ray.serve")
 logger.setLevel("INFO")
+
+
+class EnvBuildError(RuntimeError):
+    """A model's declared conda environment could not be BUILT.
+
+    Raised by ``_mamba_env_create``. ``_execute_test`` reports it as an
+    environment-build failure, which is a fact about the runner and the
+    environment spec, not a verdict on the model (row 1687).
+    """
+
+    def __init__(self, message: str, *, weight_format: str, env_name: str):
+        super().__init__(message)
+        self.weight_format = weight_format
+        self.env_name = env_name
+
 
 SUPPORTED_FILES_TYPES = Literal[".npy", ".png", ".tiff", ".tif", ".jpeg", ".jpg"]
 
@@ -1862,11 +1878,11 @@ class EntryDeployment:
             # replica replacement. The caller polling after a replacement is exactly
             # the caller who needs to know their job was never checked.
             "checks_skipped": None,
-            # Which model version ran: set at submit (what was asked for and
-            # resolved) and completed once the package is on disk (the RDF's
-            # version and each weights file's sha256). Persisted, so a poll
-            # after a replica replacement still says what produced the result.
-            "model": None,
+            # What produced the result. ``model`` inside it is set at submit (the
+            # version asked for and resolved) and completed once the package is
+            # on disk (the RDF's version and each weights file's sha256).
+            # Persisted, so a poll after a replica replacement still has it.
+            "provenance": None,
             # Background asyncio.Task handle for ``cancel_request``. Never
             # surfaced in the progress dict.
             "_task": None,
@@ -2140,8 +2156,8 @@ class EntryDeployment:
         if job.get("checks_skipped"):
             progress["checks_skipped"] = job["checks_skipped"]
         # TOP LEVEL for the same reason: it describes the request, not an output.
-        if job.get("model"):
-            progress["model"] = job["model"]
+        if job.get("provenance"):
+            progress["provenance"] = job["provenance"]
         return progress
 
     # === Conda env name computation (matches bioimageio.core) ===
@@ -2270,12 +2286,22 @@ class EntryDeployment:
             "keras_v3",
         ]
         env_specs: List[tuple] = []  # (wf, env_name, encoded_yaml)
+        # What the report says about each env: its name, whether its python
+        # bound was capped, and (once it exists) the python it resolved to.
+        env_meta: Dict[str, dict] = {}
+        if job is not None:
+            job["custom_env"] = env_meta
         for wf_name in weight_formats:
             wf = getattr(descr.weights, wf_name, None)
             if not wf:
                 continue
             env_name, encoded = self._compute_conda_env_name(wf)
             env_specs.append((wf_name, env_name, encoded))
+            env_meta[wf_name] = {
+                "env_name": env_name,
+                "python_cap": self._python_cap_note(wf),
+                "python": None,
+            }
 
         if not env_specs:
             logger.info(f"🐍 No custom conda envs to prebuild for '{model_id}'.")
@@ -2344,6 +2370,8 @@ class EntryDeployment:
             # so mtime wouldn't move otherwise.
             for name in needed_env_names:
                 self._touch_env(name)
+            for meta in env_meta.values():
+                meta["python"] = self._env_python_version(meta["env_name"])
 
             # Mark in use before releasing the lock so a concurrent test's
             # eviction (which also holds the lock) can't reap these while the
@@ -2352,6 +2380,33 @@ class EntryDeployment:
             self._acquire_inuse_envs(needed_env_names)
 
         return needed_env_names
+
+    def _python_cap_note(self, wf) -> Optional[str]:
+        """Whether ``pin_bioimageio_conda_env`` capped this env's python, in
+        words for the report; ``None`` when the env bounds python itself or
+        the declaration cannot be read."""
+        try:
+            from bioimageio.spec import get_conda_env
+
+            deps = (
+                get_conda_env(entry=wf)
+                .model_dump(mode="python")
+                .get("dependencies", [])
+            )
+            return cap_open_python([d for d in deps if not isinstance(d, dict)])[1]
+        except Exception:
+            return None
+
+    def _env_python_version(self, env_name: str) -> Optional[str]:
+        """The python version installed in a built env, read from its
+        ``conda-meta`` record (no subprocess); ``None`` if not found."""
+        try:
+            meta = self._conda_envs_dir() / env_name / "conda-meta"
+            for f in meta.glob("python-[0-9]*.json"):
+                return json.loads(f.read_text()).get("version")
+        except Exception:
+            return None
+        return None
 
     def _mark_env_complete(self, env_name: str) -> None:
         try:
@@ -2508,9 +2563,11 @@ class EntryDeployment:
                 # Match on the FULL stderr, not the tail below: a noisy build
                 # pushes the git line out of the last kilobyte.
                 explanation = self._explain_env_create_failure(text)
-                raise RuntimeError(
+                raise EnvBuildError(
                     f"mamba env create failed for weight format "
-                    f"{wf!r} (env {env_name}): {explanation or text[-1000:]}"
+                    f"{wf!r} (env {env_name}): {explanation or text[-1000:]}",
+                    weight_format=wf,
+                    env_name=env_name,
                 )
             self._mark_env_complete(env_name)
             logger.info(f"✅ Built conda env for {wf!r}: {env_name}")
@@ -4031,6 +4088,37 @@ class EntryDeployment:
                         "saved_conda_list": "",
                     }
 
+                    if isinstance(e, EnvBuildError):
+                        # Say what failed in words a contributor can act on:
+                        # the environment could not be built, which is not a
+                        # verdict on the model (row 1687).
+                        meta = dict(
+                            (job.get("custom_env") or {}).get(e.weight_format) or {}
+                        )
+                        test_report["environment_build"] = {
+                            "status": "failed",
+                            "weight_format": e.weight_format,
+                            "env_name": e.env_name,
+                            "python_cap": meta.get("python_cap"),
+                            "error": str(e)[-2000:],
+                        }
+                        test_report["details"] = [
+                            {
+                                "name": "environment build",
+                                "status": "failed",
+                                "errors": [
+                                    {
+                                        "msg": (
+                                            "The model's declared environment could not "
+                                            "be built, so the model itself was NOT "
+                                            "tested. This is an environment-build "
+                                            f"failure, not a model failure: {e}"
+                                        )
+                                    }
+                                ],
+                            },
+                            {"errors": [{"msg": error_traceback}]},
+                        ]
                     logger.warning(
                         f"⚠️ Generated fallback test report for '{model_id}' due to test error."
                     )
@@ -4056,6 +4144,10 @@ class EntryDeployment:
                 test_report["test_environment"] = (
                     "custom" if custom_environment else "standard"
                 )
+                # Per weight format: the env it ran in, the python that env
+                # resolved to, and whether an open python bound was capped.
+                if custom_environment and job.get("custom_env"):
+                    test_report["custom_env"] = job["custom_env"]
 
                 # Tags the RUN, not the verdict — ``status`` already carries the
                 # verdict. False means "the test did not really happen here",
@@ -4119,14 +4211,16 @@ class EntryDeployment:
             test_report["published"] = published
 
         # What ran, read off the package that was tested: the same shape as
-        # infer's ``model`` (RDF version and each weights file's sha256).
+        # infer's ``provenance`` (RDF version and each weights file's sha256).
         try:
-            test_report["model"] = {
-                "model_id": model_id,
-                "requested_version": requested_version,
-                "hypha_version": pinned_version,
-                "rdf_version": (resolved_version or {}).get("rdf_version"),
-                **await self._served_model_identity(package),
+            test_report["provenance"] = {
+                "model": {
+                    "model_id": model_id,
+                    "requested_version": requested_version,
+                    "hypha_version": pinned_version,
+                    "rdf_version": (resolved_version or {}).get("rdf_version"),
+                    **await self._served_model_identity(package),
+                }
             }
         except Exception as ident_error:  # pragma: no cover - defensive
             logger.warning(
@@ -4818,6 +4912,9 @@ class EntryDeployment:
             "latest_remote_modified": remote_modified,
             "error": dependency_error,
             "recorded_at": time.time(),
+            # The environment that failed is THIS runner version's. See
+            # ``_unservable_environment_error``.
+            "runner_version": os.environ.get("HYPHA_ARTIFACT_VERSION"),
         }
         if len(records) > self._UNSERVABLE_RECORD_LIMIT:
             ordered = sorted(
@@ -4930,6 +5027,16 @@ class EntryDeployment:
         if not remote_modified:
             return None
         if record.get("latest_remote_modified") != remote_modified:
+            return None
+        # A record describes the default environment of the runner version
+        # that learned it. HOME outlives a redeploy, so without this a record
+        # learned before a fix that SUPPLIES the missing module (row 1651:
+        # empanada for stupendous-sheep) refused the model for ever on the
+        # fixed runner. A record from another version (or one written before
+        # this field existed) measured a different environment: not acted on,
+        # and the next failed call on this version re-learns it if it still
+        # applies.
+        if record.get("runner_version") != os.environ.get("HYPHA_ARTIFACT_VERSION"):
             return None
         return _unservable_environment_refusal(
             model_id, str(record.get("error") or "a missing dependency")
@@ -5222,11 +5329,13 @@ class EntryDeployment:
         # the caller's first poll still serves the fact that nothing was checked.
         if checks_skipped:
             job["checks_skipped"] = checks_skipped
-        job["model"] = {
-            "model_id": model_id,
-            "requested_version": model_version or None,
-            "hypha_version": hypha_version,
-            "rdf_version": (resolved_version or {}).get("rdf_version"),
+        job["provenance"] = {
+            "model": {
+                "model_id": model_id,
+                "requested_version": model_version or None,
+                "hypha_version": hypha_version,
+                "rdf_version": (resolved_version or {}).get("rdf_version"),
+            }
         }
         request_id = job["job_id"]
         request_dir = self._inference_dir / request_id
@@ -5486,10 +5595,12 @@ class EntryDeployment:
                 # What ran, read off the package that is about to run: the RDF's
                 # own version and the sha256 of each weights file on disk.
                 try:
-                    job["model"] = {
-                        **(job.get("model") or {"model_id": model_id}),
+                    provenance = dict(job.get("provenance") or {})
+                    provenance["model"] = {
+                        **(provenance.get("model") or {"model_id": model_id}),
                         **await self._served_model_identity(package),
                     }
+                    job["provenance"] = provenance
                     await self._persist_infer_job(job)
                 except Exception as ident_error:  # pragma: no cover - defensive
                     logger.warning(
@@ -5780,7 +5891,21 @@ class EntryDeployment:
                 "attempts": int,
                 "seconds":  float,  # total across attempts
               },
+              "provenance": {       # what produced the result
+                "model": {
+                  "model_id":          str,
+                  "requested_version": str | None,  # ``model_version`` as passed
+                  "hypha_version":     str | None,  # artifact version, if pinned
+                  "rdf_version":       str | None,  # the model's own version
+                  "weights": {      # per weights format the model ships
+                    "<format>": {"source": str, "sha256": str, ...},
+                  },                # present once the model is on disk
+                },
+              },
             }
+
+        ``provenance`` is top level, never inside ``result``. Save it with the
+        result if you need it later: it is kept only as long as the job is.
 
         ``checks_skipped`` is **absent** on the normal path and is never nested
         inside ``result``. ``infer`` pre-checks two things before queueing — that

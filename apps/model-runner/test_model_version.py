@@ -1,7 +1,7 @@
 """Pinning a model version: the cache key, the request params, the resolver,
 and the id refusal that stops a version smuggled into ``model_id``.
 
-Row 1559. The defect this guards: model-runner 2.11.29 had no way to choose a
+The defect this guards: model-runner 2.11.29 had no way to choose a
 model version, so a zoo update (idealistic-eagle 0.1.0 -> 0.2.0) silently
 changed predictions, and ``get_model_rdf('idealistic-eagle?version=v0')``
 returned the artifact's JSON record as an "RDF" with no version and no
@@ -197,3 +197,70 @@ def test_a_pinned_test_with_an_unknown_version_is_refused_before_queueing():
     with pytest.raises(ModelVersionError):
         _call_test(me, model_id="idealistic-eagle", model_version="9.9.9")
     assert me.jobs == []
+
+
+# --- the record a caller reads back -----------------------------------------
+
+
+def _progress(job):
+    inst = object.__new__(_ENTRY_CLS)
+    inst._stage_timeline = lambda _job: {}
+    return _ENTRY_CLS._infer_job_progress(inst, job)
+
+
+def _finished_job():
+    job = _ENTRY_CLS._blank_infer_job(object.__new__(_ENTRY_CLS), "ij-t", "m", False)
+    job.update(state="completed", run_started_ts=1.0, result={"output0": "u"})
+    return job
+
+
+def test_provenance_is_the_only_thing_added_to_what_a_caller_reads():
+    """Existing callers must see no other change, and never find the record
+    among the model's outputs."""
+    job = _finished_job()
+    assert job["provenance"] is None, "a recovered job is merged onto this skeleton"
+    before = _progress(job)
+    job["provenance"] = {"model": {"model_id": "m", "rdf_version": "0.1.0"}}
+    after = _progress(job)
+    assert after.pop("provenance") == {
+        "model": {"model_id": "m", "rdf_version": "0.1.0"}
+    }
+    assert after == before
+    assert "provenance" not in after["result"] and "model" not in after
+
+
+def test_the_record_survives_a_replica_replacement(tmp_path):
+    """It is written with the job, so it must be JSON and must not be stripped."""
+    job = _finished_job()
+    job["provenance"] = {"model": {"model_id": "m", "weights": {"onnx": {}}}}
+    inst = object.__new__(_ENTRY_CLS)
+    inst._inference_dir = tmp_path
+    _ENTRY_CLS._write_infer_job_file(inst, job)
+    saved = json.loads((tmp_path / "ij-t" / _ENTRY_CLS._JOB_FILE_NAME).read_text())
+    assert saved["provenance"] == job["provenance"]
+
+
+def test_the_weights_hash_is_of_the_file_on_disk_not_the_declared_one(tmp_path):
+    import hashlib
+    import types
+
+    (tmp_path / "w.pt").write_bytes(b"what is really there")
+    (tmp_path / "rdf.yaml").write_text(
+        "version: 0.2.0\nweights:\n"
+        "  torchscript: {source: w.pt, sha256: declared}\n"
+        "  onnx: {source: 'https://x/y.onnx', sha256: declared}\n"
+    )
+    package = types.SimpleNamespace(
+        package_path=str(tmp_path), source=str(tmp_path / "rdf.yaml")
+    )
+    got = asyncio.run(
+        _ENTRY_CLS._served_model_identity(object.__new__(_ENTRY_CLS), package)
+    )
+    real = hashlib.sha256(b"what is really there").hexdigest()
+    assert got["rdf_version"] == "0.2.0"
+    assert got["weights"]["torchscript"] == {
+        "source": "w.pt",
+        "sha256": real,
+        "local": True,
+    }
+    assert got["weights"]["onnx"]["local"] is False
