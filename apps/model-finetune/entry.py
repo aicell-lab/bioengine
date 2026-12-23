@@ -2658,6 +2658,15 @@ class EntryApp:
     #: load, so the bound is 4 and the read-back is the only judge.
     RUNS_MIGRATE_CONCURRENCY = 4
 
+    #: How many records a refresh downloads at once. One at a time took 269 s for
+    #: 360 records on a production instance. Kept small, because the shared server
+    #: carries every download too.
+    RUNS_READ_CONCURRENCY = 8
+
+    #: How many download links one call asks for. A call per record was most of the
+    #: time a full read took.
+    RUNS_LINKS_PER_CALL = 100
+
     #: Seconds to wait after the commit before the first read-back. The ruling
     #: that shaped this asked for "a short settle"; the repair pass covers a
     #: record that is late rather than absent, but a settle costs one second and
@@ -2687,6 +2696,8 @@ class EntryApp:
     #: Records the last listing named and this replica could not read.
     _runs_unread: frozenset = frozenset()
     _runs_listing_complete: bool = False
+    #: The refresh now running, if any. Readers share it.
+    _runs_reading: Optional[asyncio.Task] = None
 
     async def _runs_artifact_manager(self):
         """The artifact manager on the APP's own connection.
@@ -2967,16 +2978,35 @@ class EntryApp:
 
         A record that will not parse is COUNTED and skipped rather than
         dropping the whole read: one bad file must not empty a run history.
+
+        ONE REFRESH AT A TIME, SHARED. A listing and the sync used to download the
+        whole history side by side after a start. Whoever comes while a refresh runs
+        now gets its result, a failure included: queueing for a refresh each would
+        make every reader wait out the same stalled store in turn. A copy in memory
+        that is fresh enough is answered at once, whatever is running. The refresh
+        outlives a caller that gives up, so its work is not lost.
+
+        THE HISTORY IS ALSO KEPT ON DISK (:func:`training.load_run_record_cache`).
+        This process stops when the app is idle, and the next one used to download
+        every record again before it could answer. The store's list stays the
+        truth: a copy from disk counts only for a record the store still lists
+        with the same size and time.
         """
+        if max_age_s is None:
+            max_age_s = self.RUNS_CACHE_TTL_S
+        age = time.time() - self._runs_cache_at
+        if self._runs_cache is not None and age <= max_age_s:
+            return self._runs_cache
+        if self._runs_reading is None or self._runs_reading.done():
+            self._runs_reading = asyncio.create_task(self._refresh_run_records())
+        return await asyncio.shield(self._runs_reading)
+
+    async def _refresh_run_records(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Bring the copy in memory up to date. Only :meth:`_read_run_records` calls it."""
         import json as _json
         import training
 
-        if max_age_s is None:
-            max_age_s = self.RUNS_CACHE_TTL_S
         now = time.time()
-        if self._runs_cache is not None and (now - self._runs_cache_at) <= max_age_s:
-            return self._runs_cache
-
         store = training.record_store_id()
         if store is None:
             logger.warning(
@@ -2999,6 +3029,13 @@ class EntryApp:
 
         cached = dict(self._runs_cache or {})
         meta = dict(self._runs_meta)
+        if self._runs_cache is None:
+            on_disk = await asyncio.to_thread(training.load_run_record_cache, store)
+            for name, (stamp, record) in on_disk.items():
+                if entries.get(name) == stamp:
+                    meta[name] = stamp
+                    cached[name[: -len(".json")]] = record
+        kept = dict(meta)
         # A record removed from the artifact leaves the cache with it, so a
         # deleted run does not live on in this replica's answer.
         #
@@ -3022,6 +3059,7 @@ class EntryApp:
 
         unreadable = fetched = 0
         unread = set()
+        wanted = []
         for name, stamp in entries.items():
             session_id = name[: -len(".json")]
             if meta.get(name) == stamp and session_id in cached:
@@ -3029,15 +3067,52 @@ class EntryApp:
             if self._run_record_waits(session_id):
                 unread.add(session_id)
                 continue
+            wanted.append(name)
+
+        # `silent`: this app reading its own records is not a download to count, and
+        # counting is a write on the server.
+        folder = training.run_record_dir(store)
+        links: Dict[str, str] = {}
+        for i in range(0, len(wanted), self.RUNS_LINKS_PER_CALL):
             try:
-                url = await am.get_file(
-                    artifact_id=training.RUNS_ARTIFACT_ID,
-                    file_path=f"{training.run_record_dir(store)}/{name}",
+                links.update(
+                    await am.get_file(
+                        artifact_id=training.RUNS_ARTIFACT_ID,
+                        file_path=[
+                            f"{folder}/{name}"
+                            for name in wanted[i : i + self.RUNS_LINKS_PER_CALL]
+                        ],
+                        silent=True,
+                    )
                 )
-                resp = await self._http.get(url)
-                resp.raise_for_status()
-                text = resp.text
-            except Exception:
+            except Exception as exc:
+                # One file that is gone since the listing fails the call for all of
+                # them, so each is asked for on its own below.
+                logger.info(
+                    f"no download links for a batch of run records "
+                    f"({type(exc).__name__}); asking one by one"
+                )
+
+        limit = asyncio.Semaphore(max(1, int(self.RUNS_READ_CONCURRENCY)))
+
+        async def _download(name: str) -> Optional[str]:
+            """The record's text, or None when it could not be read."""
+            async with limit:
+                try:
+                    path = f"{folder}/{name}"
+                    url = links.get(path) or await am.get_file(
+                        artifact_id=training.RUNS_ARTIFACT_ID, file_path=path
+                    )
+                    resp = await self._http.get(url)
+                    resp.raise_for_status()
+                    return resp.text
+                except Exception:
+                    return None
+
+        texts = await asyncio.gather(*(_download(name) for name in wanted))
+        for name, text in zip(wanted, texts):
+            session_id = name[: -len(".json")]
+            if text is None:
                 # NOT READ, so nothing is known about it, and asking again every
                 # pass is load on a store that is already failing.
                 unreadable += 1
@@ -3048,7 +3123,7 @@ class EntryApp:
                 record = _json.loads(text)
                 key = (record or {}).get("session_id") or session_id
                 cached[key] = record
-                meta[name] = stamp
+                meta[name] = entries[name]
                 fetched += 1
                 if session_id in self._runs_waits:
                     self._note_run_record(session_id, ok=True)
@@ -3070,6 +3145,16 @@ class EntryApp:
         if fetched:
             logger.info(
                 f"shared run history: {len(cached)} record(s), {fetched} refreshed"
+            )
+        if fetched or meta != kept:
+            await asyncio.to_thread(
+                training.save_run_record_cache,
+                store,
+                {
+                    name: (stamp, cached[name[: -len(".json")]])
+                    for name, stamp in meta.items()
+                    if name[: -len(".json")] in cached
+                },
             )
         return cached
 
