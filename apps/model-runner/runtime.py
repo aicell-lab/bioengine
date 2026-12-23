@@ -1335,6 +1335,71 @@ class _PeakGpuMemorySampler:
         }
 
 
+#: Run in a FRESH process, because that is what fails. On 2026-12-18 one of three
+#: production GPUs broke after its replica had started: the CUDA context the
+#: replica already held kept answering, while every new inference child died in
+#: ``t.to(device)`` with "CUDA error: out of memory" on a GPU that was almost
+#: empty. ctypes, not torch, so it answers in well under a second.
+#: Exit 0: usable. 3: not usable, reason on stdout. 4: cannot tell (no driver).
+_GPU_PROBE_SCRIPT = """
+import ctypes, sys
+try:
+    c = ctypes.CDLL("libcuda.so.1")
+except OSError as e:
+    print(f"libcuda.so.1 not loadable: {e}"); sys.exit(4)
+def ck(name, rc):
+    if rc:
+        print(f"{name} failed with CUDA error {rc}"); sys.exit(3)
+dev, ctx, ptr = ctypes.c_int(), ctypes.c_void_p(), ctypes.c_uint64()
+ck("cuInit", c.cuInit(0))
+ck("cuDeviceGet", c.cuDeviceGet(ctypes.byref(dev), 0))
+ck("cuCtxCreate", c.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev))
+ck("cuMemAlloc of 64 MiB", c.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(64 << 20)))
+ck("cuMemsetD8", c.cuMemsetD8_v2(ptr, ctypes.c_ubyte(1), ctypes.c_size_t(64 << 20)))
+ck("cuMemFree", c.cuMemFree_v2(ptr))
+"""
+
+#: Text in a child's error that makes the GPU itself a suspect.
+_GPU_SUSPECT_MARKERS = (
+    "out of memory",
+    "cuda error",
+    "no cuda-capable device",
+    "cuda unknown error",
+    "cuda driver initialization failed",
+    "no cuda gpus are available",
+)
+
+
+def _probe_gpu(attempts: int = 2, pause_s: float = 3.0) -> Optional[str]:
+    """Why a new process cannot use this replica's GPU, or ``None``.
+
+    ``None`` also when the probe cannot tell (no driver, a timeout): a replica is
+    only ever taken out of service on a failure the driver reported, and only
+    when it reported it ``attempts`` times.
+    """
+    import subprocess
+    import sys
+
+    reason = None
+    for i in range(attempts):
+        if i:
+            time.sleep(pause_s)
+        try:
+            r = subprocess.run(
+                [sys.executable, "-c", _GPU_PROBE_SCRIPT],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.warning(f"⚠️ [gpu] Probe gave no answer: {e}")
+            return None
+        if r.returncode != 3:
+            return None
+        reason = r.stdout.strip()[:200]
+    return reason
+
+
 def _venv_build_failed_check(python_env: Optional[str]) -> dict:
     """``inference_check`` for a test whose alternate venv could not be built.
 
@@ -1445,6 +1510,9 @@ class RuntimeDeployment:
         # model switch / test / error / teardown. ``None`` when no child is
         # resident. Guarded entirely by ``_gpu_lock``. See ``_spawn_warm``.
         self._warm = None
+        # Set to the driver's reason once a load failure is traced to the GPU.
+        # Read by the health check; never cleared, the replica is replaced.
+        self._gpu_unusable: Optional[str] = None
         # Route bioimageio.spec + bioimageio.core log messages through
         # loguru. Their loggers are ``logger.disable()``-d by default
         # (standard convention for libraries), so per-weight-format
@@ -1470,6 +1538,70 @@ class RuntimeDeployment:
         tmp = state_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(state))
         tmp.replace(state_path)
+
+    # === GPU fitness ===
+
+    @bioengine.async_init
+    async def _refuse_an_unusable_gpu(self) -> None:
+        """Do not come into service on a GPU a new process cannot use."""
+        if not getattr(self, "_bioengine_has_gpu", False):
+            return
+        reason = await asyncio.to_thread(_probe_gpu)
+        if reason:
+            raise RuntimeError(f"This replica's GPU is not usable: {reason}")
+
+    @bioengine.health_check
+    async def _report_an_unusable_gpu(self) -> None:
+        """Fail once a load failure has been traced to the GPU, so Ray Serve
+        stops routing here and replaces the replica. Reads a flag only: the
+        probe itself runs where the failure happened, not every 30 s."""
+        if self._gpu_unusable:
+            raise RuntimeError(
+                f"This replica's GPU is not usable: {self._gpu_unusable}"
+            )
+
+    def _raise_if_condemned(self) -> None:
+        """Refuse work once this replica's GPU is known to be unusable.
+
+        Checked right after taking ``_gpu_lock``: Ray Serve goes on routing here
+        until several health checks in a row have failed, and requests may
+        already be waiting on the lock. Each would load a model only to fail.
+        """
+        if self._gpu_unusable:
+            raise RuntimeError(
+                "The GPU of the replica that took this request is not usable "
+                f"({self._gpu_unusable}). This is a fault of the server, not of "
+                "the model or the input. The replica has been taken out of "
+                "service; please submit the request again."
+            )
+
+    def _raise_if_gpu_unusable(self, error_text: Optional[str] = None) -> None:
+        """After a child failed: is it the GPU, and not the model?
+
+        ``error_text`` is what the child said; without a word about the GPU in
+        it nothing is probed. ``None`` probes whatever the failure was.
+
+        Called once the child is gone, so its own memory is free again. A model
+        that is really too big leaves a GPU that passes the probe, and the
+        caller raises its usual error. Blocking; every caller is in a thread.
+
+        A GPU that another process keeps completely full fails the probe like a
+        broken one. The app books its GPU in Ray as a whole, so that takes a
+        process outside Ray holding it through both attempts. The cost is one
+        replica replacement, and a new model could not have been loaded anyway.
+        """
+        if not getattr(self, "_bioengine_has_gpu", False):
+            return
+        if error_text is not None and not any(
+            m in error_text.lower() for m in _GPU_SUSPECT_MARKERS
+        ):
+            return
+        reason = _probe_gpu()
+        if reason is None:
+            return
+        self._gpu_unusable = reason
+        logger.error(f"❌ [gpu] Taking this replica out of service: {reason}")
+        self._raise_if_condemned()
 
     # === Liveness ===
 
@@ -1951,6 +2083,7 @@ class RuntimeDeployment:
         # to queue at the replica so the autoscaler sees them, but only
         # one may hold the GPU at a time.
         async with self._gpu_lock:
+            self._raise_if_condemned()
             cpu_before, gpu_before = self._get_memory_usage()
             logger.info(
                 f"📊 [test] Memory before: CPU: {cpu_before / (1024 * 1024):.2f} MB, "
@@ -2040,8 +2173,24 @@ class RuntimeDeployment:
                             "status": "failed",
                             "error": f"inference smoke-test harness error: {e}",
                         }
+            except Exception:
+                # Raises in place of the model's error if the GPU is the cause.
+                await asyncio.to_thread(self._raise_if_gpu_unusable)
+                raise
             finally:
                 gpu_sampler.stop()
+
+            # A failed report is a verdict on the model that may be published. On
+            # a broken GPU there is no verdict: raise, and the entry publishes
+            # nothing. Probed whatever the failure says, because each framework
+            # words a dead GPU differently and the probe costs a healthy one
+            # under a second.
+            if (
+                inference_check.get("status") == "failed"
+                or not isinstance(test_report, dict)
+                or test_report.get("status") != "passed"
+            ):
+                await asyncio.to_thread(self._raise_if_gpu_unusable)
 
             if isinstance(test_report, dict):
                 test_report["inference_check"] = inference_check
@@ -2220,6 +2369,7 @@ class RuntimeDeployment:
             tail_str = "\n".join(tail)[-800:]
             self._evict_warm()
             shutil.rmtree(lp_dir, ignore_errors=True)
+            self._raise_if_gpu_unusable(tail_str)
             if "out of memory" in tail_str.lower():
                 raise RuntimeError(f"CUDA out of memory during inference: {tail_str}")
             raise RuntimeError(
@@ -2255,6 +2405,7 @@ class RuntimeDeployment:
         if not line:
             tail_str = "\n".join(warm["tail"])[-800:]
             self._evict_warm()
+            self._raise_if_gpu_unusable(tail_str)
             if "out of memory" in tail_str.lower():
                 raise RuntimeError(f"CUDA out of memory during inference: {tail_str}")
             raise RuntimeError(
@@ -2265,6 +2416,7 @@ class RuntimeDeployment:
         if resp.get("status") != "ok":
             message = resp.get("message", "")
             self._evict_warm()
+            self._raise_if_gpu_unusable(message)
             if "out of memory" in message.lower():
                 raise RuntimeError(f"CUDA out of memory during inference: {message}")
             hint = _axis_mismatch_hint(message)
@@ -2557,6 +2709,7 @@ class RuntimeDeployment:
             await asyncio.to_thread(self._ensure_alt_venv, python_env)
 
         async with self._gpu_lock:
+            self._raise_if_condemned()
             cpu_before, gpu_before = self._get_memory_usage()
             logger.info(
                 f"📊 [predict] Memory before: CPU: {cpu_before / (1024 * 1024):.2f} MB, "
