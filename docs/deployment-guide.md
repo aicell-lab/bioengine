@@ -364,6 +364,35 @@ The script handles container image download (via Singularity/Apptainer), Ray clu
 
 Monitor submitted jobs with `squeue -u $USER`.
 
+#### When an idle worker job is released
+
+The worker gives a job back after `--scale-down-threshold-seconds` (default 300) without
+use. A job whose node holds no application is simply idle. For a GPU job that hosts a
+deployed application, "without use" depends on whether the site has a power limit.
+
+**Without a power limit (the default).** The node is kept while one of these holds, and
+released once none of them has held for the whole threshold:
+
+- one of its replicas is still starting: its environment is being built, or its `__init__` runs;
+- a request is running on one of its replicas, for however long, even while the GPU is idle;
+- a request finished on one of its replicas since the last check;
+- a GPU of the job is working.
+
+If one of these cannot be read, the node is kept. A replica whose `__init__` never finishes
+therefore keeps its node until you stop the application or the job reaches its time limit.
+When the node of a deployed application is released, its replica stops, and the application
+asks for a new GPU job at once.
+
+> **Work the worker cannot see.** If a method starts work in the background and returns
+> before that work is done, no request is running any more. While such work does not use the
+> GPU, the node can be released under it. Keep the call open until the work is finished.
+
+**With a power limit (`--gpu-min-power-watts`).** Set this at a site that cancels GPU jobs
+whose average power is too low. A node that hosts a replica is then released only for low
+power, and only shortly before the site would cancel the job itself
+(`--gpu-power-grace-seconds`, default one hour after the job started). A running request does
+not keep it: the site does not look at requests and would end the job anyway.
+
 #### Surviving site policies that kill idle GPU jobs
 
 Some sites cancel jobs that hold a GPU without drawing power — a worker waiting for

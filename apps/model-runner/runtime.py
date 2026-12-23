@@ -2515,7 +2515,10 @@ class RuntimeDeployment:
                     timeout=300,
                 )
                 subprocess.run(
-                    [str(target / "bin" / "pip"), "install", "-r", str(req)],
+                    # Not ``bin/pip``: under a path too long for a ``#!`` line that
+                    # script is a shell launcher which does not quote the path,
+                    # and a personal workspace's name puts a ``|`` in it.
+                    [str(python), "-m", "pip", "install", "-r", str(req)],
                     check=True,
                     capture_output=True,
                     text=True,
