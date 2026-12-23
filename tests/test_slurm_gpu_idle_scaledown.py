@@ -65,7 +65,9 @@ class _FakeRay:
 
     def remote(self, **options):
         self.options = options
-        return lambda fn: SimpleNamespace(remote=lambda: _FakeObjectRef(self.result))
+        return lambda fn: SimpleNamespace(
+            remote=lambda *args: _FakeObjectRef(self.result)
+        )
 
     def cancel(self, obj_ref, force=False):
         self.cancelled.append(obj_ref)
