@@ -148,6 +148,10 @@ class SlurmWorkers:
                 needs eight GPUs waits in the queue once rather than eight times
                 in a row. Every pending job counts toward a site's queue limits,
                 so keep it at or below the share the account may hold pending.
+                With several ``slurm_accounts`` it bounds each account: a job
+                waiting past ``account_overflow_after_seconds`` stays queued
+                and no longer holds a slot, so the next account can take as
+                many again.
             slurm_accounts: Ordered SLURM accounts to submit worker jobs under.
                 Each job goes to the first one, unless a job on that account has
                 been pending longer than ``account_overflow_after_seconds``, in
@@ -1022,14 +1026,30 @@ class SlurmWorkers:
         }
         in_flight = len(self.worker_creation_tasks)
         can_scale_up = (
-            # A free slot for one more pending worker job
-            in_flight < self.max_pending_workers
             # Cooldown period has passed
-            and (current_time - self.last_scale_up_time) > self.scale_up_cooldown
+            (current_time - self.last_scale_up_time) > self.scale_up_cooldown
             # Not at max worker limit
             and n_worker_jobs < self.max_workers
         )
         if not can_scale_up:
+            return
+
+        # A job that has waited past ``account_overflow_after`` on an account
+        # with another one after it neither covers its request nor holds a
+        # pending slot. Its creation task never ends while SLURM still lists the
+        # job, so counting it held its request, and with a full set of stuck
+        # jobs every slot, for as long as that account's queue did: measured,
+        # four hours without a new job while SLURM put the stuck job's start a
+        # day out. The stuck job is left queued, and whichever of the two starts
+        # first serves the request; the other joins idle and is scaled down.
+        #
+        # So ``max_pending_workers`` bounds the pending jobs of each account: no
+        # new job goes to an account that has a stuck one, and on the last
+        # account every job counts.
+        covering = in_flight
+        if in_flight and len(self.slurm_accounts) > 1:
+            covering -= min(in_flight, await self._count_jobs_past_overflow())
+        if covering >= self.max_pending_workers:
             return
 
         # The GPU-churn brake is applied further down, once the shape of this
@@ -1123,23 +1143,10 @@ class SlurmWorkers:
         # until the node submitted for it joins Ray, so the jobs already being
         # started cover the first ``covering`` of them; only the rest are new.
         # Bounded by the free pending slots and by ``max_workers``, which
-        # counts the pending jobs too.
-        #
-        # A job that has waited past ``account_overflow_after`` on an account
-        # with another one after it no longer covers its request. Its creation
-        # task never ends while SLURM still lists the job, so counting it meant
-        # that one job stuck on a slow account held its request for as long as
-        # that account's queue did, and the overflow below was never consulted
-        # for it: with one GPU request pending, ``1 - 1 = 0`` jobs were
-        # submitted for four hours while SLURM put the stuck job's start a day
-        # out. The stuck job is left queued, and whichever of the two starts
-        # first serves the request; the other joins idle and is scaled down.
-        covering = in_flight
-        if in_flight and len(self.slurm_accounts) > 1:
-            covering -= min(in_flight, await self._count_jobs_past_overflow())
+        # counts every pending job, stuck ones too.
         n_submit = min(
             len(chosen) - covering,
-            self.max_pending_workers - in_flight,
+            self.max_pending_workers - covering,
             self.max_workers - n_worker_jobs,
         )
         if n_submit <= 0:
@@ -1149,10 +1156,12 @@ class SlurmWorkers:
 
         # Update last scale up time
         self.last_scale_up_time = current_time
-        for num_gpus, num_cpus, mem_in_gb_per_cpu in chosen[covering:][:n_submit]:
+        for slot, (num_gpus, num_cpus, mem_in_gb_per_cpu) in enumerate(
+            chosen[covering:][:n_submit], start=covering + 1
+        ):
             self.logger.info(
                 f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to "
-                f"pending resources ({in_flight + 1} of at most "
+                f"pending resources ({slot} of at most "
                 f"{self.max_pending_workers} pending worker jobs"
                 + (f", account {account})" if account else ")")
             )
@@ -1168,7 +1177,6 @@ class SlurmWorkers:
                 name="WorkerScaleUpTask",
             )
             self.worker_creation_tasks.add(task)
-            in_flight += 1
 
     async def _count_jobs_past_overflow(self) -> int:
         """How many of this worker's queued jobs have waited past

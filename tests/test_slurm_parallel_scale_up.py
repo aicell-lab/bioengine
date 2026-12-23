@@ -340,3 +340,84 @@ async def test_a_job_on_the_last_account_still_covers_its_request():
         assert [s["account"] for s in w.submitted] == ["primary"]
     finally:
         await _finish(w)
+
+
+def _two_account_queue(w, waited):
+    """Give the scaler two accounts and a queue in which each submitted job has
+    waited ``waited(index, account)`` seconds. Returns the accounts, in order."""
+    w.slurm_accounts = ["proj-a", "proj-b"]
+    accounts = []
+
+    async def add_worker(**kwargs):
+        w.submitted_accounts[str(len(accounts))] = kwargs["account"]
+        accounts.append(kwargs["account"])
+        w.n_worker_jobs += 1
+        w.submitted.append(kwargs)
+        await w.release.wait()
+
+    async def get_job_status():
+        return {
+            "queued": [
+                {"job_id": str(i), "pending_seconds": waited(i, account)}
+                for i, account in enumerate(accounts)
+            ]
+        }
+
+    w._add_worker = add_worker
+    w.get_job_status = get_job_status
+    return accounts
+
+
+async def _turns(w, n):
+    for _ in range(n):
+        w.last_scale_up_time = 0  # past the cooldown
+        await _turn(w)
+
+
+@pytest.mark.parametrize("requests", [4, 8])
+async def test_a_full_set_of_stuck_jobs_does_not_block_the_spill(requests):
+    """Four stuck jobs used to fill all four pending slots, so nothing was ever
+    submitted to the second account: a burst waited for the slow one."""
+    w = _scaler(requests)
+    stuck = {"proj-a"}
+    accounts = _two_account_queue(w, lambda i, a: 7200 if a in stuck else 10)
+    try:
+        await _turns(w, 1)
+        assert accounts == ["proj-a"] * 4
+        await _turns(w, 1)
+        assert accounts == ["proj-a"] * 4 + ["proj-b"] * 4
+    finally:
+        await _finish(w)
+
+
+async def test_each_account_holds_at_most_max_pending_jobs():
+    """The ceiling the spill must respect, however long everything waits."""
+    w = _scaler(16)
+    accounts = _two_account_queue(w, lambda i, a: 86400)
+    try:
+        await _turns(w, 6)
+        assert (accounts.count("proj-a"), accounts.count("proj-b")) == (4, 4)
+    finally:
+        await _finish(w)
+
+
+async def test_only_the_stuck_part_of_a_burst_is_resubmitted():
+    """Two of four jobs are stuck: their two requests spill, the other two jobs
+    still cover theirs."""
+    w = _scaler(4)
+    accounts = _two_account_queue(w, lambda i, a: 7200 if i < 2 else 10)
+    try:
+        await _turns(w, 3)
+        assert accounts == ["proj-a"] * 4 + ["proj-b"] * 2
+    finally:
+        await _finish(w)
+
+
+async def test_max_workers_bounds_the_spill_too():
+    w = _scaler(4, max_workers=6)
+    accounts = _two_account_queue(w, lambda i, a: 7200 if a == "proj-a" else 10)
+    try:
+        await _turns(w, 3)
+        assert accounts == ["proj-a"] * 4 + ["proj-b"] * 2
+    finally:
+        await _finish(w)

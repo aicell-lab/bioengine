@@ -249,7 +249,8 @@ class RayCluster:
                 worker nodes themselves, so there is nothing to brake.
             max_pending_workers: Most SLURM worker jobs pending at once; the
                 scaler submits one per pending request, in parallel, up to
-                this. Default 4. ``slurm`` mode only.
+                this, for each of ``slurm_accounts``. Default 4. ``slurm``
+                mode only.
             slurm_accounts: Ordered SLURM accounts for worker jobs; a job
                 spills over to the next account when one of the worker's jobs
                 has waited on the previous one longer than

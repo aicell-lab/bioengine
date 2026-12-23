@@ -541,8 +541,10 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         help="--mode slurm only: most worker jobs submitted and not yet started at "
         "once (default 4). The worker submits one job per pending resource "
         "request, in parallel, up to this many, so several GPUs are queued for "
-        "at the same time instead of one after another. Each pending job counts "
-        "toward the account's queue limits.",
+        "at the same time instead of one after another. With several "
+        "--slurm-accounts the limit holds for each account: jobs that have waited "
+        "past --account-overflow-after-seconds stay queued and make room for as "
+        "many on the next account. Keep it within each account's queue limit.",
     )
     ray_autoscaling_group.add_argument(
         "--slurm-accounts",
