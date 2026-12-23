@@ -16,7 +16,12 @@ import pytest
 
 from bioengine.cluster import proxy_actor as proxy_actor_module
 from bioengine.cluster import slurm_workers as slurm_workers_module
-from bioengine.cluster.slurm_workers import WORKER_JOIN_LIMIT_SECONDS, SlurmWorkers
+from bioengine.cluster.slurm_workers import (
+    CANCEL_ATTEMPTS,
+    CANCEL_RETRY_SECONDS,
+    WORKER_JOIN_LIMIT_SECONDS,
+    SlurmWorkers,
+)
 
 logger = logging.getLogger("slurm-small-defects")
 
@@ -39,13 +44,21 @@ def _run_for(seconds, state="RUNNING"):
     return {"7": {"state": state, "runtime": _clock(seconds)}}
 
 
-async def _add(monkeypatch, turns):
-    """Run the real ``_add_worker`` over ``turns``, each (SLURM's jobs, Ray's nodes)."""
+async def _add(monkeypatch, turns, cancel_answers=()):
+    """Run the real ``_add_worker`` over ``turns``, each (SLURM's jobs, Ray's nodes).
+
+    Returns the node and the attempts to cancel. ``cancel_answers`` are what the first
+    attempts raise; after them it works.
+    """
     turns = iter(turns)
     now = {}
     cancelled = []
 
-    async def next_turn(_):
+    answers = iter(cancel_answers)
+
+    async def next_turn(seconds):
+        if seconds == CANCEL_RETRY_SECONDS:
+            return
         try:
             now["jobs"], now["nodes"] = next(turns)
         except StopIteration:
@@ -64,6 +77,9 @@ async def _add(monkeypatch, turns):
 
     async def cancel(job_ids):
         cancelled.extend(job_ids)
+        error = next(answers, None)
+        if error:
+            raise error
         return job_ids
 
     monkeypatch.setattr(
@@ -128,6 +144,62 @@ async def test_a_job_is_not_given_up_early(monkeypatch, turn):
     assert await _add(monkeypatch, [turn, joined]) == ("n7", [])
 
 
+GIVEN_UP = [(_run_for(WORKER_JOIN_LIMIT_SECONDS + 1), EMPTY)]
+
+
+async def test_a_given_up_job_is_cancelled_again_if_slurm_did_not_answer(monkeypatch):
+    """One failed read of the queue would leave it with its GPU, and unwatched."""
+    failures = [RuntimeError("squeue: socket timed out")] * 2
+    assert await _add(monkeypatch, GIVEN_UP, failures) == (None, ["7"] * 3)
+
+
+async def test_a_job_that_is_gone_is_not_cancelled_again(monkeypatch):
+    assert await _add(monkeypatch, GIVEN_UP, [ValueError()]) == (None, ["7"])
+
+
+async def test_a_job_that_cannot_be_cancelled_is_named(monkeypatch, caplog):
+    failures = [RuntimeError("socket timed out")] * (CANCEL_ATTEMPTS + 5)
+    with caplog.at_level(logging.ERROR):
+        _, attempts = await _add(monkeypatch, GIVEN_UP, failures)
+    assert len(attempts) == CANCEL_ATTEMPTS
+    assert "scancel 7" in caplog.text
+
+
+async def test_an_outage_is_logged_once(monkeypatch, caplog):
+    bad = [(RuntimeError("down"), EMPTY), (QUEUED, TimeoutError("down"))]
+    turns = [*bad, *bad, (QUEUED, EMPTY), *bad, (RUNNING, JOINED)]
+    with caplog.at_level(logging.WARNING):
+        assert await _add(monkeypatch, turns) == ("n7", [])
+    assert len(caplog.records) == 2
+
+
+async def test_a_failing_squeue_is_logged_once(monkeypatch, caplog):
+    answers = iter([1, 1, 0, 1])
+
+    async def squeue(*args, **kwargs):
+        code = next(answers)
+
+        async def communicate():
+            return b"JOBID NAME STATE TIME TIME_LEFT", b"down"
+
+        return SimpleNamespace(returncode=code, communicate=communicate)
+
+    monkeypatch.setenv("USER", "someone")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", squeue)
+    w = SlurmWorkers.__new__(SlurmWorkers)
+    w.logger, w.job_name = logger, "job"
+    failed = []
+    with caplog.at_level(logging.ERROR):
+        for _ in range(4):
+            try:
+                await w._get_jobs()
+                failed.append(False)
+            except Exception:
+                failed.append(True)
+    assert failed == [True, True, False, True]
+    assert len(caplog.records) == 2
+
+
 # --------------------------------------------------------------------------- #
 # min_workers
 # --------------------------------------------------------------------------- #
@@ -143,7 +215,7 @@ def _node(i, used_gpu=0):
     }
 
 
-async def _release(nodes, min_workers, power=None, age=0, **state):
+async def _release(nodes, min_workers, power=None, age=0, ages=None, closing=()):
     """One real scale-down turn over ``nodes``; returns the nodes given back."""
     w = SlurmWorkers.__new__(SlurmWorkers)
     now = time.time()
@@ -153,7 +225,6 @@ async def _release(nodes, min_workers, power=None, age=0, **state):
     w.scale_down_threshold, w.scale_down_check_interval = 300, 60
     w.last_scale_down_check = 0
     w.gpu_min_power_watts = power
-    w.worker_deletion_tasks = {}
     w.gpu_observed_busy, w.serve_requests_seen = set(), {}
     w.gpu_idle_since = {node: now - 400 for node in nodes}
     w.last_gpu_sample_time = now
@@ -166,10 +237,10 @@ async def _release(nodes, min_workers, power=None, age=0, **state):
         cluster_status_history={now - t: {"nodes": nodes} for t in (400, 200, 0)},
         monitoring_interval_seconds=60,
     )
-    vars(w).update(state)
+    w.worker_deletion_tasks = {node: asyncio.sleep(0) for node in closing}
 
     async def jobs():
-        return len(nodes) - len(closed)
+        return len(nodes) - len(closing)
 
     async def close(node_id, job_id):
         closed.append(node_id)
@@ -185,8 +256,11 @@ async def _release(nodes, min_workers, power=None, age=0, **state):
 
     async def job_status():
         running = [
-            {"job_id": node["slurm_job_id"], "elapsed_seconds": age}
-            for node in nodes.values()
+            {
+                "job_id": node["slurm_job_id"],
+                "elapsed_seconds": (ages or {}).get(name, age),
+            }
+            for name, node in nodes.items()
         ]
         return {"queued": [], "running": running}
 
@@ -224,9 +298,42 @@ async def test_the_two_kinds_of_idle_node_share_the_limit():
     assert len(closed) == 2 and "empty" in closed
 
 
-async def test_a_job_the_site_is_about_to_cancel_goes_regardless():
-    nodes = {f"n{i}": _node(i, used_gpu=1) for i in range(3)}
-    assert len(await _release(nodes, min_workers=2, power=90.0, age=3590)) == 3
+NEAR_DEADLINE = 3590  # of a grace period of 3600 s
+
+
+@pytest.mark.parametrize("n_nodes, min_workers", [(3, 2), (2, 1), (3, 3), (1, 1)])
+async def test_a_job_the_site_is_about_to_cancel_goes_regardless(n_nodes, min_workers):
+    """Also when the cluster is at its minimum: the site ends the job either way."""
+    nodes = {f"n{i}": _node(i, used_gpu=1) for i in range(n_nodes)}
+    closed = await _release(nodes, min_workers, power=90.0, age=NEAR_DEADLINE)
+    assert len(closed) == n_nodes
+
+
+@pytest.mark.parametrize("order", [("young", "old"), ("old", "young")])
+@pytest.mark.parametrize("min_workers, left", [(0, set()), (1, {"young"})])
+async def test_a_job_at_the_deadline_counts_before_an_unused_one(
+    order, min_workers, left
+):
+    kinds = {"young": _node(1), "old": _node(2, used_gpu=1)}
+    nodes = {name: kinds[name] for name in order}
+    ages = {"old": NEAR_DEADLINE}
+    closed = await _release(nodes, min_workers, power=90.0, ages=ages)
+    assert set(nodes) - set(closed) == left
+
+
+@pytest.mark.parametrize("power", [None, 90.0], ids=["idle-rule", "power-rule"])
+async def test_an_unused_node_stays_at_the_minimum(power):
+    assert await _release({"n1": _node(1)}, min_workers=1, power=power) == []
+
+
+@pytest.mark.parametrize("power", [None, 90.0], ids=["idle-rule", "power-rule"])
+@pytest.mark.parametrize("gpus", [0, 1])
+async def test_a_node_already_closing_takes_nothing_of_the_allowance(power, gpus):
+    names = enumerate(("a", "b", "c"))
+    nodes = {name: {**_node(i), "total_gpu": gpus} for i, name in names}
+    for closing in nodes:
+        closed = await _release(nodes, min_workers=1, power=power, closing=(closing,))
+        assert len(closed) == 1 and closing not in closed
 
 
 # --------------------------------------------------------------------------- #

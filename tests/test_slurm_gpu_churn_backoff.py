@@ -586,6 +586,7 @@ async def test_the_reset_runs_before_the_scale_down_cooldown_can_skip_it():
     class _Quiet:
         def __init__(self):
             self.logger = logger
+            self.gpu_min_power_watts = None
             self.min_workers = 0
             self.scale_down_check_interval = CHECK_INTERVAL
             self.last_scale_down_check = time.time()  # cooldown NOT elapsed
@@ -857,6 +858,7 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
             self.submitted_accounts = {}
 
         _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+        _cancel_given_up_job = SlurmWorkers._cancel_given_up_job
 
         def _create_sbatch_script(self, **kwargs):
             return "/tmp/does-not-matter.sh"
