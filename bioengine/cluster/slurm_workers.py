@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Union
 
 import ray
 
@@ -303,6 +303,34 @@ def scoped_ray_stop_argv(
 ) -> List[str]:
     """Command that stops the Ray processes of worker job ``job_id`` only."""
     return [python, "-c", SCOPED_RAY_STOP, f"{RAY_JOB_TEMP_ROOT}{job_id}/", str(delay)]
+
+
+def _choose_unused(
+    unused: Iterable[str],
+    empty: Sequence[str],
+    released: Set[str],
+    allowance: float,
+    worker_nodes: Dict[str, dict],
+) -> Set[str]:
+    """Which of the ``unused`` nodes may go, if ``allowance`` is not enough for all.
+
+    A node at the site's deadline is in ``released`` already and counts first: the
+    site ends it whatever this worker wants to keep. Then come the nodes that hold
+    nothing, and only then those with a replica nobody uses, because that replica
+    has to start again elsewhere. ``empty`` are nodes the caller is about to close
+    for holding nothing, in its order; they need not be in ``unused``.
+    """
+
+    def holds_something(node_id: str) -> bool:
+        node = worker_nodes[node_id]
+        return bool(node.get("used_cpu") or node.get("used_gpu"))
+
+    chosen = set(released)
+    for node_id in [*empty, *sorted(unused, key=holds_something)]:
+        if len(chosen) >= allowance:
+            break
+        chosen.add(node_id)
+    return chosen & set(unused)
 
 
 class SlurmWorkers:
@@ -1141,8 +1169,13 @@ class SlurmWorkers:
             if attempt:
                 await asyncio.sleep(CANCEL_RETRY_SECONDS)
             try:
-                await self._cancel_jobs([job_id])
-                return
+                # Without a result, the job is gone, or it is still listed at the end
+                # of the grace period although SLURM took the cancel.
+                if await self._cancel_jobs([job_id]) or job_id not in (
+                    await self._get_jobs()
+                ):
+                    return
+                error = "SLURM still lists it"
             except ValueError:
                 return  # SLURM does not list the job any more.
             except Exception as e:
@@ -2083,6 +2116,7 @@ class SlurmWorkers:
         worker_nodes: Dict[str, dict],
         deadline_only: bool,
         allowance: float = math.inf,
+        empty: Sequence[str] = (),
     ) -> Set[str]:
         """
         Find GPU jobs to release before the site's power policy cancels them.
@@ -2231,11 +2265,10 @@ class SlurmWorkers:
                 )
                 unused[node_id] = (facts, reason)
 
-        # The site ends a job at its deadline whatever this worker wants to keep, so
-        # those went first. The unused ones may take what is left of the allowance.
-        for node_id, why in unused.items():
-            if len(nodes_to_release) < allowance:
-                release(node_id, *why)
+        for node_id in _choose_unused(
+            unused, empty, nodes_to_release, allowance, worker_nodes
+        ):
+            release(node_id, *unused[node_id])
 
         for state in (
             self.gpu_power_samplers,
@@ -2252,6 +2285,7 @@ class SlurmWorkers:
         self,
         worker_nodes: Dict[str, dict],
         allowance: float = math.inf,
+        empty: Sequence[str] = (),
     ) -> Set[str]:
         """
         Find GPU worker nodes whose GPUs have gone unused for longer than the threshold.
@@ -2285,7 +2319,7 @@ class SlurmWorkers:
         """
         if self.gpu_min_power_watts is not None:
             return await self._find_power_policy_nodes(
-                worker_nodes, deadline_only=False, allowance=allowance
+                worker_nodes, deadline_only=False, allowance=allowance, empty=empty
             )
 
         current_time = time.time()
@@ -2305,7 +2339,7 @@ class SlurmWorkers:
         # direction -- it delays releases, it never causes one.
         replicas_by_node = await self._serve_replicas_by_node()
 
-        gpu_idle_nodes = set()
+        unused = {}
         for node_id, node_resources in worker_nodes.items():
             if not node_resources["total_gpu"] or node_id in self.worker_deletion_tasks:
                 self.gpu_idle_since.pop(node_id, None)
@@ -2368,16 +2402,17 @@ class SlurmWorkers:
             idle_time = current_time - self.gpu_idle_since.setdefault(
                 node_id, current_time
             )
-            if (
-                idle_time > self.scale_down_threshold
-                and len(gpu_idle_nodes) < allowance
-            ):
-                self.logger.info(
-                    f"Worker '{node_id}' (job_id='{job_id}') has held its GPUs without "
-                    f"using them for {idle_time:.1f}s"
-                )
-                gpu_idle_nodes.add(node_id)
-                self._note_gpu_release(node_id, job_id, current_time)
+            if idle_time > self.scale_down_threshold:
+                unused[node_id] = idle_time
+
+        gpu_idle_nodes = _choose_unused(unused, empty, set(), allowance, worker_nodes)
+        for node_id in gpu_idle_nodes:
+            job_id = worker_nodes[node_id]["slurm_job_id"]
+            self.logger.info(
+                f"Worker '{node_id}' (job_id='{job_id}') has held its GPUs without "
+                f"using them for {unused[node_id]:.1f}s"
+            )
+            self._note_gpu_release(node_id, job_id, current_time)
 
         for node_id in set(self.gpu_idle_since) - set(worker_nodes):
             self.gpu_idle_since.pop(node_id)
@@ -2655,40 +2690,18 @@ class SlurmWorkers:
 
         worker_nodes = self.ray_cluster.status["nodes"]
 
-        nodes_to_close = set()
-
-        # Ask the hardware first. Reservations alone keep a node with a parked replica
-        # forever, and a job at the site's deadline has to count before any other.
-        #
-        # Under a site power policy the check runs even while work is pending:
-        # the site cancels a low-power job whatever else the cluster is waiting
-        # for, so the deadline rule cannot wait for the queue to clear.
-        if self.gpu_min_power_watts is not None:
-            nodes_to_close = await self._find_power_policy_nodes(
-                worker_nodes,
-                deadline_only=not probe_gpus,
-                allowance=allowance,
-            )
-        elif probe_gpus:
-            nodes_to_close = await self._find_gpu_idle_nodes(
-                worker_nodes, allowance=allowance
-            )
-
         # Collect the nodes that have been idle for at least the threshold
-        closing_idle = set()
+        empty = []
         if nodes_to_remove and max_idle_time > self.scale_down_threshold:
-            for idle_node_id in nodes_to_remove - set(self.worker_deletion_tasks):
+            for idle_node_id in sorted(
+                nodes_to_remove - set(self.worker_deletion_tasks)
+            ):
                 # Double-check current worker status to ensure it's still idle
                 worker_resources = worker_nodes.get(idle_node_id)
-                if len(nodes_to_close | closing_idle) >= allowance:
-                    break
                 if worker_resources and await self._check_is_idle(worker_resources):
-                    self.logger.info(
-                        f"Scaling down worker '{idle_node_id}' due to inactivity for at least {max_idle_time:.1f}s"
-                    )
-                    closing_idle.add(idle_node_id)
+                    empty.append(idle_node_id)
 
-            if not closing_idle:
+            if not empty:
                 self.logger.debug(
                     "No workers met the criteria for removal after final validation"
                 )
@@ -2697,7 +2710,32 @@ class SlurmWorkers:
                 f"No idle workers found to scale down. Max idle time: {max_idle_time:.1f}s (threshold: {self.scale_down_threshold}s)"
             )
 
-        nodes_to_close |= closing_idle
+        # Reservations alone keep a node with a parked replica out of the set above
+        # forever, so ask the hardware as well.
+        #
+        # Under a site power policy the check runs even while work is pending:
+        # the site cancels a low-power job whatever else the cluster is waiting
+        # for, so the deadline rule cannot wait for the queue to clear.
+        nodes_to_close = set()
+        if self.gpu_min_power_watts is not None:
+            nodes_to_close = await self._find_power_policy_nodes(
+                worker_nodes,
+                deadline_only=not probe_gpus,
+                allowance=allowance,
+                empty=empty,
+            )
+        elif probe_gpus:
+            nodes_to_close = await self._find_gpu_idle_nodes(
+                worker_nodes, allowance=allowance, empty=empty
+            )
+
+        for node_id in empty:
+            if node_id in nodes_to_close or len(nodes_to_close) < allowance:
+                self.logger.info(
+                    f"Scaling down worker '{node_id}' due to inactivity for at least {max_idle_time:.1f}s"
+                )
+                nodes_to_close.add(node_id)
+
         nodes_to_close = {
             node_id
             for node_id in nodes_to_close
