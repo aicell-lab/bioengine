@@ -25,6 +25,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from bioengine.cluster import proxy_actor
 from bioengine.cluster.proxy_actor import BioEngineProxyActor
 from bioengine.cluster.slurm_workers import SlurmWorkers
 
@@ -188,3 +189,22 @@ def test_an_unreadable_view_is_none_not_empty(monkeypatch):
     falls back to the lists, "nothing unplaced" does not scale."""
     _install_fake_sdk(monkeypatch, error=RuntimeError("GCS unreachable"))
     assert _actor()._get_resource_demands() is None
+
+
+def test_an_outage_is_warned_about_once_and_again_after_a_recovery(monkeypatch):
+    """The view is read on every status poll."""
+    warnings = []
+    monkeypatch.setattr(proxy_actor.logger, "warning", warnings.append)
+    actor = _actor()
+    empty = SimpleNamespace(ray_task_actor_demand=[], placement_group_demand=[])
+
+    _install_fake_sdk(monkeypatch, error=RuntimeError("GCS unreachable"))
+    for _ in range(3):
+        actor._get_resource_demands()
+    assert len(warnings) == 1
+
+    _install_fake_sdk(monkeypatch, empty)
+    actor._get_resource_demands()
+    _install_fake_sdk(monkeypatch, error=RuntimeError("GCS unreachable"))
+    actor._get_resource_demands()
+    assert len(warnings) == 2

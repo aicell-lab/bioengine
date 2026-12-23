@@ -589,6 +589,9 @@ class BioEngineProxyActor:
             filtered.append(entry)
         return filtered
 
+    # Whether the last read of Ray's unplaced requests failed; see below.
+    _demand_view_failing = False
+
     def _get_resource_demands(self) -> Optional[List[Dict[str, Any]]]:
         """Resource requests that Ray could not place on any current node.
 
@@ -609,8 +612,16 @@ class BioEngineProxyActor:
 
             summary = get_cluster_status(self.gcs_address).resource_demands
         except Exception as e:
-            logger.warning(f"Could not read Ray's unplaced resource requests: {e}")
+            # Read on every poll, so say it once per outage, not every time.
+            log = logger.debug if self._demand_view_failing else logger.warning
+            log(
+                f"Could not read Ray's unplaced resource requests: {e}. Scaling on "
+                "pending actors, tasks and jobs instead, which also counts replicas "
+                "that already have a node."
+            )
+            self._demand_view_failing = True
             return None
+        self._demand_view_failing = False
 
         demands: List[Dict[str, Any]] = []
         for demand in [

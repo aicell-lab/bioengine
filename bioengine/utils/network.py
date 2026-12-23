@@ -77,8 +77,8 @@ RECONNECT_BUDGET_S = 15.0
 # This bound CAN cut a call that is still technically healthy, and that is
 # intended rather than impossible. In slurm mode ``check_pending_resources`` is
 # on, so get_cluster_state makes three Ray state-API calls at
-# DEFAULT_RPC_TIMEOUT (30 s each) plus a 2 s dashboard fetch — a worst case of
-# ~92 s, which no value small enough to cross three times inside 120 s can sit
+# DEFAULT_RPC_TIMEOUT (30 s each), one autoscaler-status call (10 s) and a 2 s
+# dashboard fetch — a worst case of ~102 s, which no value small enough to cross three times inside 120 s can sit
 # above. A cluster-state read taking 20 s is a worker whose GCS has stopped
 # answering, and cutting it is the point.
 CLUSTER_STATE_TIMEOUT_S = 20.0
