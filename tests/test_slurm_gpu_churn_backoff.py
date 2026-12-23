@@ -76,6 +76,8 @@ class _ServeSignalStub:
 
     serve_requests_total = 0.0
 
+    _is_held = SlurmWorkers._is_held
+
     async def _serve_replicas_by_node(self):
         node = getattr(self, "live_node", None)
         return {node: {"r1": "actor-r1"}} if node else {}
@@ -162,6 +164,7 @@ class _Loop(_ServeSignalStub):
         self.worker_creation_tasks = set()
         self.max_pending_workers = 4  # what production ships
         self.slurm_accounts = []
+        self.refusals = {}
         self.last_scale_up_time = 0
         self.scale_up_cooldown = 60
         self.max_workers = max_workers
@@ -662,6 +665,7 @@ class _Shaped(_ServeSignalStub):
         self.worker_creation_tasks = set()
         self.max_pending_workers = 4  # what production ships
         self.slurm_accounts = []
+        self.refusals = {}
         self.last_scale_up_time = 0
         self.scale_up_cooldown = 0
         self.max_workers = 4
@@ -856,6 +860,7 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
             self.submitted_shapes = {}
             self.worker_creation_tasks = set()
             self.submitted_accounts = {}
+            self.refusals = {}
 
         _worker_shape = staticmethod(SlurmWorkers._worker_shape)
         _cancel_given_up_job = SlurmWorkers._cancel_given_up_job
@@ -1042,6 +1047,7 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
             self.further_slurm_args = ""
             self.worker_creation_tasks = set()
             self.submitted_accounts = {}
+            self.refusals = {}
             # Two stale pairings and one that SLURM still lists.
             self.submitted_shapes = {
                 "dead-1": GPU_SHAPE,

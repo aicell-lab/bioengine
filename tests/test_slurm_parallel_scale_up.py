@@ -31,6 +31,7 @@ def _scaler(n_pending, *, n_worker_jobs=0, max_workers=16, max_pending=4):
     w.worker_creation_tasks = set()
     w.max_pending_workers = max_pending
     w.slurm_accounts = []
+    w.refusals = {}
     w.submitted_accounts = {}
     w.account_overflow_after = 1800
     w.last_scale_up_time = 0
