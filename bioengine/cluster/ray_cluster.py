@@ -1122,9 +1122,15 @@ class RayCluster:
 
     def _own_advertisement(self) -> Dict[str, Any]:
         """This worker's resource claim, as the census publishes it."""
+        shm_size = host_census.shm_size_bytes()
+        object_store_in_gb = self.ray_cluster_config["head_object_store_memory_in_gb"]
+        if object_store_in_gb is not None:
+            # A size of its own is all that Ray uses of the mount.
+            object_store = int(object_store_in_gb * 1024**3)
+            shm_size = object_store if shm_size is None else min(shm_size, object_store)
         return {
             "head_memory_in_gb": self.ray_cluster_config["head_memory_in_gb"],
-            "shm_size_bytes": host_census.shm_size_bytes(),
+            "shm_size_bytes": shm_size,
             "head_num_cpus": self.ray_cluster_config["head_num_cpus"],
             "head_num_gpus": self.ray_cluster_config["head_num_gpus"],
             "gpu_device_ids": host_census.visible_gpu_device_ids(),

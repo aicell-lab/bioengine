@@ -425,6 +425,13 @@ uses 10 % as shared memory for the objects it passes between processes. Objects 
 disk, into Ray's temporary directory, which must not be a memory file system. The rest is for Ray's
 own processes. `--head-memory-in-gb` and `--head-object-store-memory-in-gb` change the two values.
 
+**Memory in GPU jobs.** The same shares apply to `--default-num-cpus` times
+`--default-mem-in-gb-per-cpu`, so two replicas that together ask for more than 70 % of a job get
+two jobs. A job that is started for a larger replica offers what that one needs, up to the whole
+job. Once `--max-workers` jobs exist, no such job can be started: an application with more than
+70 % is then refused, even if a job is empty. More jobs, or larger ones, make room for it. A `--mem` or `--mem-per-cpu` in
+`--further-slurm-args` is not seen here.
+
 `--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
 the site's power policy is about to cancel is released regardless, also when that leaves fewer.
 The worker submits a new job only when work is waiting, such as the replica that ran there. It

@@ -16,6 +16,17 @@ REPLICA_SHARE = 0.7
 OBJECT_STORE_SHARE = 0.1
 
 
-def ray_memory_of_job(job_bytes: int) -> Tuple[int, int]:
-    """The bytes for replicas and for the object store in a job of this size."""
-    return int(job_bytes * REPLICA_SHARE), int(job_bytes * OBJECT_STORE_SHARE)
+# Ray refuses to start with less than 75 MiB.
+OBJECT_STORE_MINIMUM = 80 * 1024**2
+
+
+def ray_memory_of_job(job_bytes: int, replica_bytes: int = 0) -> Tuple[int, int]:
+    """The bytes for replicas and for the object store in a job of this size.
+
+    ``replica_bytes`` is what the replica needs that the job is for. If that is more
+    than the usual share, it still gets it, or it would never be placed: first from
+    what is kept for Ray's own processes, then from the object store.
+    """
+    replicas = max(int(job_bytes * REPLICA_SHARE), int(replica_bytes))
+    object_store = min(int(job_bytes * OBJECT_STORE_SHARE), job_bytes - replicas)
+    return replicas, max(object_store, OBJECT_STORE_MINIMUM)
