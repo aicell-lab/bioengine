@@ -329,7 +329,7 @@ async def test_a_recovered_app_is_never_auto_redeployed(caplog) -> None:
     # _deploy_application would only raise on the None built_app; say so once
     # per attempt instead of scheduling a task that cannot succeed.
     manager = _make_manager(built_app=None)
-    _wire_monitor(manager, (None, None, None), state="UNHEALTHY")
+    _wire_monitor(manager, (None, None, None), state="DEPLOY_FAILED")
 
     with caplog.at_level(logging.WARNING, logger="test.holes"):
         await manager.monitor_applications()

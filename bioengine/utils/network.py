@@ -77,11 +77,23 @@ RECONNECT_BUDGET_S = 15.0
 # This bound CAN cut a call that is still technically healthy, and that is
 # intended rather than impossible. In slurm mode ``check_pending_resources`` is
 # on, so get_cluster_state makes three Ray state-API calls at
-# DEFAULT_RPC_TIMEOUT (30 s each) plus a 2 s dashboard fetch — a worst case of
-# ~92 s, which no value small enough to cross three times inside 120 s can sit
-# above. A cluster-state read taking 20 s is a worker whose GCS has stopped
-# answering, and cutting it is the point.
+# DEFAULT_RPC_TIMEOUT (30 s each), one autoscaler-status call (10 s) and a 2 s
+# dashboard fetch — a worst case of ~102 s, which no value small enough to cross
+# three times inside 120 s can sit above. A cluster-state read taking 20 s is a
+# worker whose GCS has stopped answering, and cutting it is the point.
 CLUSTER_STATE_TIMEOUT_S = 20.0
+
+# Limits on calls into a Ray that this worker started itself (single-machine and SLURM).
+# Ray's client waits without a limit, and Ray retries a call to its Serve controller for
+# ever. Once the local node is gone, one such call stopped the whole monitoring loop.
+# An external cluster has no such limit on purpose: there a stuck loop stops the
+# heartbeat, and the liveness probe replaces the pod.
+#
+# Serve status and app handles answer in milliseconds; 60 s is three times the ceiling
+# above. serve.delete waits up to 60 s for the application to go (Ray's own limit), so it
+# gets twice that. Reads from the proxy actor use the ceiling above.
+LOCAL_RAY_CALL_TIMEOUT_S = 60.0
+LOCAL_RAY_DELETE_TIMEOUT_S = 120.0
 
 
 async def connect_with_retry(

@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from bioengine.apps import manager as manager_module
 from bioengine.apps.manager import AppsManager
 
 WORKSPACE = "bioimage-io"
@@ -56,8 +57,49 @@ def _make_manager(*, versions) -> AppsManager:
     return manager
 
 
+@pytest.fixture
+def deletes_allowed(monkeypatch) -> None:
+    """The rules below apply once the general refusal is lifted."""
+    monkeypatch.setattr(manager_module, "_VERSION_DELETES_ARE_SAFE", True)
+
+
 @pytest.mark.asyncio
-async def test_deleting_a_version_with_a_release_after_it_is_refused() -> None:
+@pytest.mark.parametrize("version", ["1.1.0-dev1", "1.0.0", "1.0.0-dev1"])
+async def test_every_delete_is_refused_even_of_the_newest_pre_release(version) -> None:
+    # The newest one shifts nothing, but its files stay behind. The next upload removes
+    # them, and Hypha then also removes files of that name from the released 1.0.0.
+    manager = _make_manager(versions=["1.0.0-dev1", "1.0.0", "1.1.0-dev1"])
+
+    with pytest.raises(ValueError) as excinfo:
+        await manager.delete_app_version(
+            artifact_id=ARTIFACT_ID, version=version, context=CONTEXT
+        )
+
+    message = str(excinfo.value)
+    assert "remove files from a released version" in message
+    assert "Leave the version in place" in message
+    assert "https://github.com/amun-ai/hypha/issues/1072" in message
+    manager.artifact_manager.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_caller_who_is_not_an_admin_is_turned_away_first() -> None:
+    manager = _make_manager(versions=["1.0.0", "1.1.0-dev1"])
+
+    with pytest.raises(PermissionError):
+        await manager.delete_app_version(
+            artifact_id=ARTIFACT_ID,
+            version="1.1.0-dev1",
+            context={"user": {"id": "someone", "email": "someone@example.com"}},
+        )
+
+    manager.artifact_manager.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_version_with_a_release_after_it_is_refused(
+    deletes_allowed,
+) -> None:
     # The production incident verbatim: drop 2.11.0-dev1 and 2.11.1 is corrupted.
     manager = _make_manager(versions=["2.11.0", "2.11.0-dev1", "2.11.1"])
 
@@ -69,14 +111,14 @@ async def test_deleting_a_version_with_a_release_after_it_is_refused() -> None:
     message = str(excinfo.value)
     assert "2.11.1" in message, "The versions at risk have to be named."
     assert (
-        "newest-first" in message
+        "Leave the version in place" in message
     ), "The error has to name the way out, or it just restates the symptom."
     manager.artifact_manager.delete.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_deleting_the_newest_version_still_works() -> None:
-    # Nothing follows it, so nothing shifts — the dev-iteration workflow's case.
+async def test_deleting_the_newest_version_works_once_allowed(deletes_allowed) -> None:
+    # Nothing follows it, so nothing shifts.
     manager = _make_manager(versions=["1.0.0", "1.1.0-dev1"])
 
     await manager.delete_app_version(
@@ -89,7 +131,9 @@ async def test_deleting_the_newest_version_still_works() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_guard_reads_list_position_not_version_ordering() -> None:
+async def test_the_guard_reads_list_position_not_version_ordering(
+    deletes_allowed,
+) -> None:
     # Re-adding a lower version leaves the highest PEP 440 version sitting
     # mid-list. "Is any version greater than the target?" answers no here and
     # would allow the delete; 1.2.0 follows it in the list and is what shifts.
@@ -104,7 +148,7 @@ async def test_the_guard_reads_list_position_not_version_ordering() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_artifact_blocks_the_delete() -> None:
+async def test_an_unreadable_artifact_blocks_the_delete(deletes_allowed) -> None:
     # Failing open here would delete exactly the version we could not clear.
     manager = _make_manager(versions=["1.0.0", "1.1.0-dev1"])
     manager.artifact_manager.read = AsyncMock(side_effect=RuntimeError("artifact gone"))
