@@ -317,6 +317,10 @@ See [Supplying the token](#supplying-the-token) for why the token is mounted rat
 During a rolling update the old and the new worker run side by side on the same Ray cluster. The worker that deploys an application last looks after it. The other one neither repairs nor replaces it, and its `get_app_status` names that worker in `handed_over_to`.
 
 - An app whose pinned version changes is interrupted once.
+- A pinned app that already runs as it is pinned is not interrupted, and jobs on it go on. That needs the same version of the worker, the same settings and source, a healthy app, and tokens with more than a third of their life left. In every other case the app is deployed again, which is one interruption. The log of the worker names the reason.
+- An app with a secret in its settings is deployed again at every restart. Such a setting has a name like `HF_TOKEN` or `api_key`, starts with an underscore, or has a value that looks like a token. So is an app whose pin has a `hypha_token`.
+- An app that is left alone keeps the `BIOENGINE_WORKER_SERVICE_ID` of the worker that deployed it, also when the new worker has another one.
+- The tokens of an app end 30 days after its deployment. From day 20 on, `get_app_status` and the log say so. Restart the worker, or deploy the app again.
 - Once the worker that looks after an app has ended, the other one takes over and restores the version that it deployed itself. So the app ends at the version of the worker that is left, also after a rollback.
 - If a worker ends without a goodbye, the other one notices it after about two minutes and repairs the app from then on. A running app keeps its version until ten minutes have passed, because a crashed worker is usually started again. The message of `get_app_status` says so.
 - `deploy_app` and `stop_app` work on either worker. What you deploy on the worker that is about to end lasts until it ends. An app that was stopped stays stopped.

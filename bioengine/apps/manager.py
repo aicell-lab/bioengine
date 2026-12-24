@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -32,6 +33,11 @@ from bioengine.apps.app_claims import (
 from bioengine.apps.builder import AppBuilder
 from bioengine.apps.placement import describe_placement
 from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
+from bioengine.apps.unchanged import (
+    TOKEN_RENEW_AFTER_FRACTION,
+    token_renewal_is_due,
+    what_changed,
+)
 from bioengine.cluster.job_memory import ray_memory_of_job
 from bioengine.cluster.ray_cluster import RayCluster
 from bioengine.utils.registration_verdict import (
@@ -243,6 +249,24 @@ def slurm_wait_note(jobs: Optional[Dict[str, Any]]) -> str:
             f"The next attempt is {'due now' if due else f'at {again} or later'}."
         )
     return " ".join(notes)
+
+
+def _token_note(application_info: Dict[str, Any]) -> str:
+    """What to say of an application whose tokens end before long, else nothing."""
+    dates = application_info.get("token_dates")
+    if not dates or not token_renewal_is_due(dates):
+        return ""
+    ends = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(dates[1]))
+    return (
+        f"The tokens that the application was deployed with end at {ends}. Deploy it "
+        "again before that. For an application that is pinned at the worker's start, "
+        "a restart of the worker is enough."
+    )
+
+
+# Set while a worker deploys a pin of its start, which nobody has asked for just now. The
+# value is a reason to deploy it in any case, or "". Another call has a context of its own.
+_PIN_OF_THE_START: ContextVar[Optional[str]] = ContextVar("pin", default=None)
 
 
 async def _read_proxy_actor(ray_cluster, reference):
@@ -615,7 +639,7 @@ APP_STATUS_UNAVAILABLE = "STATUS_UNAVAILABLE"
 # UNHEALTHY, which points at the app rather than at the credential. Renewed at
 # two thirds, so a worker down for a week still has ten days of margin when it
 # returns; the margin is the point rather than the cadence.
-_TOKEN_RENEW_AFTER_FRACTION = 2 / 3
+_TOKEN_RENEW_AFTER_FRACTION = TOKEN_RENEW_AFTER_FRACTION
 
 
 # What ``get_app_status`` tells a caller who is neither a worker admin nor named
@@ -1240,6 +1264,90 @@ class AppsManager:
                 return app_config.get("version")
         return None
 
+    async def _is_left_running(
+        self, application_id: str, app: Any, hypha_token: Optional[str]
+    ) -> bool:
+        """Leave an adopted application alone if it is what this worker has just built.
+
+        Its replicas, and the jobs on them, then live through a restart of the worker.
+        The new build is kept, so that the monitor can repair the application.
+        """
+        running = self._deployed_applications[application_id]
+        if not running["recovered_app"]:
+            return False
+        reason = _PIN_OF_THE_START.get() or what_changed(running, app.metadata)
+        if reason is None:
+            reason = await self._what_is_not_healthy(application_id, running)
+        if reason is None:
+            # The actor that holds them forgets them if Ray restarts it. An application
+            # that has scaled to zero could then not start a replica again.
+            try:
+                await self.app_builder._store_replica_secrets(
+                    application_id, app.replica_secret_env_vars
+                )
+            except Exception as e:
+                reason = f"its secrets cannot be stored for new replicas ({e!r})"
+        if reason:
+            self.logger.info(
+                f"Application '{application_id}' runs already, but is deployed again: "
+                f"{reason}."
+            )
+            return False
+        running.update(
+            built_app=app,
+            hypha_token=hypha_token,
+            application_env_vars=app.metadata["application_env_vars"],
+            redacted_env_var_keys={},
+            recovered_app=False,
+        )
+        self.logger.info(
+            f"Application '{application_id}' runs already with version "
+            f"'{running['version']}' and the same settings. It is left alone."
+        )
+        return True
+
+    async def _what_is_not_healthy(
+        self, application_id: str, running: Dict[str, Any]
+    ) -> Optional[str]:
+        try:
+            status = await self.ray_cluster.call_with_reconnect(serve.status)
+            application = status.applications[application_id]
+            deployments = application.deployments.values()
+            if application.status.value != "RUNNING" or any(
+                deployment.status.value not in ("HEALTHY", "UPSCALING", "DOWNSCALING")
+                for deployment in deployments
+            ):
+                return "Ray Serve does not report it as healthy"
+            details = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote(),
+            )
+            identities = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_replica_identities.remote(
+                    application_id
+                ),
+            )
+            replicas = {
+                (name, replica["replica_id"])
+                for name, info in details["applications"][application_id][
+                    "deployments"
+                ].items()
+                for replica in info["replicas"]
+                if name != "ProxyDeployment" and replica["state"] == "RUNNING"
+            }
+        except Exception as e:
+            return f"its state cannot be read ({e!r})"
+        # None of them runs if all have scaled to zero.
+        for name, replica_id in replicas:
+            identity = identities.get(name, {}).get(replica_id) or {}
+            if (identity.get("version"), identity.get("code_hash")) != (
+                running["version"],
+                running["source_signature"],
+            ):
+                return "a replica runs something else, or does not say what"
+        return None
+
     def _warn_on_startup_pin_divergence(self, app_config: Dict[str, Any]) -> None:
         """Report a startup pin that is about to move a running app to another version.
 
@@ -1598,6 +1706,12 @@ class AppsManager:
                     application_id, "deploy", version, artifact_id
                 )
             await self.app_builder.submit(built_app, application_id)
+            if repair:
+                # An application that was left alone runs with the tokens of this build now.
+                self._deployed_applications[application_id].update(
+                    token_dates=built_app.metadata.get("token_dates"),
+                    token_note_logged=False,
+                )
 
             # ``submit`` ends in serve.run(blocking=False), so the replicas are
             # only starting here and the Hypha service does not exist until the
@@ -3035,8 +3149,10 @@ class AppsManager:
         handed_over_to = application_info.get("handed_over_to")
         version = application_info["version"]
         version_kept = application_info.get("version_kept")
-        if handed_over_to or version_kept:
-            version = (handed_over_to or version_kept)["version"]
+        # A claim for a stop names no version.
+        version = (handed_over_to or version_kept or {}).get("version") or version
+        if handed_over_to and handed_over_to.get("former"):
+            handed_over_to = None  # An earlier process of this worker, not another one.
 
         if application_details:
             status = application_details.get("status")
@@ -3195,9 +3311,14 @@ class AppsManager:
         if handed_over_to:
             code_verified = None  # Only that worker knows the source it deployed.
             message = (f"{message} " if message else "") + (
-                f"The worker '{handed_over_to['client_id']}' has deployed version "
+                f"The worker '{handed_over_to['client_id']}' is stopping the application."
+                if handed_over_to["action"] == "stop"
+                else f"The worker '{handed_over_to['client_id']}' has deployed version "
                 f"'{version}' since, and looks after the application now."
             )
+        token_note = _token_note(application_info)
+        if token_note:
+            message = (f"{message} " if message else "") + token_note
 
         # The version a worker restart would restore. Differs from ``version``
         # only when the app was rolled out over the API without updating the
@@ -3641,6 +3762,9 @@ class AppsManager:
                     "artifact_id": app_data["artifact_id"],
                     "version": app_data["version"],
                     "source_signature": app_data.get("source_signature"),
+                    "framework_id": app_data.get("framework_id"),
+                    "settings_fingerprint": app_data.get("settings_fingerprint"),
+                    "token_dates": app_data.get("token_dates"),
                     "application_kwargs": app_data["application_kwargs"],
                     "application_env_vars": app_data["application_env_vars"],
                     # Names the builder stripped out of application_env_vars
@@ -3760,8 +3884,14 @@ class AppsManager:
 
                 self._warn_on_startup_pin_divergence(app_config)
 
+                # Nothing of such a token is stored, so a new one could not be seen.
+                own_token = "its pin has a token of its own"
                 if "hypha_token" not in app_config:
-                    app_config["hypha_token"] = startup_applications_token
+                    own_token = ""
+                    app_config = {
+                        **app_config,
+                        "hypha_token": startup_applications_token,
+                    }
 
                 admin_context = create_context(
                     self.admin_users[0] if len(self.admin_users) > 0 else None,
@@ -3774,7 +3904,7 @@ class AppsManager:
                 deploy_app_kwargs["context"] = admin_context
 
                 try:
-                    await self.deploy_app(**deploy_app_kwargs)
+                    await self._deploy_pin(deploy_app_kwargs, own_token)
                 except Exception as e:
                     # One application's bad minute must not take the worker
                     # and its other applications down with it.
@@ -3782,7 +3912,7 @@ class AppsManager:
                         f"Failed to start deployment of startup application "
                         f"'{app_config['artifact_id']}': {e}. Continuing without it."
                     )
-                    failed_configs.append(deploy_app_kwargs)
+                    failed_configs.append((deploy_app_kwargs, own_token))
 
             if failed_configs:
                 self._startup_retry_task = asyncio.create_task(
@@ -3790,8 +3920,20 @@ class AppsManager:
                     name="Retry_startup_applications",
                 )
 
+    async def _deploy_pin(self, deploy_app_kwargs: Dict[str, Any], reason: str) -> None:
+        """Deploy a pin of the start, unless it runs already.
+
+        Args:
+            reason: Why to deploy it in any case, or ""
+        """
+        before = _PIN_OF_THE_START.set(reason)
+        try:
+            await self.deploy_app(**deploy_app_kwargs)
+        finally:
+            _PIN_OF_THE_START.reset(before)
+
     async def _retry_startup_applications(
-        self, app_configs: List[Dict[str, Any]]
+        self, app_configs: List[Tuple[Dict[str, Any], str]]
     ) -> None:
         """Keep retrying startup applications whose deployment never started.
 
@@ -3800,7 +3942,7 @@ class AppsManager:
         this reuses that method's backoff schedule to retry it instead.
 
         Args:
-            app_configs: ``deploy_app`` keyword arguments of the failed applications.
+            app_configs: The arguments of ``_deploy_pin`` for the failed applications.
         """
         pending = list(app_configs)
         delay = _REDEPLOY_BACKOFF_INITIAL_SECONDS
@@ -3811,10 +3953,10 @@ class AppsManager:
             attempts += 1
 
             still_pending = []
-            for app_config in pending:
+            for app_config, reason in pending:
                 artifact_id = app_config["artifact_id"]
                 try:
-                    await self.deploy_app(**app_config)
+                    await self._deploy_pin(app_config, reason)
                     self.logger.info(
                         f"Startup application '{artifact_id}' deployed on retry."
                     )
@@ -3822,7 +3964,7 @@ class AppsManager:
                     self.logger.warning(
                         f"Retry of startup application '{artifact_id}' failed: {e}"
                     )
-                    still_pending.append(app_config)
+                    still_pending.append((app_config, reason))
             pending = still_pending
 
         if pending:
@@ -3832,7 +3974,7 @@ class AppsManager:
             self.logger.error(
                 f"Giving up on {len(pending)} startup application(s) after "
                 f"{_REDEPLOY_MAX_ATTEMPTS} failed attempts: "
-                f"{', '.join(c['artifact_id'] for c in pending)}. They will NOT be "
+                f"{', '.join(c['artifact_id'] for c, _ in pending)}. They will NOT be "
                 f"retried again; deploy them explicitly once the cause is fixed."
             )
 
@@ -3870,6 +4012,10 @@ class AppsManager:
         ):
             if not application_info["is_deployed"].is_set():
                 continue
+            token_note = _token_note(application_info)
+            if token_note and not application_info.get("token_note_logged"):
+                application_info["token_note_logged"] = True
+                self.logger.warning(f"Application '{application_id}': {token_note}")
             ttl_seconds = application_info.get("proxy_service_token_ttl_seconds")
             if not ttl_seconds or ttl_seconds <= 0:
                 continue
@@ -4565,7 +4711,7 @@ class AppsManager:
         kept = info.pop("version_kept", None)
         if claim and claim["silent_for"] < WORKER_SILENT_AFTER_S:
             info["handed_over_to"] = claim
-            if not before:
+            if not before and not claim["former"]:
                 self.logger.info(
                     f"The worker '{claim['client_id']}' looks after application "
                     f"'{application_id}' now (version '{claim['version']}'). This "
@@ -5985,6 +6131,15 @@ class AppsManager:
                     await self.app_claims.claim(
                         application_id, "deploy", app.metadata["version"], artifact_id
                     )
+                if _PIN_OF_THE_START.get() is not None and await self._is_left_running(
+                    application_id, app, hypha_token
+                ):
+                    return {
+                        "application_id": application_id,
+                        "artifact_id": artifact_id,
+                        "version": app.metadata["version"],
+                        "version_source": version_source,
+                    }
                 if content_changed:
                     # Remember whether this application was actually serving, so a failed delete
                     # can put the flag back exactly as it found it rather than guessing.
@@ -6066,6 +6221,9 @@ class AppsManager:
                 "artifact_id": artifact_id,
                 "version": app.metadata["version"],
                 "source_signature": app.metadata.get("source_signature"),
+                "framework_id": app.metadata.get("framework_id"),
+                "settings_fingerprint": app.metadata.get("settings_fingerprint"),
+                "token_dates": app.metadata.get("token_dates"),
                 "application_kwargs": app.metadata["application_kwargs"],
                 "application_env_vars": app.metadata["application_env_vars"],
                 "redacted_env_var_keys": {},
