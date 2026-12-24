@@ -116,6 +116,23 @@ agreement on a single run does not retire the problem.
   nobody meant to revert. Compare `kubectl get deploy -n <ns> <name> -o
   yaml` against the rendered chart first, and reconcile the file before
   using it.
+- **Read the free disk of every node before a worker roll, and before an app
+  version with a changed environment.** Either can make Ray build an app's
+  Python environment again, up to 7.4 GB on one node, within minutes. On
+  de.NBI, do not start while any node has less than 35 GB free: the kubelet
+  there evicts pods below 15 % (15.4 GB), and one of them is the Ray head,
+  which takes every app with it. It happened on 2026-12-24 that a roll
+  brought that node to its limit in 4 minutes, too fast for an alarm. The
+  KTH nodes are larger (320 GB, 175 GB or more free that day).
+  ```bash
+  for n in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+    kubectl get --raw "/api/v1/nodes/$n/proxy/stats/summary" | python3 -c "
+  import json, sys
+  f = json.load(sys.stdin)['node']['fs']
+  print('$n', round(f['availableBytes'] / 1e9, 1), 'GB free of', round(f['capacityBytes'] / 1e9, 1))"
+  done
+  ```
+  A node that gives no number was not read. That is not a node with room.
 - **Read the `values.yaml` comments before changing a value.** Both charts
   carry long, dated, measured rationales (liveness probe design, resource
   requests, why `--token` was removed). They encode past incidents. If you
