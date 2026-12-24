@@ -1278,6 +1278,15 @@ class AppsManager:
         reason = _PIN_OF_THE_START.get() or what_changed(running, app.metadata)
         if reason is None:
             reason = await self._what_is_not_healthy(application_id, running)
+        if reason is None:
+            # The actor that holds them forgets them if Ray restarts it. An application
+            # that has scaled to zero could then not start a replica again.
+            try:
+                await self.app_builder._store_replica_secrets(
+                    application_id, app.replica_secret_env_vars
+                )
+            except Exception as e:
+                reason = f"its secrets cannot be stored for new replicas ({e!r})"
         if reason:
             self.logger.info(
                 f"Application '{application_id}' runs already, but is deployed again: "

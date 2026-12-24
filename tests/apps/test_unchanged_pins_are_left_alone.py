@@ -6,14 +6,19 @@ It used to deploy each of them again, which interrupted them and ended their job
 import asyncio
 import base64
 import json
+import logging
+import os
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import ray
 
 import bioengine.apps.manager as manager_module
 import bioengine.apps.unchanged as module
+from bioengine._app.mixin import _install_secret_env_vars
+from bioengine.apps.builder import AppBuilder
 from bioengine.apps.manager import AppsManager
 from bioengine.apps.unchanged import (
     framework_id,
@@ -184,9 +189,11 @@ def _worker(*, running=None, serve="RUNNING", deployment="HEALTHY", replicas=(HE
     async def build_with(**kwargs):
         app = await build(**kwargs)
         app.metadata.update(_made_of())
+        app.replica_secret_env_vars = {"HYPHA_TOKEN": "new token"}
         return app
 
     manager.app_builder.build = build_with
+    manager.app_builder._store_replica_secrets = AsyncMock()
     application = SimpleNamespace(
         status=SimpleNamespace(value=serve),
         deployments={"App": SimpleNamespace(status=SimpleNamespace(value=deployment))},
@@ -246,6 +253,50 @@ async def test_an_app_that_scales_is_healthy(deployment):
 
 async def test_an_app_that_has_scaled_to_zero_is_left_alone():
     assert await _start(_worker(replicas=())) == 0
+
+
+async def test_a_later_replica_finds_its_secrets_after_the_actor_has_lost_them(
+    monkeypatch,
+):
+    stored = {}  # what a new actor holds
+    actor = SimpleNamespace(
+        set_app_secret_env_vars=SimpleNamespace(
+            remote=lambda application_id, secret_env_vars: stored.update(
+                {application_id: dict(secret_env_vars)}
+            )
+        ),
+        get_app_secret_env_vars=SimpleNamespace(
+            remote=lambda application_id: stored.get(application_id, {})
+        ),
+    )
+    monkeypatch.setattr(ray, "get_actor", lambda **_: actor)
+    monkeypatch.setattr(ray, "get", lambda value: value)
+    harness = _worker(replicas=())
+    builder = object.__new__(AppBuilder)
+    builder.proxy_actor_name = "actor"
+    harness.m.app_builder._store_replica_secrets = builder._store_replica_secrets
+    assert await _start(harness) == 0
+
+    monkeypatch.setattr(
+        os,
+        "environ",
+        {"BIOENGINE_SECRET_KEYS": "HYPHA_TOKEN", "BIOENGINE_APPLICATION_ID": APP_ID},
+    )
+    replica = SimpleNamespace(_bioengine_proxy_handle=actor)
+    _install_secret_env_vars(replica, logging.getLogger("replica"))
+    assert os.environ["HYPHA_TOKEN"] == "new token"
+
+
+async def test_secrets_that_cannot_be_stored_mean_a_deployment():
+    harness = _worker()
+    harness.m.app_builder._store_replica_secrets.side_effect = ConnectionError()
+    assert await _start(harness) == 1
+
+
+async def test_nothing_is_stored_for_an_app_that_is_deployed_anyway():
+    harness = _worker(serve="UNHEALTHY")
+    assert await _start(harness) == 1
+    harness.m.app_builder._store_replica_secrets.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
