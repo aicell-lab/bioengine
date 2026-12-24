@@ -3522,6 +3522,33 @@ def set_label_description(
     )
 
 
+_HEX_COLOUR_RE = re.compile(r"#[0-9a-f]{6}")
+
+
+def set_label_colour(
+    metadata: Dict[str, Any], name: str, colour: Any
+) -> Dict[str, Any]:
+    """Set the default colour of an EXISTING label, or with None remove it.
+
+    Lower case ``#rrggbb`` and nothing else, because pages put it into styles.
+    Refuses an unknown label for the reason ``set_label_description`` does.
+    """
+    if colour is not None:
+        if not isinstance(colour, str) or not _HEX_COLOUR_RE.fullmatch(colour.lower()):
+            raise ValueError(f"{REFUSED_COLOUR}: a colour is '#rrggbb'.")
+        colour = colour.lower()
+    for label in metadata.get("labels", []) or []:
+        if label.get("name") == name:
+            if colour is None:
+                label.pop("colour", None)
+            else:
+                label["colour"] = colour
+            return metadata
+    raise ValueError(
+        f"{REFUSED_UNKNOWN_LABEL}: Unknown label '{name}' on this dataset."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Example annotations per label (label_<name>/examples.json)
 # ---------------------------------------------------------------------------
@@ -3543,6 +3570,7 @@ MAX_LABEL_DESCRIPTION_CHARS = 1000
 REFUSED_TOO_MANY_EXAMPLES = "too_many_examples"
 REFUSED_ANNOTATION_NOT_FOUND = "annotation_not_found"
 REFUSED_DESCRIPTION_TOO_LONG = "description_too_long"
+REFUSED_COLOUR = "invalid_colour"
 
 _PATH_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
