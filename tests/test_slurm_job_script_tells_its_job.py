@@ -6,6 +6,7 @@ The scripts are run here, with stand-ins for ``nvidia-smi`` and ``apptainer``.
 import json
 import os
 import subprocess
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,8 @@ import pytest
 from bioengine.cluster.slurm_workers import SlurmWorkers
 
 SAYS_NOTHING = "VRAM-based packing will be unavailable"
+# No number of a real job: the script makes and removes a folder in /tmp by this name.
+JOB = f"test-{uuid.uuid4().hex}"
 
 
 def _run(tmp_path, *, memory="81920", num_gpus=1):
@@ -42,7 +45,7 @@ case "$*" in
 esac
 """,
         "apptainer": f"""#!/usr/bin/env python3
-import json, os, string, sys
+import json, os, sys
 os.environ.pop("SLURM_JOB_ID", None)
 given = [a.split("=", 2)[2] for a in sys.argv if a.startswith("--env=SLURM_JOB_ID=")]
 job = os.path.expandvars(given[0])
@@ -59,7 +62,7 @@ json.dump({{"job": job, "resources": json.loads(resources[0])}}, open("{seen}", 
         env={
             "PATH": f"{tools}:{os.environ['PATH']}",
             "HOME": str(tmp_path),
-            "SLURM_JOB_ID": "4711",
+            "SLURM_JOB_ID": JOB,
         },
         capture_output=True,
         text=True,
@@ -72,22 +75,22 @@ json.dump({{"job": job, "resources": json.loads(resources[0])}}, open("{seen}", 
 
 def test_a_gpu_says_its_memory(tmp_path):
     output, seen = _run(tmp_path)
-    assert seen["resources"] == {"slurm_job_id:4711": 1, "VRAM_MB": 81920}
+    assert seen["resources"] == {f"slurm_job_id:{JOB}": 1, "VRAM_MB": 81920}
     assert SAYS_NOTHING not in output
 
 
 @pytest.mark.parametrize("memory", ["", "[N/A]"])
 def test_a_memory_that_cannot_be_read_is_not_said(tmp_path, memory):
     output, seen = _run(tmp_path, memory=memory)
-    assert seen["resources"] == {"slurm_job_id:4711": 1}
+    assert seen["resources"] == {f"slurm_job_id:{JOB}": 1}
     assert SAYS_NOTHING in output
 
 
 def test_several_gpus_say_no_sum(tmp_path):
     _, seen = _run(tmp_path, num_gpus=2)
-    assert seen["resources"] == {"slurm_job_id:4711": 1}
+    assert seen["resources"] == {f"slurm_job_id:{JOB}": 1}
 
 
 def test_the_container_knows_the_number_of_its_job(tmp_path):
     _, seen = _run(tmp_path)
-    assert seen["job"] == "4711"
+    assert seen["job"] == JOB
