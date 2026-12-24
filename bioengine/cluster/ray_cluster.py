@@ -641,10 +641,13 @@ class RayCluster:
         status["nodes"] = last_status["nodes"] if last_status else {}
 
         # SLURM job snapshot (only populated in slurm mode). Always present as
-        # an empty {queued: [], running: []} so UI code can render unconditionally.
+        # empty lists so UI code can render unconditionally.
         status["slurm_jobs"] = getattr(self, "_last_slurm_jobs", None) or {
             "queued": [],
             "running": [],
+            "other": [],
+            "error": None,
+            "last_refusal": None,
         }
 
         # Co-tenancy warnings from the host census. Always present as a list so

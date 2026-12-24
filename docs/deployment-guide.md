@@ -371,7 +371,18 @@ Monitor submitted jobs with `squeue -u $USER`.
 A job that runs for 15 minutes without joining the cluster is cancelled, and a new one is
 submitted if the work is still waiting.
 
-An application that needs no GPU gets a job with one all the same, if it does not fit on the head: `--default-num-gpus` applies to every job.
+An application that needs no GPU gets a job with one all the same, if it fits on no running node: `--default-num-gpus` applies to every job. Only replicas that ask for at most 1 CPU [try the head first](#when-an-idle-worker-job-is-released).
+
+#### When no job comes
+
+The message of a deploying application, and `ray_cluster.slurm_jobs` in the worker's `get_status`, say what the worker waits for:
+
+- `queued`: jobs that wait, with SLURM's reason, such as `(Priority)`.
+- `other`: jobs in a rare state, such as `SUSPENDED`.
+- `last_refusal`: SLURM did not accept a job. The worker tries the same resources again after 1, 2, 4 and 8 minutes, then every 10 minutes; requests for other resources do not wait. With `--slurm-accounts` it tries the next account within seconds.
+- `error`: the queue could not be read. The lists are empty then, although jobs may exist.
+
+Reasons are given in SLURM's own words. A text that is not SLURM's own, such as one from a site plugin, can name accounts or paths, so it is only in the worker's log.
 
 #### What the time limit of a job means
 

@@ -256,6 +256,7 @@ async def test_a_job_on_the_way_for_a_small_replica_costs_no_third_job(
     workers = _workers(tmp_path)
     on_the_way = asyncio.create_task(asyncio.sleep(60))
     workers.worker_creation_tasks = {on_the_way}
+    workers.creation_shapes[on_the_way] = (1, 16, 16)
     try:
         scripts = await _submit_for(
             workers, monkeypatch, _request(first), _request(second), expected=1

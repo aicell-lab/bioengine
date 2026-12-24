@@ -31,7 +31,10 @@ def _scaler(n_pending, *, n_worker_jobs=0, max_workers=16, max_pending=4):
     w.worker_creation_tasks = set()
     w.max_pending_workers = max_pending
     w.slurm_accounts = []
+    w.refusals = {}
+    w.creation_shapes = {}
     w.submitted_accounts = {}
+    w.submitted_shapes = {}
     w.account_overflow_after = 1800
     w.last_scale_up_time = 0
     w.scale_up_cooldown = 60
@@ -282,6 +285,7 @@ async def _stuck_single_request(pending_seconds):
     await _turn(w)  # first turn: job for the one request goes to "primary"
     assert [s["account"] for s in w.submitted] == ["primary"]
     w.submitted_accounts = {"101": "primary"}
+    w.submitted_shapes = {"101": (1, 16, 16)}
     w.n_worker_jobs = 1
     _with_queue(w, [{"job_id": "101", "pending_seconds": pending_seconds}])
     w.last_scale_up_time = 0  # past the cooldown
@@ -344,7 +348,11 @@ def _two_account_queue(w, waited):
     accounts = []
 
     async def add_worker(**kwargs):
-        w.submitted_accounts[str(len(accounts))] = kwargs["account"]
+        job = str(len(accounts))
+        w.submitted_accounts[job] = kwargs["account"]
+        w.submitted_shapes[job] = w._worker_shape(
+            kwargs["num_gpus"], kwargs["num_cpus"], kwargs["mem_in_gb_per_cpu"]
+        )
         accounts.append(kwargs["account"])
         w.n_worker_jobs += 1
         w.submitted.append(kwargs)
