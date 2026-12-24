@@ -158,7 +158,9 @@ def broker(monkeypatch, tmp_path):
     core.write_metadata(meta, root=tmp_path)
 
     b = bk.AnnotationBroker()
-    b.uploaded = {"done": {"state": "local", "path": "images/done.png", "width": 9, "height": 9}}
+    b.uploaded = {
+        "done": {"state": "local", "path": "images/done.png", "width": 9, "height": 9}
+    }
 
     async def _image_manifest(_a, dims=None, require_stem=None):
         return dict(b.uploaded)
@@ -197,7 +199,9 @@ async def test_an_annotator_sees_the_names_and_a_visitor_ONLY_THE_NUMBER(broker)
         {"stem": "patient-7", "online": True},
         {"stem": "x", "online": True},
     ]
-    assert [i["stem"] for i in seen["images"]] == ["done"], "a waiting image counts as uploaded"
+    assert [i["stem"] for i in seen["images"]] == [
+        "done"
+    ], "a waiting image counts as uploaded"
 
     visitor = await broker.get_dataset_index(DS, context=as_(ANONYMOUS))
     assert visitor["pending_count"] == 2
@@ -252,7 +256,9 @@ async def test_a_request_reaches_the_page_and_the_UPLOAD_ends_it(broker):
 
 
 @pytest.mark.asyncio
-async def test_images_that_ARRIVED_free_the_callers_places_without_the_page_calling(broker):
+async def test_images_that_ARRIVED_free_the_callers_places_without_the_page_calling(
+    broker,
+):
     names = [f"i{n}" for n in range(pi.MAX_OPEN_REQUESTS + 1)]
     await _mount(broker, stems=names)
     for name in names[:-1]:
@@ -273,8 +279,13 @@ async def test_the_answers_todays_pages_read_are_UNCHANGED(broker):
     """`get_dataset_index` only gains keys, and nothing waiting is nothing new."""
     index = await broker.get_dataset_index(DS, context=as_(ANNOTATOR))
     assert set(index) == {
-        "images", "embeddings", "labels", "my_annotations", "role",
-        "pending_count", "pending_images",
+        "images",
+        "embeddings",
+        "labels",
+        "my_annotations",
+        "role",
+        "pending_count",
+        "pending_images",
     }
     assert index["labels"] == [{"name": "cells", "description": "d", "examples": []}]
     assert (index["pending_count"], index["pending_images"]) == (0, [])

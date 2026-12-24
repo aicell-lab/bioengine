@@ -121,7 +121,9 @@ class PendingImages:
 
     # --- an annotator --------------------------------------------------------
 
-    def listed(self, dataset: str, uploaded: Iterable[str], now: float) -> Dict[str, bool]:
+    def listed(
+        self, dataset: str, uploaded: Iterable[str], now: float
+    ) -> Dict[str, bool]:
         """Every waiting name, with whether a connected page holds it."""
         self._expire(dataset, now)
         have = set(uploaded)
@@ -136,7 +138,9 @@ class PendingImages:
     def online(self, dataset: str, name: str, now: float) -> Optional[bool]:
         """Whether a connected page holds this name. None: it is not waiting."""
         self._expire(dataset, now)
-        pages = [p for p in self._providers.get(dataset, {}).values() if name in p.names]
+        pages = [
+            p for p in self._providers.get(dataset, {}).values() if name in p.names
+        ]
         return any(_online(p, now) for p in pages) if pages else None
 
     def request(self, dataset: str, user: str, name: str, now: float) -> bool:
