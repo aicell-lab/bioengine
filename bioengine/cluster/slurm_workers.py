@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Union
 import ray
 
 from bioengine import __version__
+from bioengine.cluster.job_memory import ray_memory_of_job
 from bioengine.utils import create_logger
 
 # A GPU drawing at least this much is doing real work by the same rule HPC sites
@@ -719,6 +720,7 @@ class SlurmWorkers:
         mem_in_gb_per_cpu: int,
         time_limit: str,
         further_slurm_args: List[str],
+        replica_memory: int = 0,
     ) -> str:
         # Ray reports resources as floats; sbatch directives need integers.
         num_gpus = int(num_gpus)
@@ -736,6 +738,7 @@ class SlurmWorkers:
             mem_in_gb_per_cpu: Memory (GB) to allocate per CPU
             time_limit: SLURM job time limit (HH:MM:SS format)
             further_slurm_args: Additional SLURM arguments to include
+            replica_memory: Bytes the replica needs that this job is for
 
         Returns:
             Path to the created temporary batch script file
@@ -777,11 +780,16 @@ class SlurmWorkers:
             # Define the Ray worker command that will run inside the container and add it to the command.
             # RAY_RESOURCES is assembled by the job script so it can include the
             # node's real VRAM (see vram_detection below).
+            replicas, object_store = ray_memory_of_job(
+                num_cpus * mem_in_gb_per_cpu * 1024**3, replica_memory
+            )
             ray_worker_cmd = (
                 "ray start "
                 f"--address={self.ray_cluster.address} "
                 f"--num-cpus={num_cpus} "
                 f"--num-gpus={num_gpus} "
+                f"--memory={replicas} "
+                f"--object-store-memory={object_store} "
                 '--resources="$RAY_RESOURCES" '
                 # Per-job ports and temp dir, chosen by RAY_PORT_SELECTION.
                 '--node-manager-port="$RAY_NODE_MANAGER_PORT" '
@@ -1187,6 +1195,7 @@ class SlurmWorkers:
         time_limit: Optional[str] = None,
         further_slurm_args: Optional[List[str]] = None,
         account: Optional[str] = None,
+        replica_memory: int = 0,
     ) -> str:
         """
         Start a new SLURM worker as a Ray worker node.
@@ -1203,6 +1212,8 @@ class SlurmWorkers:
             further_slurm_args: Additional SLURM arguments. Uses default if None
             account: SLURM account to submit under, from ``slurm_accounts``.
                 None leaves the account to ``further_slurm_args``.
+            replica_memory: Bytes the replica needs that this job is for, so that
+                Ray offers at least that much of the job.
 
         Returns:
             The Ray node ID of the started worker
@@ -1243,6 +1254,7 @@ class SlurmWorkers:
                 mem_in_gb_per_cpu=mem_in_gb_per_cpu,
                 time_limit=time_limit,
                 further_slurm_args=further_slurm_args,
+                replica_memory=replica_memory,
             )
 
             # Submit the job
@@ -1552,6 +1564,7 @@ class SlurmWorkers:
         braked = {}
         for required_resources in candidates:
             requested = self._requested_resources(required_resources)
+            replica_memory = int(required_resources.get("memory", 0) or 0)
             shape = self._worker_shape(*requested)
             until = self.shape_backoff_until.get(shape, 0)
             if current_time < until:
@@ -1559,7 +1572,7 @@ class SlurmWorkers:
                 # holding off never understates how long the hold is.
                 braked[shape] = max(braked.get(shape, 0), until)
                 continue
-            chosen.append(requested)
+            chosen.append((*requested, replica_memory))
 
         if not chosen:
             # Every pending shape is braked, so there is nothing to provision
@@ -1607,11 +1620,20 @@ class SlurmWorkers:
 
         account = await self._choose_account(stuck) if self.slurm_accounts else None
 
+        # Requests are covered by number, so a job can end up with another one of them
+        # than it was made for. Each job therefore offers what the largest needs that
+        # fits into it.
+        replica_sizes = [replica_memory for *_, replica_memory in chosen]
+
         # Update last scale up time
         self.last_scale_up_time = current_time
-        for slot, (num_gpus, num_cpus, mem_in_gb_per_cpu) in enumerate(
+        for slot, (num_gpus, num_cpus, mem_in_gb_per_cpu, _) in enumerate(
             chosen[covering:][:n_submit], start=covering + 1
         ):
+            job_memory = int(num_cpus) * int(mem_in_gb_per_cpu) * 1024**3
+            replica_memory = max(
+                (size for size in replica_sizes if size <= job_memory), default=0
+            )
             self.logger.info(
                 f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to "
                 f"pending resources ({slot} of at most "
@@ -1626,6 +1648,7 @@ class SlurmWorkers:
                     time_limit=time_limit,
                     further_slurm_args=further_slurm_args,
                     account=account,
+                    replica_memory=replica_memory,
                 ),
                 name="WorkerScaleUpTask",
             )
@@ -2438,13 +2461,12 @@ class SlurmWorkers:
         # still provision a GPU worker.
         if required_resources.get("VRAM_MB", 0) and num_gpus < 1:
             num_gpus = 1
-        memory = required_resources.get("memory", 0) / 1024**3  # Convert bytes to GB
-        mem_in_gb_per_cpu = math.ceil(
-            memory / num_cpus
-        )  # Calculate memory in GB per CPU
 
         if num_cpus < self.default_num_cpus:
             num_cpus = self.default_num_cpus
+        # SLURM is asked per CPU, so divide by the CPUs the job really gets.
+        memory = required_resources.get("memory", 0) / 1024**3
+        mem_in_gb_per_cpu = math.ceil(memory / int(num_cpus))
         if num_gpus < self.default_num_gpus:
             num_gpus = self.default_num_gpus
         if mem_in_gb_per_cpu < self.default_mem_in_gb_per_cpu:

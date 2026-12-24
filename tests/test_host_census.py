@@ -131,7 +131,7 @@ def test_idle_oversized_sibling_still_warns(tmp_path) -> None:
 
 
 def test_shared_memory_counts_toward_the_claim() -> None:
-    """``--object-store-memory`` is never passed, so shm is part of the claim.
+    """Ray's object store is outside the reservation, so shm is part of the claim.
 
     Two workers at 25 GiB fit inside 0.9 x 62.49 = 56.2 GiB on reservations
     alone; with 8 GiB of shm each they do not. Without counting shm this case

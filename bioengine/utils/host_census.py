@@ -66,11 +66,10 @@ def worker_id() -> str:
 
 
 def shm_size_bytes(path: Union[str, Path] = "/dev/shm") -> Optional[int]:
-    """Size of the shared-memory mount, which is what bounds Ray's object store.
+    """Size of the shared-memory mount, which bounds an object store Ray sizes itself.
 
-    Counted as part of a worker's memory claim because ``--object-store-memory``
-    is never passed, so Ray auto-sizes the object store and it sits outside the
-    ``--memory`` reservation entirely.
+    Counted as part of a worker's memory claim, since the object store sits outside
+    the ``--memory`` reservation entirely.
     """
     try:
         stats = os.statvfs(str(path))
@@ -176,10 +175,9 @@ def read_co_tenants(
 def _claimed_gib(advertisement: Dict[str, Any]) -> float:
     """Host RAM one worker can claim: its head reservation plus its shared memory.
 
-    ``--object-store-memory`` is never passed, so Ray auto-sizes the object
-    store and it sits *outside* ``--memory``. What bounds it is the container's
-    shared-memory size, which therefore has to be counted as part of the claim
-    rather than alongside it.
+    Ray's object store sits *outside* ``--memory``. What bounds it is the size the
+    worker gave it, or else the container's shared-memory size, and that has to be
+    counted as part of the claim rather than alongside it.
     """
     reserved = advertisement.get("head_memory_in_gb") or 0
     shm_bytes = advertisement.get("shm_size_bytes") or 0
