@@ -129,6 +129,10 @@ class _ReconnectingService:
         self._resolve = resolve
         self._svc = None
 
+    def forget(self) -> None:
+        """Resolve the service again at the next call."""
+        self._svc = None
+
     async def _service(self):
         if self._svc is None:
             self._svc = await self._resolve()
@@ -146,7 +150,7 @@ class _ReconnectingService:
                     f"annotation-broker: artifact-manager.{name} failed at send time "
                     f"({exc}); re-resolving the service and retrying once"
                 )
-                self._svc = None
+                self.forget()
                 svc = await self._service()
                 return await getattr(svc, name)(*args, **kwargs)
 
@@ -213,12 +217,28 @@ class AnnotationBroker:
 
     @bioengine.async_init
     async def _connect(self) -> None:
-        self._hypha = await connect_to_server(
-            {"server_url": SERVER_URL, "token": self._hypha_token}
-        )
+        self._hypha = await self._open_connection()
         self._am = _ReconnectingService(self._resolve_artifact_manager)
         self._http = httpx.AsyncClient(timeout=60.0)
         logger.info(f"annotation-broker connected to Hypha server at {SERVER_URL}")
+
+    async def _open_connection(self):
+        """Connect to Hypha, with a connection that survives a restart of the server.
+
+        The library connects again by itself then. But its calls go on to the manager
+        of the old server, and the artifact manager has a new address too. Both calls
+        time out, which is no send failure, so nothing here would look again.
+        """
+        server = await connect_to_server(
+            {"server_url": SERVER_URL, "token": self._hypha_token}
+        )
+        try:
+            from bioengine.utils.hypha_manager import follow_manager
+        except ImportError:
+            return server  # An older worker: the health check replaces this replica.
+        follow_manager(server)
+        server.rpc.on("manager_refreshed", lambda _event: self._am.forget())
+        return server
 
     async def _resolve_artifact_manager(self):
         """Rebuild the Hypha connection too if the socket itself is gone."""
@@ -228,9 +248,7 @@ class AnnotationBroker:
             if not _is_send_failure(exc):
                 raise
             logger.warning(f"annotation-broker: reconnecting to {SERVER_URL} ({exc})")
-            self._hypha = await connect_to_server(
-                {"server_url": SERVER_URL, "token": self._hypha_token}
-            )
+            self._hypha = await self._open_connection()
             return await self._hypha.get_service("public/artifact-manager")
 
     @bioengine.health_check
