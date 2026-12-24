@@ -162,7 +162,7 @@ def test_startup_applications_inherit_the_default_rather_than_setting_their_own(
         "inherits the new default"
     )
     src = src.replace("await ", "")
-    assert "_deploy_pin(deploy_app_kwargs, own_token)" in src
+    assert "_deploy_pin(deploy_app_kwargs, runs_as)" in src
     assert "deploy_app(**deploy_app_kwargs)" in src
 
 

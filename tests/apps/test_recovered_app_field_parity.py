@@ -58,6 +58,8 @@ LEGITIMATELY_NULL_AFTER_ADOPTION = {
     # The builder strips secrets from the recovery blob, so the token the app
     # was deployed with is simply not retrievable from the running app.
     "hypha_token",
+    # Whose token that was. Without the token it says nothing.
+    "runs_as",
     # The built Ray Serve application object lives in the worker process that
     # deployed it; an adopting worker cannot reconstruct it, which is what
     # _fire_redeploy and _recover_from_controller_loss both gate on.
