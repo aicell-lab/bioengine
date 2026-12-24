@@ -38,6 +38,8 @@ def _entry():
 
 @pytest.fixture(autouse=True)
 def _sessions(tmp_path, monkeypatch):
+    # The export records lie under the home folder.
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(training, "sessions_root", lambda: tmp_path / "sessions")
     monkeypatch.delenv(trainers.ENV_TRAINERS, raising=False)
     monkeypatch.delenv(trainers.ENV_ALLOWLIST, raising=False)

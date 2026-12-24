@@ -317,6 +317,19 @@ launch instead of OOMing mid-train.
   `{model_state, decoder_state}` checkpoint; cellpose: `model_weights.pth`) — to
   feed back into `start_training(init_checkpoint=<presigned url of that file>)`.
 
+  **Several exports of one run do not disturb each other.** Each builds in a folder
+  of its own, with its own name, description and authors. Asking again for the
+  *same* export while it is still being built — a page that was reloaded does this —
+  returns the `export_id` that already runs instead of starting a second build. Any
+  difference in the request, or another caller, is a build of its own.
+
+  **How long the files stay.** A package is over 1 GB, so old ones are removed
+  whenever an export ends: the files of a failed export at once, those of any other
+  export once it ended more than 6 hours ago (as long as `download_url` lives),
+  except the newest READY export of each run, which stays. An export that is still
+  being built or pushed is never touched. `push_export` of a removed package says
+  that it is gone; call `export_model` again and push the new one.
+
   **An `export_id` is bound to the identity that created it.** Unlike a `session_id`, it is not a shareable link: `get_export_status` and `push_export` are allowed only for the caller `export_model` recorded, or for a holder of `rw`/admin on `bioimage-io`. That is because the READY record carries a presigned `download_url` to the packaged weights with a six-hour life, plus `resume_checkpoint_file`, and `push_export` streams the whole package to any presigned URL the caller supplies — so the id would otherwise hand over the trained weights to whoever learned it. A refusal does not say whether the export exists, so a wrong id and somebody else's id are answered identically. An export minted before this rule existed records no creator and is admin-only; those expire within hours.
 
 **Serve the just-trained model:** once `checkpoint_available` is true, pass
