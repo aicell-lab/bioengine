@@ -35,6 +35,11 @@ DEFAULT_WORKSPACE_DIR = Path.home() / ".bioengine"
 # The path the image mounts the workspace at — see docs/deployment-guide.md.
 CONTAINER_WORKSPACE_DIR = "/.bioengine"
 DEFAULT_SHM_SIZE = "8g"
+# Marks a container that ``worker start --restart`` keeps after its end, so that
+# ``worker stop`` removes it, and only it.
+RESTART_LABEL = "bioengine.restart"
+RESTART_POLICY = "on-failure"
+RESTART_PAUSE_SECONDS = 60
 
 # Workers on one host advertise their configured resources here so each can see
 # what its co-tenants were promised. A worker cannot read a sibling's cgroup or
@@ -192,6 +197,7 @@ def build_command(
     token: Optional[str],
     server_url: Optional[str],
     census_dir: Optional[Path] = None,
+    restart: bool = False,
 ) -> List[str]:
     """Build the container invocation. Secrets travel in the environment, never argv."""
     entrypoint = ["python", "-m", "bioengine.worker", *worker_args]
@@ -218,7 +224,18 @@ def build_command(
     # launcher cannot know that about a compute node, so the handler refuses the flag
     # instead of forwarding one that may go unenforced.
 
-    command = [runtime, "run", "--rm"]
+    command = [runtime, "run"]
+    if restart:
+        # Docker refuses the policy together with --rm.
+        command += ["--restart", RESTART_POLICY]
+        command += ["--label", f"{RESTART_LABEL}={RESTART_POLICY}"]
+        # The worker waits so long after a failed start, see bioengine.worker.__main__.
+        command += ["-e", f"BIOENGINE_RESTART_PAUSE={RESTART_PAUSE_SECONDS}"]
+        if runtime == "docker":
+            # Rotates. Docker's default keeps every line of every start.
+            command += ["--log-driver", "local"]
+    else:
+        command += ["--rm"]
     command += ["--detach"] if detach else ["-it" if tty else "-i"]
     command += ["--name", container_name]
     command += ["--user", f"{os.getuid()}:{os.getgid()}"]
@@ -274,6 +291,17 @@ def _container_exists(runtime: str, container_name: str) -> bool:
         text=True,
     )
     return bool(result.stdout.strip())
+
+
+def _is_kept_after_its_end(runtime: str, container_name: str) -> bool:
+    """Whether the container was started with ``worker start --restart``."""
+    label = f'{{{{index .Config.Labels "{RESTART_LABEL}"}}}}'
+    result = subprocess.run(
+        [runtime, "inspect", "--format", label, container_name],
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip() == RESTART_POLICY
 
 
 def _subprocess_env(
@@ -412,6 +440,13 @@ def worker_group():
     "--detach", "-d", is_flag=True, help="Run the container in the background."
 )
 @click.option(
+    "--restart",
+    is_flag=True,
+    help="Start the worker again whenever it ends with an error. 'bioengine worker "
+    "stop' ends it for good. The container is kept, so 'bioengine worker logs' also "
+    "shows why it ended. Needs --detach. Docker and podman only.",
+)
+@click.option(
     "--token",
     envvar=["HYPHA_TOKEN", "BIOENGINE_TOKEN"],
     default=None,
@@ -436,6 +471,7 @@ def worker_start(
     memory,
     gpus,
     detach,
+    restart,
     token,
     server_url,
     dry_run,
@@ -454,6 +490,18 @@ def worker_start(
       bioengine worker start --dry-run -- --mode single-machine
     """
     runtime = _resolve_runtime(runtime, require_available=not dry_run)
+
+    if restart and runtime not in ("docker", "podman"):
+        error_exit(
+            f"--restart is not supported with runtime '{runtime}'.",
+            "Only docker and podman can start a container again. Let a service "
+            "manager such as systemd restart this command instead.",
+        )
+    if restart and not detach:
+        error_exit(
+            "--restart needs --detach.",
+            "A worker in the foreground ends together with the terminal.",
+        )
 
     # Refuse rather than drop it: a memory limit that is silently ignored is
     # the exact failure this option exists to prevent, and the operator would
@@ -508,6 +556,7 @@ def worker_start(
         token=token,
         server_url=server_url,
         census_dir=census_dir,
+        restart=restart,
     )
 
     if dry_run:
@@ -552,7 +601,13 @@ def worker_stop(runtime, container_name):
             f"'{runtime}' has no named containers to stop.",
             "Stop the worker process directly.",
         )
-    raise SystemExit(subprocess.call([runtime, "stop", container_name]))
+    kept = _is_kept_after_its_end(runtime, container_name)
+    code = subprocess.call([runtime, "stop", container_name])
+    if kept and code == 0:
+        code = subprocess.call(
+            [runtime, "rm", container_name], stdout=subprocess.DEVNULL
+        )
+    raise SystemExit(code)
 
 
 @worker_group.command("logs")
@@ -572,12 +627,19 @@ def worker_stop(runtime, container_name):
 @click.option("--follow", "-f", is_flag=True, help="Follow log output.")
 @click.option("--tail", default=None, metavar="N", help="Show only the last N lines.")
 def worker_logs(runtime, container_name, follow, tail):
-    """Show the logs of a running BioEngine worker container."""
+    """Show the logs of a BioEngine worker container."""
     runtime = _resolve_runtime(runtime)
     if runtime not in ("docker", "podman"):
         error_exit(
             f"'{runtime}' has no named containers to read logs from.",
             "Read the worker's own log file under the workspace directory instead.",
+        )
+    if not _container_exists(runtime, container_name):
+        error_exit(
+            f"There is no container named '{container_name}'.",
+            "A worker started without --restart is removed when it ends. Its own log "
+            "files stay in the 'logs' folder of its --workspace-dir "
+            f"(default: {DEFAULT_WORKSPACE_DIR / 'logs'}).",
         )
     command = [runtime, "logs"]
     if follow:
