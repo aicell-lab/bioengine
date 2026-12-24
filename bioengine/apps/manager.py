@@ -3142,6 +3142,8 @@ class AppsManager:
         version_kept = application_info.get("version_kept")
         # A claim for a stop names no version.
         version = (handed_over_to or version_kept or {}).get("version") or version
+        if handed_over_to and handed_over_to.get("former"):
+            handed_over_to = None  # An earlier process of this worker, not another one.
 
         if application_details:
             status = application_details.get("status")
@@ -4700,7 +4702,7 @@ class AppsManager:
         kept = info.pop("version_kept", None)
         if claim and claim["silent_for"] < WORKER_SILENT_AFTER_S:
             info["handed_over_to"] = claim
-            if not before:
+            if not before and not claim["former"]:
                 self.logger.info(
                     f"The worker '{claim['client_id']}' looks after application "
                     f"'{application_id}' now (version '{claim['version']}'). This "

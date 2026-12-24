@@ -128,7 +128,8 @@ class AppClaims:
         """The last claim, if another worker made it. None if not, or if unknown.
 
         Returns what it claimed, and in ``silent_for`` the seconds since its last sign of
-        life. That is ``inf`` for a worker that has said that it ends.
+        life. That is ``inf`` for a worker that has said that it ends. ``former`` marks
+        the claim that an earlier process under this client id has left.
         """
         await self._note_former_claims()
         worked, claim = await self._store(
@@ -143,7 +144,7 @@ class AppClaims:
         return claim
 
     async def _note_former_claims(self) -> None:
-        """Before the first look or claim. A later claim is from a process beside this."""
+        """Before the first look or claim, since a later one is from a living process."""
         if self._former_claims is None:
             _, former = await self._store(self._claims_of_this_client)
             self._former_claims = former or set()
@@ -160,10 +161,10 @@ class AppClaims:
 
     def _last_claim(self, prefix: bytes) -> Optional[Dict[str, Any]]:
         keys = self._claims(prefix)
-        if keys and keys[-1] in self._former_claims:
-            return None
         value = keys and internal_kv._internal_kv_get(keys[-1], namespace=_NAMESPACE)
-        return json.loads(value) if value else None
+        if not value:
+            return None
+        return {**json.loads(value), "former": keys[-1] in self._former_claims}
 
     @staticmethod
     def _last_beat(instance: str) -> Optional[bytes]:

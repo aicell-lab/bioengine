@@ -104,10 +104,14 @@ async def test_the_last_claim_counts(store):
     assert (await new.of_another_worker("app"))["client_id"] == "old"
 
 
-async def test_a_former_process_of_the_same_worker_is_not_another_worker(store):
+async def test_the_claim_of_a_former_process_of_this_worker_is_marked(store):
     before, after = _claims("same"), _claims("same")
     await before.claim("app", "deploy", "1")
-    assert await after.of_another_worker("app") is None
+    await _claims("other").claim("theirs", "deploy", "1")
+    # It counts like the claim of another worker, but the status does not name it.
+    claim = await after.of_another_worker("app")
+    assert (claim["client_id"], claim["former"]) == ("same", True)
+    assert (await after.of_another_worker("theirs"))["former"] is False
 
 
 async def test_a_newer_process_under_the_same_name_is_another_worker(store):
@@ -115,11 +119,13 @@ async def test_a_newer_process_under_the_same_name_is_another_worker(store):
     old, new = _claims("same"), _claims("same")
     await old.claim("app", "deploy", "1")
     await new.claim("app", "deploy", "2")
-    assert (await old.of_another_worker("app"))["version"] == "2"
+    claim = await old.of_another_worker("app")
+    assert (claim["version"], claim["former"]) == ("2", False)
     assert await new.of_another_worker("app") is None
     # What the old one does after the start of the new one is no former claim.
     await old.claim("app", "deploy", "3")
-    assert (await new.of_another_worker("app"))["version"] == "3"
+    claim = await new.of_another_worker("app")
+    assert (claim["version"], claim["former"]) == ("3", False)
 
 
 async def test_apps_and_workspaces_are_kept_apart(store):
@@ -495,6 +501,14 @@ async def test_the_status_says_that_another_worker_is_stopping_the_app():
     assert status["version"] == version
     assert "'new' is stopping the application" in status["message"]
     assert "has deployed" not in status["message"]
+
+
+@pytest.mark.parametrize("serve, status", [(True, "RUNNING"), (False, "UNHEALTHY")])
+async def test_the_status_does_not_name_a_former_process(serve, status):
+    claim = {"client_id": "me", "version": "9", "action": "deploy", "former": True}
+    _, found = await _status(claim, serve=serve)
+    assert found["handed_over_to"] is None and "'me'" not in found["message"]
+    assert (found["status"], found["version"]) == (status, "9")
 
 
 async def test_the_status_without_another_worker_is_as_before():
