@@ -23,7 +23,11 @@ from ray.serve._private.constants import SERVE_CONTROLLER_NAME, SERVE_NAMESPACE
 from ray.serve.config import AutoscalingConfig
 
 from bioengine import __version__
-from bioengine.apps.app_claims import AppClaims
+from bioengine.apps.app_claims import (
+    KEEP_VERSION_FOR_S,
+    WORKER_SILENT_AFTER_S,
+    AppClaims,
+)
 from bioengine.apps.builder import AppBuilder
 from bioengine.apps.placement import describe_placement
 from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
@@ -2975,8 +2979,9 @@ class AppsManager:
         # here, nothing runs any more.
         handed_over_to = application_info.get("handed_over_to")
         version = application_info["version"]
-        if handed_over_to:
-            version = handed_over_to["version"]
+        version_kept = application_info.get("version_kept")
+        if handed_over_to or version_kept:
+            version = (handed_over_to or version_kept)["version"]
 
         if application_details:
             status = application_details.get("status")
@@ -3121,6 +3126,14 @@ class AppsManager:
                 code_verified,
             ) = await self._verify_running_identities(
                 application_id, application_details, version
+            )
+        if version_kept:
+            code_verified = None
+            message = (f"{message} " if message else "") + (
+                f"Version '{version}' was deployed by the worker "
+                f"'{version_kept['client_id']}', which gives no sign of life. If that "
+                f"stays so, this worker puts its own version "
+                f"'{application_info['version']}' back."
             )
         if handed_over_to:
             code_verified = None  # Only that worker knows the source it deployed.
@@ -4083,6 +4096,8 @@ class AppsManager:
                             f"deployed bundle. Redeploy it to load the current "
                             f"source."
                         )
+                if version_verified is False and application_info.get("version_kept"):
+                    continue
                 if version_verified is False:
                     if application_info.get("built_app") is None:
                         # Recovered app: deleting it would strand it, since the
@@ -4467,8 +4482,9 @@ class AppsManager:
     async def _is_left_to_another_worker(self, application_id: str) -> bool:
         """Whether another living worker has deployed or stopped this application later.
 
-        Then it is that worker's to repair. Once it is gone, its claim no longer counts,
-        and this worker restores what it has deployed itself.
+        Then it is that worker's to repair. Once it is gone, this worker repairs the
+        application again, and puts its own version back: at once if the other one has
+        ended normally, else after ``KEEP_VERSION_FOR_S``.
         """
         claim = self.app_claims and await self.app_claims.of_another_worker(
             application_id
@@ -4489,23 +4505,40 @@ class AppsManager:
         if info is None:
             return False
         before = info.pop("handed_over_to", None)
-        if not claim or not claim["alive"]:
-            if before:
+        kept = info.pop("version_kept", None)
+        if claim and claim["silent_for"] < WORKER_SILENT_AFTER_S:
+            info["handed_over_to"] = claim
+            if not before:
                 self.logger.info(
-                    f"The worker '{before['client_id']}' no longer looks after "
-                    f"application '{application_id}'. This worker does, with version "
-                    f"'{info['version']}'."
+                    f"The worker '{claim['client_id']}' looks after application "
+                    f"'{application_id}' now (version '{claim['version']}'). This "
+                    "worker neither repairs nor replaces it."
                 )
-            return False
-        info["handed_over_to"] = claim
-        if not before:
-            self.logger.info(
-                f"The worker '{claim['client_id']}' looks after application "
-                f"'{application_id}' now (version '{claim['version']}'). This worker "
-                "neither repairs nor replaces it."
+            self._forget_repairs(application_id)
+            return True
+
+        # Else this worker cannot or shall not put another version back.
+        repairs = info["auto_redeploy"] and info.get("built_app") is not None
+        if claim and repairs and claim["version"] != info["version"]:
+            versions = (
+                f"Application '{application_id}' was last deployed with version "
+                f"'{claim['version']}' by the worker '{claim['client_id']}'"
             )
-        self._forget_repairs(application_id)
-        return True
+            if claim["silent_for"] < KEEP_VERSION_FOR_S:
+                info["version_kept"] = claim
+                if not kept:
+                    self.logger.warning(
+                        f"{versions}, which gives no sign of life. This worker keeps "
+                        f"that version for {KEEP_VERSION_FOR_S / 60:.0f} minutes in "
+                        "all, if it works, and then puts its own version "
+                        f"'{info['version']}' back."
+                    )
+            elif before or kept:
+                self.logger.warning(
+                    f"{versions}, which has ended. This worker puts its own version "
+                    f"'{info['version']}' back."
+                )
+        return False
 
     def _forget_repairs(self, application_id: str) -> None:
         """Drop what the monitor has counted for a repair of this application."""
@@ -5870,7 +5903,11 @@ class AppsManager:
             if is_update:
                 new_signature = app.metadata.get("source_signature")
                 # What runs is what the last worker has deployed.
-                running = existing_app.get("handed_over_to") or existing_app
+                running = (
+                    existing_app.get("handed_over_to")
+                    or existing_app.get("version_kept")
+                    or existing_app
+                )
                 old_signature = running.get("source_signature")
                 content_changed = (
                     artifact_id != running["artifact_id"]

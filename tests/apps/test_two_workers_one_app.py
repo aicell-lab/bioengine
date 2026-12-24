@@ -12,7 +12,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 import bioengine.apps.app_claims as claims_module
-from bioengine.apps.app_claims import WORKER_SILENT_AFTER_S, AppClaims
+from bioengine.apps.app_claims import (
+    KEEP_VERSION_FOR_S,
+    WORKER_SILENT_AFTER_S,
+    AppClaims,
+)
 from tests.apps.test_auto_redeploy_gives_up import (
     APP_ID,
     VERSION,
@@ -91,7 +95,8 @@ async def test_the_last_claim_counts(store):
     await new.claim("app", "deploy", "2")
 
     claim = await old.of_another_worker("app")
-    assert (claim["client_id"], claim["version"], claim["alive"]) == ("new", "2", True)
+    assert (claim["client_id"], claim["version"]) == ("new", "2")
+    assert claim["silent_for"] < WORKER_SILENT_AFTER_S
     assert await new.of_another_worker("app") is None
 
     await old.claim("app", "deploy", "1")
@@ -131,23 +136,21 @@ async def test_old_claims_do_not_pile_up(store):
     assert len(store._internal_kv_list(b"claim/")) == 1
 
 
-async def test_a_silent_worker_is_gone_after_a_while(store, clock):
+async def test_silence_is_counted_from_the_last_sign_of_life(store, clock):
     old, new = _claims("old"), _claims("new")
     await new.claim("app", "deploy", "2")
-    assert (await old.of_another_worker("app"))["alive"]
-    clock.value += WORKER_SILENT_AFTER_S - 1
-    assert (await old.of_another_worker("app"))["alive"]
-    clock.value += 1
-    assert not (await old.of_another_worker("app"))["alive"]
+    for seconds in (0, 50, 700):
+        clock.value = 1000.0 + seconds
+        assert (await old.of_another_worker("app"))["silent_for"] == seconds
     await new.beat()  # it was only slow
-    assert (await old.of_another_worker("app"))["alive"]
+    assert (await old.of_another_worker("app"))["silent_for"] == 0
 
 
 async def test_a_worker_that_leaves_is_gone_at_once(store):
     old, new = _claims("old"), _claims("new")
     await new.claim("app", "deploy", "2")
     await new.leave()
-    assert not (await old.of_another_worker("app"))["alive"]
+    assert (await old.of_another_worker("app"))["silent_for"] == float("inf")
 
 
 async def test_a_broken_store_means_no_claim_and_one_warning(store, caplog):
@@ -238,9 +241,13 @@ async def test_otherwise_it_is_repaired_as_before(store, state, reason):
     assert all(c.kwargs["repair"] for c in manager._deploy_application.mock_calls)
 
 
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if "own version" in r.getMessage()]
+
+
 @pytest.mark.parametrize("state", STATES)
-async def test_once_the_other_worker_has_ended_this_one_restores_its_version(
-    store, state
+async def test_after_a_normal_end_this_worker_puts_its_version_back(
+    store, state, caplog
 ):
     """Otherwise the version of a worker that was replaced would stay for good."""
     manager = _manager(store, state)
@@ -252,6 +259,75 @@ async def test_once_the_other_worker_has_ended_this_one_restores_its_version(
     assert (deleted != []) is (state == "RUNNING")
     assert (deployed > 0) is (state != "RUNNING")
     assert "handed_over_to" not in manager._deployed_applications[APP_ID]
+    [warning] = _warnings(caplog)
+    assert "'2'" in warning and f"'{VERSION}'" in warning
+
+
+@pytest.mark.parametrize("state", STATES)
+async def test_after_a_crash_a_running_version_is_kept_for_a_while(
+    store, clock, state, caplog
+):
+    """The crashed worker may be started again. A broken application cannot wait."""
+    manager = _manager(store, state)
+    entry = manager._deployed_applications[APP_ID]
+    await _claims("new").claim(APP_ID, "deploy", "2")
+    assert await _ticks(manager, 1) == ([], 0)
+
+    clock.value += WORKER_SILENT_AFTER_S
+    deleted, deployed = await _ticks(manager, 4)
+    assert deleted == []
+    assert (deployed > 0) is (state != "RUNNING")
+    assert entry["version_kept"]["version"] == "2"
+    assert len(_warnings(caplog)) == 1
+
+    if state == "RUNNING":
+        clock.value += KEEP_VERSION_FOR_S - WORKER_SILENT_AFTER_S - 1
+        assert await _ticks(manager, 2) == ([], 0)
+        clock.value += 1
+        assert (await _ticks(manager, 1))[0] == [APP_ID]
+        assert "version_kept" not in entry
+        assert "has ended" in _warnings(caplog)[1]
+
+
+async def test_a_crashed_worker_that_is_started_again_takes_over(store, clock):
+    manager = _manager(store, "RUNNING")
+    await _claims("new").claim(APP_ID, "deploy", "2")
+    await _ticks(manager, 1)
+    clock.value += WORKER_SILENT_AFTER_S
+    await _ticks(manager, 1)
+    await _claims("new").claim(APP_ID, "deploy", "2")
+    assert await _ticks(manager, 2) == ([], 0)
+    entry = manager._deployed_applications[APP_ID]
+    assert "handed_over_to" in entry and "version_kept" not in entry
+
+
+@pytest.mark.parametrize("how", ["store failed for a moment", "repair in flight"])
+async def test_the_last_claim_of_a_worker_that_ends_does_not_stay(store, how):
+    """This worker has the pin that shall stay. The other one gets the last claim."""
+    manager = _manager(store, "RUNNING")
+    mine, other = manager.app_claims, _claims("other")
+    await other.claim(APP_ID, "deploy", "1")
+    await mine.claim(APP_ID, "deploy", VERSION)
+    if how == "store failed for a moment":
+        store.broken = True
+        assert await other.of_another_worker(APP_ID) is None  # as if it were alone
+        store.broken = False
+    await other.claim(APP_ID, "deploy", "1")
+    assert await _ticks(manager, 2) == ([], 0)
+    await other.leave()
+    assert (await _ticks(manager, 1))[0] == [APP_ID]
+
+
+@pytest.mark.parametrize("change", [{"auto_redeploy": False}, {"built_app": None}])
+async def test_nothing_is_announced_that_this_worker_cannot_do(store, change, caplog):
+    manager = _manager(store, "RUNNING")
+    manager._deployed_applications[APP_ID].update(change)
+    new = _claims("new")
+    await new.claim(APP_ID, "deploy", "2")
+    await _ticks(manager, 1)
+    await new.leave()
+    assert await _ticks(manager, 2) == ([], 0)
+    assert _warnings(caplog) == []
 
 
 async def test_a_repair_is_dropped_if_another_worker_was_faster(store):
@@ -347,8 +423,9 @@ async def test_the_claim_comes_before_the_delete(store):
         ({"version": OLD, "artifact_id": ARTIFACT_ID}, True),
     ],
 )
+@pytest.mark.parametrize("field", ["handed_over_to", "version_kept"])
 async def test_an_update_deletes_only_an_app_that_runs_something_else(
-    store, claim, deleted
+    store, claim, deleted, field
 ):
     harness = _Harness(gate="none")
     entry = harness.m._deployed_applications[UPDATED_APP]
@@ -362,7 +439,7 @@ async def test_an_update_deletes_only_an_app_that_runs_something_else(
 
     harness.m.app_builder.build = build_with_signature
     if claim:
-        entry["handed_over_to"] = claim
+        entry[field] = claim
     await asyncio.wait_for(harness.start(), timeout=5)
     calls = [c.args[0] for c in harness.m.ray_cluster.call_with_reconnect.mock_calls]
     assert ("delete" in [c.__name__ for c in calls]) is deleted
@@ -377,13 +454,13 @@ async def test_a_restarted_worker_does_not_hand_over_to_its_former_self(store):
     assert "handed_over_to" not in manager._deployed_applications[APP_ID]
 
 
-async def _status(claim, serve):
+async def _status(claim, serve, field="handed_over_to"):
     harness = _Harness(gate="build")
     harness.m._in_flight_deploys = lambda: {}
     harness.m._verify_running_identities = AsyncMock(return_value=("9", True, False))
     entry = harness.m._deployed_applications[UPDATED_APP]
     if claim:
-        entry["handed_over_to"] = claim
+        entry[field] = claim
     details = {"status": "RUNNING", "message": "", "deployments": {}}
     applications = {"applications": {UPDATED_APP: details}} if serve else SERVE_EMPTY
     return entry["version"], await harness.status(applications)
@@ -405,3 +482,10 @@ async def test_the_status_without_another_worker_is_as_before():
     assert status["version"] == version and status["handed_over_to"] is None
     _, status = await _status(None, serve=False)
     assert status["status"] == "UNHEALTHY"
+
+
+async def test_the_status_says_that_the_pin_is_not_what_runs():
+    claim = {"client_id": "new", "version": "9", "action": "deploy"}
+    own, status = await _status(claim, serve=True, field="version_kept")
+    assert status["version"] == "9" and status["handed_over_to"] is None
+    assert "no sign of life" in status["message"] and f"'{own}'" in status["message"]

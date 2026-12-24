@@ -13,6 +13,7 @@ a given number, so their order does not depend on any clock.
 import asyncio
 import json
 import logging
+import math
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -24,6 +25,9 @@ _NAMESPACE = b"bioengine-app-claims"
 # A worker writes a sign of life in each turn of its monitor. After an error the turns are
 # up to 60 s apart, so one that is silent for twice as long is gone.
 WORKER_SILENT_AFTER_S = 120.0
+# A worker that crashed is usually started again and claims its applications anew. For so
+# long, what it has deployed is left running, if it works.
+KEEP_VERSION_FOR_S = 600.0
 # The store answers within milliseconds. A Ray that does not answer must not stop repairs.
 _STORE_TIMEOUT_S = 5.0
 
@@ -120,14 +124,18 @@ class AppClaims:
     async def of_another_worker(self, application_id: str) -> Optional[Dict[str, Any]]:
         """The last claim, if another worker made it. None if not, or if unknown.
 
-        Returns what it claimed, and in ``alive`` whether it still gives signs of life.
+        Returns what it claimed, and in ``silent_for`` the seconds since its last sign of
+        life. That is ``inf`` for a worker that has said that it ends.
         """
         worked, claim = await self._store(
             self._last_claim, self._prefix(application_id)
         )
         if not worked or claim is None or claim["instance"] == self.instance:
             return None
-        claim["alive"] = await self._is_alive(claim["instance"])
+        worked, beat = await self._store(self._last_beat, claim["instance"])
+        if not worked:
+            return None
+        claim["silent_for"] = self._silent_for(claim["instance"], beat)
         return claim
 
     def _last_claim(self, prefix: bytes) -> Optional[Dict[str, Any]]:
@@ -135,17 +143,18 @@ class AppClaims:
         value = keys and internal_kv._internal_kv_get(keys[-1], namespace=_NAMESPACE)
         return json.loads(value) if value else None
 
-    async def _is_alive(self, instance: str) -> bool:
-        worked, beat = await self._store(
-            lambda: internal_kv._internal_kv_get(
-                f"alive/{instance}".encode(), namespace=_NAMESPACE
-            )
+    @staticmethod
+    def _last_beat(instance: str) -> Optional[bytes]:
+        return internal_kv._internal_kv_get(
+            f"alive/{instance}".encode(), namespace=_NAMESPACE
         )
-        if not worked:
-            return False
+
+    def _silent_for(self, instance: str, beat: Optional[bytes]) -> float:
+        if beat is None:
+            return math.inf
         now = time.monotonic()
         last, since = self._seen.get(instance, (None, now))
-        if beat is None or beat != last:
-            self._seen[instance] = (beat, now)
-            return beat is not None
-        return now - since < WORKER_SILENT_AFTER_S
+        if beat != last:
+            since = now
+        self._seen[instance] = (beat, since)
+        return now - since
