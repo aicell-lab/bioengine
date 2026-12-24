@@ -492,7 +492,13 @@ async def test_a_refused_rebuild_waits_before_the_next_one(caplog) -> None:
     inst = _bare_proxy(
         server=server, websocket_service_id="ws", _registration_absent=True
     )
-    inst._register_services = register
+
+    async def connect_again(reuse_connection: bool = False):
+        await register(reuse_connection)
+        if not reuse_connection:
+            inst._connection_lost = False  # as _reset_server_connection does
+
+    inst._register_services = connect_again
     reported: list[bool] = []
     inst._report_service_registration = reported.append
 
