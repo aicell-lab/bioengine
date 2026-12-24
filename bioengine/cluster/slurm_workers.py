@@ -1710,8 +1710,6 @@ class SlurmWorkers:
         stderr = getattr(error, "stderr", None) or ""
         # A silent SLURM is no fault of one account or shape: no other would help.
         silent = any(text in stderr for text in SLURM_IS_SILENT)
-        if not silent:
-            self.refusals.pop(None, None)
         key = None if silent else (account, shape)
         now = time.time()
         last = self.refusals.get(key)

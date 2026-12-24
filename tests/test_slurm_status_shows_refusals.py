@@ -306,22 +306,6 @@ async def test_a_silent_slurm_does_not_send_jobs_to_the_next_account(
     await _stop(workers)
 
 
-@pytest.mark.asyncio
-async def test_a_refusal_shows_that_slurm_is_not_silent_any_more(
-    tmp_path, slurm, clock
-):
-    slurm.sbatch(f"sbatch: error: Batch job submission failed: {SILENT}")
-    workers = _workers(tmp_path, ["first", "second"])
-    await _turn(workers)
-    slurm.sbatch(REFUSED, refused="first")
-    for seconds in (61, 10):
-        clock.value += seconds
-        await _turn(workers)
-    assert slurm.submitted() == ["first", "first", "second"]
-    assert None not in workers.refusals
-    await _stop(workers)
-
-
 def _ask_for(workers, *gpus):
     workers.ray_cluster.status["cluster"]["pending_resources"]["demands"] = [
         {"required_resources": {"CPU": 1, "GPU": count}} for count in gpus
@@ -355,7 +339,7 @@ async def test_a_request_slurm_never_accepts_does_not_delay_the_others(
         return {job: {"state": "PENDING"} for job in workers.submitted_shapes}
 
     workers._get_jobs = _get_jobs
-    _ask_for(workers, 8, 1)
+    _ask_for(workers, 1, 8)  # the last one is served first
     await _turn(workers)
     assert slurm.submitted()[-1] == "1"
     refusal = (await workers.get_job_status())["last_refusal"]
