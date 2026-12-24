@@ -443,7 +443,7 @@ async def test_cleanup_cancels_a_pending_startup_retry():
 
     task = asyncio.create_task(_never())
     await asyncio.sleep(0)
-    manager = SimpleNamespace(_startup_retry_task=task)
+    manager = SimpleNamespace(_startup_retry_task=task, app_claims=None)
     manager.cancel_startup_retry = lambda: AppsManager.cancel_startup_retry(manager)
 
     worker = BioEngineWorker.__new__(BioEngineWorker)

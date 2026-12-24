@@ -23,6 +23,11 @@ from ray.serve._private.constants import SERVE_CONTROLLER_NAME, SERVE_NAMESPACE
 from ray.serve.config import AutoscalingConfig
 
 from bioengine import __version__
+from bioengine.apps.app_claims import (
+    KEEP_VERSION_FOR_S,
+    WORKER_SILENT_AFTER_S,
+    AppClaims,
+)
 from bioengine.apps.builder import AppBuilder
 from bioengine.apps.placement import describe_placement
 from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
@@ -664,6 +669,7 @@ PUBLIC_APP_STATUS_FIELDS = (
     "last_updated_at",
     "auto_redeploy",
     "deployed_by_worker_client_id",
+    "handed_over_to",
     "proxy_service_token_issued_at",
     "proxy_service_token_ttl_seconds",
     # Published deliberately, and it discloses nothing the two fields above it
@@ -1023,6 +1029,9 @@ class AppsManager:
             Used for authenticating to BioEngine datasets and Hypha APIs as the logged-in user.
     """
 
+    # None where no other worker can meet this one.
+    app_claims: Optional[AppClaims] = None
+
     def __init__(
         self,
         ray_cluster: RayCluster,
@@ -1115,6 +1124,10 @@ class AppsManager:
         # length of a deploy. A set membership test runs to completion without awaiting, so
         # an unlocked read cannot observe a half-applied change.
         self._deploying_application_ids = {}
+
+        # Only on a cluster of its own can Ray outlive a worker, so that two meet there.
+        if ray_cluster.mode == "external-cluster":
+            self.app_claims = AppClaims(self.logger)
 
         # Per-app auto-redeploy backoff state. Keyed by application_id; each
         # entry holds {consecutive_failures, next_attempt_at}. Cleared the
@@ -1525,6 +1538,7 @@ class AppsManager:
     async def _deploy_application(
         self,
         application_id: str,
+        repair: bool = False,
     ) -> None:
         """
         Execute the deployment of a BioEngine application and manage its lifecycle.
@@ -1552,6 +1566,8 @@ class AppsManager:
 
         Args:
             application_id: Unique identifier for the application deployment
+            repair: Nobody asked for this deployment. It is dropped if another worker
+                has claimed the application since the monitor found it broken.
 
         Raises:
             RuntimeError: If deployment validation fails
@@ -1574,6 +1590,12 @@ class AppsManager:
             # runtime_env. The split exists so ``_check_resources`` runs
             # *before* the cluster resources are claimed.
             built_app = self._deployed_applications[application_id]["built_app"]
+            if repair and await self._is_left_to_another_worker(application_id):
+                return
+            if self.app_claims:
+                await self.app_claims.claim(
+                    application_id, "deploy", version, artifact_id
+                )
             await self.app_builder.submit(built_app, application_id)
 
             # ``submit`` ends in serve.run(blocking=False), so the replicas are
@@ -2088,6 +2110,9 @@ class AppsManager:
         self._redeploy_backoff.pop(application_id, None)
         self._missing_from_status.pop(application_id, None)
         self._deleted_pending_redeploy.discard(application_id)
+
+        if self.app_claims:
+            await self.app_claims.claim(application_id, "stop")
 
         delete_failed = False
         try:
@@ -2950,6 +2975,14 @@ class AppsManager:
             application_id
         )
 
+        # A living worker that has deployed this application after this one. Of the version
+        # here, nothing runs any more.
+        handed_over_to = application_info.get("handed_over_to")
+        version = application_info["version"]
+        version_kept = application_info.get("version_kept")
+        if handed_over_to or version_kept:
+            version = (handed_over_to or version_kept)["version"]
+
         if application_details:
             status = application_details.get("status")
             message = application_details.get("message", "")
@@ -2981,7 +3014,10 @@ class AppsManager:
                 death_cause_query_failed=death_cause_query_failed,
             )
         else:
-            if application_info["is_deployed"].is_set():
+            if application_info["is_deployed"].is_set() and handed_over_to:
+                status = "DEPLOYING"
+                message = f"Application '{application_id}' is not in Ray Serve."
+            elif application_info["is_deployed"].is_set():
                 status = "UNHEALTHY"
                 message = f"Application '{application_id}' is marked as deployed but not found in Ray Serve status."
                 if application_id in self._in_flight_deploys():
@@ -3089,7 +3125,21 @@ class AppsManager:
                 version_verified,
                 code_verified,
             ) = await self._verify_running_identities(
-                application_id, application_details, application_info["version"]
+                application_id, application_details, version
+            )
+        if version_kept:
+            code_verified = None
+            message = (f"{message} " if message else "") + (
+                f"Version '{version}' was deployed by the worker "
+                f"'{version_kept['client_id']}', which gives no sign of life. If that "
+                f"stays so, this worker puts its own version "
+                f"'{application_info['version']}' back."
+            )
+        if handed_over_to:
+            code_verified = None  # Only that worker knows the source it deployed.
+            message = (f"{message} " if message else "") + (
+                f"The worker '{handed_over_to['client_id']}' has deployed version "
+                f"'{version}' since, and looks after the application now."
             )
 
         # The version a worker restart would restore. Differs from ``version``
@@ -3120,7 +3170,7 @@ class AppsManager:
             "display_name": application_info["display_name"],
             "description": application_info["description"],
             "artifact_id": application_info["artifact_id"],
-            "version": application_info["version"] or "latest",
+            "version": version or "latest",
             "running_version": running_version,
             "version_verified": version_verified,
             "code_verified": code_verified,
@@ -3132,6 +3182,9 @@ class AppsManager:
             # deploy in flight, and what is it heading for". The caller cannot derive it --
             # `version` above is what is RUNNING, still the old one during an update.
             "updating_to_version": self._in_flight_deploys().get(application_id),
+            # The worker that has deployed this application since, None if this one did.
+            # `version` is then the one that worker has deployed.
+            "handed_over_to": handed_over_to and handed_over_to["client_id"],
             "status": status,
             "message": message,
             "deployments": deployments,
@@ -3391,6 +3444,9 @@ class AppsManager:
 
         # Store server connection and list of admin users
         self.server = server
+        if self.app_claims:
+            self.app_claims.workspace = server.config.workspace
+            self.app_claims.client_id = server.config.client_id
         self.admin_users = admin_users
 
         try:
@@ -3851,6 +3907,11 @@ class AppsManager:
         # expires whether or not the app opted into auto-redeploy, and the app
         # that hit this first was an adopted one with the flag unset.
         await self._renew_proxy_tokens()
+        if self.app_claims:
+            await self.app_claims.beat()
+            for application_id, app_info in list(self._deployed_applications.items()):
+                if not app_info["auto_redeploy"]:  # the others follow below
+                    await self._is_left_to_another_worker(application_id)
         # Also ahead of the filter: an app that opted out of auto-redeploy can
         # still lose its Hypha registration, and the remedy is a re-register, not
         # a redeploy.
@@ -3969,6 +4030,8 @@ class AppsManager:
                 continue
 
             application = serve_status.applications.get(application_id)
+            if await self._is_left_to_another_worker(application_id):
+                continue
             state = application.status.value if application else None
             backoff_state = self._redeploy_backoff.get(application_id)
 
@@ -4033,6 +4096,8 @@ class AppsManager:
                             f"deployed bundle. Redeploy it to load the current "
                             f"source."
                         )
+                if version_verified is False and application_info.get("version_kept"):
+                    continue
                 if version_verified is False:
                     if application_info.get("built_app") is None:
                         # Recovered app: deleting it would strand it, since the
@@ -4414,6 +4479,73 @@ class AppsManager:
             application_info.pop("serve_repair", None)
         return None
 
+    async def _is_left_to_another_worker(self, application_id: str) -> bool:
+        """Whether another living worker has deployed or stopped this application later.
+
+        Then it is that worker's to repair. Once it is gone, this worker repairs the
+        application again, and puts its own version back: at once if the other one has
+        ended normally, else after ``KEEP_VERSION_FOR_S``.
+        """
+        claim = self.app_claims and await self.app_claims.of_another_worker(
+            application_id
+        )
+        if claim and claim["action"] == "stop":
+            names = await self._serve_application_names()
+            if names is not None and application_id not in names:
+                # Also if that worker is gone: a stopped application stays stopped.
+                self.logger.info(
+                    f"Application '{application_id}' was stopped by the worker "
+                    f"'{claim['client_id']}'. This worker no longer tracks it."
+                )
+                self._deployed_applications.pop(application_id, None)
+                self._forget_repairs(application_id)
+                return True
+
+        info = self._deployed_applications.get(application_id)
+        if info is None:
+            return False
+        before = info.pop("handed_over_to", None)
+        kept = info.pop("version_kept", None)
+        if claim and claim["silent_for"] < WORKER_SILENT_AFTER_S:
+            info["handed_over_to"] = claim
+            if not before:
+                self.logger.info(
+                    f"The worker '{claim['client_id']}' looks after application "
+                    f"'{application_id}' now (version '{claim['version']}'). This "
+                    "worker neither repairs nor replaces it."
+                )
+            self._forget_repairs(application_id)
+            return True
+
+        # Else this worker cannot or shall not put another version back.
+        repairs = info["auto_redeploy"] and info.get("built_app") is not None
+        if claim and repairs and claim["version"] != info["version"]:
+            versions = (
+                f"Application '{application_id}' was last deployed with version "
+                f"'{claim['version']}' by the worker '{claim['client_id']}'"
+            )
+            if claim["silent_for"] < KEEP_VERSION_FOR_S:
+                info["version_kept"] = claim
+                if not kept:
+                    self.logger.warning(
+                        f"{versions}, which gives no sign of life. This worker keeps "
+                        f"that version for {KEEP_VERSION_FOR_S / 60:.0f} minutes in "
+                        "all, if it works, and then puts its own version "
+                        f"'{info['version']}' back."
+                    )
+            elif before or kept:
+                self.logger.warning(
+                    f"{versions}, which has ended. This worker puts its own version "
+                    f"'{info['version']}' back."
+                )
+        return False
+
+    def _forget_repairs(self, application_id: str) -> None:
+        """Drop what the monitor has counted for a repair of this application."""
+        self._redeploy_backoff.pop(application_id, None)
+        self._missing_from_status.pop(application_id, None)
+        self._deleted_pending_redeploy.discard(application_id)
+
     async def _recover_from_controller_loss(self, application_ids: List[str]) -> bool:
         """Re-establish Ray Serve in-place after the controller was lost.
 
@@ -4442,6 +4574,8 @@ class AppsManager:
         for application_id in application_ids:
             info = self._deployed_applications.get(application_id)
             if not info:
+                continue
+            if await self._is_left_to_another_worker(application_id):
                 continue
             if info.get("built_app") is not None:
                 self.logger.error(
@@ -4497,7 +4631,7 @@ class AppsManager:
             f"triggering redeployment (attempt #{attempt})."
         )
         deployment_task = asyncio.create_task(
-            self._deploy_application(application_id=application_id),
+            self._deploy_application(application_id=application_id, repair=True),
             name=f"Deploy_{application_id}",
         )
         application_info["deployment_task"] = deployment_task
@@ -5768,10 +5902,16 @@ class AppsManager:
             # application and no new one.
             if is_update:
                 new_signature = app.metadata.get("source_signature")
-                old_signature = existing_app.get("source_signature")
+                # What runs is what the last worker has deployed.
+                running = (
+                    existing_app.get("handed_over_to")
+                    or existing_app.get("version_kept")
+                    or existing_app
+                )
+                old_signature = running.get("source_signature")
                 content_changed = (
-                    artifact_id != existing_app["artifact_id"]
-                    or app.metadata["version"] != existing_app["version"]
+                    artifact_id != running["artifact_id"]
+                    or app.metadata["version"] != running["version"]
                     # Both known and different: files changed under one version.
                     # Either unknown: fall back to the identity check above
                     # rather than restarting a healthy app on a config-only
@@ -5783,6 +5923,11 @@ class AppsManager:
                         and new_signature != old_signature
                     )
                 )
+                if self.app_claims:
+                    # Before the delete, which the other worker must not repair.
+                    await self.app_claims.claim(
+                        application_id, "deploy", app.metadata["version"], artifact_id
+                    )
                 if content_changed:
                     # Remember whether this application was actually serving, so a failed delete
                     # can put the flag back exactly as it found it rather than guessing.

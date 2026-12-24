@@ -424,6 +424,7 @@ class _ManagerStub:
     # The real helpers, bound onto the stub, so the arms exercise the shipped
     # implementations rather than a reimplementation of them that could agree
     # with a wrong one.
+    app_claims = None
     _serve_application_names = _real_or_missing("_serve_application_names")
     _serve_application_exists = _real_or_missing("_serve_application_exists")
     _delete_and_confirm_absent = _real_or_missing("_delete_and_confirm_absent")

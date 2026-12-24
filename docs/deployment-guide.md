@@ -312,6 +312,16 @@ spec:
 
 See [Supplying the token](#supplying-the-token) for why the token is mounted rather than passed as `--token=$(HYPHA_TOKEN)`.
 
+### Replacing a worker
+
+During a rolling update the old and the new worker run side by side on the same Ray cluster. The worker that deploys an application last looks after it. The other one neither repairs nor replaces it, and its `get_app_status` names that worker in `handed_over_to`.
+
+- An app whose pinned version changes is interrupted once.
+- Once the worker that looks after an app has ended, the other one takes over and restores the version that it deployed itself. So the app ends at the version of the worker that is left, also after a rollback.
+- If a worker ends without a goodbye, the other one notices it after about two minutes and repairs the app from then on. A running app keeps its version until ten minutes have passed, because a crashed worker is usually started again. The message of `get_app_status` says so.
+- `deploy_app` and `stop_app` work on either worker. What you deploy on the worker that is about to end lasts until it ends. An app that was stopped stays stopped.
+- Both workers need a version that knows this. In a roll from an older version, the old worker can still replace the app.
+
 ### Key parameters
 
 | Parameter | Default | Description |
