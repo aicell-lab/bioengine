@@ -65,7 +65,9 @@ class _FakeRay:
 
     def remote(self, **options):
         self.options = options
-        return lambda fn: SimpleNamespace(remote=lambda: _FakeObjectRef(self.result))
+        return lambda fn: SimpleNamespace(
+            remote=lambda *args: _FakeObjectRef(self.result)
+        )
 
     def cancel(self, obj_ref, force=False):
         self.cancelled.append(obj_ref)
@@ -158,15 +160,39 @@ class _Sampler:
         # Production ships the brake OFF; that is pinned next door in
         # test_slurm_gpu_churn_backoff.py.
         self.enable_gpu_churn_brake = True
+        # Off: these cases are the instantaneous rule. The opt-in site power
+        # policy is covered in test_slurm_power_policy.py.
+        self.gpu_min_power_watts = None
         self.gpu_observed_busy = set()
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
         self.shape_backoff_until = {}
         self.shape_backoff_logged = {}
+        # Serve-counter signal. These cases are about the GPU sample, so the
+        # stand-in reports a VALID placement with no replicas anywhere: no
+        # replica can have served a request, the Serve signal reads "no
+        # traffic", and the GPU sample decides alone exactly as it did before
+        # that signal existed. An empty map is deliberately not the same thing
+        # as None, which would make every node unmeasurable and release
+        # nothing. The counter signal has its own file:
+        # test_slurm_serve_request_busy_signal.py.
+        self.serve_requests_seen = {}
+        self.serve_replicas = {}
 
     async def _sample_gpu_is_busy(self, job_id):
         self.probed.append(job_id)
         return self.samples[job_id]
+
+    async def _serve_replicas_by_node(self):
+        return self.serve_replicas
+
+    async def _serve_request_running(self, node_id, replicas):
+        return False
+
+    async def _serve_traffic_rose(self, node_id, job_id, replica_ids):
+        return await SlurmWorkers._serve_traffic_rose(
+            self, node_id, job_id, replica_ids
+        )
 
     _worker_shape = staticmethod(SlurmWorkers._worker_shape)
 
@@ -278,6 +304,7 @@ class _Scaler:
         self.last_scale_down_check = 0
         self.worker_deletion_tasks = {}
         self.gpu_idle_nodes = set(gpu_idle_nodes)
+        self.gpu_min_power_watts = None  # opt-in policy off, as shipped
         self.closed = []
         self.gpu_probes = 0
         now = time.time()
@@ -297,9 +324,12 @@ class _Scaler:
     async def get_num_worker_jobs(self):
         return len(self.ray_cluster.status["nodes"])
 
-    async def _find_gpu_idle_nodes(self, worker_nodes):
+    async def _find_gpu_idle_nodes(self, worker_nodes, **_):
         self.gpu_probes += 1
         return set(self.gpu_idle_nodes)
+
+    async def _log_replicas_that_stop(self, node_ids, worker_nodes):
+        pass
 
     async def _close_worker(self, node_id, job_id):
         self.closed.append((node_id, job_id))

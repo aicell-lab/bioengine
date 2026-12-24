@@ -508,6 +508,7 @@ def build_and_run_application(
     replica_env_vars: Dict[str, str],
     proxy_memory_in_gb: float,
     scaling: Optional[Dict[str, Dict[str, Any]]] = None,
+    proxy_placement: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble the Ray Serve bind graph AND call ``serve.run`` in-process.
 
@@ -534,6 +535,9 @@ def build_and_run_application(
     .memory`` so the scheduler is biased toward a node with at least
     that much free memory for the WebSocket/WebRTC bridge. Ray treats
     ``memory`` as a placement hint, not a runtime cap.
+
+    ``proxy_placement`` holds further options for the proxy that say which node
+    it prefers. The worker decides them, since it knows the kind of cluster.
     """
     import logging
     import os
@@ -584,7 +588,14 @@ def build_and_run_application(
         # the override is silently lost — e.g. disable_gpu on a type-hint-
         # composed GPU deployment would keep requesting a GPU and never
         # schedule on a CPU-only target.
-        for _rk in ("num_cpus", "num_gpus", "memory", "resources"):
+        for _rk in (
+            "num_cpus",
+            "num_gpus",
+            "memory",
+            "resources",
+            "label_selector",
+            "fallback_strategy",
+        ):
             if _rk in (spec_ray_opts or {}):
                 opts[_rk] = spec_ray_opts[_rk]
         runtime_env = dict(opts.get("runtime_env") or {})
@@ -775,6 +786,7 @@ def build_and_run_application(
     # see :mod:`bioengine.apps.proxy_deployment` for the rationale.
     proxy_actor_options = dict(ProxyDeployment.ray_actor_options or {})
     proxy_actor_options["memory"] = int(proxy_memory_in_gb * (1024**3))
+    proxy_actor_options.update(proxy_placement or {})
     proxy_runtime_env = dict(proxy_actor_options.get("runtime_env") or {})
     proxy_runtime_env["pip"] = proxy_pip
     # Same as user deployments above: replicas don't inherit job-level

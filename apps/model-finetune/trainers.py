@@ -643,6 +643,9 @@ class Trainer:
         return self.spec.size
 
 
+_MICROSAM_TRAINERS = (MICROSAM.name, MICROSAM_INTERACTIVE.name)
+
+
 class BuiltinTrainer(Trainer):
     """A composed GPU runtime (micro-SAM or Cellpose) as a trainer.
 
@@ -693,6 +696,8 @@ class BuiltinTrainer(Trainer):
             val,
             params["val_fraction"],
             params["patch_shape"],
+            # SAM's encoder takes 1 or 3 channels; Cellpose takes them all.
+            one_or_three_channels=self.spec.name in _MICROSAM_TRAINERS,
         )
 
     async def train(self, *, session_id, model_type, params) -> Any:

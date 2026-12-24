@@ -1132,6 +1132,82 @@ def record_store_id() -> Optional[str]:
     return raw
 
 
+def run_record_cache_path() -> Path:
+    """Where an instance keeps its copy of the shared run history.
+
+    Beside the session store and not inside it, where every entry is a run.
+    """
+    return sessions_root().parent / "shared_run_records.json"
+
+
+def load_run_record_cache(application_id: str) -> Dict[str, Any]:
+    """``{file name: ((size, last_modified), record)}`` as last saved, or ``{}``.
+
+    A COPY, NEVER A SOURCE: the caller uses an entry only when the store still
+    lists that file with the same size and time. A missing or damaged file, or one
+    written for another deployment, artifact or layout, is an empty answer, so the
+    caller reads the store as if there had been no copy. Never raises.
+    """
+    try:
+        doc = json.loads(run_record_cache_path().read_text(encoding="utf-8"))
+        if doc["for"] != [RUN_RECORD_CACHE_LAYOUT, RUNS_ARTIFACT_ID, application_id]:
+            return {}
+        return {
+            name: ((size, modified), record)
+            for name, (size, modified, record) in doc["records"].items()
+            if isinstance(record, dict)
+        }
+    except Exception:
+        return {}
+
+
+def save_run_record_cache(application_id: str, records: Dict[str, Any]) -> bool:
+    """Replace the copy in one step. False, with a log line, when it cannot.
+
+    Written under a temporary name and renamed, so a stop halfway leaves the
+    previous copy and never half a file. Readable by the app's user only: it holds
+    the runs of every user of this deployment.
+
+    A process killed while writing leaves its temporary file. The next save removes
+    such files once they are an hour old; a younger one may belong to another process
+    that is writing now, as during a redeploy.
+    """
+    tmp = None
+    try:
+        path = run_record_cache_path()
+        for left in path.parent.glob(f".{path.name}.*"):
+            with contextlib.suppress(OSError):
+                if time.time() - left.stat().st_mtime > 3600:
+                    left.unlink()
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "for": [RUN_RECORD_CACHE_LAYOUT, RUNS_ARTIFACT_ID, application_id],
+                    "records": {
+                        name: [*stamp, record]
+                        for name, (stamp, record) in records.items()
+                    },
+                },
+                f,
+            )
+        os.replace(tmp, path)
+        return True
+    except Exception as exc:
+        print(
+            "[model-finetune] the copy of the shared run history could not be "
+            f"saved ({type(exc).__name__}: {str(exc)[:160]}); the next start reads "
+            "every record from the store again",
+            flush=True,
+        )
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+
+
 def run_record_dir(application_id: str) -> str:
     """The directory holding one deployment's records."""
     if not _APPLICATION_ID_PATTERN.match(application_id or ""):
@@ -1143,25 +1219,76 @@ def run_record_dir(application_id: str) -> str:
     ).rsplit("/", 1)[0]
 
 
-RUN_RECORD_VERSION = 1
+#: RAISE THIS WHENEVER WHAT A RECORD CONTAINS CHANGES: a field added to or removed
+#: from the config, a different redaction, a new top-level key. A finished run keeps
+#: its time for ever, so for an already shared record this number is the only thing
+#: that says the new copy is the better one. Without it the stored copies can stay as
+#: they are, with no error, also when the change was meant to take something private
+#: OUT of them. `test_run_record_shape.py` fails when the content changes and this
+#: does not.
+#: 2: credentials are also taken out of URLs inside a longer text, and
+#: ``user:password@`` out of any URL.
+RUN_RECORD_VERSION = 2
+
+#: The layout of the copy on disk (:func:`save_run_record_cache`). A copy with another
+#: value is ignored.
+RUN_RECORD_CACHE_LAYOUT = 1
+
+
+# WHAT IS TAKEN OUT DOES NOT DEPEND ON WHERE A URL ENDS. File names hold spaces and
+# apostrophes, and so can a query, so a pattern for "the whole URL" stops early and
+# leaves the signature behind it. In a text that has an http(s) URL anywhere, every
+# "?" with something attached to it goes, and every "&name=value" or "#name=value".
+# That can cost a word of an error message, the safe side to be wrong on. Still
+# missed: in a longer text, what follows a space inside one value ("?key=a secret").
+_HTTP_URL = re.compile(r"https?://", re.IGNORECASE)
+_ATTACHED_QUERY = re.compile(r"\?(\S+)")
+_LOOSE_PARAMETER = re.compile(r"([&#;])[^\s&#;=]+=\S*")
+#: ``user:password@`` up to the LAST "@" before the path. The second form is one cut
+#: off in front of its "@" by a length limit; a port is digits only and is kept.
+_USER_PART = re.compile(r"://[^\s/?#]*@")
+_CUT_USER_PART = re.compile(r"://[^\s/?#@:]+:(?!\d*\W*$)[^\s/?#@]*$")
+
+
+def _redact_text(text: str) -> str:
+    if "://" not in text:
+        return text
+    # FIRST: a password can hold "&x=", and the rules below would eat its "@".
+    text = _USER_PART.sub("://<redacted>@", text)
+    if _HTTP_URL.match(text) and "?" in text:
+        # The whole value is a URL: nothing after the first "?" is kept.
+        text = text.split("?", 1)[0] + "?<redacted>"
+    elif _HTTP_URL.search(text):
+
+        def _query(match) -> str:
+            # Closing punctuation belongs to the sentence, not to the query.
+            query = match[1].rstrip("'\"),.;:]")
+            return "?" + ("<redacted>" if query else "") + match[1][len(query) :]
+
+        text = _ATTACHED_QUERY.sub(_query, text)
+    if _HTTP_URL.search(text):
+        text = _LOOSE_PARAMETER.sub(r"\1<redacted>", text)
+    return _CUT_USER_PART.sub("://<redacted>", text)
 
 
 def redact_urls(value: Any) -> Any:
-    """Strip the query string from any http(s) URL, recursively.
+    """Take the credentials out of every URL in *value*, recursively.
 
     A run's params carry the image and label references it was given, and those
     can be PRESIGNED: the query string is the credential. A run record is meant
     to outlive the worker and be readable by whoever opens the run history, so
     it must not be the place a signature gets archived. The path is kept
-    because it identifies the object; only what authorises access is dropped.
+    because it identifies the object; only what authorises access is dropped:
+    the query string of an http(s) URL, and ``user:password@`` in front of any host.
+
+    A URL INSIDE A TEXT COUNTS TOO. An HTTP client quotes the whole URL in its
+    error, and that error becomes the status message of the failed run.
 
     Nothing else is filtered. The record is otherwise verbatim -- see
     :func:`run_record`.
     """
     if isinstance(value, str):
-        if value.startswith(("http://", "https://")) and "?" in value:
-            return value.split("?", 1)[0] + "?<redacted>"
-        return value
+        return _redact_text(value)
     if isinstance(value, dict):
         return {k: redact_urls(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -2878,7 +3005,10 @@ def count_region_features(payload: Any) -> int:
 
 
 def _to_hwc_or_hw(image: np.ndarray) -> np.ndarray:
-    if image.ndim == 3 and image.shape[0] in (1, 3) and image.shape[-1] not in (1, 3):
+    # A leading axis smaller than BOTH others is channels, whatever its length. The
+    # rule used to be membership in (1, 3), so a (2, H, W) image fell straight
+    # through and was trained on as a 2-pixel-high image with W channels.
+    if image.ndim == 3 and image.shape[0] < min(image.shape[1:]):
         image = np.transpose(image, (1, 2, 0))
     if image.ndim == 3 and image.shape[-1] == 1:
         image = image[..., 0]
@@ -2894,6 +3024,18 @@ def _to_hwc_or_hw(image: np.ndarray) -> np.ndarray:
         denom = np.where(denom == 0, 1.0, denom)
         image = (image / denom * 255).astype("uint8")
     return image
+
+
+def first_channel_unless_rgb(image: np.ndarray) -> Tuple[np.ndarray, int]:
+    """What micro-SAM can take of a channel-last image, and how many channels
+    were left out: ``(image, ignored)``.
+
+    SAM's encoder takes one channel or three. For any other count the FIRST
+    channel is used, as a 2-D image, in training and in inference alike.
+    """
+    if image.ndim != 3 or image.shape[-1] == 3:
+        return image, 0
+    return image[..., 0], image.shape[-1] - 1
 
 
 def coerce_label_array(label: np.ndarray) -> np.ndarray:
@@ -2940,6 +3082,7 @@ def materialize_pairs(
     val: Optional[List[Tuple[np.ndarray, np.ndarray]]],
     val_fraction: float,
     patch_shape: Tuple[int, int],
+    one_or_three_channels: bool = False,
 ) -> Dict[str, Any]:
     """Write (image, instance-label) arrays to per-split TIFFs, drop empty-label
     pairs, split train/val when val is not supplied, and clamp the patch shape to
@@ -2995,6 +3138,9 @@ def materialize_pairs(
             val = list(train)
             val_reused_train = True
 
+    image_sizes: List[Tuple[int, int]] = []
+    channels_ignored: List[int] = []
+
     def dump(split, pairs):
         img_dir = sdir / "data" / split / "images"
         lbl_dir = sdir / "data" / split / "labels"
@@ -3007,6 +3153,11 @@ def materialize_pairs(
         for i, (im, lb) in enumerate(pairs):
             ign = ignore_mask_of(lb)
             im = _to_hwc_or_hw(np.asarray(im))
+            if one_or_three_channels:
+                im, ignored = first_channel_unless_rgb(im)
+                if ignored:
+                    channels_ignored.append(ignored)
+            image_sizes.append(im.shape[:2])
             lb = coerce_label_array(np.asarray(lb)).astype(np.uint16)
             ip = img_dir / f"{i:04d}.tif"
             lp = lbl_dir / f"{i:04d}.tif"
@@ -3033,11 +3184,13 @@ def materialize_pairs(
     elif manifest.exists():
         manifest.unlink()
 
-    min_h = min(np.asarray(im).shape[0] for im, _ in train + val)
-    min_w = min(np.asarray(im).shape[1] for im, _ in train + val)
+    # The size of the image AS WRITTEN: read off the raw array, a channel-first
+    # (C, H, W) image clamped the patch to C pixels.
+    min_h = min(h for h, _ in image_sizes)
+    min_w = min(w for _, w in image_sizes)
     ph = (min(patch_shape[0], min_h), min(patch_shape[1], min_w))
 
-    return {
+    prepared = {
         "train_images": train_imgs,
         "train_labels": train_lbls,
         "val_images": val_imgs,
@@ -3048,6 +3201,15 @@ def materialize_pairs(
         "val_reused_train": val_reused_train,
         "ignore_mask": with_ignore,
     }
+    if channels_ignored:
+        lo, hi = min(channels_ignored), max(channels_ignored)
+        prepared["channels_message"] = (
+            f"{len(channels_ignored)} image(s) have a channel count this model "
+            "cannot take (it takes 1 or 3). Only channel 1 of each was used; "
+            f"{lo if lo == hi else f'{lo} to {hi}'} other channel(s) per image "
+            "were ignored."
+        )
+    return prepared
 
 
 # === training params (written by the entry, read by train_worker.py) ===
