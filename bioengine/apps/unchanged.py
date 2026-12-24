@@ -95,14 +95,14 @@ def what_changed(running: Dict[str, Any], wanted: Dict[str, Any]) -> Optional[st
         ("artifact_id", "artifact"),
         ("version", "version"),
         ("source_signature", "source"),
-        ("framework_id", "version of the worker"),
+        ("framework_id", "BioEngine or Ray version"),
         ("settings_fingerprint", "settings"),
     ):
         old, new = running.get(key), wanted.get(key)
         if old is None or new is None:
-            return f"its {name} cannot be compared"
+            return f"it cannot be compared in its {name}"
         if old != new:
-            return f"its {name} has changed"
+            return f"it differs in its {name}"
     if token_renewal_is_due(running.get("token_dates")):
         return "its token has to be renewed"
     return None

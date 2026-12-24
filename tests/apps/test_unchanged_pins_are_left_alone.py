@@ -122,13 +122,14 @@ def _made_of(**changes):
         ("artifact_id", "artifact"),
         ("version", "version"),
         ("source_signature", "source"),
-        ("framework_id", "version of the worker"),
+        ("framework_id", "BioEngine or Ray version"),
         ("settings_fingerprint", "settings"),
     ],
 )
 def test_what_differs_or_is_not_known_has_changed(key, name):
     assert what_changed(_made_of(), _made_of()) is None
-    assert name in what_changed(_made_of(**{key: "other"}), _made_of())
+    changed = what_changed(_made_of(**{key: "other"}), _made_of())
+    assert changed == f"it differs in its {name}"
     assert "cannot be compared" in what_changed(_made_of(**{key: None}), _made_of())
     assert "cannot be compared" in what_changed(_made_of(), _made_of(**{key: None}))
 
