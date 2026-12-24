@@ -518,6 +518,54 @@ async def test_a_refused_rebuild_waits_before_the_next_one(caplog) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [None, RuntimeError("slow, then an error")])
+async def test_the_wait_starts_when_a_slow_rebuild_has_ended(
+    monkeypatch, fails
+) -> None:
+    """One rebuild against a slow server took 23 to 44 s, longer than the backoff."""
+    clock = [1000.0]
+    monkeypatch.setattr(pd_module.time, "time", lambda: clock[0])
+    inst = _bare_proxy(
+        server=_RecordingServer(KeyError("Service not found: ws@*")),
+        _connection_lost=True,
+    )
+    starts: list[float] = []
+
+    async def slow(reuse_connection: bool = False):
+        starts.append(clock[0])
+        clock[0] += 40
+        if fails:
+            raise fails
+
+    inst._register_services = slow
+    while clock[0] < 1200:
+        await inst._maintenance_tick()
+        clock[0] += pd_module._MAINTENANCE_TICK_S
+    pauses = [later - start - 40 for start, later in zip(starts, starts[1:])]
+    assert len(pauses) >= 2 and min(pauses) >= pd_module._REREGISTER_BACKOFF_S
+    assert max(pauses) <= pd_module._REREGISTER_BACKOFF_S + 5
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_asked_for_during_the_confirmation_is_not_lost() -> None:
+    inst = _bare_proxy(websocket_service_id="ws", _connection_lost=True)
+    register = _RecordingRegister()
+    inst._register_services = register
+
+    class _Server(_RecordingServer):
+        async def get_service_info(self, sid):
+            if not self.calls:
+                await inst.request_reregistration("Hypha says it is gone")
+            return await super().get_service_info(sid)
+
+    inst.server = _Server()
+    await inst._maintenance_tick()
+    await inst._maintenance_tick()
+    assert register.calls == [False, False]
+    assert inst._connection_lost is False
+
+
+@pytest.mark.asyncio
 async def test_a_connection_that_fails_the_confirmation_keeps_its_tries() -> None:
     """Only the ANSWER "not there" says that this client is gone for the server."""
     server = _RecordingServer(ConnectionError("Connection is closed"))

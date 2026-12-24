@@ -82,8 +82,10 @@ _PROBE_TIMEOUT_S = 5.0
 # connection is usable and fall back to a full rebuild. The in-place repair
 # assumes the transport is fine and only the registration was lost; if that
 # assumption is wrong there is no other path back, because the rebuild branch
-# is reached through _connection_lost, which this path deliberately does not
-# set. Three attempts at _REREGISTER_BACKOFF_S apart is ~90 s of insisting.
+# is reached through _connection_lost, which a failure does not set by itself.
+# Three attempts at _REREGISTER_BACKOFF_S apart is ~90 s of insisting. If the
+# server answers right after the register that it has no such service, it has
+# removed this client, and the rebuild follows at once.
 _INPLACE_FAILURES_BEFORE_REBUILD = 3
 
 # How many CONSECUTIVE unanswered verifies before the in-place path gives up.
@@ -1961,10 +1963,8 @@ class ProxyDeployment:
 
     async def _rebuild_client(self) -> None:
         """Connect to Hypha again and register, not more often than the backoff allows."""
-        now = time.time()
-        if now < self._next_register_at:
+        if time.time() < self._next_register_at:
             return
-        self._next_register_at = now + _REREGISTER_BACKOFF_S
         async with self._registration_lock:
             try:
                 await self._register_services()
@@ -1980,8 +1980,13 @@ class ProxyDeployment:
                         f"⚠️ Hypha registration for '{self.application_id}' failed; "
                         f"retrying in {_REREGISTER_BACKOFF_S}s: {e}"
                     )
+                    # From now, not from the start: a slow server takes longer than
+                    # the backoff for one attempt.
+                    self._next_register_at = time.time() + _REREGISTER_BACKOFF_S
                 return
 
+            # Before the question: if the worker asks for a rebuild meanwhile, it counts.
+            self._connection_lost = False
             # A server that has removed our client refuses the service without an error.
             verdict, error = await self._ask_for_our_service()
             if verdict is RegistrationVerdict.ABSENT:
@@ -1991,6 +1996,7 @@ class ProxyDeployment:
                     f"again in {_REREGISTER_BACKOFF_S}s: {error}"
                 )
                 self._connection_lost = True
+                self._next_register_at = time.time() + _REREGISTER_BACKOFF_S
                 return
             if verdict is RegistrationVerdict.PRESENT:
                 logger.info(
@@ -2003,7 +2009,6 @@ class ProxyDeployment:
                     f"confirmed it yet; the next probe asks again: "
                     f"{type(error).__name__}: {error}"
                 )
-            self._connection_lost = False
             self._probe_due_at = time.time() + _REACHABILITY_PROBE_INTERVAL_S
             self._next_register_at = 0.0
             self._report_service_registration(True)
