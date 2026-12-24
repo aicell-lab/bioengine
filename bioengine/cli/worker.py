@@ -284,12 +284,17 @@ def redact_secrets(command: List[str]) -> List[str]:
     return redacted
 
 
-def _container_exists(runtime: str, container_name: str) -> bool:
+def _container_exists(
+    runtime: str, container_name: str, if_unknown: bool = False
+) -> bool:
+    """Whether the runtime has this container, ``if_unknown`` if it cannot be asked."""
     result = subprocess.run(
         [runtime, "ps", "--all", "--quiet", "--filter", f"name=^{container_name}$"],
         capture_output=True,
         text=True,
     )
+    if result.returncode != 0:
+        return if_unknown
     return bool(result.stdout.strip())
 
 
@@ -634,7 +639,8 @@ def worker_logs(runtime, container_name, follow, tail):
             f"'{runtime}' has no named containers to read logs from.",
             "Read the worker's own log file under the workspace directory instead.",
         )
-    if not _container_exists(runtime, container_name):
+    # If the runtime cannot be asked, its own error is shown by the command below.
+    if not _container_exists(runtime, container_name, if_unknown=True):
         error_exit(
             f"There is no container named '{container_name}'.",
             "A worker started without --restart is removed when it ends. Its own log "

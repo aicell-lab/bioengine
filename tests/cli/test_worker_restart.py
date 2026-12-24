@@ -73,6 +73,27 @@ def test_stop_removes_only_a_container_of_the_flag(
     assert calls == [["stop", "one"]] + [["rm", "one"]] * removed
 
 
+@pytest.mark.parametrize("ps_code, asked", [(0, False), (1, True)])
+def test_a_runtime_that_does_not_answer_is_not_a_missing_container(
+    monkeypatch, ps_code, asked
+):
+    """Docker is down, or the user may not use it: its own error has to be seen."""
+    monkeypatch.setattr("bioengine.cli.worker.shutil.which", lambda name: name)
+    monkeypatch.setattr(
+        "bioengine.cli.worker.subprocess.run",
+        lambda *args, **kwargs: SimpleNamespace(stdout="", returncode=ps_code),
+    )
+    calls = []
+    monkeypatch.setattr(
+        "bioengine.cli.worker.subprocess.call",
+        lambda command, **kwargs: calls.append(command) or 1,
+    )
+    result = _run(["logs", "--runtime", "docker", "--name", "one"])
+    assert result.exit_code == 1
+    assert calls == [["docker", "logs", "one"]] * asked
+    assert ("no container named" in result.output) is not asked
+
+
 # --- real containers --------------------------------------------------------------------
 
 STAND_IN = """FROM busybox

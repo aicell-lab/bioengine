@@ -312,7 +312,9 @@ def _fake_runtime(monkeypatch, existing_container: str):
     )
     monkeypatch.setattr(
         "bioengine.cli.worker.subprocess.run",
-        lambda *args, **kwargs: SimpleNamespace(stdout=existing_container),
+        lambda *args, **kwargs: SimpleNamespace(
+            stdout=existing_container, returncode=0
+        ),
     )
     started = []
     monkeypatch.setattr(

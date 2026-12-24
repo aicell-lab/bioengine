@@ -216,7 +216,7 @@ bioengine worker start --detach --restart -- --mode single-machine ...
 ```
 
 - The worker is started again whenever it ends with an error, without a limit. `bioengine worker stop` ends it for good.
-- If it fails within 10 minutes after its start, it waits a minute first. A worker that can never start, for example because its token has expired, therefore tries about 45 times an hour, and each try leaves a file in `~/.bioengine/logs`. Read `bioengine worker logs` to see why, then stop it with `bioengine worker stop`.
+- After a failed start it waits a minute first. A worker that lost its Ray does not: finding that out has taken minutes already. A worker that can never start, for example because its token has expired, therefore tries about 45 times an hour, and each try leaves a file in `~/.bioengine/logs`. Read `bioengine worker logs` to see why, then stop it with `bioengine worker stop`.
 - The container is kept until `bioengine worker stop` removes it, with the token in its settings: anyone who may use Docker on the machine can read it.
 - Docker does not start it again after a reboot. Run `bioengine worker stop` and then the start command.
 - Apps from `--startup-applications` are deployed again. Apps that you deployed by hand are not.
