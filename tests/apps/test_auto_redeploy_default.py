@@ -156,11 +156,14 @@ def test_startup_applications_inherit_the_default_rather_than_setting_their_own(
     to deploy_app without naming auto_redeploy. If that ever changes, this
     default stops reaching them and only half of this change is in effect."""
     src = inspect.getsource(AppsManager.deploy_startup_applications)
+    src += inspect.getsource(AppsManager._deploy_pin)
     assert "auto_redeploy" not in src, (
         "the startup path now sets auto_redeploy itself, so it no longer "
         "inherits the new default"
     )
-    assert "deploy_app(**deploy_app_kwargs)" in src.replace("await ", "")
+    src = src.replace("await ", "")
+    assert "_deploy_pin(deploy_app_kwargs, own_token)" in src
+    assert "deploy_app(**deploy_app_kwargs)" in src
 
 
 # ─────────────────── behavioural: the decision is EXECUTED ───────────────────

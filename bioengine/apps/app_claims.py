@@ -16,7 +16,7 @@ import logging
 import math
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ray.experimental import internal_kv
 
@@ -41,11 +41,13 @@ class AppClaims:
 
     def __init__(self, logger: logging.Logger):
         self.logger = logger
-        # Not the client id: a worker that is started again may have the same one.
+        # Beside the client id, which a worker that is started again may keep.
         self.instance = uuid.uuid4().hex
         self.workspace = ""
         self.client_id = ""
         self._beats = 0
+        # The claims that a former process under this client id has left.
+        self._former_claims: Optional[Set[bytes]] = None
         self._store_failing = False
         # instance -> (its last sign of life, when this worker first saw that one)
         self._seen: Dict[str, Tuple[Optional[bytes], float]] = {}
@@ -71,6 +73,7 @@ class AppClaims:
 
     async def beat(self) -> None:
         """Give a sign of life."""
+        await self._note_former_claims()
         self._beats += 1
         await self._store(self._put_beat, str(self._beats).encode())
 
@@ -125,8 +128,10 @@ class AppClaims:
         """The last claim, if another worker made it. None if not, or if unknown.
 
         Returns what it claimed, and in ``silent_for`` the seconds since its last sign of
-        life. That is ``inf`` for a worker that has said that it ends.
+        life. That is ``inf`` for a worker that has said that it ends. ``former`` marks
+        the claim that an earlier process under this client id has left.
         """
+        await self._note_former_claims()
         worked, claim = await self._store(
             self._last_claim, self._prefix(application_id)
         )
@@ -138,10 +143,28 @@ class AppClaims:
         claim["silent_for"] = self._silent_for(claim["instance"], beat)
         return claim
 
+    async def _note_former_claims(self) -> None:
+        """Before the first look or claim, since a later one is from a living process."""
+        if self._former_claims is None:
+            _, former = await self._store(self._claims_of_this_client)
+            self._former_claims = former or set()
+
+    def _claims_of_this_client(self) -> Set[bytes]:
+        return {
+            key
+            for key in self._claims(b"claim/")
+            if json.loads(
+                internal_kv._internal_kv_get(key, namespace=_NAMESPACE) or b"{}"
+            ).get("client_id")
+            == self.client_id
+        }
+
     def _last_claim(self, prefix: bytes) -> Optional[Dict[str, Any]]:
         keys = self._claims(prefix)
         value = keys and internal_kv._internal_kv_get(keys[-1], namespace=_NAMESPACE)
-        return json.loads(value) if value else None
+        if not value:
+            return None
+        return {**json.loads(value), "former": keys[-1] in self._former_claims}
 
     @staticmethod
     def _last_beat(instance: str) -> Optional[bytes]:
