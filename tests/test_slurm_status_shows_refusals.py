@@ -403,19 +403,67 @@ async def test_a_queued_job_covers_only_requests_of_its_own_size(
 BIG, SMALL = (2, 8, 16), (1, 8, 16)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "requests, jobs, uncovered",
-    [
-        ([BIG, SMALL], [BIG], [SMALL]),
-        ([SMALL, BIG], [BIG], [SMALL]),
-        ([BIG, SMALL], [SMALL], [BIG]),
-        ([SMALL], [BIG], []),  # the request of the big job is gone
-        ([SMALL, SMALL], [BIG], [SMALL]),
-        ([BIG], [SMALL], [BIG]),
-    ],
+    "refused, made", [(None, 2), ("other", 2), ("BIG", 1), ("served", 2)]
 )
-def test_which_requests_have_a_job(requests, jobs, uncovered):
-    assert SlurmWorkers._without_a_job(requests, Counter(jobs)) == uncovered
+async def test_only_a_refusal_changes_which_requests_have_a_job(
+    tmp_path, slurm, clock, refused, made
+):
+    """A big job is on the way. Jobs cover requests by number, unless it is refused."""
+    workers = _workers(tmp_path)
+    error = RuntimeError("sbatch")
+    error.stderr = REFUSED
+    if refused:
+        workers._note_refusal(None, (4, 8, 16) if refused == "other" else BIG, error)
+    if refused == "served":  # another account has taken such a job since
+        workers._note_accepted("second", BIG)
+    clock.value += 61
+    on_the_way = asyncio.create_task(asyncio.sleep(60))
+    workers.worker_creation_tasks = {on_the_way}
+    workers.creation_shapes[on_the_way] = BIG
+    asked = []
+
+    async def add_worker(**kwargs):
+        asked.append(kwargs["num_gpus"])
+
+    workers._add_worker = add_worker
+    _ask_for(workers, 2, 1)  # the last one is served first
+    await workers._check_scale_up()
+    await asyncio.sleep(0)
+    on_the_way.cancel()
+    assert asked == [made]
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_job_of_a_refused_size_does_not_cover_its_request(
+    tmp_path, slurm, clock
+):
+    """It waits too long on the first account, and the second refused one before."""
+    slurm.sbatch()
+    workers = _workers(tmp_path, ["first", "second"])
+    error = RuntimeError("sbatch")
+    error.stderr = REFUSED
+    workers._note_refusal("second", SMALL, error)
+    clock.value += 61
+    stuck = asyncio.create_task(asyncio.sleep(60))
+    workers.worker_creation_tasks = {stuck}
+    workers.creation_shapes[stuck] = SMALL
+    workers.submitted_shapes, workers.submitted_accounts = {"7": SMALL}, {"7": "first"}
+
+    async def get_job_status():
+        return {"queued": [{"job_id": "7", "pending_seconds": 7200}]}
+
+    asked = []
+
+    async def add_worker(**kwargs):
+        asked.append(kwargs["account"])
+
+    workers.get_job_status, workers._add_worker = get_job_status, add_worker
+    await workers._check_scale_up()
+    await asyncio.sleep(0)
+    stuck.cancel()
+    assert asked == ["second"]
 
 
 @pytest.mark.asyncio

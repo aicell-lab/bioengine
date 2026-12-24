@@ -1652,10 +1652,11 @@ class SlurmWorkers:
             )
             return
 
-        # One job per pending request, in parallel. A request stays pending until the
-        # node submitted for it joins Ray, so only those without a job being started
-        # are new. By shape: a job for one request says nothing about a smaller one
-        # that waits as well.
+        # One job per pending request, in parallel. A request stays pending
+        # until the node submitted for it joins Ray, so the jobs already being
+        # started cover the first ``covering`` of them; only the rest are new.
+        # But a job of a size that SLURM also refused covers only requests of that
+        # size. Any other request would wait for as long as the refusals go on.
         in_flight_shapes = Counter(
             self.creation_shapes.get(task) for task in self.worker_creation_tasks
         )
@@ -1664,9 +1665,19 @@ class SlurmWorkers:
             for jobs in (stuck or {}).values()
             for job in jobs
         )
-        uncovered = self._without_a_job(
-            [shape for shape, _ in chosen], in_flight_shapes
-        )
+        cover = {
+            key[1]: in_flight_shapes[key[1]]
+            for key, refusal in self.refusals.items()
+            if key and not refusal["served"]
+        }
+        cover[None] = covering - sum(cover.values())  # for all other sizes
+        uncovered = []
+        for shape, _ in chosen:
+            size = shape if shape in cover else None
+            if cover[size] > 0:
+                cover[size] -= 1
+            else:
+                uncovered.append(shape)
         if not uncovered:
             return
 
@@ -1728,31 +1739,6 @@ class SlurmWorkers:
             )
             self.worker_creation_tasks.add(task)
             self.creation_shapes[task] = shape
-
-    @staticmethod
-    def _without_a_job(requests: List[tuple], jobs: Counter) -> List[tuple]:
-        """The requested shapes that none of the jobs being started is for.
-
-        A job is for a request of its own shape. One that is left over, because its
-        request is gone, is for any request that fits into it.
-        """
-        jobs = Counter(jobs)
-        waiting = []
-        for shape in requests:
-            if jobs[shape] > 0:
-                jobs[shape] -= 1
-            else:
-                waiting.append(shape)
-        left_over = [job for job in jobs.elements() if job]
-        uncovered = []
-        for shape in waiting:
-            for job in left_over:
-                if all(has >= needs for has, needs in zip(job, shape)):
-                    left_over.remove(job)
-                    break
-            else:
-                uncovered.append(shape)
-        return uncovered
 
     def _note_refusal(
         self, account: Optional[str], shape: tuple, error: Exception

@@ -77,7 +77,6 @@ class _ServeSignalStub:
     serve_requests_total = 0.0
 
     _is_held = SlurmWorkers._is_held
-    _without_a_job = staticmethod(SlurmWorkers._without_a_job)
 
     async def _serve_replicas_by_node(self):
         node = getattr(self, "live_node", None)
