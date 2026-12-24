@@ -2496,9 +2496,15 @@ def _remove_export_dir(folder: Path) -> bool:
         (folder / _REMOVING).touch(exist_ok=False)
         first = True
     except FileExistsError:
-        if _is_marked(folder, _REMOVING):
-            return False  # another removal is at work
-        first = False  # left by one that died: finish its work
+        # Only a mark that is there and old was left by a removal that died: finish its
+        # work. A fresh one is at work. One that just went was lifted for a push.
+        try:
+            age = time.time() - (folder / _REMOVING).stat().st_mtime
+        except FileNotFoundError:
+            return False
+        if age < STATUS_STALE_SECONDS:
+            return False
+        first = False
     if _is_marked(folder, _PUSHING):
         # Only a mark of our own is lifted. Under another one files may be missing.
         if first:

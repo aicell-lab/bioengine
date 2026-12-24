@@ -414,6 +414,27 @@ async def test_only_ONE_removal_works_on_a_folder(app):
     assert (old / "package" / "rdf.yaml").exists() and (old / ".removing").exists()
 
 
+async def test_a_mark_LIFTED_just_after_it_was_met_is_not_taken_over(app, monkeypatch):
+    """The other removal met a push and gave up. Going on here would delete files with
+    no mark on disk, so the next push would be let in and lose them."""
+    old = plant(app, "old", 9)
+    plant(app, "new", 1)
+    (old / ".removing").touch()
+    real, met = Path.touch, []
+
+    def _touch(self, *a, **k):
+        try:
+            return real(self, *a, **k)
+        except FileExistsError:
+            met.append(self.name)
+            self.unlink()
+            raise
+
+    monkeypatch.setattr(Path, "touch", _touch)
+    assert training.remove_old_export_dirs() == [] and met == [".removing"]
+    assert await app.push("old") == "name: old"
+
+
 async def test_a_FULL_DISK_is_not_reported_as_a_removed_package(app, monkeypatch):
     plant(app, "new", 1)
     real = Path.touch
