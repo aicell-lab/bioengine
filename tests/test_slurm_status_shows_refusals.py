@@ -347,14 +347,17 @@ async def test_a_request_slurm_never_accepts_does_not_delay_the_others(
 
     # Later attempts are for the refused request. The other has its job already.
     before = len(slurm.submitted())
-    for _ in range(200):
-        await workers._check_scale_up()
-        while sum(not task.done() for task in workers.worker_creation_tasks) > 1:
-            await asyncio.sleep(0.01)
-        clock.value += 10
+    try:
+        for _ in range(200):
+            await workers._check_scale_up()
+            async with asyncio.timeout(5):  # one job goes on waiting for its node
+                while sum(not t.done() for t in workers.worker_creation_tasks) > 1:
+                    await asyncio.sleep(0.01)
+            clock.value += 10
+    finally:
+        workers.submitted_shapes.clear()  # the job is gone once it is cancelled
+        await _stop(workers)
     assert set(slurm.submitted()[before:]) == {"8"}
-    workers.submitted_shapes.clear()  # the job is gone once it is cancelled
-    await _stop(workers)
 
 
 @pytest.mark.asyncio
