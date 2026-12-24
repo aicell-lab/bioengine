@@ -122,6 +122,25 @@ agreement on a single run does not retire the problem.
   are about to contradict one, say so out loud.
 - **Keep `image.tag` and the startup args as one change** where the
   comments say they are coupled.
+- **Change the version of a pinned app in this order:**
+  1. Call `deploy_app` with the new version on the running worker, and
+     check with `get_app_status` that this version runs.
+  2. Set the pin in the chart to the same version, then roll.
+
+  A roll that changes the pin itself interrupts the app again and again.
+  The old and the new worker run side by side for a while, and each one
+  deletes the version that the other has deployed. Measured with an app
+  that starts in 5 s: 4 to 5 gaps and 81 to 84 s without an answer, and
+  the old version came back in between. In the order above there are two
+  short gaps, one for each step. It is not zero: a starting worker deploys
+  every pinned app again, also at the version that already runs. An app
+  that loads a model is away for as long as it needs to start.
+  - A worker release that ends this fight helps only when both workers have
+    it, so the first roll to that release still needs this order.
+  - The fallback is the strategy `Recreate`, which ends the old worker
+    before it starts the new one. Its cost: no worker at all in between, and
+    none until somebody acts if the new one does not start. The apps go on
+    running on Ray, but nobody can deploy or read a status.
 - Record which helm revision you created, so the next reader can tell
   chart state from live state.
 
