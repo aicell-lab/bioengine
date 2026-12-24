@@ -3,6 +3,8 @@
 Only if ``bioengine worker start --restart`` started it, which sets the variable.
 """
 
+import asyncio
+import logging
 import os
 import signal
 import subprocess
@@ -12,6 +14,8 @@ import time
 import pytest
 
 import bioengine.worker.__main__ as module
+import bioengine.worker.worker as worker_module
+from bioengine.worker.worker import BioEngineWorker
 
 
 @pytest.fixture
@@ -51,6 +55,25 @@ def test_a_worker_that_was_told_to_stop_does_not_wait(slept):
     module._stop_signals.append("SIGTERM")
     module.pause_before_restart(1000.0)
     assert slept == []
+
+
+@pytest.mark.parametrize("answers", [True, False])
+async def test_the_cleanup_before_the_wait_leaves_hypha(monkeypatch, answers):
+    """Otherwise the worker stays registered under its client id while it waits."""
+    monkeypatch.setattr(worker_module, "_DISCONNECT_TIMEOUT_S", 0.05)
+    left = []
+
+    class Server:
+        async def disconnect(self):
+            left.append(self)
+            await asyncio.sleep(0 if answers else 60)
+
+    worker = object.__new__(BioEngineWorker)
+    worker.logger = logging.getLogger("test.cleanup")
+    worker.server = Server()
+    worker._shutdown_event = asyncio.Event()
+    await asyncio.wait_for(worker._cleanup(), timeout=5)
+    assert left == [worker.server]
 
 
 def _worker(*args, pause="60"):
