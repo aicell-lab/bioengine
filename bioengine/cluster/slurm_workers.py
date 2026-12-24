@@ -1765,7 +1765,8 @@ class SlurmWorkers:
         refusals = [r for r in self.refusals.values() if not r["served"]]
         if not refusals:
             return None
-        last = max(refusals, key=lambda refusal: refusal["time"])
+        last = dict(max(refusals, key=lambda refusal: refusal["time"]))
+        last["next_attempt"] = max(last["next_attempt"], time.time())  # never past
         return {key: last[key] for key in last if key not in ("count", "served")}
 
     async def _jobs_past_overflow(self) -> Dict[str, List[str]]:
@@ -2963,7 +2964,7 @@ class SlurmWorkers:
           empty then, which says nothing about the jobs.
         - **last_refusal** (or ``None``): the last job that SLURM did not accept:
           ``time`` (epoch s), ``reason``, ``next_attempt`` (epoch s, the earliest
-          one), ``num_gpus``, ``num_cpus``. It ends when a job with the same resources
+          one, never in the past), ``num_gpus``, ``num_cpus``. It ends when a job with the same resources
           is accepted on any account, or 10 minutes after ``next_attempt`` if nothing
           asked for them again.
 

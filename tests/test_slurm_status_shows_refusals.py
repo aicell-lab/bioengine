@@ -367,7 +367,8 @@ async def test_a_refusal_is_forgotten_when_nothing_asks_any_more(
     workers = _workers(tmp_path)
     await _turn(workers)
     clock.value += 60 + 599
-    assert (await workers.get_job_status())["last_refusal"]
+    refusal = (await workers.get_job_status())["last_refusal"]
+    assert refusal["next_attempt"] == clock.value  # due, but never in the past
     clock.value += 1
     assert (await workers.get_job_status())["last_refusal"] is None
     assert workers.refusals == {}
