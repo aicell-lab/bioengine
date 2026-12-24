@@ -367,7 +367,7 @@ async def _blob_from_the_real_builder(auto_redeploy):
     )
     b._build_env_vars = MagicMock(return_value={})
     b._build_submit_runtime_env = MagicMock(return_value={"env_vars": {}})
-    b._resolve_authorized_users = MagicMock(return_value=["*"])
+    b._resolve_authorized_users = MagicMock(return_value={"*": ["*"]})
     b._translate_kwargs_keys = MagicMock(
         side_effect=lambda kwargs, *a, **k: dict(kwargs or {})
     )

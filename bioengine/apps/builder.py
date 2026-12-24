@@ -983,26 +983,24 @@ class AppBuilder:
         # token, since only the dates are kept. The token for the source ends after
         # 30 days, whatever the other one does.
         bioengine_uri = self._bioengine_gcs_uri()
-        made_of = {
-            "framework_id": framework_id(bioengine_uri),
-            "settings_fingerprint": settings_fingerprint(
-                application_kwargs=application_kwargs,
-                application_env_vars=application_env_vars,
-                disable_gpu=disable_gpu,
-                max_ongoing_requests=max_ongoing_requests,
-                proxy_memory_in_gb=proxy_memory_in_gb,
-                scaling=scaling or {},
-                resources=required_resources,
-                authorized_users={
-                    method: sorted(users)
-                    for method, users in effective_authorized_users.items()
-                },
-                auto_redeploy=auto_redeploy,
-                ice_servers=ice_servers,
-                debug=debug,
-            ),
-            "token_dates": self._dates_of_tokens(hypha_token),
-        }
+        framework = framework_id(bioengine_uri)
+        fingerprint = settings_fingerprint(
+            application_kwargs=application_kwargs,
+            application_env_vars=application_env_vars,
+            disable_gpu=disable_gpu,
+            max_ongoing_requests=max_ongoing_requests,
+            proxy_memory_in_gb=proxy_memory_in_gb,
+            scaling=scaling or {},
+            resources=required_resources,
+            authorized_users={
+                method: sorted(users)
+                for method, users in effective_authorized_users.items()
+            },
+            auto_redeploy=auto_redeploy,
+            ice_servers=ice_servers,
+            debug=debug,
+        )
+        dates_of_tokens = self._dates_of_tokens(hypha_token)
 
         # worker_workspace stamps the app with the Hypha workspace of the
         # worker that deployed it. On recovery after a worker restart,
@@ -1019,7 +1017,9 @@ class AppBuilder:
             "entry": entry_id,
             "spec_hash": spec_hash,
             "source_signature": source_signature,
-            **made_of,
+            "framework_id": framework,
+            "settings_fingerprint": fingerprint,
+            "token_dates": dates_of_tokens,
             "display_name": manifest["name"],
             "description": manifest["description"],
             # Carried so a worker adopting this app can tell it has a frontend
@@ -1073,7 +1073,9 @@ class AppBuilder:
         }
 
         metadata = {
-            **made_of,
+            "framework_id": framework,
+            "settings_fingerprint": fingerprint,
+            "token_dates": dates_of_tokens,
             "artifact_id": artifact_id,
             "name": manifest["name"],
             "description": manifest["description"],
