@@ -1849,6 +1849,8 @@ class BioEngineWorker:
                     "External-cluster mode: leaving deployed apps in place on the "
                     "shared Ray cluster so the next worker can recover them."
                 )
+                if self.apps_manager.app_claims:
+                    await self.apps_manager.app_claims.leave()
             else:
                 try:
                     admin_context = getattr(self, "_admin_context", None)

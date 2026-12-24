@@ -312,6 +312,14 @@ spec:
 
 See [Supplying the token](#supplying-the-token) for why the token is mounted rather than passed as `--token=$(HYPHA_TOKEN)`.
 
+### Replacing a worker
+
+During a rolling update the old and the new worker run side by side on the same Ray cluster. The worker that deploys an application last looks after it. The other one neither repairs nor replaces it, and its `get_app_status` names that worker in `handed_over_to`.
+
+- An app whose pinned version changes is interrupted once.
+- If the worker that looks after an app ends without a goodbye, the other one notices it after about two minutes. From then on it repairs the app if it breaks, with the version that it deployed itself.
+- Both workers need a version that knows this. In a roll from an older version, the old worker can still replace the app.
+
 ### Key parameters
 
 | Parameter | Default | Description |
