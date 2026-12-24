@@ -30,14 +30,18 @@ import errno
 import fnmatch
 import json
 import logging
+import math
 import os
 import shutil
+import socket
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 #: Excludes mirror v0.11.3's ``AppBuilder._PY_MODULES_EXCLUDES`` with one
 #: addition (``.dotfiles`` per user request) — the artifact carries everything,
@@ -180,6 +184,11 @@ def _sync_source_from_hypha(
     """
     remote = _list_source_files(files_url, version, token, logger)
 
+    # From here to the end of the sync, a replica that takes over from this one must not
+    # trust the marker of an earlier sync. Not before: without Hypha nothing has changed,
+    # and a waiting replica can start from what is on the disk.
+    snapshot_path.with_name(_VERSION_MARKER).unlink(missing_ok=True)
+
     snapshot: Dict[str, str] = {}
     if snapshot_path.exists():
         try:
@@ -214,7 +223,20 @@ def _sync_source_from_hypha(
     )
 
 
-#: A claim older than this is treated as abandoned. Generous on purpose: a slow first
+#: The file in the app directory that names what ``source/`` holds, after a full sync.
+_VERSION_MARKER = ".version"
+
+#: The holder of a claim renews its sign of life this often.
+_CLAIM_BEAT_S = 5
+#: A holder without a new sign of life for this long is taken for dead. A waiter measures
+#: it with its own clock. If the holder ran on the same machine, its process tells sooner.
+_CLAIM_SILENT_S = 60
+#: How often a waiter says in its log that it waits.
+_CLAIM_LOG_S = 60
+#: The file in the claim directory that says who holds it.
+_CLAIM_OWNER = "owner.json"
+#: A claim without an owner, as an older worker makes it, is treated as
+#: abandoned when it is older than this. Generous on purpose: a slow first
 #: sync of a large artifact over a loaded NFS mount is not a dead replica, and breaking a
 #: live claim is worse than waiting.
 _CLAIM_STALE_S = 900
@@ -280,7 +302,143 @@ def _wait_or_give_up(
     time.sleep(_CLAIM_POLL_S)
 
 
-def _acquire_claim(app_dir: Path, logger: logging.Logger) -> Tuple[Path, bool]:
+def _process_started(pid: int) -> Optional[str]:
+    """When a process of this machine started, "" if unknown, None if it has ended."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except OSError:
+        pass  # It runs under another user.
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+        return None if fields[0] in "ZX" else fields[19]
+    except (OSError, IndexError):
+        return ""
+
+
+def _machine() -> str:
+    """Where a process id means the same process: this boot and this container."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return f"{boot} {os.readlink('/proc/self/ns/pid')}"
+    except OSError:
+        return ""
+
+
+class _Claim:
+    """A claim that this process holds, with a thread that gives its signs of life.
+
+    It writes through a descriptor of the directory. So if another replica has taken this
+    process for dead and removed the claim, nothing of it ends up in the claim of the next
+    holder.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        self._owner = {
+            "token": uuid.uuid4().hex,
+            "machine": _machine(),
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "started": _process_started(os.getpid()),
+            "beat": 0,
+        }
+        self._released = threading.Event()
+        self._beat()
+        self._thread = threading.Thread(target=self._beat_on, daemon=True)
+        self._thread.start()
+
+    def _beat(self) -> None:
+        self._owner["beat"] += 1
+        new = f"{_CLAIM_OWNER}.new"
+        try:
+            descriptor = os.open(
+                new,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o644,
+                dir_fd=self._directory,
+            )
+            with open(descriptor, "w") as file:
+                json.dump(self._owner, file)
+            # A waiter reads the old file or the new one, never a part.
+            os.replace(
+                new,
+                _CLAIM_OWNER,
+                src_dir_fd=self._directory,
+                dst_dir_fd=self._directory,
+            )
+        except OSError:
+            pass  # The store may work again at the next one.
+
+    def _beat_on(self) -> None:
+        while not self._released.wait(_CLAIM_BEAT_S):
+            self._beat()
+
+    def release(self) -> None:
+        self._released.set()
+        self._thread.join()
+        try:
+            held, current = os.fstat(self._directory), self.path.stat()
+            if (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino):
+                _remove_claim(self.path, self._owner["token"])
+        finally:
+            os.close(self._directory)
+
+
+def _remove_claim(claim: Path, token: str) -> None:
+    """Remove a claim in one step, so that it never stands there without an owner."""
+    old = claim.with_name(f".claim-old-{token}")
+    claim.rename(old)
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def _owner_of(claim: Path) -> Optional[Dict[str, Any]]:
+    """Who holds a claim, or None if that is not known."""
+    try:
+        owner = json.loads((claim / _CLAIM_OWNER).read_text())
+        return owner if owner["token"] and owner["beat"] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _why_abandoned(owner: Dict[str, Any], silent_for: float) -> Optional[str]:
+    """Why the holder of a claim will not release it any more, None if it may."""
+    if owner["machine"] and owner["machine"] == _machine():
+        started = _process_started(owner["pid"])
+        if started is None or (started and started != owner["started"]):
+            return "that process has ended"
+    if silent_for > _CLAIM_SILENT_S:
+        return f"that process has given no sign of life for {silent_for:.0f}s"
+    return None
+
+
+def _break_claim(app_dir: Path, claim: Path, token: str) -> bool:
+    """Remove the claim of a dead holder. False if another replica is doing that.
+
+    Several replicas can see at the same moment that a holder is dead. The one that makes
+    the directory with the name of that claim removes it. A slower one either finds this
+    directory or, after it, the claim of the next holder, which it leaves alone.
+    """
+    breaker = app_dir / f".claim-breaker-{token}"
+    try:
+        breaker.mkdir()
+    except FileExistsError:
+        if _store_now(app_dir) - breaker.stat().st_mtime > _CLAIM_SILENT_S:
+            breaker.rmdir()  # That replica was stopped too.
+        return False
+    try:
+        owner = _owner_of(claim)
+        if owner is None or owner["token"] != token:
+            return False
+        _remove_claim(claim, token)
+        return True
+    finally:
+        breaker.rmdir()
+
+
+def _acquire_claim(app_dir: Path, logger: logging.Logger) -> Tuple[_Claim, bool]:
     """Serialise same-store source materialisation with an atomic directory create.
 
     Returns ``(claim, waited)``. ``waited`` is True when another replica held the claim
@@ -303,24 +461,44 @@ def _acquire_claim(app_dir: Path, logger: logging.Logger) -> Tuple[Path, bool]:
 
     Failure is LOUD — this raises rather than proceeding unclaimed.
 
-    One race is accepted rather than closed: two replicas can both judge the same claim
+    The holder says in the claim who it is, and gives a sign of life every few seconds. A
+    replica that is killed during its sync cannot release its claim, so the next one asks
+    whether that process still runs, or waits for its sign of life if it ran elsewhere.
+
+    For a claim without an owner only its age counts, and there
+    one race is accepted rather than closed: two replicas can both judge the same claim
     abandoned, and the second's ``rmdir`` can delete the *fresh* claim the first has just
     created, leaving two holders. It needs both to arrive inside the same few
     milliseconds after a claim has sat untouched past the staleness bound, and the
     consequence is the one the claim already tolerates on a first materialisation — two
     concurrent incremental syncs into one tree, which the snapshot makes convergent.
-    Closing it properly wants a claim whose identity can be checked before deletion (a
-    token file written into it, re-read after the rmdir), which is a larger change than
-    this fix should carry.
     """
     claim = app_dir / ".claim"
     deadline = time.monotonic() + _CLAIM_WAIT_S
     waited = False
+    since = time.monotonic()
+    said_at = -math.inf
+    last_beat, last_beat_at = None, since
+
+    def say(holder: str, until: str) -> None:
+        nonlocal said_at
+        if now - said_at >= _CLAIM_LOG_S:
+            said_at = now
+            logger.warning(
+                f"BioEngine: this replica has waited {now - since:.0f}s for the source "
+                f"of the app, which {holder} is downloading. It takes over {until}, and "
+                f"gives up after {_CLAIM_WAIT_S}s."
+            )
+
     while True:
         try:
             # NOT exist_ok=True: the collision IS the signal being waited on.
             claim.mkdir()
-            return claim, waited
+            try:
+                return _Claim(claim), waited
+            except OSError:
+                claim.rmdir()
+                raise
         except FileExistsError:
             # Someone else holds it. Record that, because it changes what the caller
             # is allowed to conclude from the version marker afterwards.
@@ -330,6 +508,32 @@ def _acquire_claim(app_dir: Path, logger: logging.Logger) -> Tuple[Path, bool]:
                 f"BioEngine: cannot create the source claim directory {claim}: {exc}. "
                 f"The replica refuses to materialise source without a claim."
             ) from exc
+
+        now = time.monotonic()
+        owner = _owner_of(claim)
+        if owner is not None:
+            beat = owner["token"], owner["beat"]
+            if beat != last_beat:
+                last_beat, last_beat_at = beat, now
+            holder = f"process {owner['pid']} on {owner['host']}"
+            abandoned = _why_abandoned(owner, now - last_beat_at)
+            failure = None
+            if abandoned:
+                try:
+                    if _break_claim(app_dir, claim, owner["token"]):
+                        logger.warning(
+                            f"BioEngine: took over the download of the app's source "
+                            f"from {holder}: {abandoned}"
+                        )
+                        continue
+                except OSError as exc:
+                    failure = exc
+            say(
+                holder,
+                f"when that process has ended or was silent for {_CLAIM_SILENT_S}s",
+            )
+            _wait_or_give_up(claim, deadline, now - since, failure)
+            continue
 
         # Every path from here back to the mkdir goes through _wait_or_give_up below.
         # An `except: continue` that skipped it span the loop with no sleep and no
@@ -367,6 +571,11 @@ def _acquire_claim(app_dir: Path, logger: logging.Logger) -> Tuple[Path, bool]:
                 # replica that is in fact unblocked.
             continue
 
+        say(
+            "another replica",
+            f"in about {_CLAIM_STALE_S - age:.0f}s, when the claim is "
+            f"{_CLAIM_STALE_S}s old",
+        )
         _wait_or_give_up(claim, deadline, age, None)
 
 
@@ -385,7 +594,7 @@ def _ensure_source(app_dir: Path, version: str, logger: logging.Logger) -> Path:
     store with no lock manager — see that function.
     """
     source = app_dir / "source"
-    version_marker = app_dir / ".version"
+    version_marker = app_dir / _VERSION_MARKER
     snapshot_path = app_dir / ".source_snapshot.json"
     app_dir.mkdir(parents=True, exist_ok=True)
 
@@ -451,12 +660,12 @@ def _ensure_source(app_dir: Path, version: str, logger: logging.Logger) -> Path:
         return source
     finally:
         try:
-            claim.rmdir()
+            claim.release()
         except OSError as exc:
-            # Leaving it behind would stall every later replica for _CLAIM_WAIT_S
-            # before the staleness check frees it, so say so rather than passing.
+            # Leaving it behind would stall the next replica until it sees that this
+            # process has ended, so say so rather than passing.
             logger.warning(
-                f"BioEngine: could not release the source claim {claim}: {exc}"
+                f"BioEngine: could not release the source claim {claim.path}: {exc}"
             )
 
 
