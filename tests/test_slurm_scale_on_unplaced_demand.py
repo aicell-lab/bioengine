@@ -44,6 +44,7 @@ def _scaler(pending_view):
     w.max_pending_workers = 4
     w.slurm_accounts = []
     w.refusals = {}
+    w.creation_shapes = {}
     w.last_scale_up_time = 0
     w.scale_up_cooldown = 60
     w.max_workers = 16

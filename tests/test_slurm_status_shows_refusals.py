@@ -9,6 +9,9 @@ The SLURM commands are stand-ins, the rest is the real code.
 
 import asyncio
 import os
+import re
+from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -358,6 +361,86 @@ async def test_a_request_slurm_never_accepts_does_not_delay_the_others(
         workers.submitted_shapes.clear()  # the job is gone once it is cancelled
         await _stop(workers)
     assert set(slurm.submitted()[before:]) == {"8"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requests", [(1, 2, 2), (2, 1, 2), (2, 2, 1)])
+async def test_a_queued_job_covers_only_requests_of_its_own_size(
+    tmp_path, slurm, clock, requests
+):
+    """SLURM takes one job with 2 GPUs at a time. One waits, the second is refused."""
+    workers = _workers(tmp_path)
+    asked = []
+
+    async def submit(script, delete_script):
+        gpus = int(re.search(r"#SBATCH --gpus=(\d+)", Path(script).read_text())[1])
+        asked.append(gpus)
+        if gpus == 2 and (2, 8, 16) in workers.submitted_shapes.values():
+            error = RuntimeError("sbatch")
+            error.stderr = REFUSED
+            raise error
+        return str(len(asked))
+
+    async def _get_jobs():
+        return {job: {"state": "PENDING"} for job in workers.submitted_shapes}
+
+    workers._submit_job, workers._get_jobs = submit, _get_jobs
+    try:
+        _ask_for(workers, 2, 2)
+        for turn in range(20):
+            if turn == 10:
+                _ask_for(workers, *requests)
+            await workers._check_scale_up()
+            await asyncio.sleep(0.05)
+            clock.value += 10
+        assert asked.count(1) == 1
+        assert list(workers.submitted_shapes.values()).count((2, 8, 16)) == 1
+    finally:
+        workers.submitted_shapes.clear()
+        await _stop(workers)
+
+
+BIG, SMALL = (2, 8, 16), (1, 8, 16)
+
+
+@pytest.mark.parametrize(
+    "requests, jobs, uncovered",
+    [
+        ([BIG, SMALL], [BIG], [SMALL]),
+        ([SMALL, BIG], [BIG], [SMALL]),
+        ([BIG, SMALL], [SMALL], [BIG]),
+        ([SMALL], [BIG], []),  # the request of the big job is gone
+        ([SMALL, SMALL], [BIG], [SMALL]),
+        ([BIG], [SMALL], [BIG]),
+    ],
+)
+def test_which_requests_have_a_job(requests, jobs, uncovered):
+    assert SlurmWorkers._without_a_job(requests, Counter(jobs)) == uncovered
+
+
+@pytest.mark.asyncio
+async def test_a_job_has_room_for_a_request_that_waits_after_a_refusal(
+    tmp_path, slurm, clock
+):
+    """Ray may give the node to that request as well, so its memory counts too."""
+    workers = _workers(tmp_path)
+    large, small = 100 * 1024**3, 1024**3
+    workers.ray_cluster.status["cluster"]["pending_resources"]["demands"] = [
+        {"required_resources": {"CPU": 1, "GPU": gpus, "memory": memory}}
+        for gpus, memory in ((1, small), (2, large))
+    ]
+    error = RuntimeError("sbatch")
+    error.stderr = REFUSED
+    workers._note_refusal(None, BIG, error)
+    made = []
+
+    async def add_worker(**kwargs):
+        made.append((kwargs["num_gpus"], kwargs["replica_memory"]))
+
+    workers._add_worker = add_worker
+    await workers._check_scale_up()
+    await asyncio.sleep(0)
+    assert made == [(1, large)]
 
 
 @pytest.mark.asyncio

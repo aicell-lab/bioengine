@@ -77,6 +77,7 @@ class _ServeSignalStub:
     serve_requests_total = 0.0
 
     _is_held = SlurmWorkers._is_held
+    _without_a_job = staticmethod(SlurmWorkers._without_a_job)
 
     async def _serve_replicas_by_node(self):
         node = getattr(self, "live_node", None)
@@ -165,6 +166,7 @@ class _Loop(_ServeSignalStub):
         self.max_pending_workers = 4  # what production ships
         self.slurm_accounts = []
         self.refusals = {}
+        self.creation_shapes = {}
         self.last_scale_up_time = 0
         self.scale_up_cooldown = 60
         self.max_workers = max_workers
@@ -666,6 +668,7 @@ class _Shaped(_ServeSignalStub):
         self.max_pending_workers = 4  # what production ships
         self.slurm_accounts = []
         self.refusals = {}
+        self.creation_shapes = {}
         self.last_scale_up_time = 0
         self.scale_up_cooldown = 0
         self.max_workers = 4

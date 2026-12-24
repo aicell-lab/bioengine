@@ -431,8 +431,17 @@ the application you redeploy, because the old and the new replica run side by si
 On a head that is exactly full, the new replica goes to a worker job. With the default of 0, only
 the proxy and replicas that ask for no CPU fit on the head.
 
-Ray books memory on the head up to 70 % of what the head's job may use. Set
-`--head-memory-in-gb` to change that.
+**Memory on the head.** Ray books at most 70 % of what the head's job may use for replicas, and
+uses 10 % as shared memory for the objects it passes between processes. Objects beyond that go to
+disk, into Ray's temporary directory, which must not be a memory file system. The rest is for Ray's
+own processes. `--head-memory-in-gb` and `--head-object-store-memory-in-gb` change the two values.
+
+**Memory in GPU jobs.** The same shares apply to `--default-num-cpus` times
+`--default-mem-in-gb-per-cpu`, so two replicas that together ask for more than 70 % of a job get
+two jobs. A job that is started for a larger replica offers what that one needs, up to the whole
+job. Once `--max-workers` jobs exist, no such job can be started: an application with more than
+70 % is then refused, even if a job is empty. More jobs, or larger ones, make room for it. A `--mem` or `--mem-per-cpu` in
+`--further-slurm-args` is not seen here.
 
 `--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
 the site's power policy is about to cancel is released regardless, also when that leaves fewer.
