@@ -22,6 +22,7 @@ from bioengine.apps.usage_ledger import (
     ledger_dir_for_app,
     read_usage,
 )
+from bioengine.utils.hypha_manager import calls_an_old_manager, follow_manager
 from bioengine.utils.registration_verdict import (
     RegistrationVerdict,
     is_definitive_absence,
@@ -1529,6 +1530,7 @@ class ProxyDeployment:
                         "client_id": self.client_id,
                     }
                 )
+                follow_manager(self.server)
                 connected_workspace = self.server["config"]["workspace"]
                 if connected_workspace != self.workspace:
                     raise _PermanentRegistrationError(
@@ -2255,6 +2257,19 @@ class ProxyDeployment:
             elif verdict is RegistrationVerdict.UNANSWERED:
                 self._probe_timeouts += 1
                 self._probe_timeouts_consecutive += 1
+                if self._probe_timeouts_consecutive >= 2 and calls_an_old_manager(
+                    self.server
+                ):
+                    # Not a slow server: nobody is there who could answer. The first
+                    # time it may still be the library that is at it.
+                    logger.warning(
+                        f"⚠️ The Hypha calls of '{self.application_id}' go to a manager "
+                        f"that is gone since the server was restarted; rebuilding the "
+                        f"client"
+                    )
+                    self._probe_timeouts_consecutive = 0
+                    self._connection_lost = True
+                    return
                 # Loud, and counted: this is the branch that does NOTHING, so
                 # without a running total a server that is permanently too slow
                 # to answer looks identical to a healthy one.

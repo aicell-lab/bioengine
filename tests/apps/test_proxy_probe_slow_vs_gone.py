@@ -175,6 +175,29 @@ async def test_repeated_timeouts_are_counted_and_do_not_escalate() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restarted", [True, False])
+async def test_only_a_restarted_server_that_never_answers_leads_to_a_rebuild(
+    monkeypatch, restarted
+) -> None:
+    """The same silence, from a slow server and from a manager that is gone."""
+    monkeypatch.setattr(pd_module, "calls_an_old_manager", lambda _server: restarted)
+    register = _RecordingRegister()
+    inst = _bare_proxy(
+        server=_RecordingServer(TimeoutError()), websocket_service_id="ws"
+    )
+    inst._register_services = register
+
+    await inst._maintenance_tick()
+    assert inst._connection_lost is False  # the library may be at it
+    inst._probe_due_at = 0.0
+    await inst._maintenance_tick()
+    assert inst._connection_lost is restarted
+    inst._probe_due_at = 0.0
+    await inst._maintenance_tick()
+    assert register.calls == ([False] if restarted else [])
+
+
+@pytest.mark.asyncio
 async def test_a_successful_probe_resets_the_consecutive_counter() -> None:
     server = _RecordingServer(asyncio.TimeoutError())
     inst = _bare_proxy(server=server, websocket_service_id="ws")
@@ -614,6 +637,8 @@ async def test_a_registration_alone_does_not_claim_success(caplog, monkeypatch) 
         async def register_service(self, service, **_kwargs):
             return {"id": "ws/me:app"}
 
+    followed = []
+
     async def connect(_config):
         return _Refusing(config={"workspace": "ws", "client_id": "me"})
 
@@ -621,6 +646,7 @@ async def test_a_registration_alone_does_not_claim_success(caplog, monkeypatch) 
         return None
 
     monkeypatch.setattr(pd_module, "connect_to_server", connect)
+    monkeypatch.setattr(pd_module, "follow_manager", followed.append)
     inst = _bare_proxy(
         workspace="ws",
         client_id="me",
@@ -635,6 +661,7 @@ async def test_a_registration_alone_does_not_claim_success(caplog, monkeypatch) 
     with _capture_proxy_logs(caplog):
         await inst._register_services()
     assert inst.websocket_service_id == "ws/me:app"
+    assert followed == [inst.server]  # its calls survive a restart of the server
     assert "Successfully connected" in caplog.text
     assert "Successfully registered WebSocket" not in caplog.text
 
