@@ -2436,7 +2436,7 @@ async def pushing_export(package_dir: Any, interval: float = 60.0):
     mark = folder / f"{_PUSHING}{uuid.uuid4().hex}"
     try:
         mark.touch()
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):  # another error is not "gone"
         yield False
         return
 
@@ -2455,10 +2455,11 @@ async def pushing_export(package_dir: Any, interval: float = 60.0):
             mark.unlink()
 
 
-def _is_being_pushed(folder: Path) -> bool:
+def _is_marked(folder: Path, mark: str) -> bool:
+    """Whether a live push or removal holds *folder*."""
     for name in os.listdir(folder):
-        if name.startswith(_PUSHING):
-            with contextlib.suppress(FileNotFoundError):  # that push just ended
+        if name.startswith(mark):
+            with contextlib.suppress(FileNotFoundError):  # it just ended
                 if time.time() - (folder / name).stat().st_mtime < STATUS_STALE_SECONDS:
                     return True
     return False
@@ -2468,7 +2469,7 @@ def _old_export_ids(folder: Path) -> List[str]:
     """The exports in *folder* that the rule above lets go."""
     ended = []
     for d in folder.iterdir():
-        if not EXPORT_ID_PATTERN.match(d.name):
+        if d.is_symlink() or not EXPORT_ID_PATTERN.match(d.name):
             continue
         rec = get_export(d.name)
         if rec.get("status") in ("PENDING", "BUILDING"):
@@ -2486,11 +2487,22 @@ def _old_export_ids(folder: Path) -> List[str]:
 
 def _remove_export_dir(folder: Path) -> bool:
     """Remove one export's folder, unless it is being pushed."""
-    if not folder.is_dir() or _is_being_pushed(folder):
+    # Never through a link: what it points to is not ours to delete.
+    if folder.is_symlink() or folder.parent.is_symlink() or not folder.is_dir():
         return False
-    (folder / _REMOVING).touch()
-    if _is_being_pushed(folder):
-        (folder / _REMOVING).unlink(missing_ok=True)
+    if _is_marked(folder, _PUSHING):
+        return False
+    try:
+        (folder / _REMOVING).touch(exist_ok=False)
+        first = True
+    except FileExistsError:
+        if _is_marked(folder, _REMOVING):
+            return False  # another removal is at work
+        first = False  # left by one that died: finish its work
+    if _is_marked(folder, _PUSHING):
+        # Only a mark of our own is lifted. Under another one files may be missing.
+        if first:
+            (folder / _REMOVING).unlink(missing_ok=True)
         return False
     # The mark goes last, and only when all the rest is gone: with some of the files
     # left and no mark, a push would send half a package.
@@ -2526,6 +2538,13 @@ def remove_old_export_dirs() -> List[str]:
             folder = session_dir(session_id) / "exports"
             if not folder.is_dir():
                 continue
+            for link in [folder, *folder.iterdir()]:
+                if link.is_symlink():
+                    print(
+                        f"[model-finetune] {link.name} of {session_id} is a link: "
+                        "the files behind it are never removed",
+                        flush=True,
+                    )
             for export_id in _old_export_ids(folder):
                 if _remove_export_dir(folder / export_id):
                     removed.append(export_id)

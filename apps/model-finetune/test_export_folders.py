@@ -325,6 +325,7 @@ async def test_an_INTERRUPTED_removal_is_finished_later_and_never_pushed(app):
     old = plant(app, "old", 9)
     plant(app, "new", 1)
     (old / ".removing").touch()  # the process that was removing it died here
+    os.utime(old / ".removing", (1.0, 1.0))
     with pytest.raises(RuntimeError, match="is gone"):
         await app.push("old")
     assert training.remove_old_export_dirs() == ["old"] and not old.exists()
@@ -371,22 +372,85 @@ async def test_ANOTHER_PROCESS_spares_an_export_that_is_being_pushed(app):
     assert clean_up_elsewhere() == ["old"]
 
 
+def push_at_the_second_look(monkeypatch):
+    """A push leaves its mark after a removal's first look and before its second."""
+    looks, real = [], training._is_marked
+
+    def _look(d, mark):
+        if mark == training._PUSHING:
+            looks.append(d.name)
+            if len(looks) == 2:
+                (d / ".pushing-x").touch()
+        return real(d, mark)
+
+    monkeypatch.setattr(training, "_is_marked", _look)
+
+
 async def test_a_push_that_starts_WHILE_the_folder_is_being_claimed(app, monkeypatch):
-    """The push leaves its mark after the first look and before the second."""
     old = plant(app, "old", 9)
     plant(app, "new", 1)
-    looks, real = [], training._is_being_pushed
-
-    def _look(d):
-        looks.append(d.name)
-        if len(looks) == 2:
-            (d / ".pushing-x").touch()
-        return real(d)
-
-    monkeypatch.setattr(training, "_is_being_pushed", _look)
+    push_at_the_second_look(monkeypatch)
     assert training.remove_old_export_dirs() == []
     assert (old / "package" / "rdf.yaml").exists()
     assert not (old / ".removing").exists(), "a later push must find it"
+
+
+async def test_the_mark_of_ANOTHER_removal_is_never_lifted(app, monkeypatch):
+    """Files may be missing already, so no later push may take the folder for whole."""
+    old = plant(app, "old", 9)
+    plant(app, "new", 1)
+    (old / ".removing").touch()
+    os.utime(old / ".removing", (1.0, 1.0))
+    push_at_the_second_look(monkeypatch)
+    assert training.remove_old_export_dirs() == []
+    assert (old / ".removing").exists()
+
+
+async def test_only_ONE_removal_works_on_a_folder(app):
+    old = plant(app, "old", 9)
+    plant(app, "new", 1)
+    (old / ".removing").touch()
+    assert training.remove_old_export_dirs() == []
+    assert (old / "package" / "rdf.yaml").exists() and (old / ".removing").exists()
+
+
+async def test_a_FULL_DISK_is_not_reported_as_a_removed_package(app, monkeypatch):
+    plant(app, "new", 1)
+    real = Path.touch
+
+    def _touch(self, *a, **k):
+        if self.name.startswith(".pushing"):
+            raise OSError(28, "No space left on device")
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "touch", _touch)
+    with pytest.raises(OSError, match="No space left"):
+        await app.push("new")
+
+
+@pytest.mark.parametrize("link", ["entry", "exports"])
+async def test_nothing_is_removed_THROUGH_A_LINK(app, link, tmp_path, capsys):
+    """Someone moved files to another disk and left a link."""
+    target = tmp_path / "elsewhere"
+    thing = target / "thing"
+    (thing / "sub").mkdir(parents=True)
+    (thing / "f").write_text("f")
+    (thing / "sub" / "f").write_text("f")
+    os.utime(thing, (1.0, 1.0))
+    exports = training.session_dir(app.sid) / "exports"
+    if link == "exports":
+        exports.symlink_to(target)
+    else:
+        old = plant(app, "old", 9)
+        plant(app, "new", 1)
+        (exports / "thing").symlink_to(thing)
+    removed = training.remove_old_export_dirs()
+    name = "exports" if link == "exports" else "thing"
+    assert f"{name} of {app.sid} is a link" in capsys.readouterr().out
+    assert not training.discard_export_dir(app.sid, "thing")
+    assert (thing / "f").exists() and (thing / "sub" / "f").exists()
+    assert not (thing / ".removing").exists()
+    assert removed == ([] if link == "exports" else ["old"])
 
 
 async def test_the_mark_of_a_push_that_DIED_does_not_keep_the_files(app):
@@ -441,12 +505,12 @@ async def test_ONE_BAD_ENTRY_does_not_stop_the_clean_up(app, bad, tmp_path, caps
         else:
             plant(app, "odd", 9, sid=first)
             (training.exports_root() / "odd.json").write_text(bad)
-            beside = plant(app, "beside", 9, sid=first)
-            plant(app, "newer", 8, sid=first)
+        beside = plant(app, "beside", 9, sid=first)
+        plant(app, "newer", 8, sid=first)
     old = plant(app, "old", 9)
     (rec,) = await app.done(await app.export("one"))
     assert rec["status"] == "READY" and not old.exists()
-    if bad in ("null", "[1]", "{"):
+    if bad != "link":
         assert not beside.exists(), "the others of the same run go too"
     if bad == "link":
         assert first in capsys.readouterr().out, "the run that was skipped is named"
