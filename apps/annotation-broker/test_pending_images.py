@@ -69,6 +69,14 @@ def test_a_page_the_broker_does_not_know_is_asked_to_send_its_list_AGAIN(p):
     assert p.sync(DS, "u1", PAGE, None, 2) is False
 
 
+@pytest.mark.parametrize(
+    "bad", ["short", "a" * 65, "page/00001", "page-00001\n", 7, None]
+)
+def test_a_page_id_of_another_form_is_refused(p, bad):
+    with pytest.raises(ValueError, match="provider_id"):
+        p.sync(DS, "u1", bad, ["a"], 0)
+
+
 def test_somebody_else_cannot_END_or_REPLACE_a_list_by_using_its_id(p):
     p.sync(DS, "u1", PAGE, ["a"], 0)
     p.sync(DS, "u2", PAGE, [], 1)
@@ -176,6 +184,9 @@ def test_the_NEXT_page_is_asked_when_the_first_one_does_not_deliver(p):
     p.request(DS, "x", "a", 0)
     asked = []
     for t in (0, pi.NEXT_PAGE_S - 1, pi.NEXT_PAGE_S, 2 * pi.NEXT_PAGE_S):
+        p.sync(DS, "u1", PAGE, None, t)
+        p.sync(DS, "u2", PAGE_2, None, t)
+        p.request(DS, "x", "a", t)
         told = {
             u: p.requested_of(DS, u, i, t) for u, i in (("u1", PAGE), ("u2", PAGE_2))
         }
@@ -207,9 +218,13 @@ def broker(monkeypatch, tmp_path):
     async def _image_manifest(a, dims=None, require_stem=None):
         """As the real one: kept, and read again when the image is missing."""
         kept = b._image_manifest_cache.get(a)
-        if kept is None or (require_stem and require_stem not in kept[1]):
+        if (
+            kept is None
+            or not core.is_cache_fresh(kept[0], ttl_s=bk.MANIFEST_CACHE_TTL_S)
+            or (require_stem and require_stem not in kept[1])
+        ):
             b.reads += 1
-            b._image_manifest_cache[a] = (0, dict(b.uploaded))
+            b._image_manifest_cache[a] = (bk.time.time(), dict(b.uploaded))
         return b._image_manifest_cache[a][1]
 
     async def _none(*_a, **_k):
@@ -365,19 +380,59 @@ async def test_WAITING_does_not_read_the_image_list_at_every_call(broker, monkey
     assert url["kind"] == "file"
 
 
+async def _by_set_role(b):
+    await b.set_role(DS, MANAGER, "annotator", context=as_(OWNER))
+
+
+async def _by_remove_user(b):
+    await b.remove_user(DS, MANAGER, context=as_(OWNER))
+
+
+async def _by_the_share_dialog(b):
+    await b.update_sharing(DS, remove=[MANAGER], context=as_(OWNER))
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "take_away", [_by_set_role, _by_remove_user, _by_the_share_dialog]
+)
 async def test_the_list_of_a_manager_who_is_REMOVED_ends_and_others_send_theirs_again(
-    broker,
+    broker, take_away
 ):
     await _mount(broker, stems=["patient-7"], user=MANAGER)
     await broker.sync_pending_images(DS, PAGE_2, ["x"], context=as_(OWNER))
-    await broker.set_role(DS, MANAGER, "annotator", context=as_(OWNER))
+    await take_away(broker)
     index = await broker.get_dataset_index(DS, context=as_(ANNOTATOR))
     assert index["pending_images"] == []
     with pytest.raises(PermissionError):
         await broker.sync_pending_images(DS, PAGE, None, context=as_(MANAGER))
     beat = await broker.sync_pending_images(DS, PAGE_2, None, context=as_(OWNER))
     assert beat["resend"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_change_that_takes_NO_manager_away_keeps_the_lists(broker):
+    await _mount(broker)
+    await broker.set_role(DS, STRANGER, "annotator", context=as_(OWNER))
+    await broker.update_sharing(DS, remove=[ANNOTATOR], context=as_(OWNER))
+    index = await broker.get_dataset_index(DS, context=as_(MANAGER))
+    assert len(index["pending_images"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_image_that_was_DELETED_does_not_count_as_uploaded_for_ever(
+    broker, monkeypatch
+):
+    monkeypatch.setattr(bk, "PENDING_CHECK_S", 5)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(bk.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(core.time, "time", lambda: clock["now"])
+    broker._image_manifest_cache[DS] = (1000.0, {"x": {"state": "local"}})
+    await _mount(broker)
+    clock["now"] += 61
+    await broker.sync_pending_images(DS, PAGE, None, context=as_(OWNER))
+    asked = await broker.request_pending_image(DS, "x", context=as_(ANNOTATOR))
+    assert asked["state"] == "pending"
 
 
 @pytest.mark.asyncio

@@ -826,8 +826,11 @@ class AnnotationBroker:
         cached = self._image_manifest_cache.get(artifact_id)
         now = time.time()
         if cached is not None and (
-            stem in cached[1]
-            or now - self._pending_checked.get(artifact_id, 0.0) < PENDING_CHECK_S
+            now - self._pending_checked.get(artifact_id, 0.0) < PENDING_CHECK_S
+            or (
+                stem in cached[1]
+                and core.is_cache_fresh(cached[0], ttl_s=MANIFEST_CACHE_TTL_S)
+            )
         ):
             return cached[1]
         self._pending_checked[artifact_id] = now
@@ -925,6 +928,20 @@ class AnnotationBroker:
                 )
                 await self._am.remove_file(artifact_id=artifact_id, file_path=missing)
                 prunes += 1
+
+    def _write_roles(
+        self, artifact_id: str, meta: Dict[str, Any], managers_before: List[Any]
+    ) -> Dict[str, Any]:
+        """Store a record whose roles were changed.
+
+        If somebody is no longer a manager, the lists of waiting images are
+        dropped: that person's page could not take its own back any more. The
+        pages of the others send theirs again with their next call.
+        """
+        meta = core.write_metadata(meta, root=STATE_ROOT)
+        if any(m not in (meta.get("managers") or []) for m in managers_before):
+            self._pending.forget_dataset(artifact_id)
+        return meta
 
     async def _apply_permissions(self, artifact_id: str, meta: Dict[str, Any]) -> None:
         """Mirror broker-metadata roles into the Hypha ACL.
@@ -1899,6 +1916,7 @@ class AnnotationBroker:
         changes returns the metadata without touching the artifact."""
         artifact_id = self._canonical_id(artifact_id)
         meta, _caller, caller_role = self._require_role(context, artifact_id, "manager")
+        managers_before = list(meta.get("managers") or [])
         # Omitted optional params arrive as pydantic FieldInfo (truthy!), not
         # None — the classic bioengine decorator trap. Normalize by type.
         add = add if isinstance(add, list) else []
@@ -1941,7 +1959,7 @@ class AnnotationBroker:
 
         if not changed:
             return meta
-        meta = core.write_metadata(meta, root=STATE_ROOT)
+        meta = self._write_roles(artifact_id, meta, managers_before)
         await self._apply_permissions(artifact_id, meta)
         return meta
 
@@ -1998,6 +2016,7 @@ class AnnotationBroker:
         remove the manager role (either direction)."""
         artifact_id = self._canonical_id(artifact_id)
         meta, _caller, caller_role = self._require_role(context, artifact_id, "manager")
+        managers_before = list(meta.get("managers") or [])
         if role not in core.ROLE_LIST_KEYS:
             raise ValueError(
                 f"Invalid role '{role}'; expected 'manager' or 'annotator'."
@@ -2009,9 +2028,7 @@ class AnnotationBroker:
 
         core.set_user_role(meta, user, role)
         core.remove_access_request(meta, user)
-        meta = core.write_metadata(meta, root=STATE_ROOT)
-        if target_role == "manager" and role != "manager":
-            self._pending.forget_dataset(artifact_id)
+        meta = self._write_roles(artifact_id, meta, managers_before)
         await self._apply_permissions(artifact_id, meta)
         return meta
 
@@ -2026,14 +2043,13 @@ class AnnotationBroker:
         owner may remove a manager."""
         artifact_id = self._canonical_id(artifact_id)
         meta, _caller, caller_role = self._require_role(context, artifact_id, "manager")
+        managers_before = list(meta.get("managers") or [])
         target_role = core.resolve_role(meta, user.get("id"), user.get("email"))
         if caller_role != "owner" and target_role == "manager":
             raise PermissionError("Only the dataset owner may remove a manager.")
 
         core.remove_user_role(meta, user)
-        meta = core.write_metadata(meta, root=STATE_ROOT)
-        if target_role == "manager":
-            self._pending.forget_dataset(artifact_id)
+        meta = self._write_roles(artifact_id, meta, managers_before)
         await self._apply_permissions(artifact_id, meta)
         return meta
 

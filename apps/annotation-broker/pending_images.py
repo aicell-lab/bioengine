@@ -31,12 +31,13 @@ FORGET_S = 12 * 3600.0
 REQUEST_S = 120.0
 #: If the page that was asked has not delivered after this long, another page
 #: that holds the image is asked.
-NEXT_PAGE_S = 40.0
+#: Long enough for a large image on a slow line.
+NEXT_PAGE_S = 90.0
 
 MAX_NAMES = 5000
 MAX_NAME_CHARS = 200
 #: Over all datasets, so that what is kept fits in memory whoever sends it:
-#: about 50 MB with names as long as they may be.
+#: about 40 MB of names as long as they may be, 105 MB if they are all emoji.
 MAX_NAMES_OF_USER = 20_000
 MAX_NAMES_TOTAL = 100_000
 #: Open pages with a mounted folder, per dataset.
