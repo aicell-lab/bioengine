@@ -130,6 +130,13 @@ agreement on a single run does not retire the problem.
       python3 -c 'import json,sys; f=json.load(sys.stdin)["node"]["fs"]; print(sys.argv[1], round(f["availableBytes"]/1e9,1), "GB free of", round(f["capacityBytes"]/1e9,1))' "$n"
   done
   ```
+  On KTH our user may not read `nodes/proxy`, so this is `Forbidden` there.
+  Read the disk inside the Ray pods instead, one on each node that Ray uses:
+  ```bash
+  for p in $(kubectl -n ray-cluster get pods -l ray.io/node-type -o name); do
+    echo "$p $(kubectl -n ray-cluster exec "$p" -- df -h --output=avail,size /tmp 2>/dev/null | tail -1)"
+  done
+  ```
   A node that gives no number was not read. That is not a node with room.
 - **Read the `values.yaml` comments before changing a value.** Both charts
   carry long, dated, measured rationales (liveness probe design, resource
