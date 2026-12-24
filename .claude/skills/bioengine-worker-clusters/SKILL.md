@@ -126,10 +126,8 @@ agreement on a single run does not retire the problem.
   KTH nodes are larger (320 GB, 175 GB or more free that day).
   ```bash
   for n in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
-    kubectl get --raw "/api/v1/nodes/$n/proxy/stats/summary" | python3 -c "
-  import json, sys
-  f = json.load(sys.stdin)['node']['fs']
-  print('$n', round(f['availableBytes'] / 1e9, 1), 'GB free of', round(f['capacityBytes'] / 1e9, 1))"
+    kubectl get --raw "/api/v1/nodes/$n/proxy/stats/summary" |
+      python3 -c 'import json,sys; f=json.load(sys.stdin)["node"]["fs"]; print(sys.argv[1], round(f["availableBytes"]/1e9,1), "GB free of", round(f["capacityBytes"]/1e9,1))' "$n"
   done
   ```
   A node that gives no number was not read. That is not a node with room.
