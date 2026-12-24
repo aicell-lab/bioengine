@@ -21,6 +21,10 @@ from tests.apps.test_service_id_registration_gate import APP_ID, _make_manager
 
 NO_ACCOUNT = "Invalid account or account/partition combination specified"
 REFUSED = f"sbatch: error: Batch job submission failed: {NO_ACCOUNT}"
+IMPOSSIBLE = (
+    "sbatch: error: Batch job submission failed: "
+    "Requested node configuration is not available"
+)
 SILENT = "Unable to contact slurm controller (connect failure)"
 
 
@@ -150,6 +154,8 @@ async def test_a_refused_job_is_shown_until_one_is_accepted(tmp_path, slurm, clo
         "time": clock.value,
         "reason": NO_ACCOUNT,
         "next_attempt": clock.value + 60,
+        "num_gpus": 1,
+        "num_cpus": 8,
     }
 
     slurm.sbatch()
@@ -269,13 +275,14 @@ async def test_a_refusal_on_one_account_does_not_delay_another(tmp_path, slurm, 
     slurm.sbatch(REFUSED, refused="first")
     workers = _workers(tmp_path, ["first", "second"])
     await _turn(workers)
-    clock.value += 61  # the usual break between two turns that submit
-    workers.refusals["first"]["next_attempt"] = clock.value + 60
+    assert (await workers.get_job_status())["last_refusal"]["reason"] == NO_ACCOUNT
+    clock.value += 10  # the next turn of the worker
     await _turn(workers)
 
     assert slurm.submitted() == ["first", "second"]
-    # The first account still has its refusal; the job of the second does not hide it.
-    assert workers._last_refusal()["reason"] == NO_ACCOUNT
+    # The job has come, so nothing waits. The first account keeps its wait all the same.
+    assert (await workers.get_job_status())["last_refusal"] is None
+    assert workers._choose_account({}, workers._worker_shape(1, 8, 16)) == "second"
     await _stop(workers)
 
 
@@ -295,7 +302,88 @@ async def test_a_silent_slurm_does_not_send_jobs_to_the_next_account(
     slurm.sbatch()
     await _turn(workers)
     assert slurm.submitted() == ["first", "first"]
+    assert (await workers.get_job_status())["last_refusal"] is None
     await _stop(workers)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_shows_that_slurm_is_not_silent_any_more(
+    tmp_path, slurm, clock
+):
+    slurm.sbatch(f"sbatch: error: Batch job submission failed: {SILENT}")
+    workers = _workers(tmp_path, ["first", "second"])
+    await _turn(workers)
+    slurm.sbatch(REFUSED, refused="first")
+    for seconds in (61, 10):
+        clock.value += seconds
+        await _turn(workers)
+    assert slurm.submitted() == ["first", "first", "second"]
+    assert None not in workers.refusals
+    await _stop(workers)
+
+
+def _ask_for(workers, *gpus):
+    workers.ray_cluster.status["cluster"]["pending_resources"]["demands"] = [
+        {"required_resources": {"CPU": 1, "GPU": count}} for count in gpus
+    ]
+
+
+def _only_small_jobs(slurm):
+    """SLURM has no node with 8 GPUs. Records the GPUs instead of the account."""
+    slurm._command(
+        "sbatch",
+        'gpus=$(sed -n "s/^ *#SBATCH --gpus=//p" "$1")\n'
+        f"echo $gpus >> {slurm.accounts}\n"
+        f'if [ "$gpus" = 8 ]; then echo "{IMPOSSIBLE}" >&2; exit 1; fi\n'
+        f'echo "Submitted batch job $(wc -l < {slurm.accounts})"',
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_request_slurm_never_accepts_does_not_delay_the_others(
+    tmp_path, slurm, clock
+):
+    _only_small_jobs(slurm)
+    workers = _workers(tmp_path)
+    _ask_for(workers, 8)
+    for _ in range(100):
+        await _turn(workers)
+        clock.value += 10
+    assert set(slurm.submitted()) == {"8"}
+
+    async def _get_jobs():
+        return {job: {"state": "PENDING"} for job in workers.submitted_shapes}
+
+    workers._get_jobs = _get_jobs
+    _ask_for(workers, 8, 1)
+    await _turn(workers)
+    assert slurm.submitted()[-1] == "1"
+    refusal = (await workers.get_job_status())["last_refusal"]
+    assert refusal["num_gpus"] == 8 and "not available" in refusal["reason"]
+
+    # Later attempts are for the refused request. The other has its job already.
+    before = len(slurm.submitted())
+    for _ in range(200):
+        await workers._check_scale_up()
+        while sum(not task.done() for task in workers.worker_creation_tasks) > 1:
+            await asyncio.sleep(0.01)
+        clock.value += 10
+    assert set(slurm.submitted()[before:]) == {"8"}
+    workers.submitted_shapes.clear()  # the job is gone once it is cancelled
+    await _stop(workers)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_is_forgotten_when_nothing_asks_any_more(
+    tmp_path, slurm, clock
+):
+    workers = _workers(tmp_path)
+    await _turn(workers)
+    clock.value += 60 + 599
+    assert (await workers.get_job_status())["last_refusal"]
+    clock.value += 1
+    assert (await workers.get_job_status())["last_refusal"] is None
+    assert workers.refusals == {}
 
 
 @pytest.mark.asyncio
@@ -320,7 +408,7 @@ async def test_the_scaler_reads_a_failed_queue_as_before(tmp_path, slurm):
 
     # No job is known to be stuck, so nothing spills to the second account.
     assert await workers._jobs_past_overflow() == {"first": []}
-    assert await workers._choose_account() == "first"
+    assert workers._choose_account({"first": []}) == "first"
 
     # No job age is known, so the age is counted from when the worker saw the node.
     workers.gpu_min_power_watts = 90.0
@@ -348,12 +436,22 @@ def test_nothing_is_said_when_nothing_is_known(jobs):
 
 def test_the_message_names_what_the_worker_waits_for():
     job = {"job_id": "41", "state": "PENDING", "reason": "(Priority)"}
-    refusal = {"time": 0, "reason": NO_ACCOUNT, "next_attempt": 120}
+    refusal = {
+        "time": 0,
+        "reason": NO_ACCOUNT,
+        "next_attempt": 4_000_000_000,
+        "num_gpus": 8,
+        "num_cpus": 2,
+    }
 
     note = slurm_wait_note(_jobs(queued=[job], last_refusal=refusal))
     assert "wait to start: 41 (Priority)." in note
-    assert f"did not accept a job at 1970-01-01 00:00 UTC: {NO_ACCOUNT}." in note
-    assert "at 1970-01-01 00:02 UTC or later" in note
+    assert "a job with 8 GPU(s) and 2 CPU(s) at 1970-01-01 00:00 UTC: " in note
+    assert (
+        f"{NO_ACCOUNT}. The next attempt is at 2096-10-02 07:06 UTC or later." in note
+    )
+    refusal["next_attempt"] = 120
+    assert "is due now." in slurm_wait_note(_jobs(last_refusal=refusal))
     assert "cannot be read" in slurm_wait_note(_jobs(error=SILENT))
 
 

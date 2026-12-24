@@ -379,7 +379,7 @@ The message of a deploying application, and `ray_cluster.slurm_jobs` in the work
 
 - `queued`: jobs that wait, with SLURM's reason, such as `(Priority)`.
 - `other`: jobs in a rare state, such as `SUSPENDED`.
-- `last_refusal`: SLURM did not accept a job. The worker tries again after 1, 2, 4 and 8 minutes, then every 10 minutes. With `--slurm-accounts` it tries the next account at once.
+- `last_refusal`: SLURM did not accept a job. The worker tries the same resources again after 1, 2, 4 and 8 minutes, then every 10 minutes; requests for other resources do not wait. With `--slurm-accounts` it tries the next account within seconds.
 - `error`: the queue could not be read. The lists are empty then, although jobs may exist.
 
 Reasons are given in SLURM's own words. A text that is not SLURM's own, such as one from a site plugin, can name accounts or paths, so it is only in the worker's log.

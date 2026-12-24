@@ -229,9 +229,11 @@ def slurm_wait_note(jobs: Optional[Dict[str, Any]]) -> str:
             time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(refusal[key]))
             for key in ("time", "next_attempt")
         )
+        due = refusal["next_attempt"] <= time.time()
         notes.append(
-            f"SLURM did not accept a job at {at}: {refusal['reason']}. "
-            f"The next attempt is at {again} or later."
+            f"SLURM did not accept a job with {refusal['num_gpus']} GPU(s) and "
+            f"{refusal['num_cpus']} CPU(s) at {at}: {refusal['reason']}. "
+            f"The next attempt is {'due now' if due else f'at {again} or later'}."
         )
     return " ".join(notes)
 

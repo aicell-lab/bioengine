@@ -860,7 +860,7 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
             self.submitted_shapes = {}
             self.worker_creation_tasks = set()
             self.submitted_accounts = {}
-            self.refusals = {}
+            self._note_accepted = lambda account, shape: None
 
         _worker_shape = staticmethod(SlurmWorkers._worker_shape)
         _cancel_given_up_job = SlurmWorkers._cancel_given_up_job
@@ -1047,7 +1047,7 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
             self.further_slurm_args = ""
             self.worker_creation_tasks = set()
             self.submitted_accounts = {}
-            self.refusals = {}
+            self._note_accepted = lambda account, shape: None
             # Two stale pairings and one that SLURM still lists.
             self.submitted_shapes = {
                 "dead-1": GPU_SHAPE,

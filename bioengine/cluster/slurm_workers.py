@@ -55,6 +55,7 @@ SERVE_REQUEST_COUNTER_METRIC = "ray_serve_deployment_request_counter_total"
 SERVE_COUNTER_PROBE_TIMEOUT_SECONDS = 15
 
 # Waits after a job that SLURM refused: 1, 2, 4, 8 minutes, then 10 each time.
+# A refusal is forgotten when 10 more minutes pass without another attempt.
 REFUSAL_WAIT_SECONDS = 60
 REFUSAL_WAIT_MAX_SECONDS = 600
 
@@ -665,8 +666,9 @@ class SlurmWorkers:
         #: shape -> whether this brake has already been announced at INFO.
         self.shape_backoff_logged = {}
 
-        # Jobs that SLURM refused, by account (None without ``slurm_accounts``).
-        self.refusals: Dict[Optional[str], Dict[str, Any]] = {}
+        # Jobs that SLURM refused, by (account, shape). The key None is for a SLURM
+        # that did not answer, which holds back every job.
+        self.refusals: Dict[Optional[tuple], Dict[str, Any]] = {}
 
     @staticmethod
     def _derive_job_name(worker_workspace_dir: Union[str, Path]) -> str:
@@ -1281,14 +1283,15 @@ class SlurmWorkers:
             )
 
             # Submit the job
+            shape = self._worker_shape(num_gpus, num_cpus, mem_in_gb_per_cpu)
             try:
                 submitted_job_id = await self._submit_job(
                     sbatch_script, delete_script=True
                 )
             except Exception as e:
-                self._note_refusal(account, e)
+                self._note_refusal(account, shape, e)
                 raise
-            self.refusals.pop(account, None)
+            self._note_accepted(account, shape)
             # Remember what this job was asked for. This is the only point
             # where the job id and the shape are both known, and
             # ``_note_gpu_release`` needs the pairing to aim a GPU-churn brake
@@ -1296,9 +1299,7 @@ class SlurmWorkers:
             # happened to be submitted last.
             if account:
                 self.submitted_accounts[submitted_job_id] = account
-            self.submitted_shapes[submitted_job_id] = self._worker_shape(
-                num_gpus, num_cpus, mem_in_gb_per_cpu
-            )
+            self.submitted_shapes[submitted_job_id] = shape
             self.logger.info(
                 f"Worker job submitted successfully. Worker & Job ID: {submitted_job_id}, Resources: {num_gpus} GPU(s), "
                 f"{num_cpus} CPU(s), {mem_in_gb_per_cpu}G mem/CPU, {time_limit} time limit"
@@ -1634,6 +1635,29 @@ class SlurmWorkers:
             )
             return
 
+        if len(chosen) <= covering:
+            return
+
+        # Which account takes which shape. A shape that SLURM refused waits without
+        # holding back the others.
+        accounts = {self._worker_shape(*requested): None for requested in chosen}
+        if self.slurm_accounts:
+            if stuck is None:
+                stuck = await self._jobs_past_overflow()
+            for shape in accounts:
+                accounts[shape] = self._choose_account(stuck, shape)
+        ready = {
+            shape
+            for shape, account in accounts.items()
+            if (account or not self.slurm_accounts)
+            and not self._is_held(account, shape)
+        }
+        chosen = [r for r in chosen if self._worker_shape(*r) in ready]
+        # The jobs being started do not cover a request that was refused, so such a
+        # request goes to the end of the list, behind the ones they do cover.
+        refused = {k[1] for k, r in self.refusals.items() if k and not r["served"]}
+        chosen.sort(key=lambda requested: self._worker_shape(*requested) in refused)
+
         # One job per pending request, in parallel. A request stays pending
         # until the node submitted for it joins Ray, so the jobs already being
         # started cover the first ``covering`` of them; only the rest are new.
@@ -1647,20 +1671,14 @@ class SlurmWorkers:
         if n_submit <= 0:
             return
 
-        account = await self._choose_account(stuck) if self.slurm_accounts else None
-        if self._is_held(None) or (self.slurm_accounts and account is None):
-            refusal = self._last_refusal()
-            self.logger.debug(
-                f"No new job for another {refusal['next_attempt'] - current_time:.0f}s, "
-                f"because SLURM refused the last one: {refusal['reason']}"
-            )
-            return
-
         # Update last scale up time
         self.last_scale_up_time = current_time
         for slot, (num_gpus, num_cpus, mem_in_gb_per_cpu) in enumerate(
             chosen[covering:][:n_submit], start=covering + 1
         ):
+            account = accounts[
+                self._worker_shape(num_gpus, num_cpus, mem_in_gb_per_cpu)
+            ]
             self.logger.info(
                 f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to "
                 f"pending resources ({slot} of at most "
@@ -1680,41 +1698,77 @@ class SlurmWorkers:
             )
             self.worker_creation_tasks.add(task)
 
-    def _note_refusal(self, account: Optional[str], error: Exception) -> None:
-        """Wait longer after each job that SLURM refused, per account."""
-        stderr = getattr(error, "stderr", None) or ""
-        reason = slurm_error_reason(stderr) or (
-            "sbatch did not accept the job; the log of the worker says why"
-        )
-        # A silent SLURM is no fault of one account, and another one would not help.
-        silent = any(text in stderr for text in SLURM_IS_SILENT)
-        now = time.time()
-        for name in (self.slurm_accounts or [None]) if silent else [account]:
-            last = self.refusals.get(name)
-            if last and now < last["next_attempt"]:
-                continue  # Submitted in the same turn as the job that was counted.
-            count = last["count"] + 1 if last else 1
-            wait = min(
-                REFUSAL_WAIT_SECONDS * 2 ** min(count - 1, 10), REFUSAL_WAIT_MAX_SECONDS
-            )
-            self.refusals[name] = {
-                "count": count,
-                "time": now,
-                "reason": reason,
-                "next_attempt": now + wait,
-            }
+    def _note_refusal(
+        self, account: Optional[str], shape: tuple, error: Exception
+    ) -> None:
+        """Wait longer after each refusal of the same resources on the same account.
 
-    def _is_held(self, account: Optional[str]) -> bool:
-        """Whether SLURM refused a job of this account and the wait is not over."""
-        refusal = self.refusals.get(account)
-        return refusal is not None and time.time() < refusal["next_attempt"]
+        Per shape too, because one request that no node can hold would otherwise delay
+        all others.
+        """
+        self._drop_old_refusals()
+        stderr = getattr(error, "stderr", None) or ""
+        # A silent SLURM is no fault of one account or shape: no other would help.
+        silent = any(text in stderr for text in SLURM_IS_SILENT)
+        if not silent:
+            self.refusals.pop(None, None)
+        key = None if silent else (account, shape)
+        now = time.time()
+        last = self.refusals.get(key)
+        if last and now < last["next_attempt"]:
+            return  # Submitted in the same turn as the job that was counted.
+        count = last["count"] + 1 if last else 1
+        wait = min(
+            REFUSAL_WAIT_SECONDS * 2 ** min(count - 1, 10), REFUSAL_WAIT_MAX_SECONDS
+        )
+        self.refusals[key] = {
+            "count": count,
+            "served": False,
+            "time": now,
+            "reason": slurm_error_reason(stderr)
+            or "sbatch did not accept the job; the log of the worker says why",
+            "next_attempt": now + wait,
+            "num_gpus": shape[0],
+            "num_cpus": shape[1],
+        }
+        if not all(
+            self._is_held(name, shape) for name in self.slurm_accounts or [None]
+        ):
+            # Nothing was submitted, so the next account need not wait either.
+            self.last_scale_up_time = 0
+
+    def _note_accepted(self, account: Optional[str], shape: tuple) -> None:
+        """End the waits that an accepted job has proven wrong."""
+        self.refusals.pop(None, None)
+        self.refusals.pop((account, shape), None)
+        # Another account that refused this shape keeps its wait, but it is no longer
+        # the reason why no job comes.
+        for key, refusal in self.refusals.items():
+            if key[1] == shape:
+                refusal["served"] = True
+
+    def _drop_old_refusals(self) -> None:
+        """Forget a refusal when nothing asks for the same resources any more."""
+        now = time.time()
+        self.refusals = {
+            key: refusal
+            for key, refusal in self.refusals.items()
+            if now < refusal["next_attempt"] + REFUSAL_WAIT_MAX_SECONDS
+        }
+
+    def _is_held(self, account: Optional[str], shape: Optional[tuple]) -> bool:
+        """Whether a job of this shape has to wait on this account after a refusal."""
+        refusals = (self.refusals.get(None), self.refusals.get((account, shape)))
+        return any(r and time.time() < r["next_attempt"] for r in refusals)
 
     def _last_refusal(self) -> Optional[Dict[str, Any]]:
-        """The newest refusal that no accepted job of the same account has followed."""
-        if not self.refusals:
+        """The newest refusal of resources that no account has accepted since."""
+        self._drop_old_refusals()
+        refusals = [r for r in self.refusals.values() if not r["served"]]
+        if not refusals:
             return None
-        last = max(self.refusals.values(), key=lambda refusal: refusal["time"])
-        return {key: last[key] for key in ("time", "reason", "next_attempt")}
+        last = max(refusals, key=lambda refusal: refusal["time"])
+        return {key: last[key] for key in last if key not in ("count", "served")}
 
     async def _jobs_past_overflow(self) -> Dict[str, List[str]]:
         """This worker's queued jobs that have waited past
@@ -1742,23 +1796,22 @@ class SlurmWorkers:
             for account in self.slurm_accounts[:-1]
         }
 
-    async def _choose_account(
-        self, stuck: Optional[Dict[str, List[str]]] = None
+    def _choose_account(
+        self, stuck: Dict[str, List[str]], shape: Optional[tuple] = None
     ) -> Optional[str]:
         """Pick the account for the next worker job from ``slurm_accounts``.
 
         The first account, unless one of this worker's jobs has waited on it for
-        longer than ``account_overflow_after_seconds`` or SLURM refused the last
-        one; then the next, and so on, ending at the last. None if SLURM refused
-        the last one there as well and its wait is not over.
+        longer than ``account_overflow_after_seconds`` or SLURM refused the same
+        shape there; then the next, and so on, ending at the last. None if the
+        last one has to wait after a refusal as well.
 
         Args:
-            stuck: The result of ``_jobs_past_overflow``, read now if not given
+            stuck: The result of ``_jobs_past_overflow``
+            shape: What the job asks for, see ``_worker_shape``
         """
-        if stuck is None:
-            stuck = await self._jobs_past_overflow()
         for account in self.slurm_accounts[:-1]:
-            if self._is_held(account):
+            if self._is_held(account, shape):
                 continue
             if not stuck.get(account):
                 return account
@@ -1768,7 +1821,7 @@ class SlurmWorkers:
                 "next account"
             )
         last = self.slurm_accounts[-1]
-        return None if self._is_held(last) else last
+        return None if self._is_held(last, shape) else last
 
     async def _check_is_idle(self, node_resources: Dict) -> bool:
         """
@@ -2910,9 +2963,11 @@ class SlurmWorkers:
 
         - **error** (str or ``None``): why the queue could not be read. The lists are
           empty then, which says nothing about the jobs.
-        - **last_refusal** (or ``None``): ``time`` (epoch s), ``reason`` and
-          ``next_attempt`` (epoch s) of the last job that SLURM did not accept, until
-          it accepts one.
+        - **last_refusal** (or ``None``): the last job that SLURM did not accept:
+          ``time`` (epoch s), ``reason``, ``next_attempt`` (epoch s, the earliest
+          one), ``num_gpus``, ``num_cpus``. It ends when a job with the same resources
+          is accepted on any account, or 10 minutes after ``next_attempt`` if nothing
+          asked for them again.
 
         All durations are accurate to the second, but the UI should round to
         the minute when displaying — per-second updates would be churny.
