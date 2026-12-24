@@ -409,14 +409,6 @@ class AppBuilder:
             kwargs["include_gitignore"] = False
         return get_uri_for_directory(bioengine_dir, **kwargs)
 
-    @staticmethod
-    def _dates_of_tokens(hypha_token: Optional[str]) -> Optional[Tuple[float, float]]:
-        """When the first token of an application was issued and when one ends."""
-        dates = token_dates(hypha_token)
-        if dates is None:
-            return None
-        return dates[0], min(dates[1], time.time() + _DOWNLOAD_TOKEN_TTL_SECONDS)
-
     def _build_submit_runtime_env(
         self,
         env_vars: Dict[str, str],
@@ -999,8 +991,12 @@ class AppBuilder:
             auto_redeploy=auto_redeploy,
             ice_servers=ice_servers,
             debug=debug,
+            hypha_server=self.server_url,
+            data_server=self.data_server_url,
         )
-        dates_of_tokens = self._dates_of_tokens(hypha_token)
+        dates_of_tokens = token_dates(
+            hypha_token, time.time() + _DOWNLOAD_TOKEN_TTL_SECONDS
+        )
 
         # worker_workspace stamps the app with the Hypha workspace of the
         # worker that deployed it. On recovery after a worker restart,

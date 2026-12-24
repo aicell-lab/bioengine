@@ -110,6 +110,18 @@ async def test_a_former_process_of_the_same_worker_is_not_another_worker(store):
     assert await after.of_another_worker("app") is None
 
 
+async def test_a_newer_process_under_the_same_name_is_another_worker(store):
+    """Two workers can have one fixed client id while one of them is replaced."""
+    old, new = _claims("same"), _claims("same")
+    await old.claim("app", "deploy", "1")
+    await new.claim("app", "deploy", "2")
+    assert (await old.of_another_worker("app"))["version"] == "2"
+    assert await new.of_another_worker("app") is None
+    # What the old one does after the start of the new one is no former claim.
+    await old.claim("app", "deploy", "3")
+    assert (await new.of_another_worker("app"))["version"] == "3"
+
+
 async def test_apps_and_workspaces_are_kept_apart(store):
     old = _claims("old")
     await _claims("new").claim("app-2", "deploy")

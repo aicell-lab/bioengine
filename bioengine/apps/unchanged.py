@@ -61,25 +61,40 @@ def framework_id(package_uri: str) -> str:
     return f"{__version__} {package_uri} ray-{ray.__version__}"
 
 
-def token_dates(token: Optional[str]) -> Optional[Tuple[float, float]]:
-    """When a token was issued and when it ends, read without checking its signature."""
+def token_dates(
+    token: Optional[str], other_tokens_end: float
+) -> Optional[Tuple[float, float]]:
+    """When the tokens of an application have to be renewed, and when the first ends.
+
+    Args:
+        token: Its Hypha token, read without checking the signature
+        other_tokens_end: When those end that are made now, at the deployment
+
+    Returns:
+        None if the token does not say when it was issued and when it ends
+    """
     try:
         payload = token.split(".")[1]
         claims = json.loads(
             base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
         )
-        return float(claims["iat"]), float(claims["exp"])
+        lives = [
+            (float(claims["iat"]), float(claims["exp"])),
+            (time.time(), other_tokens_end),
+        ]
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         return None
+    renewals = [
+        issued + (ends - issued) * TOKEN_RENEW_AFTER_FRACTION for issued, ends in lives
+    ]
+    return min(renewals), min(ends for _, ends in lives)
 
 
 def token_renewal_is_due(dates: Any, now: Optional[float] = None) -> bool:
-    """Whether two thirds of the life of a token are over. True if it is not known."""
+    """Whether the tokens have to be renewed. True if that is not known."""
     try:
-        issued, ends = dates
-        return (time.time() if now is None else now) >= issued + (
-            ends - issued
-        ) * TOKEN_RENEW_AFTER_FRACTION
+        renewal, _ = dates
+        return (time.time() if now is None else now) >= renewal
     except (TypeError, ValueError):
         return True
 
@@ -104,5 +119,5 @@ def what_changed(running: Dict[str, Any], wanted: Dict[str, Any]) -> Optional[st
         if old != new:
             return f"it differs in its {name}"
     if token_renewal_is_due(running.get("token_dates")):
-        return "its token has to be renewed"
+        return "its tokens have to be renewed"
     return None

@@ -16,7 +16,7 @@ import logging
 import math
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ray.experimental import internal_kv
 
@@ -46,6 +46,8 @@ class AppClaims:
         self.workspace = ""
         self.client_id = ""
         self._beats = 0
+        # The claims that a former process under this client id has left.
+        self._former_claims: Optional[Set[bytes]] = None
         self._store_failing = False
         # instance -> (its last sign of life, when this worker first saw that one)
         self._seen: Dict[str, Tuple[Optional[bytes], float]] = {}
@@ -71,6 +73,7 @@ class AppClaims:
 
     async def beat(self) -> None:
         """Give a sign of life."""
+        await self._note_former_claims()
         self._beats += 1
         await self._store(self._put_beat, str(self._beats).encode())
 
@@ -127,21 +130,38 @@ class AppClaims:
         Returns what it claimed, and in ``silent_for`` the seconds since its last sign of
         life. That is ``inf`` for a worker that has said that it ends.
         """
+        await self._note_former_claims()
         worked, claim = await self._store(
             self._last_claim, self._prefix(application_id)
         )
         if not worked or claim is None or claim["instance"] == self.instance:
             return None
-        if claim["client_id"] == self.client_id:
-            return None  # A former process of this worker, which is gone.
         worked, beat = await self._store(self._last_beat, claim["instance"])
         if not worked:
             return None
         claim["silent_for"] = self._silent_for(claim["instance"], beat)
         return claim
 
+    async def _note_former_claims(self) -> None:
+        """Before the first look or claim. A later claim is from a process beside this."""
+        if self._former_claims is None:
+            _, former = await self._store(self._claims_of_this_client)
+            self._former_claims = former or set()
+
+    def _claims_of_this_client(self) -> Set[bytes]:
+        return {
+            key
+            for key in self._claims(b"claim/")
+            if json.loads(
+                internal_kv._internal_kv_get(key, namespace=_NAMESPACE) or b"{}"
+            ).get("client_id")
+            == self.client_id
+        }
+
     def _last_claim(self, prefix: bytes) -> Optional[Dict[str, Any]]:
         keys = self._claims(prefix)
+        if keys and keys[-1] in self._former_claims:
+            return None
         value = keys and internal_kv._internal_kv_get(keys[-1], namespace=_NAMESPACE)
         return json.loads(value) if value else None
 

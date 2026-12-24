@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import bioengine.apps.manager as manager_module
 import bioengine.apps.unchanged as module
 from bioengine.apps.manager import AppsManager
 from bioengine.apps.unchanged import (
@@ -93,14 +94,34 @@ def test_the_framework_is_the_version_the_code_and_ray(monkeypatch):
 
 @pytest.mark.parametrize("token", [None, "", "abc", "a.b.c", "a.e30.c"])
 def test_a_token_without_dates_is_due(token):
-    assert token_dates(token) is None
-    assert token_renewal_is_due(token_dates(token))
+    assert token_dates(token, 5.0) is None
+    assert token_renewal_is_due(token_dates(token, 5.0))
 
 
-def test_a_token_is_renewed_after_two_thirds_of_its_life():
-    dates = token_dates(_token(1000, 1000 + 30 * DAY))
-    assert not token_renewal_is_due(dates, now=1000 + 20 * DAY - 1)
-    assert token_renewal_is_due(dates, now=1000 + 20 * DAY)
+def test_tokens_are_renewed_after_two_thirds_of_their_life(monkeypatch):
+    now = 1000 * DAY
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: now))
+    dates = token_dates(_token(now, now + 30 * DAY), now + 30 * DAY)
+    assert dates == (now + 20 * DAY, now + 30 * DAY)
+    assert not token_renewal_is_due(dates, now=now + 20 * DAY - 1)
+    assert token_renewal_is_due(dates, now=now + 20 * DAY)
+
+
+@pytest.mark.parametrize(
+    "issued, ends, renewal, end",
+    [
+        (-61, 304, 20, 30),  # a year, long since issued: the other token is first
+        (-10, 20, 10, 20),  # older than the deployment
+        (0, 3, 2, 3),
+    ],
+)
+def test_the_first_of_two_tokens_decides(monkeypatch, issued, ends, renewal, end):
+    now = 1000 * DAY
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: now))
+    token = _token(now + issued * DAY, now + ends * DAY)
+    renew_at, ends_at = token_dates(token, now + 30 * DAY)
+    assert renew_at == pytest.approx(now + renewal * DAY)
+    assert ends_at == now + end * DAY
 
 
 def _made_of(**changes):
@@ -111,7 +132,7 @@ def _made_of(**changes):
         "source_signature": "s",
         "framework_id": "f",
         "settings_fingerprint": "p",
-        "token_dates": (now, now + 30 * DAY),
+        "token_dates": (now + 20 * DAY, now + 30 * DAY),
     }
     return {**made_of, **changes}
 
@@ -136,7 +157,7 @@ def test_what_differs_or_is_not_known_has_changed(key, name):
 
 def test_an_old_or_unknown_token_is_a_reason():
     now = time.time()
-    old = (now - 21 * DAY, now + 9 * DAY)
+    old = (now - DAY, now + 9 * DAY)
     for dates in (old, None):
         assert "token" in what_changed(_made_of(token_dates=dates), _made_of())
 
@@ -144,8 +165,15 @@ def test_an_old_or_unknown_token_is_a_reason():
 # --- the start of a worker --------------------------------------------------------------
 
 
-def _worker(*, running=None, serve="RUNNING", deployment="HEALTHY", identity=True):
-    """A worker that has adopted the application and now deploys its pin."""
+HERE = {"version": NEW, "code_hash": "s"}
+
+
+def _worker(*, running=None, serve="RUNNING", deployment="HEALTHY", replicas=(HERE,)):
+    """A worker that has adopted the application and now deploys its pin.
+
+    ``replicas`` are what the running ones say that they run, None for one that says
+    nothing.
+    """
     harness = _Harness(gate="none")
     manager = harness.m
     entry = manager._deployed_applications[APP_ID]
@@ -170,24 +198,33 @@ def _worker(*, running=None, serve="RUNNING", deployment="HEALTHY", identity=Tru
 
     manager.calls = []
     manager.ray_cluster.call_with_reconnect = call
-    details = AsyncMock(return_value={"applications": {APP_ID: {}}})
-    manager.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote = details
-    manager._verify_running_identities = AsyncMock(return_value=(NEW, identity, True))
+    listed = [{"replica_id": f"r{i}", "state": "RUNNING"} for i in range(len(replicas))]
+    listed.append({"replica_id": "starting", "state": "STARTING"})
+    proxy = [{"replica_id": "p", "state": "RUNNING"}]
+    deployments = {"App": {"replicas": listed}, "ProxyDeployment": {"replicas": proxy}}
+    said = {f"r{i}": replica for i, replica in enumerate(replicas) if replica}
+    actor = manager.ray_cluster.proxy_actor_handle
+    actor.get_serve_instance_details.remote = AsyncMock(
+        return_value={"applications": {APP_ID: {"deployments": deployments}}}
+    )
+    actor.get_replica_identities.remote = AsyncMock(return_value={"App": said})
     return harness
 
 
-async def _start(harness, at_worker_start=True):
+async def _start(harness, at_worker_start=True, reason=""):
     manager = harness.m
-    manager._at_worker_start = at_worker_start
-    result = await manager.deploy_app(
+    arguments = dict(
         artifact_id=ARTIFACT_ID,
         application_id=APP_ID,
         version=NEW,
         hypha_token="new token",
         context=CONTEXT,
     )
+    if at_worker_start:
+        await manager._deploy_pin(arguments, reason)
+    else:
+        await manager.deploy_app(**arguments)
     await asyncio.sleep(0)
-    assert result["application_id"] == APP_ID and result["version"] == NEW
     return manager._deploy_application.await_count
 
 
@@ -207,9 +244,8 @@ async def test_an_app_that_scales_is_healthy(deployment):
     assert await _start(_worker(deployment=deployment)) == 0
 
 
-async def test_a_replica_without_an_identity_is_no_reason():
-    """It may have scaled to zero."""
-    assert await _start(_worker(identity=None)) == 0
+async def test_an_app_that_has_scaled_to_zero_is_left_alone():
+    assert await _start(_worker(replicas=())) == 0
 
 
 @pytest.mark.parametrize(
@@ -222,7 +258,10 @@ async def test_a_replica_without_an_identity_is_no_reason():
         {"serve": "UNHEALTHY"},
         {"deployment": "UNHEALTHY"},
         {"deployment": "UPDATING"},
-        {"identity": False},
+        {"replicas": (HERE, {"version": "0", "code_hash": "s"})},
+        {"replicas": (HERE, {"version": NEW, "code_hash": "other"})},
+        {"replicas": (HERE, None)},
+        {"replicas": (None,)},
     ],
 )
 async def test_otherwise_it_is_deployed(case):
@@ -231,9 +270,13 @@ async def test_otherwise_it_is_deployed(case):
     assert harness.m._deployed_applications[APP_ID]["last_updated_at"] > 5.0
 
 
-async def test_an_unreadable_state_means_a_deployment():
+@pytest.mark.parametrize(
+    "read", ["get_serve_instance_details", "get_replica_identities"]
+)
+async def test_an_unreadable_state_means_a_deployment(read):
     harness = _worker()
-    harness.m._verify_running_identities = AsyncMock(side_effect=ConnectionError())
+    actor = harness.m.ray_cluster.proxy_actor_handle
+    getattr(actor, read).remote = AsyncMock(side_effect=ConnectionError())
     assert await _start(harness) == 1
 
 
@@ -241,27 +284,79 @@ async def test_a_deployment_that_somebody_asks_for_is_never_skipped():
     assert await _start(_worker(), at_worker_start=False) == 1
 
 
-async def test_only_the_pins_of_a_start_are_compared():
-    """Also not after one of them has failed."""
-    manager = object.__new__(AppsManager)
-    manager.logger = SimpleNamespace(info=print, warning=print, error=print)
-    manager.server = SimpleNamespace(
-        config=SimpleNamespace(workspace="ws"), generate_token=AsyncMock()
-    )
-    manager.admin_users = ["a"]
-    manager._deployed_applications = {}
-    manager.startup_applications = [{"artifact_id": "ws/a"}, {"artifact_id": "ws/b"}]
-    manager._retry_startup_applications = AsyncMock()
+async def test_nor_is_one_that_is_asked_for_while_a_pin_is_tried_again():
+    """The service of the worker is there by then."""
+    harness = _worker()
     seen = []
 
     async def deploy(**kwargs):
-        seen.append(manager._at_worker_start)
-        raise RuntimeError("no")
+        seen.append(manager_module._PIN_OF_THE_START.get())
+        await asyncio.sleep(0.01)
+
+    harness.m.deploy_app = deploy
+    pin = harness.m._deploy_pin({}, "")
+    await asyncio.gather(asyncio.create_task(pin), asyncio.create_task(deploy()))
+    assert seen == ["", None]
+
+
+async def test_a_pin_with_a_token_of_its_own_is_always_deployed():
+    """The token may have been replaced because the old one is known to somebody."""
+    assert await _start(_worker(), reason="its pin has a token of its own") == 1
+
+
+async def test_the_pins_of_a_start_and_their_retries(monkeypatch):
+    monkeypatch.setattr(manager_module, "_REDEPLOY_BACKOFF_INITIAL_SECONDS", 0)
+    manager = object.__new__(AppsManager)
+    manager.logger = SimpleNamespace(info=print, warning=print, error=print)
+    manager.server = SimpleNamespace(
+        config=SimpleNamespace(workspace="ws"),
+        generate_token=AsyncMock(return_value="made at the start"),
+    )
+    manager.admin_users = ["a"]
+    manager._deployed_applications = {}
+    manager.startup_applications = [
+        {"artifact_id": "ws/a"},
+        {"artifact_id": "ws/b", "hypha_token": "own"},
+    ]
+    seen = []
+
+    async def deploy(**kwargs):
+        reason = manager_module._PIN_OF_THE_START.get()
+        seen.append((kwargs["artifact_id"], kwargs["hypha_token"], bool(reason)))
+        if len(seen) <= 2:
+            raise RuntimeError("no")
 
     deploy.__schema__ = AppsManager.deploy_app.__schema__
     manager.deploy_app = deploy
     await manager.deploy_startup_applications()
-    assert seen == [True, True] and manager._at_worker_start is False
+    await manager._startup_retry_task
+    pins = [("ws/a", "made at the start", False), ("ws/b", "own", True)]
+    assert seen == pins + pins
+    assert manager_module._PIN_OF_THE_START.get() is None
+    assert "hypha_token" not in manager.startup_applications[0]
+
+
+async def test_a_repair_brings_the_dates_of_its_own_tokens():
+    manager = object.__new__(AppsManager)
+    manager.logger = SimpleNamespace(info=print, warning=print, error=print)
+    built = SimpleNamespace(metadata={"token_dates": (3.0, 4.0)})
+    entry = {
+        "is_deployed": asyncio.Event(),
+        "artifact_id": ARTIFACT_ID,
+        "version": NEW,
+        "built_app": built,
+        "token_dates": (1.0, 2.0),
+        "token_note_logged": True,
+        "auto_redeploy": True,
+        "deployment_task": None,
+    }
+    manager._deployed_applications = {APP_ID: entry}
+    manager.app_builder = SimpleNamespace(submit=AsyncMock())
+    task = asyncio.create_task(manager._deploy_application(APP_ID, repair=True))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert entry["token_dates"] == (3.0, 4.0) and not entry["token_note_logged"]
 
 
 # --- the status -------------------------------------------------------------------------
@@ -273,9 +368,9 @@ async def test_the_status_says_when_the_tokens_end():
     harness.m._verify_running_identities = AsyncMock(return_value=(None, None, None))
     entry = harness.m._deployed_applications[APP_ID]
     now = time.time()
-    entry["token_dates"] = (now, now + 30 * DAY)
+    entry["token_dates"] = (now + 20 * DAY, now + 30 * DAY)
     assert "tokens" not in (await harness.status(SERVE_RUNNING_OLD))["message"]
-    entry["token_dates"] = (now - 90_000 * DAY, 4_000_000_000)
+    entry["token_dates"] = (now - DAY, 4_000_000_000)
     message = (await harness.status(SERVE_RUNNING_OLD))["message"]
     assert "2096-10-02 07:06 UTC" in message
     entry["token_dates"] = None  # deployed without a token

@@ -312,12 +312,17 @@ def test_the_WRITER_and_the_READER_agree_on_the_key_and_it_is_REQUIRED():
 # THAT to the real recover_deployed_applications.
 
 
-async def _blob_from_the_real_builder(auto_redeploy):
-    """Run the real AppBuilder.build and return the app_data blob it produced."""
+async def _blob_from_the_real_builder(auto_redeploy, of_the_worker=None, **arguments):
+    """Run the real AppBuilder.build and return the app_data blob it produced.
+
+    ``of_the_worker`` replaces attributes of the builder, ``arguments`` those of
+    ``build``.
+    """
     b = object.__new__(AppBuilder)
     b.elastic_gpu_cluster = False
     b.logger = MagicMock()
     b.server_url = "https://example.invalid"
+    b.data_server_url = None
     b.proxy_actor_name = "bioengine-proxy"
     b.server = SimpleNamespace(
         generate_token=AsyncMock(return_value="download-token"),
@@ -382,7 +387,8 @@ async def _blob_from_the_real_builder(auto_redeploy):
     )
     b._bioengine_gcs_uri = MagicMock(return_value="gcs://_ray_pkg_test.zip")
 
-    built = await b.build(
+    vars(b).update(of_the_worker or {})
+    settings = dict(
         application_id=APP_ID,
         artifact_id="bioimage-io/adopted",
         version="1.0.0",
@@ -403,9 +409,52 @@ async def _blob_from_the_real_builder(auto_redeploy):
         admin_users=[],
         scaling=None,
     )
+    built = await b.build(**{**settings, **arguments})
     blob = built.proxy_args["app_data"]
     assert isinstance(blob, dict), f"app_data is {type(blob).__name__}, not a dict"
     return blob
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "of_the_worker, arguments",
+    [
+        ({"server_url": "https://other.invalid"}, {}),
+        ({"data_server_url": "https://data.invalid"}, {}),
+        ({"_resolve_authorized_users": MagicMock(return_value={"*": ["me"]})}, {}),
+        (
+            {
+                "_sum_resources": MagicMock(
+                    return_value={"num_cpus": 2, "num_gpus": 0, "memory": 1 << 30}
+                )
+            },
+            {},
+        ),
+        ({}, {"application_kwargs": {"EntryApp": {"size": 2}}}),
+        ({}, {"application_env_vars": {"EntryApp": {"SIZE": "2"}}}),
+        ({}, {"disable_gpu": True}),
+        ({}, {"max_ongoing_requests": 11}),
+        ({}, {"proxy_memory_in_gb": 1.0}),
+        ({}, {"debug": True}),
+        ({}, {"auto_redeploy": True}),
+        ({}, {"ice_servers": [{"urls": "stun:example.invalid"}]}),
+        ({}, {"scaling": {"EntryApp": {"max_replicas": 2}}}),
+    ],
+    ids=lambda changed: next(iter(changed), None),
+)
+async def test_every_setting_is_in_the_fingerprint_of_the_REAL_builder(
+    of_the_worker, arguments
+):
+    """A start leaves an app alone if its fingerprint is the same, see unchanged.py."""
+    as_it_was = await _blob_from_the_real_builder(False)
+    again = await _blob_from_the_real_builder(False)
+    arguments = {"auto_redeploy": False, **arguments}
+    changed = await _blob_from_the_real_builder(
+        of_the_worker=of_the_worker, **arguments
+    )
+    assert as_it_was["settings_fingerprint"] is not None
+    assert as_it_was["settings_fingerprint"] == again["settings_fingerprint"]
+    assert as_it_was["settings_fingerprint"] != changed["settings_fingerprint"]
 
 
 @pytest.mark.asyncio
