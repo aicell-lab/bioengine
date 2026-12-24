@@ -2,7 +2,8 @@
 
 While a worker is replaced, the old and the new one run side by side. Each used to delete
 the version that the other had deployed. Now a worker writes a claim before it deploys or
-stops an application, and leaves an application alone that another worker claimed later.
+stops an application, and leaves an application alone that another living worker claimed
+later.
 
 Claims are kept in the key-value store of the Ray head. It does not depend on the version
 of a worker, unlike the proxy actor. A claim has a number, and only one worker can create
@@ -81,7 +82,9 @@ class AppClaims:
     def _forget(self, instance: str) -> None:
         internal_kv._internal_kv_del(f"alive/{instance}".encode(), namespace=_NAMESPACE)
 
-    async def claim(self, application_id: str, action: str, version: str = "") -> None:
+    async def claim(
+        self, application_id: str, action: str, version: str = "", artifact_id: str = ""
+    ) -> None:
         """Claim an application, just before it is deployed or stopped here.
 
         Args:
@@ -93,6 +96,7 @@ class AppClaims:
             "client_id": self.client_id,
             "action": action,
             "version": version,
+            "artifact_id": artifact_id,
         }
         await self._store(
             self._put_claim, self._prefix(application_id), json.dumps(value).encode()
@@ -116,8 +120,7 @@ class AppClaims:
     async def of_another_worker(self, application_id: str) -> Optional[Dict[str, Any]]:
         """The last claim, if another worker made it. None if not, or if unknown.
 
-        Returns ``client_id``, ``action``, ``version`` and ``alive``: whether that worker
-        still gives signs of life.
+        Returns what it claimed, and in ``alive`` whether it still gives signs of life.
         """
         worked, claim = await self._store(
             self._last_claim, self._prefix(application_id)

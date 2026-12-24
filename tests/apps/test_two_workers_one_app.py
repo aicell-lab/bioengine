@@ -20,7 +20,13 @@ from tests.apps.test_auto_redeploy_gives_up import (
     _serve_status,
 )
 from tests.apps.test_update_says_it_is_in_progress import APP_ID as UPDATED_APP
-from tests.apps.test_update_says_it_is_in_progress import SERVE_EMPTY, _Harness
+from tests.apps.test_update_says_it_is_in_progress import (
+    ARTIFACT_ID,
+    NEW,
+    OLD,
+    SERVE_EMPTY,
+    _Harness,
+)
 
 
 class _Store:
@@ -194,6 +200,7 @@ def _manager(store, state):
     manager._reconcile_stops_left_behind = AsyncMock()
     manager._serve_keeps_failing = lambda *args: None
     manager._serve_cannot_repair = lambda *args: "it is broken"
+    manager._last_controller_recovery = float("inf")  # Serve is there
     return manager
 
 
@@ -227,18 +234,57 @@ async def test_otherwise_it_is_repaired_as_before(store, state, reason):
     deleted, deployed = await _ticks(manager, 4)
     assert (deleted != []) is (state == "RUNNING")
     assert (deployed > 0) is (state != "RUNNING")
+    # So that it can still be dropped, see below.
+    assert all(c.kwargs["repair"] for c in manager._deploy_application.mock_calls)
 
 
 @pytest.mark.parametrize("state", STATES)
-async def test_after_a_dead_worker_only_a_broken_app_is_touched(store, state):
-    """What it deployed still serves, so its version is no reason to delete it."""
+async def test_once_the_other_worker_has_ended_this_one_restores_its_version(
+    store, state
+):
+    """Otherwise the version of a worker that was replaced would stay for good."""
     manager = _manager(store, state)
     new = _claims("new")
     await new.claim(APP_ID, "deploy", "2")
+    assert await _ticks(manager, 3) == ([], 0)
     await new.leave()
     deleted, deployed = await _ticks(manager, 4)
-    assert deleted == []
+    assert (deleted != []) is (state == "RUNNING")
     assert (deployed > 0) is (state != "RUNNING")
+    assert "handed_over_to" not in manager._deployed_applications[APP_ID]
+
+
+async def test_a_repair_is_dropped_if_another_worker_was_faster(store):
+    """The other one claims the application after the monitor has found it broken."""
+    manager = _manager(store, "RUNNING")
+    del manager._deploy_application
+    manager.app_builder = SimpleNamespace(submit=AsyncMock())
+    await _claims("new").claim(APP_ID, "deploy", "2")
+    async with asyncio.timeout(5):
+        await manager._deploy_application(APP_ID, repair=True)
+    assert manager.app_builder.submit.await_count == 0
+    assert manager._deployed_applications[APP_ID]["is_deployed"].is_set()
+    # One that somebody asked for is not.
+    task = asyncio.create_task(manager._deploy_application(APP_ID))
+    await asyncio.sleep(0.2)  # it goes on to wait for the service of the application
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert manager.app_builder.submit.await_count == 1
+    assert await manager.app_claims.of_another_worker(APP_ID) is None
+
+
+async def test_an_app_without_repairs_is_handed_over_too(store):
+    manager = _manager(store, "RUNNING")
+    entry = manager._deployed_applications[APP_ID]
+    entry["auto_redeploy"] = False
+    new = _claims("new")
+    await new.claim(APP_ID, "deploy", "2")
+    assert await _ticks(manager, 1) == ([], 0)
+    assert entry["handed_over_to"]["client_id"] == "new"
+    await new.claim(APP_ID, "stop")
+    manager._serve_application_names = AsyncMock(return_value=set())
+    await _ticks(manager, 1)
+    assert APP_ID not in manager._deployed_applications
 
 
 async def test_a_lost_controller_is_restored_by_one_worker(store):
@@ -250,11 +296,23 @@ async def test_a_lost_controller_is_restored_by_one_worker(store):
     assert manager._deploy_application.await_count == 0
 
 
-async def test_an_app_stopped_by_another_worker_stays_stopped(store):
+@pytest.mark.parametrize("leaves", [False, True])
+async def test_an_app_stopped_by_another_worker_stays_stopped(store, leaves):
     manager = _manager(store, None)
-    await _claims("new").claim(APP_ID, "stop")
+    new = _claims("new")
+    await new.claim(APP_ID, "stop")
+    if leaves:
+        await new.leave()
     assert await _ticks(manager, 5) == ([], 0)
     assert APP_ID not in manager._deployed_applications
+
+
+async def test_an_unreadable_serve_does_not_mean_that_the_app_is_stopped(store):
+    manager = _manager(store, None)
+    manager._serve_application_names = AsyncMock(return_value=None)
+    await _claims("new").claim(APP_ID, "stop")
+    assert await _ticks(manager, 5) == ([], 0)
+    assert APP_ID in manager._deployed_applications
 
 
 async def test_an_app_that_another_worker_is_stopping_is_still_listed(store):
@@ -280,6 +338,45 @@ async def test_the_claim_comes_before_the_delete(store):
         await harness.finish(future)
 
 
+@pytest.mark.parametrize(
+    "claim, deleted",
+    [
+        (None, True),  # OLD runs here, NEW is asked for
+        ({"version": NEW, "artifact_id": ARTIFACT_ID}, False),
+        ({"version": NEW, "artifact_id": "ws/another"}, True),
+        ({"version": OLD, "artifact_id": ARTIFACT_ID}, True),
+    ],
+)
+async def test_an_update_deletes_only_an_app_that_runs_something_else(
+    store, claim, deleted
+):
+    harness = _Harness(gate="none")
+    entry = harness.m._deployed_applications[UPDATED_APP]
+    entry["source_signature"] = "of the version that this worker deployed"
+    build = harness.m.app_builder.build
+
+    async def build_with_signature(**kwargs):
+        app = await build(**kwargs)
+        app.metadata["source_signature"] = "of the version that is asked for"
+        return app
+
+    harness.m.app_builder.build = build_with_signature
+    if claim:
+        entry["handed_over_to"] = claim
+    await asyncio.wait_for(harness.start(), timeout=5)
+    calls = [c.args[0] for c in harness.m.ray_cluster.call_with_reconnect.mock_calls]
+    assert ("delete" in [c.__name__ for c in calls]) is deleted
+
+
+async def test_a_restarted_worker_does_not_hand_over_to_its_former_self(store):
+    manager = _manager(store, "RUNNING")
+    before = _claims("old")
+    await before.claim(APP_ID, "deploy", VERSION)
+    await before.leave()
+    await _ticks(manager, 1)
+    assert "handed_over_to" not in manager._deployed_applications[APP_ID]
+
+
 async def _status(claim, serve):
     harness = _Harness(gate="build")
     harness.m._in_flight_deploys = lambda: {}
@@ -293,7 +390,7 @@ async def _status(claim, serve):
 
 
 async def test_the_status_names_the_worker_and_its_version():
-    claim = {"client_id": "new", "version": "9", "action": "deploy", "alive": True}
+    claim = {"client_id": "new", "version": "9", "action": "deploy"}
     _, status = await _status(claim, serve=True)
     assert (status["status"], status["version"]) == ("RUNNING", "9")
     assert status["handed_over_to"] == "new" and "'new'" in status["message"]
@@ -308,7 +405,3 @@ async def test_the_status_without_another_worker_is_as_before():
     assert status["version"] == version and status["handed_over_to"] is None
     _, status = await _status(None, serve=False)
     assert status["status"] == "UNHEALTHY"
-
-    gone = {"client_id": "new", "version": "9", "action": "deploy", "alive": False}
-    _, status = await _status(gone, serve=False)
-    assert status["status"] == "UNHEALTHY" and status["handed_over_to"] is None
