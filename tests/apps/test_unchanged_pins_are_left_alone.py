@@ -97,6 +97,8 @@ def test_settings_with_a_secret_are_never_hashed(variables, monkeypatch):
         ("api_key", "x", "y"),
         ("URL", "https://x/?t=hf_" + "a" * 34, "https://x/?t=hf_" + "b" * 34),
         ("NESTED", {"db_password": "x"}, {"db_password": "y"}),
+        ("HF_TOKEN", {"a": "x"}, {"a": "y"}),
+        ("_ANYTHING", ["x"], ["y"]),
     ],
 )
 def test_of_a_secret_variable_only_the_name_is_hashed(name, value, other, monkeypatch):

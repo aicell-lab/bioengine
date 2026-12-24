@@ -32,11 +32,13 @@ _SECRET_NAME = re.compile(r"(token|key|password|secret|credential)s?(_|$)", re.I
 
 
 def _holds_secret(settings: Any, name: str = "") -> bool:
+    if _SECRET_NAME.search(name) or is_secret_env_var(name, settings):
+        return True
     if isinstance(settings, dict):
         return any(_holds_secret(value, str(key)) for key, value in settings.items())
     if isinstance(settings, (list, tuple)):
         return any(_holds_secret(value, name) for value in settings)
-    return bool(_SECRET_NAME.search(name)) or is_secret_env_var(name, settings)
+    return False
 
 
 def settings_fingerprint(

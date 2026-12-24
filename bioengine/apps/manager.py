@@ -3918,7 +3918,6 @@ class AppsManager:
 
                 self._warn_on_startup_pin_divergence(app_config)
 
-                # Nothing of such a token is stored, so a new one could not be seen.
                 runs_as = "caller"
                 if "hypha_token" not in app_config:
                     runs_as = "worker"
