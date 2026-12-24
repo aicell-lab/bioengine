@@ -5103,9 +5103,9 @@ class EntryApp:
             raise RuntimeError(
                 f"Export '{export_id}' is not READY (status={rec.get('status')})."
             )
-        with training.pushing_export(export_id):
-            pkg_dir = Path(rec["_package_dir"])
-            if not pkg_dir.is_dir():
+        pkg_dir = Path(rec["_package_dir"])
+        async with training.pushing_export(pkg_dir) as there:
+            if not there:
                 raise RuntimeError(
                     f"The package of export '{export_id}' is gone: old packages are "
                     "removed to free disk space. Call export_model again and push the "

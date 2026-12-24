@@ -1013,8 +1013,9 @@ class RemoteTrainer(Trainer):
                 "'zip_bytes' or 'download_url')"
             )
         out = training.export_dir(session_id, export_id)
+        out.mkdir(parents=True)  # raises if it exists: never share a folder
         pkg = out / "package"
-        pkg.mkdir(parents=True, exist_ok=True)
+        pkg.mkdir()
         zpath = out / f"{_safe_name(request.get('name') or self.name)}.zip"
         zpath.write_bytes(content)
         with zipfile.ZipFile(io.BytesIO(content)) as zf:

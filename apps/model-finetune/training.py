@@ -11,6 +11,7 @@ Imported lazily inside ``MicroSAM`` method bodies: heavy deps (``torch``,
 module stays introspectable with only ``bioengine[worker]`` + the stdlib.
 """
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -18,7 +19,6 @@ import os
 import re
 import shutil
 import tempfile
-import threading
 import time
 import traceback
 import uuid
@@ -2355,9 +2355,10 @@ def read_export(export_id: str) -> Dict[str, Any]:
     if not p.exists():
         return {}
     try:
-        return json.loads(p.read_text())
+        rec = json.loads(p.read_text())
     except Exception:
         return {}
+    return rec if isinstance(rec, dict) else {}
 
 
 def write_export(export_id: str, **fields) -> Dict[str, Any]:
@@ -2409,9 +2410,13 @@ def get_export(export_id: str) -> Dict[str, Any]:
 #: As long as the download link of an export lives (``put_file``'s ttl).
 EXPORT_KEEP_SECONDS = 6 * 3600
 
-_PUSHES: Dict[str, int] = {}
-_EXPORT_DIRS_LOCK = threading.Lock()
-_REMOVING = ".removing-"
+# Two entry processes run side by side for minutes during a redeploy, so a push and a
+# removal cannot rely on anything in memory. Each FIRST leaves its mark in the
+# export's folder and THEN looks for the other's. Whatever the order, one of them sees
+# the other: the removal leaves the folder, or the push finds the package gone. No
+# file goes from under a push.
+_PUSHING = ".pushing-"
+_REMOVING = ".removing"
 
 
 def export_dir(session_id: str, export_id: str) -> Path:
@@ -2419,29 +2424,51 @@ def export_dir(session_id: str, export_id: str) -> Path:
     return session_dir(session_id) / "exports" / validate_export_id(export_id)
 
 
-@contextlib.contextmanager
-def pushing_export(export_id: str):
-    """Keep the export's folder for as long as the block runs.
+@contextlib.asynccontextmanager
+async def pushing_export(package_dir: Any, interval: float = 60.0):
+    """Keep the files of an export while they are being pushed. Yields whether they
+    are there.
 
-    Entered BEFORE the files are looked up: a removal either sees the mark and
-    leaves the folder, or came first and the push finds no package.
+    The mark is refreshed while the block runs. One that is not, because its process
+    died, stops protecting the folder after STATUS_STALE_SECONDS.
     """
-    with _EXPORT_DIRS_LOCK:
-        _PUSHES[export_id] = _PUSHES.get(export_id, 0) + 1
+    folder = Path(package_dir).parent
+    mark = folder / f"{_PUSHING}{uuid.uuid4().hex}"
     try:
-        yield
+        mark.touch()
+    except OSError:
+        yield False
+        return
+
+    async def _refresh() -> None:
+        while True:
+            await asyncio.sleep(interval)
+            with contextlib.suppress(OSError):
+                os.utime(mark)
+
+    beat = asyncio.create_task(_refresh())
+    try:
+        yield not (folder / _REMOVING).exists() and Path(package_dir).is_dir()
     finally:
-        with _EXPORT_DIRS_LOCK:
-            _PUSHES[export_id] -= 1
-            if not _PUSHES[export_id]:
-                del _PUSHES[export_id]
+        beat.cancel()
+        with contextlib.suppress(OSError):
+            mark.unlink()
+
+
+def _is_being_pushed(folder: Path) -> bool:
+    for name in os.listdir(folder):
+        if name.startswith(_PUSHING):
+            with contextlib.suppress(FileNotFoundError):  # that push just ended
+                if time.time() - (folder / name).stat().st_mtime < STATUS_STALE_SECONDS:
+                    return True
+    return False
 
 
 def _old_export_ids(folder: Path) -> List[str]:
     """The exports in *folder* that the rule above lets go."""
     ended = []
     for d in folder.iterdir():
-        if d.name.startswith(_REMOVING) or not EXPORT_ID_PATTERN.match(d.name):
+        if not EXPORT_ID_PATTERN.match(d.name):
             continue
         rec = get_export(d.name)
         if rec.get("status") in ("PENDING", "BUILDING"):
@@ -2457,52 +2484,55 @@ def _old_export_ids(folder: Path) -> List[str]:
     ]
 
 
-def _remove_export_dir(folder: Path, export_id: str) -> bool:
-    """Remove one export's folder, unless it is being pushed.
-
-    Renamed under the lock and deleted after it. A push that starts meanwhile finds
-    no package and says so, instead of losing its files halfway.
-    """
-    gone = folder / f"{_REMOVING}{export_id}"
-    with _EXPORT_DIRS_LOCK:
-        if export_id in _PUSHES:
-            return False
-        try:
-            os.replace(folder / export_id, gone)
-        except OSError:
-            return False
-    shutil.rmtree(gone, ignore_errors=True)
+def _remove_export_dir(folder: Path) -> bool:
+    """Remove one export's folder, unless it is being pushed."""
+    if not folder.is_dir() or _is_being_pushed(folder):
+        return False
+    (folder / _REMOVING).touch()
+    if _is_being_pushed(folder):
+        (folder / _REMOVING).unlink(missing_ok=True)
+        return False
+    # The mark goes last, and only when all the rest is gone: with some of the files
+    # left and no mark, a push would send half a package.
+    for entry in folder.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        elif not entry.name.startswith((_REMOVING, _PUSHING)):
+            entry.unlink(missing_ok=True)
+    if any(not n.startswith((_REMOVING, _PUSHING)) for n in os.listdir(folder)):
+        return False
+    shutil.rmtree(folder, ignore_errors=True)
     return True
 
 
 def discard_export_dir(session_id: str, export_id: str) -> bool:
-    """Remove the folder of an export that failed."""
-    d = export_dir(session_id, export_id)
-    return _remove_export_dir(d.parent, d.name)
+    """Remove the folder of an export that failed. Never raises: what is left goes
+    with the old ones."""
+    try:
+        return _remove_export_dir(export_dir(session_id, export_id))
+    except Exception:
+        return False
 
 
 def remove_old_export_dirs() -> List[str]:
     """Apply the rule to every run. The ids of the exports whose files went.
 
-    Never raises for one run: a folder that cannot be read stays, and the others
-    are still looked at.
+    One run that cannot be handled, whatever the reason, is skipped and named in the
+    log. It must not keep the files of all the others.
     """
     removed = []
     for session_id in run_names_on_disk()[0]:
-        folder = session_dir(session_id) / "exports"
         try:
+            folder = session_dir(session_id) / "exports"
             if not folder.is_dir():
                 continue
-            # What an earlier removal could not finish.
-            for left in folder.glob(f"{_REMOVING}*"):
-                shutil.rmtree(left, ignore_errors=True)
             for export_id in _old_export_ids(folder):
-                if _remove_export_dir(folder, export_id):
+                if _remove_export_dir(folder / export_id):
                     removed.append(export_id)
-        except OSError as exc:
+        except Exception as exc:
             print(
                 f"[model-finetune] old export files of {session_id} were left "
-                f"({type(exc).__name__})",
+                f"({type(exc).__name__}: {str(exc)[:160]})",
                 flush=True,
             )
     return removed

@@ -11,12 +11,17 @@ is a stand-in, which does with the folder what the real ones do.
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import io
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,6 +32,7 @@ import training
 OWNER = {"user": {"id": "github|1001", "is_anonymous": False}}
 OTHER = {"user": {"id": "github|2002", "is_anonymous": False}}
 HOUR = 3600
+HERE = Path(__file__).parent
 
 
 def _class(module):
@@ -315,11 +321,135 @@ async def test_a_folder_WITHOUT_a_record_goes_when_it_is_old(app):
     assert new.exists()
 
 
-async def test_an_INTERRUPTED_removal_is_finished_later(app):
-    d = folder(app, "x").parent / ".removing-old"
-    (d / "package").mkdir(parents=True)
-    training.remove_old_export_dirs()
-    assert not d.exists()
+async def test_an_INTERRUPTED_removal_is_finished_later_and_never_pushed(app):
+    old = plant(app, "old", 9)
+    plant(app, "new", 1)
+    (old / ".removing").touch()  # the process that was removing it died here
+    with pytest.raises(RuntimeError, match="is gone"):
+        await app.push("old")
+    assert training.remove_old_export_dirs() == ["old"] and not old.exists()
+
+
+async def test_files_that_could_NOT_be_removed_are_not_pushed(app, monkeypatch):
+    old = plant(app, "old", 9)
+    plant(app, "new", 1)
+    monkeypatch.setattr(training.shutil, "rmtree", lambda *a, **k: None)
+    assert training.remove_old_export_dirs() == []
+    assert (old / "package").exists()
+    with pytest.raises(RuntimeError, match="is gone"):
+        await app.push("old")
+
+
+# ── two entry processes, as during a redeploy ────────────────────────────────
+
+
+def clean_up_elsewhere():
+    """The clean-up in a process of its own, which shares nothing but the disk."""
+    code = "import training; print(training.remove_old_export_dirs())"
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=HERE, capture_output=True, text=True
+    )
+    assert out.returncode == 0, out.stderr
+    return ast.literal_eval(out.stdout.strip().splitlines()[-1])
+
+
+async def test_ANOTHER_PROCESS_spares_an_export_that_is_being_pushed(app):
+    plant(app, "old", 9)
+    (folder(app, "old") / "package" / "weights").write_text("w")
+    age("old", 9, files=["rdf.yaml", "weights"])
+    plant(app, "new", 1)
+    real, removed = app._put_file, []
+
+    async def _put(url, path, timeout=None):
+        sent = await real(url, path)
+        removed.append(clean_up_elsewhere())
+        return sent
+
+    app._put_file = _put
+    await app.push("old", ("rdf.yaml", "weights"))
+    assert removed == [[], []] and app.sent["to://weights"] == "w"
+    assert clean_up_elsewhere() == ["old"]
+
+
+async def test_a_push_that_starts_WHILE_the_folder_is_being_claimed(app, monkeypatch):
+    """The push leaves its mark after the first look and before the second."""
+    old = plant(app, "old", 9)
+    plant(app, "new", 1)
+    looks, real = [], training._is_being_pushed
+
+    def _look(d):
+        looks.append(d.name)
+        if len(looks) == 2:
+            (d / ".pushing-x").touch()
+        return real(d)
+
+    monkeypatch.setattr(training, "_is_being_pushed", _look)
+    assert training.remove_old_export_dirs() == []
+    assert (old / "package" / "rdf.yaml").exists()
+    assert not (old / ".removing").exists(), "a later push must find it"
+
+
+async def test_the_mark_of_a_push_that_DIED_does_not_keep_the_files(app):
+    old = plant(app, "old", 9)
+    plant(app, "new", 1)
+    (old / ".pushing-dead").touch()
+    os.utime(old / ".pushing-dead", (1.0, 1.0))
+    assert training.remove_old_export_dirs() == ["old"]
+
+
+async def test_the_mark_is_KEPT_FRESH_and_leaves_with_the_push(app):
+    old = plant(app, "old", 9)
+    async with training.pushing_export(old / "package", interval=0.01) as there:
+        (mark,) = old.glob(".pushing-*")
+        os.utime(mark, (1.0, 1.0))
+        await asyncio.sleep(0.1)
+        assert there and time.time() - mark.stat().st_mtime < 5
+    assert list(old.glob(".pushing-*")) == []
+
+
+async def test_an_export_from_the_SHARED_folder_can_still_be_pushed(app):
+    package = training.session_dir(app.sid) / "export" / "package"
+    package.mkdir(parents=True)
+    (package / "rdf.yaml").write_text("name: before")
+    training.write_export(
+        "before",
+        status="READY",
+        _owner="github|1001",
+        _package_dir=str(package),
+        files=["rdf.yaml"],
+    )
+    assert await app.push("before") == "name: before"
+    assert [p.name for p in package.parent.iterdir()] == ["package"]
+
+
+# ── one bad entry must not keep everybody's files ────────────────────────────
+
+
+@pytest.mark.parametrize("bad", ["link", "null", "[1]", "{", "folder"])
+async def test_ONE_BAD_ENTRY_does_not_stop_the_clean_up(app, bad, tmp_path, capsys):
+    # Runs are looked at in the order of their names: this one comes first.
+    first = "2020-01-01-000000-aaaaaaaa"
+    if bad == "link":
+        (tmp_path / "outside").mkdir()
+        (tmp_path / "outside" / "status.json").write_text("{}")
+        os.symlink(tmp_path / "outside", training.sessions_root() / first)
+    else:
+        training.write_status(first, status="COMPLETED")
+        if bad == "folder":
+            (training.session_dir(first) / "exports").mkdir()
+            (training.session_dir(first) / "exports" / "x").symlink_to("nowhere")
+        else:
+            plant(app, "odd", 9, sid=first)
+            (training.exports_root() / "odd.json").write_text(bad)
+            beside = plant(app, "beside", 9, sid=first)
+            plant(app, "newer", 8, sid=first)
+    old = plant(app, "old", 9)
+    (rec,) = await app.done(await app.export("one"))
+    assert rec["status"] == "READY" and not old.exists()
+    if bad in ("null", "[1]", "{"):
+        assert not beside.exists(), "the others of the same run go too"
+    if bad == "link":
+        assert first in capsys.readouterr().out, "the run that was skipped is named"
 
 
 async def test_NOTHING_ELSE_of_a_run_is_touched(app):
@@ -341,3 +471,36 @@ async def test_a_clean_up_that_FAILS_does_not_fail_the_export(app, monkeypatch):
     monkeypatch.setattr(training, "remove_old_export_dirs", _breaks)
     (rec,) = await app.done(await app.export("one"))
     assert rec["status"] == "READY"
+
+
+# ── a trainer that runs outside the app ──────────────────────────────────────
+
+
+async def test_a_REMOTE_trainer_refuses_a_folder_that_exists(tmp_path, monkeypatch):
+    import trainers
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sid = "2026-01-02-030405-abcdef01"
+    training.write_status(sid, status="COMPLETED")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("rdf.yaml", "name: remote")
+
+    class Service:
+        async def export(self, **kw):
+            return {"zip_bytes": buf.getvalue()}
+
+    async def _svc():
+        return Service()
+
+    monkeypatch.setattr(trainers.RemoteTrainer, "name", "toy")
+    remote = trainers.RemoteTrainer.__new__(trainers.RemoteTrainer)
+    remote._svc = _svc
+    call = dict(session_id=sid, request={"name": "remote"})
+    await remote.export(**call, export_id="one")
+    package = training.export_dir(sid, "one") / "package"
+    assert (package / "rdf.yaml").read_text() == "name: remote"
+    (package / "rdf.yaml").write_text("of the first")
+    with pytest.raises(FileExistsError):
+        await remote.export(**call, export_id="one")
+    assert (package / "rdf.yaml").read_text() == "of the first"
