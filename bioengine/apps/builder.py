@@ -49,6 +49,11 @@ from bioengine._app.bootstrap import (
 )
 from bioengine._app.errors import BioEngineUserError
 from bioengine.apps.proxy_deployment import ProxyDeployment
+from bioengine.apps.unchanged import (
+    framework_id,
+    settings_fingerprint,
+    token_dates,
+)
 from bioengine.cluster.head_preference import (
     head_preference,
     prefer_head,
@@ -403,6 +408,14 @@ class AppBuilder:
         if "include_gitignore" in inspect.signature(get_uri_for_directory).parameters:
             kwargs["include_gitignore"] = False
         return get_uri_for_directory(bioengine_dir, **kwargs)
+
+    @staticmethod
+    def _dates_of_tokens(hypha_token: Optional[str]) -> Optional[Tuple[float, float]]:
+        """When the first token of an application was issued and when one ends."""
+        dates = token_dates(hypha_token)
+        if dates is None:
+            return None
+        return dates[0], min(dates[1], time.time() + _DOWNLOAD_TOKEN_TTL_SECONDS)
 
     def _build_submit_runtime_env(
         self,
@@ -966,6 +979,31 @@ class AppBuilder:
             json.dumps(spec, sort_keys=True, default=str).encode()
         ).hexdigest()
 
+        # What the next worker compares, see ``unchanged.py``. Not under the name of a
+        # token, since only the dates are kept. The token for the source ends after
+        # 30 days, whatever the other one does.
+        bioengine_uri = self._bioengine_gcs_uri()
+        made_of = {
+            "framework_id": framework_id(bioengine_uri),
+            "settings_fingerprint": settings_fingerprint(
+                application_kwargs=application_kwargs,
+                application_env_vars=application_env_vars,
+                disable_gpu=disable_gpu,
+                max_ongoing_requests=max_ongoing_requests,
+                proxy_memory_in_gb=proxy_memory_in_gb,
+                scaling=scaling or {},
+                resources=required_resources,
+                authorized_users={
+                    method: sorted(users)
+                    for method, users in effective_authorized_users.items()
+                },
+                auto_redeploy=auto_redeploy,
+                ice_servers=ice_servers,
+                debug=debug,
+            ),
+            "token_dates": self._dates_of_tokens(hypha_token),
+        }
+
         # worker_workspace stamps the app with the Hypha workspace of the
         # worker that deployed it. On recovery after a worker restart,
         # AppsManager.recover_deployed_applications skips apps whose
@@ -981,6 +1019,7 @@ class AppBuilder:
             "entry": entry_id,
             "spec_hash": spec_hash,
             "source_signature": source_signature,
+            **made_of,
             "display_name": manifest["name"],
             "description": manifest["description"],
             # Carried so a worker adopting this app can tell it has a frontend
@@ -1034,6 +1073,8 @@ class AppBuilder:
         }
 
         metadata = {
+            **made_of,
+            "artifact_id": artifact_id,
             "name": manifest["name"],
             "description": manifest["description"],
             "version": version,
@@ -1098,7 +1139,7 @@ class AppBuilder:
             translated_kwargs=translated_kwargs,
             proxy_args=proxy_args,
             runtime_env=runtime_env,
-            bioengine_uri=self._bioengine_gcs_uri(),
+            bioengine_uri=bioengine_uri,
             proxy_pip=proxy_pip,
             user_replica_framework_pip=user_replica_framework_pip,
             replica_env_vars=replica_env_vars,

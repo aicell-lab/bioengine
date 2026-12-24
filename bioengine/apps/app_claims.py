@@ -41,7 +41,7 @@ class AppClaims:
 
     def __init__(self, logger: logging.Logger):
         self.logger = logger
-        # Not the client id: a worker that is started again may have the same one.
+        # Beside the client id, which a worker that is started again may keep.
         self.instance = uuid.uuid4().hex
         self.workspace = ""
         self.client_id = ""
@@ -132,6 +132,8 @@ class AppClaims:
         )
         if not worked or claim is None or claim["instance"] == self.instance:
             return None
+        if claim["client_id"] == self.client_id:
+            return None  # A former process of this worker, which is gone.
         worked, beat = await self._store(self._last_beat, claim["instance"])
         if not worked:
             return None

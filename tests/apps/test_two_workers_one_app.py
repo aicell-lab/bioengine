@@ -104,10 +104,10 @@ async def test_the_last_claim_counts(store):
     assert (await new.of_another_worker("app"))["client_id"] == "old"
 
 
-async def test_a_worker_started_again_under_its_name_is_another_worker(store):
+async def test_a_former_process_of_the_same_worker_is_not_another_worker(store):
     before, after = _claims("same"), _claims("same")
     await before.claim("app", "deploy", "1")
-    assert (await after.of_another_worker("app"))["client_id"] == "same"
+    assert await after.of_another_worker("app") is None
 
 
 async def test_apps_and_workspaces_are_kept_apart(store):
@@ -475,6 +475,14 @@ async def test_the_status_names_the_worker_and_its_version():
 
     _, status = await _status(claim, serve=False)
     assert status["status"] == "DEPLOYING"  # not UNHEALTHY: the other one is at it
+
+
+async def test_the_status_says_that_another_worker_is_stopping_the_app():
+    claim = {"client_id": "new", "version": "", "action": "stop"}
+    version, status = await _status(claim, serve=True)
+    assert status["version"] == version
+    assert "'new' is stopping the application" in status["message"]
+    assert "has deployed" not in status["message"]
 
 
 async def test_the_status_without_another_worker_is_as_before():
