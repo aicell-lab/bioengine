@@ -21,6 +21,9 @@ from cellpose import models as cpmodels
 from cellpose.core import assign_device
 
 
+# The parameters of the net that are not learned. Equal to pool.NON_WEIGHT_PARAMS.
+NON_WEIGHT_PARAMS = ("diam_labels", "diam_mean")
+
 # nn.Module.eval() and CellposeModel.eval() collide under multiple inheritance;
 # preserve the cellpose predictor under a different name before wrapping.
 cpmodels.CellposeModel.evaluate = cpmodels.CellposeModel.eval  # type: ignore
@@ -76,16 +79,13 @@ class CellposeSAMWrapper(nn.Module, cpmodels.CellposeModel):
             self.net = CPSAM(dtype=dtype).to(self.device)
             self.backbone = "sam_vitl"
 
-        # Registered by iterating pool.NON_WEIGHT_PARAMS rather than by naming the
-        # two fields, so the set the federated merge EXCLUDES and the set this
-        # wrapper CREATES are one list, declared once. Adding a non-learned
-        # Parameter here without declaring it there is now impossible: there is
-        # nowhere else to add it. requires_grad=False is the declaration that these
-        # are not learned; it is not serialised into a state_dict, which is why the
-        # merge has to be told the names at all.
-        import pool
-
-        for _name in sorted(pool.NON_WEIGHT_PARAMS):
+        # NAMED HERE, NOT IMPORTED. This file is the ``model.py`` of every exported
+        # package, where none of the app's modules exist: importing ``pool`` for the
+        # names made every export fail to load anywhere but inside this app. The
+        # federated merge must exclude exactly these, so ``test_soup_math.py`` holds
+        # the two lists equal. requires_grad=False says they are not learned; it is
+        # not serialised, which is why the merge has to be told the names at all.
+        for _name in NON_WEIGHT_PARAMS:
             setattr(
                 self.net,
                 _name,
