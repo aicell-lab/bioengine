@@ -2924,7 +2924,7 @@ class AppsManager:
         return running_version, verified, code_verified
 
     _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
-    _EXCEPTION_LINE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception)\b.*")
+    _EXCEPTION_LINE = re.compile(r"^[\w.]*(?:Error|Exception)(?::|$)")
 
     @classmethod
     def _failed_deployment_cause(cls, message: str, max_chars: int = 300) -> str:

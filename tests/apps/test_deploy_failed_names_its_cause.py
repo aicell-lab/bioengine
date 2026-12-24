@@ -65,6 +65,25 @@ def test_ansi_colour_codes_do_not_reach_the_message():
     assert AppsManager._failed_deployment_cause(msg) == "ValueError: bad"
 
 
+@pytest.mark.parametrize(
+    "line", ["Exception: no GPU", "ray.exceptions.RayActorError: gone", "KeyError"]
+)
+def test_a_line_after_the_exception_does_not_hide_it(line):
+    message = f"Traceback (most recent call last):\n  File x\n{line}\nSee the logs."
+    assert AppsManager._failed_deployment_cause(message) == line
+
+
+def test_a_sentence_about_an_error_is_not_an_exception():
+    message = "ValueError: bad\nErrors are in the log\nError handling is off"
+    assert AppsManager._failed_deployment_cause(message) == "ValueError: bad"
+
+
+def test_a_cause_that_is_there_already_is_not_repeated():
+    deployments = _deployments()
+    message = f"Failed. {CAUSE}"
+    assert AppsManager._with_failed_deployment_causes(message, deployments) == message
+
+
 def test_a_message_with_no_exception_line_falls_back_to_its_last_line():
     assert (
         AppsManager._failed_deployment_cause("first\n\nthe health check timed out\n")
@@ -87,6 +106,7 @@ def _manager():
     m.logger = logging.getLogger("test.deploy_failed_cause")
     m.server = MagicMock()
     m.server.config.public_base_url = "https://example.invalid"
+    m.ray_cluster = MagicMock(_last_slurm_jobs=None)
     m._deployed_applications = {
         APP_ID: {
             "display_name": "My finetune",
@@ -120,19 +140,28 @@ def _manager():
     return m
 
 
-@pytest.mark.asyncio
-async def test_get_app_status_puts_the_cause_at_the_top_level():
-    m = _manager()
-    status = await m._get_app_status(
+async def _status(serve_status):
+    return await _manager()._get_app_status(
         application_id=APP_ID,
         instance_details={
             "applications": {
-                APP_ID: {"status": "DEPLOY_FAILED", "message": FIXTURE["message"]}
+                APP_ID: {"status": serve_status, "message": FIXTURE["message"]}
             }
         },
         n_previous_replica=0,
         logs_tail=0,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("serve_status", ["RUNNING", "UNHEALTHY", "DEPLOYING"])
+async def test_only_a_failed_application_gets_a_cause(serve_status):
+    assert "Cause:" not in (await _status(serve_status))["message"]
+
+
+@pytest.mark.asyncio
+async def test_get_app_status_puts_the_cause_at_the_top_level():
+    status = await _status("DEPLOY_FAILED")
     assert status["status"] == "DEPLOY_FAILED"
     assert f"EntryApp: {CAUSE}" in status["message"]
     # The full traceback stays where it was.
