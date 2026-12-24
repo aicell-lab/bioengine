@@ -420,8 +420,10 @@ the application you redeploy, because the old and the new replica run side by si
 On a head that is exactly full, the new replica goes to a worker job. With the default of 0, only
 the proxy and replicas that ask for no CPU fit on the head.
 
-Ray books memory on the head up to 70 % of what the head's job may use. Set
-`--head-memory-in-gb` to change that.
+**Memory on the head.** Ray books at most 70 % of what the head's job may use for replicas, and
+uses 10 % as shared memory for the objects it passes between processes. Objects beyond that go to
+disk, into Ray's temporary directory, which must not be a memory file system. The rest is for Ray's
+own processes. `--head-memory-in-gb` and `--head-object-store-memory-in-gb` change the two values.
 
 `--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
 the site's power policy is about to cancel is released regardless, also when that leaves fewer.
