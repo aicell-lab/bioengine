@@ -184,6 +184,11 @@ def _sync_source_from_hypha(
     """
     remote = _list_source_files(files_url, version, token, logger)
 
+    # From here to the end of the sync, a replica that takes over from this one must not
+    # trust the marker of an earlier sync. Not before: without Hypha nothing has changed,
+    # and a waiting replica can start from what is on the disk.
+    snapshot_path.with_name(_VERSION_MARKER).unlink(missing_ok=True)
+
     snapshot: Dict[str, str] = {}
     if snapshot_path.exists():
         try:
@@ -217,6 +222,9 @@ def _sync_source_from_hypha(
         f"({downloaded} downloaded, {removed} removed, {len(remote)} total) → {source}"
     )
 
+
+#: The file in the app directory that names what ``source/`` holds, after a full sync.
+_VERSION_MARKER = ".version"
 
 #: The holder of a claim renews its sign of life this often.
 _CLAIM_BEAT_S = 5
@@ -563,7 +571,11 @@ def _acquire_claim(app_dir: Path, logger: logging.Logger) -> Tuple[_Claim, bool]
                 # replica that is in fact unblocked.
             continue
 
-        say("another replica", f"when that claim is {_CLAIM_STALE_S}s old")
+        say(
+            "another replica",
+            f"in about {_CLAIM_STALE_S - age:.0f}s, when the claim is "
+            f"{_CLAIM_STALE_S}s old",
+        )
         _wait_or_give_up(claim, deadline, age, None)
 
 
@@ -582,7 +594,7 @@ def _ensure_source(app_dir: Path, version: str, logger: logging.Logger) -> Path:
     store with no lock manager — see that function.
     """
     source = app_dir / "source"
-    version_marker = app_dir / ".version"
+    version_marker = app_dir / _VERSION_MARKER
     snapshot_path = app_dir / ".source_snapshot.json"
     app_dir.mkdir(parents=True, exist_ok=True)
 
@@ -641,9 +653,6 @@ def _ensure_source(app_dir: Path, version: str, logger: logging.Logger) -> Path:
                 "constructing the runtime_env for the task or deployment."
             )
         token = os.environ.get("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN") or None
-        # Until this sync has ended: a replica that takes over from this one must not
-        # trust the marker of an earlier sync.
-        version_marker.unlink(missing_ok=True)
         _sync_source_from_hypha(
             files_url, version, token, source, snapshot_path, logger
         )

@@ -21,18 +21,25 @@ from bioengine._app import replica_init
 ROOT = Path(__file__).parents[2]
 LOG = logging.getLogger("replica")
 
-# A replica whose download takes some time and is written to a list.
+# A replica that takes some time for one step, "list" or "download", and notes it.
 REPLICA = """
 import logging, os, sys, time
 from pathlib import Path
 from bioengine._app import replica_init
-app, seconds = Path(sys.argv[1]), float(sys.argv[2])
-def sync(files_url, version, token, source, snapshot_path, logger):
-    source.mkdir(exist_ok=True)
-    note = lambda what: os.write(notes, f"{what} {os.getpid()}\\n".encode())
-    notes = os.open(app / "notes", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-    note("start"); time.sleep(seconds); note("end")
-replica_init._sync_source_from_hypha = sync
+app, step, seconds = Path(sys.argv[1]), sys.argv[2], float(sys.argv[3])
+def work(name):
+    if name == step:
+        note = lambda what: os.write(notes, f"{what} {os.getpid()}\\n".encode())
+        notes = os.open(app / "notes", os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        note("start"); time.sleep(seconds); note("end")
+def list_files(*_args):
+    work("list")
+    return {"entry.py": "1"}
+def download(files_url, relpath, version, token, dest, logger):
+    work("download")
+    dest.write_text("new")
+replica_init._list_source_files = list_files
+replica_init._download_file = download
 replica_init._CLAIM_POLL_S = 0.05
 replica_init._CLAIM_WAIT_S = 20
 replica_init._ensure_source(app, "1", logging.getLogger("replica"))
@@ -46,19 +53,33 @@ def app(tmp_path, monkeypatch):
     monkeypatch.delenv("BIOENGINE_LOCAL_ARTIFACT_PATH", raising=False)
     monkeypatch.setattr(replica_init, "_CLAIM_POLL_S", 0.05)
     monkeypatch.setattr(replica_init, "_CLAIM_WAIT_S", 10)
-    monkeypatch.setattr(replica_init, "_sync_source_from_hypha", _sync)
-    _sync.calls = 0
+    monkeypatch.setattr(replica_init, "_list_source_files", _list_files)
+    monkeypatch.setattr(replica_init, "_download_file", _download)
     return tmp_path
 
 
-def _sync(files_url, version, token, source, snapshot_path, logger):
-    _sync.calls += 1
-    source.mkdir(exist_ok=True)
+def _list_files(*_args):
+    return {"entry.py": "1"}
 
 
-def _replica(app, seconds):
+def _download(files_url, relpath, version, token, dest, logger):
+    dest.write_text("new")
+
+
+def _no_hypha(*_args):
+    raise OSError("Hypha cannot be reached")
+
+
+def _earlier_start(app):
+    """The folder of an application that has run here before."""
+    (app / ".version").write_text("ws/app@1")
+    (app / "source").mkdir()
+    (app / "source" / "entry.py").write_text("old")
+
+
+def _replica(app, seconds, step="download"):
     return subprocess.Popen(
-        [sys.executable, "-c", REPLICA, str(app), str(seconds)],
+        [sys.executable, "-c", REPLICA, str(app), step, str(seconds)],
         env={**os.environ, "PYTHONPATH": str(ROOT)},
     )
 
@@ -75,8 +96,8 @@ def _until(condition):
         time.sleep(0.01)
 
 
-def _killed_holder(app):
-    holder = _replica(app, 60)
+def _killed_holder(app, step="download"):
+    holder = _replica(app, 60, step)
     _until(lambda: _notes(app))
     holder.send_signal(signal.SIGKILL)
     return holder
@@ -104,18 +125,42 @@ def _left_over(app):
 
 
 def test_the_next_replica_goes_on_within_seconds(app, caplog):
-    # From an earlier start. The killed one may have left the folder half done, so the
-    # next one must not take it as it is.
-    (app / ".version").write_text("ws/app@1")
-    (app / "source").mkdir()
+    # The killed one may have left the folder half done, so the next one must not take
+    # it as it is.
+    _earlier_start(app)
     holder = _killed_holder(app)
     started = time.monotonic()
     replica_init._ensure_source(app, "1", LOG)
     assert time.monotonic() - started < 5
-    assert _sync.calls == 1
+    assert (app / "source" / "entry.py").read_text() == "new"
     assert "that process has ended" in caplog.text
     assert _left_over(app) == []
     holder.wait()
+
+
+def test_without_hypha_it_starts_from_what_is_on_the_disk(app, monkeypatch):
+    """The killed one has only asked Hypha for the list, so nothing has changed."""
+    _earlier_start(app)
+    holder = _killed_holder(app, "list")
+    monkeypatch.setattr(replica_init, "_list_source_files", _no_hypha)
+    started = time.monotonic()
+    replica_init._ensure_source(app, "1", LOG)
+    assert time.monotonic() - started < 5
+    assert (app / "source" / "entry.py").read_text() == "old"
+    holder.wait()
+
+
+def test_a_list_that_fails_leaves_the_application_as_it_is(app, monkeypatch):
+    _earlier_start(app)
+    monkeypatch.setattr(replica_init, "_list_source_files", _no_hypha)
+    with pytest.raises(OSError, match="cannot be reached"):
+        replica_init._ensure_source(app, "1", LOG)
+    assert (app / ".version").read_text() == "ws/app@1"
+    assert _left_over(app) == []
+    # The one that has waited for it takes the application from the disk.
+    claim, _ = replica_init._acquire_claim(app, LOG)
+    threading.Timer(0.3, claim.release).start()
+    assert replica_init._ensure_source(app, "1", LOG) == app / "source"
 
 
 def test_of_several_waiting_replicas_one_takes_over_at_a_time(app):
@@ -211,7 +256,7 @@ def test_only_one_removes_a_claim_and_only_that_one(app):
 
 
 @pytest.mark.parametrize(
-    "owner, text", [(True, "process 1 on node-2"), (False, "900s")]
+    "owner, text", [(True, "process 1 on node-2"), (False, "in about 600s")]
 )
 def test_a_waiting_replica_says_so(app, monkeypatch, caplog, owner, text):
     monkeypatch.setattr(replica_init, "_CLAIM_WAIT_S", 0.5)
@@ -219,6 +264,7 @@ def test_a_waiting_replica_says_so(app, monkeypatch, caplog, owner, text):
         _claim_of(app)
     else:
         (app / ".claim").mkdir()  # of an older worker
+        os.utime(app / ".claim", (time.time() - 300,) * 2)
     with pytest.raises(RuntimeError, match="timed out"):
         replica_init._acquire_claim(app, LOG)
     said = [r.getMessage() for r in caplog.records if "has waited" in r.getMessage()]
