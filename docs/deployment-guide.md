@@ -318,7 +318,8 @@ During a rolling update the old and the new worker run side by side on the same 
 
 - An app whose pinned version changes is interrupted once.
 - A pinned app that already runs as it is pinned is not interrupted, and jobs on it go on. That needs the same version of the worker, the same settings and source, a healthy app, and tokens with more than a third of their life left. In every other case the app is deployed again, which is one interruption. The log of the worker names the reason.
-- An app with a secret in its settings is deployed again at every restart. Such a setting has a name like `HF_TOKEN` or `api_key`, starts with an underscore, or has a value that looks like a token. So is an app whose pin has a `hypha_token`.
+- A secret of an app is compared too: a variable with a name like `HF_TOKEN` or `api_key`, with an underscore in front, or with a value that looks like a token, and the `hypha_token` of its pin. The worker asks the running replicas, also while they work, and stores nothing about the value. An app with such a variable that has scaled to zero cannot answer, so it is deployed again.
+- An app with a secret in its `application_kwargs` is deployed again at every restart. Use a variable for the secret.
 - An app that is left alone keeps the `BIOENGINE_WORKER_SERVICE_ID` of the worker that deployed it, also when the new worker has another one.
 - The tokens of an app end 30 days after its deployment. From day 20 on, `get_app_status` and the log say so. Restart the worker, or deploy the app again.
 - Once the worker that looks after an app has ended, the other one takes over and restores the version that it deployed itself. So the app ends at the version of the worker that is left, also after a rollback.

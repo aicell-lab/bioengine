@@ -8,7 +8,11 @@ import base64
 import json
 import logging
 import os
+import subprocess
+import sys
+import tempfile
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -22,6 +26,7 @@ from bioengine.apps.builder import AppBuilder
 from bioengine.apps.manager import AppsManager
 from bioengine.apps.unchanged import (
     framework_id,
+    secrets_of,
     settings_fingerprint,
     token_dates,
     token_renewal_is_due,
@@ -78,13 +83,92 @@ def test_each_setting_changes_the_fingerprint(name):
         {"nested": {"list": [{"db_password": "x"}]}},
     ],
 )
-def test_settings_with_a_secret_are_never_hashed(variables):
-    assert settings_fingerprint(application_env_vars={"App": variables}) is None
-    assert settings_fingerprint(application_kwargs={"App": variables}) is None
+def test_settings_with_a_secret_are_never_hashed(variables, monkeypatch):
+    kwargs = {"App": variables}
+    found = settings_fingerprint(application_env_vars={}, application_kwargs=kwargs)
+    assert found is None
+
+
+@pytest.mark.parametrize(
+    "name, value, other",
+    [
+        ("_ANYTHING", "x", "y"),
+        ("HF_TOKEN", "x", "y"),
+        ("api_key", "x", "y"),
+        ("URL", "https://x/?t=hf_" + "a" * 34, "https://x/?t=hf_" + "b" * 34),
+        ("NESTED", {"db_password": "x"}, {"db_password": "y"}),
+    ],
+)
+def test_of_a_secret_variable_only_the_name_is_hashed(name, value, other, monkeypatch):
+    hashed = []
+    dumps = json.dumps
+
+    def spy(*args, **kwargs):
+        hashed.append(dumps(*args, **kwargs))
+        return hashed[-1]
+
+    def fingerprint(**variables):
+        return settings_fingerprint(application_env_vars={"App": variables})
+
+    monkeypatch.setattr(module.json, "dumps", spy)
+    assert fingerprint(**{name: value}) == fingerprint(**{name: other}) is not None
+    assert hashed and not any(f'"{value}"' in text for text in hashed)
+    assert fingerprint(**{name: value}) != fingerprint()
+    assert fingerprint(**{name: value}) != fingerprint(OTHER_TOKEN=value)
+    # What is no secret is compared here.
+    assert fingerprint(STORE="x") != fingerprint(STORE="y")
 
 
 def test_settings_that_cannot_be_written_down_are_not_compared():
-    assert settings_fingerprint(application_kwargs={"App": {"x": object()}}) is None
+    kwargs = {"App": {"x": object()}}
+    found = settings_fingerprint(application_env_vars={}, application_kwargs=kwargs)
+    assert found is None
+
+
+# --- the secrets ------------------------------------------------------------------------
+
+
+def test_the_secrets_are_those_that_the_replicas_would_have():
+    variables = {"_HF": "h", "api_key": "k", "SIZE": "3", "HOME_TOKEN": "mine"}
+    app = SimpleNamespace(
+        metadata={"application_env_vars": {"App": variables}},
+        replica_env_vars={"api_key": "k", "SIZE": "3", "HOME_TOKEN": "of BioEngine"},
+        replica_secret_env_vars={"HF": "h", "HYPHA_TOKEN": "t"},
+    )
+    expected = {"HF": "h", "api_key": "k", "HOME_TOKEN": "of BioEngine"}
+    assert secrets_of(app, "worker") == expected
+    assert secrets_of(app, "caller") == {**expected, "HYPHA_TOKEN": "t"}
+
+
+def test_a_replica_that_works_says_whether_it_has_the_secrets():
+    """With a real Ray. Fails if a new version has no ``__ray_call__`` any more."""
+    root = Path(__file__).parents[2]
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("BIOENGINE_", "RAY_"))
+    }
+    with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+        run = subprocess.run(
+            [sys.executable, "-W", "ignore", "tests/_secrets_of_a_busy_replica.py"],
+            cwd=root,
+            env={**env, "PYTHONPATH": str(root), "TMPDIR": folder},
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    answers = [x for x in run.stdout.splitlines() if x.startswith("ANSWERS ")]
+    assert answers, run.stderr[-3000:]
+    right, wrong, missing, replicas, same_process = json.loads(answers[0][8:])
+    assert right is None
+    assert wrong == "it differs in its variable HF_READ_TOKEN"
+    assert missing == "it differs in its variable OTHER_TOKEN"
+    assert replicas == 1 and same_process
+
+
+def test_without_a_replica_the_secrets_cannot_be_compared():
+    assert module.what_differs_in_the_secrets([], {}) is None
+    assert "no replica runs" in module.what_differs_in_the_secrets([], {"KEY": "x"})
 
 
 def test_the_framework_is_the_version_the_code_and_ray(monkeypatch):
@@ -173,11 +257,22 @@ def test_an_old_or_unknown_token_is_a_reason():
 HERE = {"version": NEW, "code_hash": "s"}
 
 
-def _worker(*, running=None, serve="RUNNING", deployment="HEALTHY", replicas=(HERE,)):
+def _worker(
+    *,
+    running=None,
+    serve="RUNNING",
+    deployment="HEALTHY",
+    replicas=(HERE,),
+    since=None,
+    secret="",
+    answer=None,
+    deployments=("App",),
+):
     """A worker that has adopted the application and now deploys its pin.
 
     ``replicas`` are what the running ones say that they run, None for one that says
-    nothing.
+    nothing. ``since`` is what the other worker has changed after the adoption.
+    ``secret`` is a secret variable of the pin, and ``answer`` what the replicas say.
     """
     harness = _Harness(gate="none")
     manager = harness.m
@@ -188,37 +283,60 @@ def _worker(*, running=None, serve="RUNNING", deployment="HEALTHY", replicas=(HE
 
     async def build_with(**kwargs):
         app = await build(**kwargs)
+        manager.built_with = kwargs
         app.metadata.update(_made_of())
+        app.replica_env_vars = {}
         app.replica_secret_env_vars = {"HYPHA_TOKEN": "new token"}
+        if secret:
+            app.replica_secret_env_vars["KEY"] = secret
         return app
 
     manager.app_builder.build = build_with
     manager.app_builder._store_replica_secrets = AsyncMock()
     application = SimpleNamespace(
         status=SimpleNamespace(value=serve),
-        deployments={"App": SimpleNamespace(status=SimpleNamespace(value=deployment))},
+        deployments={
+            name: SimpleNamespace(status=SimpleNamespace(value=deployment))
+            for name in (*deployments, "ProxyDeployment")
+        },
     )
+    handle = SimpleNamespace(get_app_data=SimpleNamespace())
+    stored = {**_made_of(), "last_updated_at": 5.0, **(running or {}), **(since or {})}
+    stored["authorized_users"] = ["as the adoption has changed them"]
+    handle.get_app_data.remote = AsyncMock(return_value=stored)
+    manager.handle, manager.asked = handle, []
 
     async def call(function, *args):
         manager.calls.append(function.__name__)
+        if function.__name__ == "get_app_handle":
+            return handle
+        if function.__name__ == "what_differs_in_the_secrets":
+            manager.asked.append(args)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
         return SimpleNamespace(applications={APP_ID: application})
 
     manager.calls = []
     manager.ray_cluster.call_with_reconnect = call
-    listed = [{"replica_id": f"r{i}", "state": "RUNNING"} for i in range(len(replicas))]
+    listed = [
+        {"replica_id": f"r{i}", "state": "RUNNING", "actor_name": f"actor {i}"}
+        for i in range(len(replicas))
+    ]
     listed.append({"replica_id": "starting", "state": "STARTING"})
     proxy = [{"replica_id": "p", "state": "RUNNING"}]
-    deployments = {"App": {"replicas": listed}, "ProxyDeployment": {"replicas": proxy}}
+    details = {name: {"replicas": []} for name in deployments}
+    details.update(App={"replicas": listed}, ProxyDeployment={"replicas": proxy})
     said = {f"r{i}": replica for i, replica in enumerate(replicas) if replica}
     actor = manager.ray_cluster.proxy_actor_handle
     actor.get_serve_instance_details.remote = AsyncMock(
-        return_value={"applications": {APP_ID: {"deployments": deployments}}}
+        return_value={"applications": {APP_ID: {"deployments": details}}}
     )
     actor.get_replica_identities.remote = AsyncMock(return_value={"App": said})
     return harness
 
 
-async def _start(harness, at_worker_start=True, reason=""):
+async def _start(harness, at_worker_start=True, runs_as="worker"):
     manager = harness.m
     arguments = dict(
         artifact_id=ARTIFACT_ID,
@@ -228,7 +346,7 @@ async def _start(harness, at_worker_start=True, reason=""):
         context=CONTEXT,
     )
     if at_worker_start:
-        await manager._deploy_pin(arguments, reason)
+        await manager._deploy_pin(arguments, runs_as)
     else:
         await manager.deploy_app(**arguments)
     await asyncio.sleep(0)
@@ -244,6 +362,62 @@ async def test_an_unchanged_app_is_left_alone_and_can_be_repaired():
     assert entry["built_app"].metadata["version"] == NEW
     assert entry["hypha_token"] == "new token" and not entry["recovered_app"]
     assert entry["last_updated_at"] == 5.0  # of what runs, not of this start
+    assert entry["runs_as"] == "worker"
+    assert entry["authorized_users"] != ["as the adoption has changed them"]
+
+
+async def test_what_was_deployed_after_the_adoption_is_seen():
+    harness = _worker(since={"settings_fingerprint": "other"})
+    assert await _start(harness) == 1
+    # And if it is what the pin says, the worker knows of that deployment.
+    harness = _worker(since={"last_updated_at": 9.0, "last_updated_by": "somebody"})
+    assert await _start(harness) == 0
+    entry = harness.m._deployed_applications[APP_ID]
+    assert (entry["last_updated_at"], entry["last_updated_by"]) == (9.0, "somebody")
+
+
+async def test_the_replicas_are_asked_for_the_secrets_of_the_pin():
+    harness = _worker(secret="s", replicas=(HERE, HERE))
+    assert await _start(harness) == 0
+    assert harness.m.asked == [(["actor 0", "actor 1"], {"KEY": "s"})]
+    harness = _worker()
+    assert await _start(harness, runs_as="caller") == 0
+    assert harness.m.asked == [(["actor 0"], {"HYPHA_TOKEN": "new token"})]
+    assert harness.m.built_with["runs_as"] == "caller"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"answer": "it differs in its variable KEY"},
+        {"answer": TimeoutError("no answer")},
+        {"replicas": ()},
+        {"deployments": ("App", "Scaled")},
+    ],
+)
+async def test_other_secrets_or_no_answer_mean_a_deployment(case):
+    assert await _start(_worker(secret="s", **case)) == 1
+
+
+async def test_a_secret_is_not_in_the_log(caplog):
+    caplog.set_level(logging.DEBUG)
+    error = RuntimeError("could not send {'KEY': 'very secret'}")
+    assert await _start(_worker(secret="very secret", answer=error)) == 1
+    assert "secrets cannot be compared" in caplog.text
+    assert "very secret" not in caplog.text
+
+
+async def test_whose_token_it_is_goes_with_the_token():
+    """An update without a token keeps the one that the application has."""
+    harness = _worker()
+    entry = harness.m._deployed_applications[APP_ID]
+    entry.update(recovered_app=False, hypha_token="t", runs_as="worker")
+    arguments = dict(artifact_id=ARTIFACT_ID, application_id=APP_ID, context=CONTEXT)
+    await harness.m.deploy_app(version=NEW, **arguments)
+    assert harness.m.built_with["runs_as"] == "worker"
+    await harness.m.deploy_app(version=NEW, hypha_token="u", **arguments)
+    assert harness.m.built_with["runs_as"] == "caller"
+    assert harness.m._deployed_applications[APP_ID]["runs_as"] == "caller"
 
 
 @pytest.mark.parametrize("deployment", ["UPSCALING", "DOWNSCALING"])
@@ -331,6 +505,15 @@ async def test_an_unreadable_state_means_a_deployment(read):
     assert await _start(harness) == 1
 
 
+@pytest.mark.parametrize("read", [ConnectionError(), None])
+async def test_unreadable_stored_data_mean_a_deployment(read):
+    harness = _worker()
+    harness.m.handle.get_app_data.remote = AsyncMock(
+        side_effect=read, return_value=None
+    )
+    assert await _start(harness) == 1
+
+
 async def test_a_deployment_that_somebody_asks_for_is_never_skipped():
     assert await _start(_worker(), at_worker_start=False) == 1
 
@@ -345,14 +528,9 @@ async def test_nor_is_one_that_is_asked_for_while_a_pin_is_tried_again():
         await asyncio.sleep(0.01)
 
     harness.m.deploy_app = deploy
-    pin = harness.m._deploy_pin({}, "")
+    pin = harness.m._deploy_pin({}, "worker")
     await asyncio.gather(asyncio.create_task(pin), asyncio.create_task(deploy()))
-    assert seen == ["", None]
-
-
-async def test_a_pin_with_a_token_of_its_own_is_always_deployed():
-    """The token may have been replaced because the old one is known to somebody."""
-    assert await _start(_worker(), reason="its pin has a token of its own") == 1
+    assert seen == ["worker", None]
 
 
 async def test_the_pins_of_a_start_and_their_retries(monkeypatch):
@@ -372,8 +550,8 @@ async def test_the_pins_of_a_start_and_their_retries(monkeypatch):
     seen = []
 
     async def deploy(**kwargs):
-        reason = manager_module._PIN_OF_THE_START.get()
-        seen.append((kwargs["artifact_id"], kwargs["hypha_token"], bool(reason)))
+        runs_as = manager_module._PIN_OF_THE_START.get()
+        seen.append((kwargs["artifact_id"], kwargs["hypha_token"], runs_as))
         if len(seen) <= 2:
             raise RuntimeError("no")
 
@@ -381,7 +559,7 @@ async def test_the_pins_of_a_start_and_their_retries(monkeypatch):
     manager.deploy_app = deploy
     await manager.deploy_startup_applications()
     await manager._startup_retry_task
-    pins = [("ws/a", "made at the start", False), ("ws/b", "own", True)]
+    pins = [("ws/a", "made at the start", "worker"), ("ws/b", "own", "caller")]
     assert seen == pins + pins
     assert manager_module._PIN_OF_THE_START.get() is None
     assert "hypha_token" not in manager.startup_applications[0]

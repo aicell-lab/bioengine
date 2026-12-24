@@ -212,8 +212,8 @@ def _startup_manager(startup_applications, deploy_app):
         # Absorbed here so this test stays about retry, not about them.
         _warn_on_startup_pin_divergence=lambda _app_config: None,
     )
-    manager._deploy_pin = lambda pin, reason: AppsManager._deploy_pin(
-        manager, pin, reason
+    manager._deploy_pin = lambda pin, runs_as: AppsManager._deploy_pin(
+        manager, pin, runs_as
     )
     manager._retry_startup_applications = (
         lambda configs: AppsManager._retry_startup_applications(manager, configs)
@@ -271,7 +271,7 @@ async def test_a_failed_startup_application_is_retried(monkeypatch):
     manager = _startup_manager([], deploy_app)
 
     await AppsManager._retry_startup_applications(
-        manager, [({"artifact_id": "ws/model-runner"}, "")]
+        manager, [({"artifact_id": "ws/model-runner"}, "worker")]
     )
 
     assert attempts == ["ws/model-runner"] * 3

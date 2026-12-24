@@ -436,6 +436,8 @@ async def _blob_from_the_real_builder(auto_redeploy, of_the_worker=None, **argum
         ({}, {"max_ongoing_requests": 11}),
         ({}, {"proxy_memory_in_gb": 1.0}),
         ({}, {"debug": True}),
+        ({}, {"runs_as": "worker"}),
+        ({}, {"application_env_vars": {"EntryApp": {"_KEY": "x"}}}),
         ({}, {"auto_redeploy": True}),
         ({}, {"ice_servers": [{"urls": "stun:example.invalid"}]}),
         ({}, {"scaling": {"EntryApp": {"max_replicas": 2}}}),

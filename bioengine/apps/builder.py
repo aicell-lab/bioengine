@@ -837,8 +837,13 @@ class AppBuilder:
         deploying_user: Optional[tuple] = None,
         admin_users: Optional[List[str]] = None,
         scaling: Optional[Dict[str, Dict[str, Any]]] = None,
+        runs_as: str = "caller",
     ) -> "BuiltApp":
-        """Construct the Ray Serve application for a v0.6.0 BioEngine app."""
+        """Construct the Ray Serve application for a v0.6.0 BioEngine app.
+
+        ``runs_as`` says whose ``hypha_token`` it is: "worker" if the worker made it for
+        an application of its start, else "caller".
+        """
         self.logger.info(
             f"Building application '{application_id}' from artifact "
             f"'{artifact_id}' (version: {version})"
@@ -993,6 +998,7 @@ class AppBuilder:
             debug=debug,
             hypha_server=self.server_url,
             data_server=self.data_server_url,
+            runs_as=runs_as,
         )
         dates_of_tokens = token_dates(
             hypha_token, time.time() + _DOWNLOAD_TOKEN_TTL_SECONDS

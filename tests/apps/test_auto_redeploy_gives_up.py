@@ -527,7 +527,7 @@ async def test_the_startup_retry_loop_is_bounded_too(monkeypatch) -> None:
     monkeypatch.setattr(_manager_module, "_REDEPLOY_BACKOFF_MAX_SECONDS", 0.001)
 
     await manager._retry_startup_applications(
-        [({"artifact_id": "bioimage-io/never-coming-back"}, "")]
+        [({"artifact_id": "bioimage-io/never-coming-back"}, "worker")]
     )
 
     assert (
@@ -564,7 +564,7 @@ async def test_the_startup_give_up_is_announced(monkeypatch, caplog) -> None:
 
     with caplog.at_level(logging.ERROR, logger="test.giveup"):
         await manager._retry_startup_applications(
-            [({"artifact_id": "bioimage-io/never-coming-back"}, "")]
+            [({"artifact_id": "bioimage-io/never-coming-back"}, "worker")]
         )
 
     errors = _errors(caplog)

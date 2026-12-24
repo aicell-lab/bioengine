@@ -35,8 +35,10 @@ from bioengine.apps.placement import describe_placement
 from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
 from bioengine.apps.unchanged import (
     TOKEN_RENEW_AFTER_FRACTION,
+    secrets_of,
     token_renewal_is_due,
     what_changed,
+    what_differs_in_the_secrets,
 )
 from bioengine.cluster.job_memory import ray_memory_of_job
 from bioengine.cluster.ray_cluster import RayCluster
@@ -264,8 +266,9 @@ def _token_note(application_info: Dict[str, Any]) -> str:
     )
 
 
-# Set while a worker deploys a pin of its start, which nobody has asked for just now. The
-# value is a reason to deploy it in any case, or "". Another call has a context of its own.
+# Set while a worker deploys a pin of its start, which nobody has asked for just now: to
+# "caller" if the pin has a Hypha token of its own, to "worker" if the worker has made one.
+# Another call has a context of its own.
 _PIN_OF_THE_START: ContextVar[Optional[str]] = ContextVar("pin", default=None)
 
 
@@ -1265,7 +1268,7 @@ class AppsManager:
         return None
 
     async def _is_left_running(
-        self, application_id: str, app: Any, hypha_token: Optional[str]
+        self, application_id: str, app: Any, hypha_token: Optional[str], runs_as: str
     ) -> bool:
         """Leave an adopted application alone if it is what this worker has just built.
 
@@ -1275,9 +1278,20 @@ class AppsManager:
         running = self._deployed_applications[application_id]
         if not running["recovered_app"]:
             return False
-        reason = _PIN_OF_THE_START.get() or what_changed(running, app.metadata)
+        try:
+            # Again, since the other worker may have deployed it after the adoption.
+            handle = await self.ray_cluster.call_with_reconnect(
+                serve.get_app_handle, application_id
+            )
+            async with asyncio.timeout(10):
+                app_data = await handle.get_app_data.remote()
+            reason = what_changed(app_data, app.metadata)
+        except Exception as e:
+            reason = f"what it was made of cannot be read ({e!r})"
         if reason is None:
-            reason = await self._what_is_not_healthy(application_id, running)
+            reason = await self._what_is_not_healthy(
+                application_id, app_data, secrets_of(app, runs_as)
+            )
         if reason is None:
             # The actor that holds them forgets them if Ray restarts it. An application
             # that has scaled to zero could then not start a replica again.
@@ -1294,8 +1308,16 @@ class AppsManager:
             )
             return False
         running.update(
+            {
+                key: value
+                for key, value in app_data.items()
+                if key in running and key != "authorized_users"
+            }
+        )
+        running.update(
             built_app=app,
             hypha_token=hypha_token,
+            runs_as=runs_as,
             application_env_vars=app.metadata["application_env_vars"],
             redacted_env_var_keys={},
             recovered_app=False,
@@ -1307,7 +1329,7 @@ class AppsManager:
         return True
 
     async def _what_is_not_healthy(
-        self, application_id: str, running: Dict[str, Any]
+        self, application_id: str, running: Dict[str, Any], secrets: Dict[str, str]
     ) -> Optional[str]:
         try:
             status = await self.ray_cluster.call_with_reconnect(serve.status)
@@ -1329,7 +1351,7 @@ class AppsManager:
                 ),
             )
             replicas = {
-                (name, replica["replica_id"])
+                (name, replica["replica_id"]): replica.get("actor_name")
                 for name, info in details["applications"][application_id][
                     "deployments"
                 ].items()
@@ -1346,7 +1368,18 @@ class AppsManager:
                 running["source_signature"],
             ):
                 return "a replica runs something else, or does not say what"
-        return None
+        if not secrets:
+            return None
+        if {name for name, _ in replicas} != set(application.deployments) - {
+            "ProxyDeployment"
+        }:
+            return "no replica runs that could compare its secrets"
+        try:
+            return await self.ray_cluster.call_with_reconnect(
+                what_differs_in_the_secrets, list(replicas.values()), secrets
+            )
+        except Exception as e:
+            return f"its secrets cannot be compared ({type(e).__name__})"
 
     def _warn_on_startup_pin_divergence(self, app_config: Dict[str, Any]) -> None:
         """Report a startup pin that is about to move a running app to another version.
@@ -3777,6 +3810,7 @@ class AppsManager:
                     # the token is not in the blob. Updating a recovered app
                     # therefore has to pass hypha_token again.
                     "hypha_token": None,
+                    "runs_as": None,
                     "disable_gpu": app_data["disable_gpu"],
                     "max_ongoing_requests": app_data["max_ongoing_requests"],
                     "proxy_memory_in_gb": app_data.get("proxy_memory_in_gb", 0.5),
@@ -3885,9 +3919,9 @@ class AppsManager:
                 self._warn_on_startup_pin_divergence(app_config)
 
                 # Nothing of such a token is stored, so a new one could not be seen.
-                own_token = "its pin has a token of its own"
+                runs_as = "caller"
                 if "hypha_token" not in app_config:
-                    own_token = ""
+                    runs_as = "worker"
                     app_config = {
                         **app_config,
                         "hypha_token": startup_applications_token,
@@ -3904,7 +3938,7 @@ class AppsManager:
                 deploy_app_kwargs["context"] = admin_context
 
                 try:
-                    await self._deploy_pin(deploy_app_kwargs, own_token)
+                    await self._deploy_pin(deploy_app_kwargs, runs_as)
                 except Exception as e:
                     # One application's bad minute must not take the worker
                     # and its other applications down with it.
@@ -3912,7 +3946,7 @@ class AppsManager:
                         f"Failed to start deployment of startup application "
                         f"'{app_config['artifact_id']}': {e}. Continuing without it."
                     )
-                    failed_configs.append((deploy_app_kwargs, own_token))
+                    failed_configs.append((deploy_app_kwargs, runs_as))
 
             if failed_configs:
                 self._startup_retry_task = asyncio.create_task(
@@ -3920,13 +3954,16 @@ class AppsManager:
                     name="Retry_startup_applications",
                 )
 
-    async def _deploy_pin(self, deploy_app_kwargs: Dict[str, Any], reason: str) -> None:
+    async def _deploy_pin(
+        self, deploy_app_kwargs: Dict[str, Any], runs_as: str
+    ) -> None:
         """Deploy a pin of the start, unless it runs already.
 
         Args:
-            reason: Why to deploy it in any case, or ""
+            runs_as: Whose Hypha token it has, "caller" for that of the pin itself or
+                "worker"
         """
-        before = _PIN_OF_THE_START.set(reason)
+        before = _PIN_OF_THE_START.set(runs_as)
         try:
             await self.deploy_app(**deploy_app_kwargs)
         finally:
@@ -3953,10 +3990,10 @@ class AppsManager:
             attempts += 1
 
             still_pending = []
-            for app_config, reason in pending:
+            for app_config, runs_as in pending:
                 artifact_id = app_config["artifact_id"]
                 try:
-                    await self._deploy_pin(app_config, reason)
+                    await self._deploy_pin(app_config, runs_as)
                     self.logger.info(
                         f"Startup application '{artifact_id}' deployed on retry."
                     )
@@ -3964,7 +4001,7 @@ class AppsManager:
                     self.logger.warning(
                         f"Retry of startup application '{artifact_id}' failed: {e}"
                     )
-                    still_pending.append((app_config, reason))
+                    still_pending.append((app_config, runs_as))
             pending = still_pending
 
         if pending:
@@ -5849,6 +5886,8 @@ class AppsManager:
             if not application_id:
                 application_id = await self._generate_application_id()
 
+            runs_as = _PIN_OF_THE_START.get() or "caller"
+
             # Check if this is an update to an existing application
             is_update = application_id in self._deployed_applications
 
@@ -5894,6 +5933,7 @@ class AppsManager:
                 # would silently hand the app back the token it asked to drop.
                 if hypha_token is None:
                     hypha_token = existing_app["hypha_token"]
+                    runs_as = existing_app.get("runs_as") or runs_as
                 elif hypha_token == "" and existing_app["hypha_token"]:
                     self.logger.info(
                         f"Update to application '{application_id}' carries an "
@@ -6056,6 +6096,7 @@ class AppsManager:
                 deploying_user=(user_id, user_email),
                 admin_users=self.admin_users,
                 scaling=scaling,
+                runs_as=runs_as,
             )
 
             # Validate scaling map against the user @bioengine.app classes the
@@ -6132,7 +6173,7 @@ class AppsManager:
                         application_id, "deploy", app.metadata["version"], artifact_id
                     )
                 if _PIN_OF_THE_START.get() is not None and await self._is_left_running(
-                    application_id, app, hypha_token
+                    application_id, app, hypha_token, runs_as
                 ):
                     return {
                         "application_id": application_id,
@@ -6228,6 +6269,7 @@ class AppsManager:
                 "application_env_vars": app.metadata["application_env_vars"],
                 "redacted_env_var_keys": {},
                 "hypha_token": hypha_token,
+                "runs_as": runs_as,
                 "disable_gpu": disable_gpu,
                 "max_ongoing_requests": max_ongoing_requests,
                 "proxy_memory_in_gb": proxy_memory_in_gb,
