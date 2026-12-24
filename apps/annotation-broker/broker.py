@@ -30,6 +30,7 @@ from hypha_rpc import connect_to_server
 from pydantic import Field
 
 import broker_core as core
+from pending_images import PendingImages
 
 logger = bioengine.logger
 
@@ -199,6 +200,9 @@ class AnnotationBroker:
         # without it two managers marking at once could both read 2 and write 3.
         self._label_example_locks: Dict[tuple, asyncio.Lock] = {}
         self._image_manifest_locks: Dict[str, asyncio.Lock] = {}
+        # Images in a folder mounted in a provider's browser, not uploaded yet.
+        # In memory: right only because one replica serves everybody.
+        self._pending = PendingImages()
 
     @bioengine.async_init
     async def _connect(self) -> None:
@@ -3902,6 +3906,104 @@ class AnnotationBroker:
         await self._ensure_staged(artifact_id, _put_label_metadata)
         return meta
 
+    @bioengine.method(context=True)
+    async def set_label_colour(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        name: str = Field(..., description="Name of an existing label."),
+        colour: Optional[str] = Field(
+            None,
+            description="'#rrggbb', or null to go back to the colour of the palette.",
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Set the colour everybody sees for a label by default (manager or owner).
+
+        Kept on the label's entry in the broker record, which ``get_dataset``
+        and ``get_dataset_index`` serve. A person can still pick another colour
+        for their own screen; that never reaches the broker."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "manager")
+        self._require_label(meta, name)
+
+        def _set(record):
+            return core.set_label_colour(record, name, colour)
+
+        return core.update_metadata(artifact_id, _set, root=STATE_ROOT)
+
+    @bioengine.method(context=True)
+    async def sync_pending_images(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        provider_id: str = Field(
+            ...,
+            description="A random id the page makes once, 8 to 64 of [A-Za-z0-9_-].",
+        ),
+        stems: Optional[List[str]] = Field(
+            None,
+            description=(
+                "Names (without extension) of the images in the mounted folder "
+                "that are not uploaded. Replaces the last list. Null: no change, "
+                "still here. Empty: the folder is unmounted."
+            ),
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Say which images wait in a folder mounted in this page, and learn
+        which of them somebody has asked for (manager or owner).
+
+        Called every few seconds while the folder is mounted. Without a call for
+        a minute the images show as not connected. ``requested`` only ever holds
+        names this page has listed. ``resend`` true: the broker does not know
+        this page (it was restarted), so the next call has to carry the list.
+
+        Nothing is written into the dataset. The page uploads a requested image
+        the way it uploads any other.
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        _meta, caller, _role = self._require_role(context, artifact_id, "manager")
+        user = str(caller["id"] or caller["email"])
+        resend = self._pending.sync(artifact_id, user, provider_id, stems, time.time())
+        waiting = self._pending.open_requests(artifact_id, time.time())
+        if waiting:
+            # `require_stem` reads past the cache while an image is missing, so
+            # an upload ends its request at the next call.
+            self._pending.arrived(
+                artifact_id,
+                await self._image_manifest(artifact_id, require_stem=waiting[0]),
+            )
+        return {
+            "requested": self._pending.requested_of(
+                artifact_id, user, provider_id, time.time()
+            ),
+            "resend": resend,
+        }
+
+    @bioengine.method(context=True)
+    async def request_pending_image(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        image_stem: str = Field(..., description="Name of a waiting image."),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Ask the provider's page to upload one image that waits in its mounted
+        folder (annotator or above).
+
+        Returns ``{"state": "uploaded" | "pending", "online"}``. Poll
+        ``get_image_url`` until its ``kind`` is no longer ``pending``. A request
+        is passed on for two minutes; asking again keeps it alive. Refused for a
+        name no page has listed, and when the caller waits for too many already.
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        _meta, caller, _role = self._require_role(context, artifact_id, "annotator")
+        manifest = await self._image_manifest(artifact_id, require_stem=image_stem)
+        self._pending.arrived(artifact_id, manifest)
+        if image_stem in manifest:
+            return {"state": "uploaded", "online": True}
+        user = str(caller["id"] or caller["email"])
+        online = self._pending.request(artifact_id, user, image_stem, time.time())
+        return {"state": "pending", "online": online}
+
     def _label_example_lock(self, artifact_id: str, label: str) -> asyncio.Lock:
         key = (artifact_id, label)
         lock = self._label_example_locks.get(key)
@@ -4250,13 +4352,24 @@ class AnnotationBroker:
         for l in label_list:
             l["examples"] = examples.get(l.get("name"), [])
 
-        return {
+        # Apart from `images` on purpose: splits, training, counts and progress
+        # all read that list as "these files are here". A name can say something
+        # about its content and the provider has not uploaded it, so a public
+        # visitor is told how many there are and no more.
+        pending = self._pending.listed(artifact_id, manifest, time.time())
+        payload = {
             "images": images,
             "embeddings": embeddings,
             "labels": label_list,
             "my_annotations": my_annotations,
             "role": role,
+            "pending_count": len(pending),
         }
+        if core.role_at_least(role, "annotator"):
+            payload["pending_images"] = [
+                {"stem": stem, "online": pending[stem]} for stem in sorted(pending)
+            ]
+        return payload
 
     @bioengine.method(context=True)
     async def get_my_annotation_url(
@@ -4345,12 +4458,24 @@ class AnnotationBroker:
 
         For a remote source any credential is spliced in **here**, after the
         role check, and never stored in the artifact (design §12).
+
+        A third shape, for annotators and above (0.15.0): ``{"stem", "kind":
+        "pending", "online"}`` for an image in a folder mounted in the
+        provider's browser. See ``request_pending_image``. Anybody else gets
+        the same error as for a name that does not exist.
         """
         artifact_id = self._canonical_id(artifact_id)
-        meta, _caller, _role = await self._authorise_image(
+        meta, _caller, role = await self._authorise_image(
             context, artifact_id, image_stem, screening_token, "public"
         )
-        entry = await self._image_entry(artifact_id, image_stem)
+        try:
+            entry = await self._image_entry(artifact_id, image_stem)
+        except FileNotFoundError:
+            if core.role_at_least(role, "annotator"):
+                online = self._pending.online(artifact_id, image_stem, time.time())
+                if online is not None:
+                    return {"stem": image_stem, "kind": "pending", "online": online}
+            raise
 
         if not core.image_entry_is_local(entry):
             source = entry.get("source") or {}
