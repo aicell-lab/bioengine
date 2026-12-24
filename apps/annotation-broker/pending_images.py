@@ -21,16 +21,24 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 import broker_core as core
 
 #: No sign of life from the provider's page for this long: it is not connected.
-#: The page calls every few seconds.
-ONLINE_S = 60.0
+#: The page calls every few seconds, but a browser may slow the timers of a page
+#: in the background to about one a minute.
+ONLINE_S = 120.0
 #: Names of a page that is gone are kept this long, so an annotator reads that
 #: the provider is not connected instead of "no such image".
 FORGET_S = 12 * 3600.0
 #: A request is passed on for this long. An annotator who still waits asks again.
 REQUEST_S = 120.0
+#: If the page that was asked has not delivered after this long, another page
+#: that holds the image is asked.
+NEXT_PAGE_S = 40.0
 
 MAX_NAMES = 5000
 MAX_NAME_CHARS = 200
+#: Over all datasets, so that what is kept fits in memory whoever sends it:
+#: about 50 MB with names as long as they may be.
+MAX_NAMES_OF_USER = 20_000
+MAX_NAMES_TOTAL = 100_000
 #: Open pages with a mounted folder, per dataset.
 MAX_PROVIDERS = 5
 #: What one user may have asked for and not received yet, per dataset.
@@ -42,7 +50,7 @@ REFUSED_TOO_MANY_PROVIDERS = "too_many_providers"
 REFUSED_TOO_MANY_REQUESTS = "too_many_requests"
 REFUSED_NOT_WAITING = "not_waiting"
 
-_PROVIDER_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_PROVIDER_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 
 
 @dataclass
@@ -80,15 +88,16 @@ class PendingImages:
         True when the page has to send its list again, because it is not known
         here. An empty list ends it.
         """
-        if not isinstance(provider_id, str) or not _PROVIDER_ID.match(provider_id):
+        if not isinstance(provider_id, str) or not _PROVIDER_ID.fullmatch(provider_id):
             raise ValueError("provider_id must be 8 to 64 letters, digits, '-' or '_'.")
-        self._expire(dataset, now)
-        pages = self._providers.setdefault(dataset, {})
+        # All of them: nobody may ever ask about the dataset of a closed page.
+        for each in list(self._providers):
+            self._expire(each, now)
+        pages = self._providers.get(dataset, {})
         key = (user, provider_id)
         if names is None:
             page = pages.get(key)
             if page is None:
-                self._tidy(dataset)
                 return True
             page.seen = now
             return False
@@ -99,8 +108,11 @@ class PendingImages:
             self._tidy(dataset)
             return False
         if key not in pages:
-            self._make_room(pages, now)
-        pages[key] = _Provider(seen=now, names=checked)
+            self._make_room_for_a_page(pages, now)
+        self._make_room_for_names(dataset, key, len(checked), now)
+        self._providers.setdefault(dataset, {})[key] = _Provider(
+            seen=now, names=checked
+        )
         self._drop_requests_nobody_can_answer(dataset)
         return False
 
@@ -110,14 +122,18 @@ class PendingImages:
         """What this page should upload now, the oldest request first.
 
         Only names the page has listed itself. If two pages hold the same one,
-        a single page is told, so it is not uploaded twice.
+        a single page is told at a time, so it is not uploaded twice. A name is
+        in every answer until the image has arrived, so the page has to skip
+        what it is uploading already.
         """
         self._expire(dataset, now)
         key = (user, provider_id)
         waiting = sorted(
             self._requests.get(dataset, {}).items(), key=lambda kv: (kv[1].first, kv[0])
         )
-        return [name for name, _ in waiting if self._holder(dataset, name, now) == key]
+        return [
+            name for name, r in waiting if self._asked(dataset, name, r, now) == key
+        ]
 
     # --- an annotator --------------------------------------------------------
 
@@ -177,15 +193,27 @@ class PendingImages:
 
     # --- housekeeping --------------------------------------------------------
 
-    def _holder(self, dataset: str, name: str, now: float) -> Optional[Tuple[str, str]]:
+    def forget_dataset(self, dataset: str) -> None:
+        """For a dataset that is deleted, or after somebody lost the right to add
+        images: the pages that still have it send their list again."""
+        self._providers.pop(dataset, None)
+        self._requests.pop(dataset, None)
+
+    def _asked(
+        self, dataset: str, name: str, request: _Request, now: float
+    ) -> Optional[Tuple[str, str]]:
         keys = [
             k
             for k, p in self._providers.get(dataset, {}).items()
             if name in p.names and _online(p, now)
         ]
-        return min(keys) if keys else None
+        if not keys:
+            return None
+        return sorted(keys)[int((now - request.first) // NEXT_PAGE_S) % len(keys)]
 
-    def _make_room(self, pages: Dict[Tuple[str, str], _Provider], now: float) -> None:
+    def _make_room_for_a_page(
+        self, pages: Dict[Tuple[str, str], _Provider], now: float
+    ) -> None:
         if len(pages) < MAX_PROVIDERS:
             return
         gone = [k for k, p in pages.items() if not _online(p, now)]
@@ -195,6 +223,38 @@ class PendingImages:
                 "folder mounted for one dataset at the same time."
             )
         del pages[min(gone, key=lambda k: pages[k].seen)]
+
+    def _make_room_for_names(
+        self, dataset: str, key: Tuple[str, str], new: int, now: float
+    ) -> None:
+        def held(of_user: Optional[str]) -> int:
+            return sum(
+                len(page.names)
+                for d, pages in self._providers.items()
+                for k, page in pages.items()
+                if (d, k) != (dataset, key) and of_user in (None, k[0])
+            )
+
+        for limit, of_user in (
+            (MAX_NAMES_OF_USER, key[0]),
+            (MAX_NAMES_TOTAL, None),
+        ):
+            while held(of_user) + new > limit:
+                gone = [
+                    (page.seen, d, k)
+                    for d, pages in self._providers.items()
+                    for k, page in pages.items()
+                    if not _online(page, now) and of_user in (None, k[0])
+                ]
+                if not gone:
+                    raise ValueError(
+                        f"{REFUSED_TOO_MANY_NAMES}: too many images are waiting in "
+                        "mounted folders. Upload some or unmount a folder."
+                    )
+                _, d, k = min(gone)
+                del self._providers[d][k]
+                self._drop_requests_nobody_can_answer(d)
+                self._tidy(d)
 
     def _expire(self, dataset: str, now: float) -> None:
         pages = self._providers.get(dataset, {})
@@ -236,7 +296,8 @@ def _checked_names(names: Iterable[Any]) -> Set[str]:
             or len(name) > MAX_NAME_CHARS
             or any(ord(c) < 32 for c in name)
         ):
-            raise ValueError(f"{REFUSED_NAMES}: not usable as an image name.")
+            # Told to the page that sent it, which may drop it and go on.
+            raise ValueError(f"{REFUSED_NAMES}: {name!r} cannot be an image name.")
         out.add(name)
         if len(out) > MAX_NAMES:
             raise ValueError(

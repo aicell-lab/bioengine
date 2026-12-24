@@ -53,13 +53,13 @@ def test_a_name_held_by_two_pages_is_asked_of_ONE_and_moves_on_when_it_leaves(p)
     assert p.requested_of(DS, "u2", PAGE_2, 2) == ["a"]
 
 
-def test_online_ENDS_a_minute_after_the_last_call_and_the_name_STAYS(p):
+def test_online_ENDS_two_minutes_after_the_last_call_and_the_name_STAYS(p):
     p.sync(DS, "u1", PAGE, ["a"], 0)
     assert p.sync(DS, "u1", PAGE, None, 50) is False
-    assert p.listed(DS, [], 110) == {"a": True}
-    assert p.listed(DS, [], 111) == {"a": False}
-    assert p.request(DS, "x", "a", 111) is False
-    assert p.open_requests(DS, 111) == [], "a request nobody can answer was kept"
+    assert p.listed(DS, [], 170) == {"a": True}
+    assert p.listed(DS, [], 171) == {"a": False}
+    assert p.request(DS, "x", "a", 171) is False
+    assert p.open_requests(DS, 171) == [], "a request nobody can answer was kept"
     assert p.listed(DS, [], 50 + pi.FORGET_S + 1) == {}
 
 
@@ -128,7 +128,9 @@ def test_the_list_is_BOUNDED_in_names_and_in_pages(p):
     assert p.listed(DS, [], pi.ONLINE_S + 1) == {"a": True, "b": True}
 
 
-@pytest.mark.parametrize("bad", ["../a", "a/b", "", ".", "a\0", "a\nb", "x" * 201, 7])
+@pytest.mark.parametrize(
+    "bad", ["../a", "a/b", "", ".", "a\0", "a\nb", "x" * 201, 7, "a\n"]
+)
 def test_a_name_that_is_no_image_name_is_refused_and_keeps_the_old_list(p, bad):
     p.sync(DS, "u1", PAGE, ["cell 01", "img(1)"], 0)
     with pytest.raises(ValueError, match=pi.REFUSED_NAMES):
@@ -142,6 +144,44 @@ def test_nothing_is_left_behind_for_a_dataset_nobody_uses(p):
     p.sync(DS, "u1", PAGE, [], 1)
     p.sync("other", "u1", PAGE, None, 1)
     assert p._providers == {} and p._requests == {}
+
+
+def test_a_CLOSED_page_is_forgotten_even_if_nobody_opens_its_dataset_again(p):
+    p.sync("abandoned", "u1", PAGE, ["patient-7"], 0)
+    p.request("abandoned", "x", "patient-7", 0)
+    p.sync(DS, "u2", PAGE_2, ["a"], pi.FORGET_S + 1)
+    assert set(p._providers) == {DS} and p._requests == {}
+
+
+def test_what_is_kept_is_BOUNDED_over_all_datasets(p, monkeypatch):
+    monkeypatch.setattr(pi, "MAX_NAMES_OF_USER", 4)
+    monkeypatch.setattr(pi, "MAX_NAMES_TOTAL", 6)
+    p.sync("d1", "u1", PAGE, ["a", "b"], 0)
+    p.sync("d2", "u1", PAGE, ["a", "b"], 0)
+    with pytest.raises(ValueError, match=pi.REFUSED_TOO_MANY_NAMES):
+        p.sync("d3", "u1", PAGE, ["a"], 1)
+    p.sync("d2", "u1", PAGE, ["b", "c"], 1)  # in place of its own old list
+    p.sync("d3", "u2", PAGE, ["a", "b"], 2)
+    with pytest.raises(ValueError, match=pi.REFUSED_TOO_MANY_NAMES):
+        p.sync("d4", "u3", PAGE, ["a"], 2)
+    # The page that is gone the longest makes room for one that is here.
+    later = pi.ONLINE_S + 0.5
+    p.sync("d4", "u3", PAGE, ["a"], later)
+    assert set(p._providers) == {"d2", "d3", "d4"}
+
+
+def test_the_NEXT_page_is_asked_when_the_first_one_does_not_deliver(p):
+    p.sync(DS, "u1", PAGE, ["a"], 0)
+    p.sync(DS, "u2", PAGE_2, ["a"], 0)
+    p.request(DS, "x", "a", 0)
+    asked = []
+    for t in (0, pi.NEXT_PAGE_S - 1, pi.NEXT_PAGE_S, 2 * pi.NEXT_PAGE_S):
+        told = {
+            u: p.requested_of(DS, u, i, t) for u, i in (("u1", PAGE), ("u2", PAGE_2))
+        }
+        assert sorted(told.values()) == [[], ["a"]]
+        asked.append(next(u for u in told if told[u]))
+    assert asked == ["u1", "u1", "u2", "u1"]
 
 
 # ── the calls, by role ───────────────────────────────────────────────────────
@@ -162,8 +202,15 @@ def broker(monkeypatch, tmp_path):
         "done": {"state": "local", "path": "images/done.png", "width": 9, "height": 9}
     }
 
-    async def _image_manifest(_a, dims=None, require_stem=None):
-        return dict(b.uploaded)
+    b.reads = 0
+
+    async def _image_manifest(a, dims=None, require_stem=None):
+        """As the real one: kept, and read again when the image is missing."""
+        kept = b._image_manifest_cache.get(a)
+        if kept is None or (require_stem and require_stem not in kept[1]):
+            b.reads += 1
+            b._image_manifest_cache[a] = (0, dict(b.uploaded))
+        return b._image_manifest_cache[a][1]
 
     async def _none(*_a, **_k):
         return []
@@ -179,7 +226,13 @@ def broker(monkeypatch, tmp_path):
         async def get_file(self, **kw):
             return f"https://signed.invalid/{kw['file_path']}"
 
+    async def _apply_permissions(*_a, **_k):
+        return None
+
     monkeypatch.setattr(b, "_am", Am())
+    monkeypatch.setattr(b, "_apply_permissions", _apply_permissions)
+    # Looks again at every call. The pause has a test of its own.
+    monkeypatch.setattr(bk, "PENDING_CHECK_S", 0)
     return b
 
 
@@ -293,6 +346,47 @@ async def test_the_answers_todays_pages_read_are_UNCHANGED(broker):
         await broker.get_image_url(DS, "nothing", context=as_(ANNOTATOR))
 
 
+@pytest.mark.asyncio
+async def test_WAITING_does_not_read_the_image_list_at_every_call(broker, monkeypatch):
+    monkeypatch.setattr(bk, "PENDING_CHECK_S", 5)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(bk.time, "time", lambda: clock["now"])
+    await _mount(broker)
+    await broker.request_pending_image(DS, "x", context=as_(ANNOTATOR))
+    before = broker.reads
+    for _ in range(10):
+        clock["now"] += 1
+        await broker.get_image_url(DS, "x", context=as_(ANNOTATOR))
+        await broker.sync_pending_images(DS, PAGE, None, context=as_(OWNER))
+    assert broker.reads - before == 2
+    broker.uploaded["x"] = {"state": "local", "path": "images/x.png"}
+    clock["now"] += 5
+    url = await broker.get_image_url(DS, "x", context=as_(ANNOTATOR))
+    assert url["kind"] == "file"
+
+
+@pytest.mark.asyncio
+async def test_the_list_of_a_manager_who_is_REMOVED_ends_and_others_send_theirs_again(
+    broker,
+):
+    await _mount(broker, stems=["patient-7"], user=MANAGER)
+    await broker.sync_pending_images(DS, PAGE_2, ["x"], context=as_(OWNER))
+    await broker.set_role(DS, MANAGER, "annotator", context=as_(OWNER))
+    index = await broker.get_dataset_index(DS, context=as_(ANNOTATOR))
+    assert index["pending_images"] == []
+    with pytest.raises(PermissionError):
+        await broker.sync_pending_images(DS, PAGE, None, context=as_(MANAGER))
+    beat = await broker.sync_pending_images(DS, PAGE_2, None, context=as_(OWNER))
+    assert beat["resend"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_DELETED_dataset_leaves_no_names(broker):
+    await _mount(broker)
+    await broker.delete_dataset_record(DS, context=as_(OWNER))
+    assert broker._pending._providers == {}
+
+
 # ── the default colour of a label ────────────────────────────────────────────
 
 
@@ -307,7 +401,9 @@ async def test_a_colour_is_SERVED_with_the_label_and_can_be_taken_back(broker):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad", ["red", "#abc", "#11223", "#112233;x", "", 5])
+@pytest.mark.parametrize(
+    "bad", ["red", "#abc", "#11223", "#112233;x", "#112233\n", "", 5]
+)
 async def test_anything_but_a_hex_colour_is_refused(broker, bad):
     with pytest.raises(ValueError, match=core.REFUSED_COLOUR):
         await broker.set_label_colour(DS, "cells", bad, context=as_(OWNER))

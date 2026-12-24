@@ -3522,7 +3522,7 @@ def set_label_description(
     )
 
 
-_HEX_COLOUR_RE = re.compile(r"^#[0-9a-f]{6}$")
+_HEX_COLOUR_RE = re.compile(r"#[0-9a-f]{6}")
 
 
 def set_label_colour(
@@ -3534,7 +3534,7 @@ def set_label_colour(
     Refuses an unknown label for the reason ``set_label_description`` does.
     """
     if colour is not None:
-        if not isinstance(colour, str) or not _HEX_COLOUR_RE.match(colour.lower()):
+        if not isinstance(colour, str) or not _HEX_COLOUR_RE.fullmatch(colour.lower()):
             raise ValueError(f"{REFUSED_COLOUR}: a colour is '#rrggbb'.")
         colour = colour.lower()
     for label in metadata.get("labels", []) or []:

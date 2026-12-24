@@ -41,6 +41,11 @@ COLLECTION_ID = "bioimage-io/colab-annotations"
 STATE_ROOT = Path.home() / "annotation_broker"
 MANIFEST_CACHE_TTL_S = 60.0
 
+#: While somebody waits for an image, the dataset's image list is read again at
+#: most this often. The page that waits and the page that uploads both ask every
+#: few seconds, and one read is several calls to the artifact manager.
+PENDING_CHECK_S = 5.0
+
 #: How long the public gallery may reuse one dataset's name and description.
 #: The gallery is an anonymous read whose cost was one uncached artifact read
 #: per published dataset on EVERY visit, so it got slower the more data the
@@ -203,6 +208,8 @@ class AnnotationBroker:
         # Images in a folder mounted in a provider's browser, not uploaded yet.
         # In memory: right only because one replica serves everybody.
         self._pending = PendingImages()
+        # dataset -> when its image list was last read for a waiting image
+        self._pending_checked: Dict[str, float] = {}
 
     @bioengine.async_init
     async def _connect(self) -> None:
@@ -811,6 +818,20 @@ class AnnotationBroker:
         )
         self._image_manifest_cache[artifact_id] = (time.time(), entries)
         return entries
+
+    async def _manifest_while_waiting(
+        self, artifact_id: str, stem: str
+    ) -> Dict[str, Dict[str, Any]]:
+        """The image list, new enough to see *stem* soon after it has arrived."""
+        cached = self._image_manifest_cache.get(artifact_id)
+        now = time.time()
+        if cached is not None and (
+            stem in cached[1]
+            or now - self._pending_checked.get(artifact_id, 0.0) < PENDING_CHECK_S
+        ):
+            return cached[1]
+        self._pending_checked[artifact_id] = now
+        return await self._image_manifest(artifact_id, require_stem=stem)
 
     async def _image_entry(self, artifact_id: str, stem: str) -> Dict[str, Any]:
         entries = await self._image_manifest(artifact_id, require_stem=stem)
@@ -1989,6 +2010,8 @@ class AnnotationBroker:
         core.set_user_role(meta, user, role)
         core.remove_access_request(meta, user)
         meta = core.write_metadata(meta, root=STATE_ROOT)
+        if target_role == "manager" and role != "manager":
+            self._pending.forget_dataset(artifact_id)
         await self._apply_permissions(artifact_id, meta)
         return meta
 
@@ -2009,6 +2032,8 @@ class AnnotationBroker:
 
         core.remove_user_role(meta, user)
         meta = core.write_metadata(meta, root=STATE_ROOT)
+        if target_role == "manager":
+            self._pending.forget_dataset(artifact_id)
         await self._apply_permissions(artifact_id, meta)
         return meta
 
@@ -3953,7 +3978,7 @@ class AnnotationBroker:
         which of them somebody has asked for (manager or owner).
 
         Called every few seconds while the folder is mounted. Without a call for
-        a minute the images show as not connected. ``requested`` only ever holds
+        two minutes the images show as not connected. ``requested`` only ever holds
         names this page has listed. ``resend`` true: the broker does not know
         this page (it was restarted), so the next call has to carry the list.
 
@@ -3966,11 +3991,9 @@ class AnnotationBroker:
         resend = self._pending.sync(artifact_id, user, provider_id, stems, time.time())
         waiting = self._pending.open_requests(artifact_id, time.time())
         if waiting:
-            # `require_stem` reads past the cache while an image is missing, so
-            # an upload ends its request at the next call.
             self._pending.arrived(
                 artifact_id,
-                await self._image_manifest(artifact_id, require_stem=waiting[0]),
+                await self._manifest_while_waiting(artifact_id, waiting[0]),
             )
         return {
             "requested": self._pending.requested_of(
@@ -3996,7 +4019,7 @@ class AnnotationBroker:
         """
         artifact_id = self._canonical_id(artifact_id)
         _meta, caller, _role = self._require_role(context, artifact_id, "annotator")
-        manifest = await self._image_manifest(artifact_id, require_stem=image_stem)
+        manifest = await self._manifest_while_waiting(artifact_id, image_stem)
         self._pending.arrived(artifact_id, manifest)
         if image_stem in manifest:
             return {"state": "uploaded", "online": True}
@@ -4468,14 +4491,13 @@ class AnnotationBroker:
         meta, _caller, role = await self._authorise_image(
             context, artifact_id, image_stem, screening_token, "public"
         )
-        try:
-            entry = await self._image_entry(artifact_id, image_stem)
-        except FileNotFoundError:
-            if core.role_at_least(role, "annotator"):
-                online = self._pending.online(artifact_id, image_stem, time.time())
-                if online is not None:
-                    return {"stem": image_stem, "kind": "pending", "online": online}
-            raise
+        if core.role_at_least(role, "annotator"):
+            online = self._pending.online(artifact_id, image_stem, time.time())
+            if online is not None and image_stem not in (
+                await self._manifest_while_waiting(artifact_id, image_stem)
+            ):
+                return {"stem": image_stem, "kind": "pending", "online": online}
+        entry = await self._image_entry(artifact_id, image_stem)
 
         if not core.image_entry_is_local(entry):
             source = entry.get("source") or {}
@@ -5000,5 +5022,7 @@ class AnnotationBroker:
         deleted = core.delete_metadata(artifact_id, root=STATE_ROOT)
         self._manifest_name_cache.pop(artifact_id, None)
         self._image_manifest_cache.pop(artifact_id, None)
+        self._pending.forget_dataset(artifact_id)
+        self._pending_checked.pop(artifact_id, None)
         self._image_manifest_locks.pop(artifact_id, None)
         return {"deleted": deleted}
