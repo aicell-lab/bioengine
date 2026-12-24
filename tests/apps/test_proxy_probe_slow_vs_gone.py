@@ -33,6 +33,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import time
 
 import pytest
 
@@ -451,48 +452,137 @@ def test_the_in_place_path_clears_the_rtc_registration_first() -> None:
 # reset every cycle and the rebuild fallback is never reached.
 #
 # Nine cycles were observed in production under a three-cycle fallback, which
-# is only possible if the counter resets each cycle.
+# is only possible if the counter resets each cycle. Later the three cycles
+# themselves were 90 s of a production outage, so an absence right after the
+# register leads to the rebuild at once.
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_a_reassert_the_server_does_not_honour_escalates_to_a_rebuild() -> None:
+async def test_a_reassert_the_server_does_not_honour_leads_to_a_rebuild_at_once() -> (
+    None
+):
     """A re-assert that does not raise is not a re-assert that WORKED.
 
-    The server keeps answering a definitive absence while ``_register_services``
-    reports success. That is a connection Hypha has reaped: re-asserting on it
-    can never succeed, so the proxy must stop insisting and let the rebuild
-    branch have it -- exactly as it does when the register raises.
+    The server answers a definitive absence right after ``_register_services`` has
+    reported success. It has removed this client and refuses every service on this
+    connection, so another try on it only costs time. In production three of them took
+    90 s, and the rebuild after them less than one.
     """
     absent = KeyError("Service not found: ws@*")
-    server = _RecordingServer(absent)  # ALWAYS reports us gone
-    register = _RecordingRegister()  # ALWAYS succeeds
+    server = _RecordingServer(absent, raise_times=2)  # the probe and the re-assert
+    register = _RecordingRegister()
     inst = _bare_proxy(server=server, websocket_service_id="ws")
     inst._register_services = register
 
-    # EXACTLY the threshold, not more. Driving further would let the rebuild
-    # branch run on a later tick and clear ``_connection_lost`` again, so the
-    # arm would read False at the end and blame the fix for the fixture. (That
-    # is not hypothetical: an earlier draft of this arm looped twice the
-    # threshold and failed for precisely that reason.)
-    for _ in range(pd_module._INPLACE_FAILURES_BEFORE_REBUILD):
-        inst._probe_due_at = 0.0  # probe is due
-        await inst._maintenance_tick()  # -> definitive absence
-        inst._next_register_at = 0.0  # re-assert is due
-        await inst._maintenance_tick()  # -> in-place re-assert
+    await inst._maintenance_tick()  # -> definitive absence
+    assert register.calls == [] and inst._registration_absent is True
+    await inst._maintenance_tick()  # -> in-place re-assert, refused, rebuild
 
-    assert len(register.calls) == pd_module._INPLACE_FAILURES_BEFORE_REBUILD, (
-        "the in-place path must run once per cycle; "
-        f"got {len(register.calls)} call(s)"
+    assert register.calls == [True, False]
+    assert inst._connection_lost is False and inst._registration_absent is False
+    assert inst._next_register_at == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_refused_rebuild_waits_before_the_next_one(caplog) -> None:
+    """The server is overloaded in just these moments."""
+    server = _RecordingServer(KeyError("Service not found: ws@*"))  # for ever
+    register = _RecordingRegister()
+    inst = _bare_proxy(
+        server=server, websocket_service_id="ws", _registration_absent=True
     )
-    assert inst._connection_lost is True, (
-        "a re-assert the server never honoured must escalate to the rebuild. "
-        f"After {len(register.calls)} successful-looking re-asserts the server "
-        "still reports the service absent, so the connection cannot be trusted"
+    inst._register_services = register
+    reported: list[bool] = []
+    inst._report_service_registration = reported.append
+
+    before = time.time()
+    with _capture_proxy_logs(caplog):
+        for _ in range(4):
+            await inst._maintenance_tick()
+    assert register.calls == [True, False]
+    wait = inst._next_register_at - before
+    assert wait == pytest.approx(pd_module._REREGISTER_BACKOFF_S, abs=1)
+    assert inst._connection_lost is True
+    assert reported == [] and "Successfully registered" not in caplog.text
+
+    inst._next_register_at = 0.0  # the wait is over
+    await inst._maintenance_tick()
+    assert register.calls == [True, False, False]
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_fails_the_confirmation_keeps_its_tries() -> None:
+    """Only the ANSWER "not there" says that this client is gone for the server."""
+    server = _RecordingServer(ConnectionError("Connection is closed"))
+    register = _RecordingRegister()
+    inst = _bare_proxy(
+        server=server, websocket_service_id="ws", _registration_absent=True
     )
-    assert (
-        server.disconnects == 0
-    ), "escalation sets the flag; the rebuild branch owns the disconnect"
+    inst._register_services = register
+    for _ in range(pd_module._INPLACE_FAILURES_BEFORE_REBUILD):
+        assert inst._connection_lost is False
+        inst._next_register_at = 0.0
+        await inst._maintenance_tick()
+    assert register.calls == [True] * pd_module._INPLACE_FAILURES_BEFORE_REBUILD
+    assert inst._connection_lost is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, says",
+    [
+        (None, "Successfully registered"),
+        (TimeoutError(), "has not confirmed it yet"),
+        (ConnectionError("closed"), "has not confirmed it yet"),
+    ],
+)
+async def test_a_rebuild_says_whether_the_server_has_confirmed_it(
+    caplog, answer, says
+) -> None:
+    inst = _bare_proxy(server=_RecordingServer(answer), _connection_lost=True)
+    inst._register_services = _RecordingRegister()
+    reported: list[bool] = []
+    inst._report_service_registration = reported.append
+    with _capture_proxy_logs(caplog):
+        await inst._maintenance_tick()
+    assert says in caplog.text
+    assert ("Successfully registered" in caplog.text) is (answer is None)
+    # Without an answer it counts as registered, and the next probe asks again.
+    assert reported == [True] and inst._connection_lost is False
+
+
+@pytest.mark.asyncio
+async def test_a_registration_alone_does_not_claim_success(caplog, monkeypatch) -> None:
+    """``register_service`` returns normally for a client that the server refuses."""
+
+    class _Refusing(dict):
+        async def register_service(self, service, **_kwargs):
+            return {"id": "ws/me:app"}
+
+    async def connect(_config):
+        return _Refusing(config={"workspace": "ws", "client_id": "me"})
+
+    async def nothing(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(pd_module, "connect_to_server", connect)
+    inst = _bare_proxy(
+        workspace="ws",
+        client_id="me",
+        server_url="https://example.invalid",
+        proxy_service_token="t",
+        method_schemas=[],
+        application_name="App",
+        application_description="",
+    )
+    inst._reset_server_connection = nothing
+    inst._fetch_ice_servers = nothing
+    with _capture_proxy_logs(caplog):
+        await inst._register_services()
+    assert inst.websocket_service_id == "ws/me:app"
+    assert "Successfully connected" in caplog.text
+    assert "Successfully registered WebSocket" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -779,7 +869,7 @@ async def test_the_guard_asks_the_SERVER_not_the_local_registry(caplog) -> None:
         "client's local registry said otherwise — that is the defect wearing "
         "the fix's clothes"
     )
-    assert inst._registration_absent is True, "the flag must stay set"
+    assert inst._connection_lost is True, "the refused rebuild must be tried again"
 
 
 @pytest.mark.asyncio
