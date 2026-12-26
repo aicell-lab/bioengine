@@ -44,6 +44,16 @@ def usable_pieces(labels):
     return ids[(sizes >= SAM_MIN_OBJECT_SIZE) & (ids != 0)], pieces
 
 
+def objects_seen(labels) -> int:
+    """How many objects micro-SAM finds in *labels*, a crop or an image. Without any
+    background it takes the first object for that (``np.unique(gt)[1:]``)."""
+    import numpy as np
+
+    usable, pieces = usable_pieces(labels)
+    has_background = not np.isin(pieces, usable).all()
+    return len(usable) - (not has_background)
+
+
 class ObjectSampler:
     """Accepts a crop only if micro-SAM will find an object in it.
 
@@ -52,8 +62,7 @@ class ObjectSampler:
     foreground objects were found":
 
     * an object cut by the edge into pieces, each too small for the label transform;
-    * ONE object that fills the crop. micro-SAM takes the first value in a crop for
-      background (``np.unique(gt)[1:]``), and without background that is the object.
+    * ONE object that fills the crop: see :func:`objects_seen`.
 
     That sampler is still asked FIRST. It draws a random number for each crop it
     refuses, so asking it as before keeps every run without such crops the same, number
@@ -75,13 +84,7 @@ class ObjectSampler:
         return partial(type(self.first), **self.rule), ()
 
     def __call__(self, raw, labels) -> bool:
-        import numpy as np
-
-        if not self.first(raw, labels):
-            return False
-        usable, pieces = usable_pieces(labels)
-        has_background = not np.isin(pieces, usable).all()
-        return len(usable) - (not has_background) >= 1
+        return bool(self.first(raw, labels)) and objects_seen(labels) >= 1
 
 
 def make_sampler():
@@ -165,19 +168,15 @@ def draw_around_objects(loader) -> None:
 
 
 def with_objects(kind: str, images, labels, masks=None):
-    """The images micro-SAM can train on: those with a usable piece of an object."""
+    """The images micro-SAM can train on: those in which it finds an object."""
     import tifffile
 
-    keep = [
-        i
-        for i, path in enumerate(labels)
-        if len(usable_pieces(tifffile.imread(path))[0])
-    ]
+    keep = [i for i, p in enumerate(labels) if objects_seen(tifffile.imread(p)) >= 1]
     if not keep:
         raise ValueError(
             f"None of the {len(labels)} {kind} image(s) has an object of at least "
-            f"{SAM_MIN_OBJECT_SIZE} connected pixels, the smallest that micro-SAM "
-            "trains on. The training was not started. Check the labels, or use images "
+            f"{SAM_MIN_OBJECT_SIZE} connected pixels with some background "
+            "around it, which is what micro-SAM trains on. The training was not started. Check the labels, or use images "
             "at a higher resolution."
         )
     pick = lambda x: x if x is None else [x[i] for i in keep]  # noqa: E731

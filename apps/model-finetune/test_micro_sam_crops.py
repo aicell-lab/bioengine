@@ -277,21 +277,21 @@ def test_an_image_without_a_usable_object_is_LEFT_OUT_and_none_at_all_is_refused
     tmp_path,
 ):
     paths = []
-    for i, y in enumerate([_one(), _cut_in_two(), _blank()]):
+    for i, y in enumerate([_one(), _cut_in_two(), _blank(), _fills()]):
         paths.append(str(tmp_path / f"{i}.tif"))
         tifffile.imwrite(paths[-1], y)
     images, labels, masks, out = train_worker.with_objects(
-        "training", ["a", "b", "c"], paths
+        "training", ["a", "b", "c", "d"], paths
     )
-    assert (images, labels, masks, out) == (["a"], paths[:1], None, 2)
+    assert (images, labels, masks, out) == (["a"], paths[:1], None, 3)
     *_, masks, _ = train_worker.with_objects(
         "training", ["a", "b"], paths[:2], ["m", "n"]
     )
     assert masks == ["m"]
     with pytest.raises(ValueError) as e:
-        train_worker.with_objects("validation", ["b", "c"], paths[1:])
+        train_worker.with_objects("validation", ["b", "c", "d"], paths[1:])
     message = str(e.value)
-    assert "None of the 2 validation image(s)" in message and "25" in message
+    assert "None of the 3 validation image(s)" in message and "25" in message
     assert "not started" in message
 
 

@@ -14,6 +14,7 @@ What these pin:
    on TWO clusters (refused), on the head address.
 """
 
+import types
 import asyncio
 import io
 import json
@@ -1215,7 +1216,7 @@ class _FakeSam:
 
     def default_sam_loader(self, **kw):
         self.loaders.append(kw)
-        return object()
+        return types.SimpleNamespace(dataset=[None])
 
     def train_sam(self, **kw):
         self.trains.append(kw)
@@ -1258,6 +1259,9 @@ def test_train_worker_reads_the_decoder_choice_from_the_run(
     torch.load = _no_load
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setattr(train_worker, "make_sampler", lambda: None)
+    # Nothing to look at: the images of this run are names.
+    monkeypatch.setattr(train_worker, "with_objects", lambda k, i, l, m: (i, l, m, 0))
+    monkeypatch.setattr(train_worker, "draw_around_objects", lambda loader: None)
     sid = training.new_session_id()
     training.write_status(sid, status="TRAINING")
     training.write_training_params(
