@@ -531,6 +531,14 @@ def test_a_run_without_ANY_usable_object_ends_before_the_training(
 
 
 @pytest.mark.skipif(not micro_sam_training, reason="micro-SAM is not installed")
+def test_micro_SAM_draws_at_least_100_crops_an_epoch_by_itself(tmp_path):
+    """So its default run had 500 steps before the app asked for them."""
+    y = _one()
+    loader = _loader(tmp_path, [(_raw(y), y)] * 2)
+    assert len(loader) == 100
+
+
+@pytest.mark.skipif(not micro_sam_training, reason="micro-SAM is not installed")
 def test_the_RULE_used_without_micro_SAM_is_the_one_of_micro_SAM():
     for labels in (_cut_in_two(), _fills(), _one(), _two_fill()):
         answers = []

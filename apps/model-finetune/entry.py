@@ -3524,8 +3524,9 @@ class EntryApp:
             description="Number of training epochs, one pass over the training images "
             f"each. Leave it out and the app decides: {training_length.DEFAULT_EPOCHS} "
             f"epochs, but at least {training_length.MIN_STEPS} training steps, however "
-            "few the images are. The status names the steps (n_steps) and says so "
-            "when they are few (length_warning).",
+            "few the images are (built-in trainers, and not where n_samples sets the "
+            "length). The status names the steps (n_steps) and says so when they are "
+            "few (length_warning).",
         ),
         n_objects_per_batch: int = Field(
             8,
@@ -3834,7 +3835,9 @@ class EntryApp:
             model_type=model_type,
             n_epochs=n_epochs or training_length.DEFAULT_EPOCHS,
             # Only where the caller said nothing about the length.
-            min_steps=(None if n_epochs or n_samples else training_length.MIN_STEPS),
+            min_steps=training_length.least_steps(
+                trainer_spec.epoch_is_every_image_once, n_epochs, n_samples
+            ),
             n_objects_per_batch=n_objects_per_batch,
             batch_size=batch_size,
             learning_rate=learning_rate,
@@ -5563,7 +5566,9 @@ class EntryApp:
         runtime = self._runtime_for(model_type)
 
         epochs = st.get("n_epochs_completed") or params.get("n_epochs") or 0
-        n_inputs = st.get("n_train_inputs") or 0
+        # What the trainer drew in an epoch, where it says so: with few images they are
+        # drawn many times. Older runs saw each image once an epoch.
+        n_inputs = st.get("images_per_epoch") or st.get("n_train_inputs") or 0
         samples_seen = int(n_inputs) * int(epochs)
 
         cid = uuid.uuid4().hex

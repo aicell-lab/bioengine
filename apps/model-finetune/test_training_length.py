@@ -9,35 +9,88 @@ import training_length as tl
 import train_worker_cellpose as twc
 
 
-@pytest.mark.parametrize("batch", [1, 2, 3])
-@pytest.mark.parametrize("n", [1, 2, 8, 9, 10, 40, 99, 100, 101, 400])
-def test_CELLPOSE_makes_at_least_the_minimum_and_no_more_than_before_when_it_was_enough(
-    n, batch
+N = tl.MIN_STEPS  # every expectation follows the number, which is not final
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3, 4])
+def test_CELLPOSE_makes_at_least_the_minimum_and_nothing_changes_where_it_was_enough(
+    batch,
 ):
-    before = tl.DEFAULT_EPOCHS * math.ceil(n / batch)
-    plan = tl.cellpose_plan(n, batch, tl.MIN_STEPS)
-    if before >= tl.MIN_STEPS:
-        assert plan is None, "a run that is long enough stays as it is"
-        return
-    k, images = plan
-    epochs = tl.DEFAULT_EPOCHS * k
-    assert epochs * math.ceil(images / batch) == tl.MIN_STEPS
-    # 50 epochs: Cellpose lowers the rate at the end from 100 on, and warms up for 10.
-    assert epochs == tl.CELLPOSE_EPOCHS and images == 10 * batch
+    raised = kept = 0
+    for n in [*range(1, N // 2), 10 * N]:
+        before = tl.cellpose_plan(5, n, batch, None)
+        after = tl.cellpose_plan(5, n, batch, N)
+        assert before[:2] == tl.cellpose_schedule(5, n), "without the rule as ever"
+        if before[2] >= N:
+            assert after == before
+            kept += 1
+            continue
+        k, images, steps = after
+        # Below 100 Cellpose epochs its rate is not lowered at the end.
+        assert 5 * k == tl.CELLPOSE_MIN_EPOCHS < 100 and images % batch == 0
+        assert N <= steps < N + tl.CELLPOSE_MIN_EPOCHS
+        assert steps == 5 * k * images // batch
+        raised += 1
+    assert raised > 20 and kept
 
 
-def test_a_length_of_the_CALLER_changes_nothing():
-    assert tl.cellpose_plan(2, 1, None) is None
-    assert tl.samples_for(8, 5, 1, None) is None
+def test_the_recipe_that_the_paper_tests():
+    """50 epochs of 10 images when the number is 500; the shape of it at any number."""
+    k, images, _ = tl.cellpose_plan(5, 2, 1, 500)
+    assert (5 * k, images) == (50, 10)
+
+
+@pytest.mark.parametrize("epochs", [1, 2, 5, 20, 50, 120])
+def test_a_length_of_the_CALLER_changes_nothing(epochs):
+    for n in (1, 2, 8, 40):
+        assert tl.cellpose_plan(epochs, n, 1, None)[:2] == tl.cellpose_schedule(
+            epochs, n
+        )
+    assert tl.samples_for(8, epochs, 1, None) is None
 
 
 @pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("per_epoch,enough", [(8, False), (99, False), (200, True)])
-def test_MICRO_SAM_gets_more_crops_and_not_more_epochs(per_epoch, enough, batch):
-    more = tl.samples_for(per_epoch, 5, batch, tl.MIN_STEPS)
-    assert (more is None) == enough
-    if more:
-        assert 5 * math.ceil(more / batch) == tl.MIN_STEPS
+def test_MICRO_SAM_gets_more_crops_and_not_more_epochs(batch):
+    enough = math.ceil(N / 5) * batch
+    assert tl.samples_for(enough, 5, batch, N) is None
+    more = tl.samples_for(enough - batch, 5, batch, N)
+    assert N <= 5 * math.ceil(more / batch) < N + 5
+
+
+@pytest.mark.parametrize(
+    "every_image_once,n_epochs,n_samples,least",
+    [
+        (True, None, None, N),
+        (True, 5, None, None),
+        (True, None, 30, N),  # Cellpose never looks at n_samples
+        (False, None, None, N),
+        (False, None, 30, None),
+        (False, 2, None, None),
+    ],
+)
+def test_WHAT_counts_as_a_length_of_the_caller(
+    every_image_once, n_epochs, n_samples, least
+):
+    assert tl.least_steps(every_image_once, n_epochs, n_samples) == least
+
+
+@pytest.mark.parametrize("n_epochs", [None, 1, 2, 5, 20, 60])
+@pytest.mark.parametrize("batch", [1, 2, 3, 4])
+def test_the_REPLY_and_the_worker_count_the_same(n_epochs, batch):
+    for n in range(1, 420):
+        said = tl.at_the_start(True, n_epochs, None, batch, n)
+        least = tl.least_steps(True, n_epochs, None)
+        done = tl.cellpose_plan(n_epochs or tl.DEFAULT_EPOCHS, n, batch, least)[2]
+        assert said["n_steps"] == done
+        if n_epochs is None and n > 1:
+            assert said["length_warning"] is None, "the app does not warn of itself"
+
+
+def test_the_README_names_the_number():
+    from pathlib import Path
+
+    text = " ".join(Path(tl.__file__).with_name("README.md").read_text().split())
+    assert f"at least {N} training steps" in text
 
 
 @pytest.mark.parametrize(
@@ -64,6 +117,8 @@ def test_the_WARNING_names_the_steps_and_promises_nothing():
     assert tl.warning(tl.MIN_STEPS, 2) is None and tl.warning(None, 2) is None
     few = tl.warning(10, 2)
     assert "only 10 training steps" in few and str(tl.MIN_STEPS) in few
+    # It must be true whichever of the two the caller gave.
+    assert "n_epochs" not in few and "n_samples" not in few
     one = tl.warning(tl.MIN_STEPS, 1)
     assert "One training image" in one and "steps" not in one
     for said in (few, one, tl.warning(10, 1)):
@@ -107,10 +162,11 @@ def _home(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "model,kwargs,epochs,least,steps,warned",
     [
-        ("cpsam", {}, 5, tl.MIN_STEPS, tl.MIN_STEPS, False),
+        ("cpsam", {}, 5, N, tl.cellpose_plan(5, 2, 1, N)[2], False),
+        ("cpsam", {"n_samples": 30}, 5, N, tl.cellpose_plan(5, 2, 1, N)[2], False),
         ("cpsam", {"n_epochs": 5}, 5, None, 10, True),
-        ("cpsam", {"n_epochs": 250}, 250, None, 500, False),
-        ("vit_b_lm", {}, 5, tl.MIN_STEPS, None, False),
+        ("cpsam", {"n_epochs": N}, N, None, 2 * N, False),
+        ("vit_b_lm", {}, 5, N, None, False),
         ("vit_b_lm", {"n_epochs": 2, "n_samples": 30}, 2, None, 60, True),
         ("vit_b_lm", {"n_samples": 30}, 5, None, 150, True),
         ("vit_b_lm", {"n_epochs": 2}, 2, None, None, False),
@@ -166,7 +222,8 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
     monkeypatch.setitem(sys.modules, "cellpose.models", models)
     monkeypatch.setitem(sys.modules, "cellpose.train", train)
     monkeypatch.setattr(twc, "_measure_diameters", lambda files: {}, raising=False)
-    for least, epochs, images, steps in ((500, 50, 10, 500), (None, 10, 1, 10)):
+    k, drawn, most = tl.cellpose_plan(5, 2, 1, N)
+    for least, epochs, images, steps in ((N, 5 * k, drawn, most), (None, 10, 1, 10)):
         sid = training.new_session_id()
         training.write_status(sid, status="PREPARING")
         training.write_training_params(
@@ -188,4 +245,6 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
         assert (asked["n_epochs"], asked["nimg_per_epoch"]) == (epochs, images)
         status = training.get_status(sid)
         assert status["n_steps"] == steps
+        # Five epochs of so many images are what a contribution is weighed by.
+        assert 5 * status["images_per_epoch"] == epochs * images
         assert bool(status["length_warning"]) == (steps < tl.MIN_STEPS)
