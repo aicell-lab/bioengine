@@ -15,6 +15,7 @@ ndarrays.
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -117,6 +118,10 @@ if "cellpose" in _ENABLED_BACKENDS:
     from runtime_cellpose import CellposeRuntime
 
 logger = bioengine.logger
+# httpx logs every request with its whole link, and a signed link is the access to the
+# file. Hypha's client decides the level of the root logger, so it is set here.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 SERVER_URL = "https://hypha.aicell.io"
 # Ceiling on the liveness call in `_health`. Must stay well under the
@@ -400,12 +405,7 @@ _FEATURE_NEEDS = {
 async def _start_weights(app, session_id: str, init_checkpoint: str) -> bytes:
     """The weights a run starts from: a file or link the caller named, or a version of a
     pool, whose signed link is only in memory."""
-    link = app._pool_weights_links.pop(session_id, None)
-    if link is None and init_checkpoint.startswith("pool:"):
-        raise RuntimeError(
-            f"the link to {init_checkpoint} is lost: it is kept in memory only and this "
-            "app has restarted. Start the run again"
-        )
+    link = pool_links.take(session_id)
     url = link or init_checkpoint
     if not url.startswith(("http://", "https://")):
         url = await app._get_download_url(url)
@@ -898,9 +898,6 @@ class EntryApp:
         self._http: Optional[httpx.AsyncClient] = None
         self._training_tasks: Dict[str, asyncio.Task] = {}
         self._export_tasks: Dict[str, asyncio.Task] = {}
-        # session_id -> the signed link its starting weights come from. In memory only:
-        # it is the access to the weights and belongs in no record.
-        self._pool_weights_links: Dict[str, str] = {}
         # Bound concurrent GPU fine-tuning. Default 1 serializes training so
         # autoscaled replicas stay free to serve inference during a long run
         # (mirrors model-runner's _env_build_lock); MODEL_FINETUNE_MAX_CONCURRENT_TRAINING
@@ -2592,6 +2589,7 @@ class EntryApp:
         finally:
             preparing_hb.cancel()
             self._training_tasks.pop(session_id, None)
+            pool_links.take(session_id)  # still there if the preparation failed
             # NOTHING is shared from here, deliberately. The terminal state is
             # what a run history is most often asked about, so pushing it
             # immediately is tempting -- but this `finally` also runs while a
@@ -3678,6 +3676,12 @@ class EntryApp:
                 "Pass at most one of init_checkpoint, resume_session_id, or init_from_pool — "
                 "they select different starting checkpoints."
             )
+        if init_checkpoint and init_checkpoint.startswith("pool:"):
+            # That form is how a record names the weights of a pool.
+            raise ValueError(
+                "init_checkpoint takes a file path or a link. To start from a pool, pass "
+                "init_from_pool, and init_from_pool_version for a certain version."
+            )
 
         # A claimed dataset is VERIFIED before it is recorded. Without this a
         # caller could name any dataset id and have their run appear in that
@@ -3840,7 +3844,7 @@ class EntryApp:
             pool_provenance=pool_provenance,
         )
         if pool_weights:
-            self._pool_weights_links[session_id] = pool_weights
+            pool_links.keep(session_id, pool_weights)
         params = dict(
             # Which trainer's stages run this; `_prepare_training_data` routes on it.
             model_type=model_type,

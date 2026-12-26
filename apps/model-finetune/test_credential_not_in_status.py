@@ -13,9 +13,9 @@ context. So one ordinary failure -- a rotated credential, a moved store, a wrong
 multiscale name -- publishes a credential to anyone who can list sessions.
 
 The signature of a presigned URL goes the same way; it expires, a store credential does
-not. Both are removed, the signature by ``pool_links.redact``. The credential is why this is guarded in two places rather than one: the region
-reader refuses without quoting the URL, and the status write redacts whatever it
-is handed. The second is not redundant. Everything in that message comes from some
+not. Both are removed, the signature by ``training.redact_urls``. The credential is why
+this is guarded in two places rather than one: the region reader refuses without quoting
+the URL, and the status write redacts whatever it is handed. The second is not redundant. Everything in that message comes from some
 library's idea of a good error, and the paths nobody has thought of are the only
 ones that matter for a credential.
 

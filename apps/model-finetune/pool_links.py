@@ -12,7 +12,6 @@ error message: :func:`redact` before any text leaves, :data:`LINKS` for the sett
 """
 
 import os
-import re
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
@@ -31,13 +30,13 @@ def parse(raw: Optional[str]) -> str:
 
 LINKS = parse(os.getenv(ENV_VAR))
 
-_URL = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]*")
-
 
 def redact(text: Any) -> str:
-    """*text* with the query of every web address removed: that is where the signature
-    of a link is."""
-    return _URL.sub(r"\1?[signature removed]", str(text))
+    """*text* without what gives access in its web addresses. The rule is the one of the
+    run records, on purpose: there is only one."""
+    import training
+
+    return training.redact_urls(str(text))
 
 
 class PoolLinkFailed(RuntimeError):
@@ -70,3 +69,17 @@ async def get(am, artifact_id: str, path: str) -> str:
 
 async def put(am, artifact_id: str, path: str) -> str:
     return await am.put_file(artifact_id, file_path=path, **_way())
+
+
+#: session id -> the link its starting weights come from. In memory only: the record of
+#: the run names the pool and the version instead.
+KEPT: Dict[str, str] = {}
+
+
+def keep(session_id: str, link: str) -> None:
+    KEPT[session_id] = link
+
+
+def take(session_id: str) -> Optional[str]:
+    """The link of a run, once."""
+    return KEPT.pop(session_id, None)

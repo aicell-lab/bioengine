@@ -777,7 +777,8 @@ behind it, so the server does not carry the file. Set it for a deployment with
 - A failed direct link is an error that names the store. The app never sends the weights
   the other way by itself.
 - A signed link is the access to the file, so none is written down: a run that starts
-  from a pool records `pool:<artifact>@<version>`.
+  from a pool records `pool:<artifact>@<version>`. A link that a caller gives as `init_checkpoint`
+  is recorded without its signature.
 
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 

@@ -19,6 +19,9 @@ import pool_links
 import training
 from test_pool_bootstrap_merge_e2e import _SESSION, _Stub, fake_training  # noqa: F401
 from test_run_owner_recorded import _capture_preparing_write, _Stop
+from test_run_record_redaction import NAMES
+from test_stock_base_state_dict import _runtime as _contributing
+from test_stock_base_state_dict import runtime_cls  # noqa: F401
 
 MARKER = "SIGNATURE-MARKER-7f3a"
 HOST = "store.example"
@@ -41,6 +44,11 @@ class _Store:
         return LINK
 
 
+@pytest.fixture(autouse=True)
+def _no_link_from_another_test(monkeypatch):
+    monkeypatch.setattr(pool_links, "KEPT", {})
+
+
 @pytest.fixture(params=[pool_links.SERVER, pool_links.DIRECT])
 def way(request, monkeypatch):
     monkeypatch.setattr(pool_links, "LINKS", request.param)
@@ -60,24 +68,31 @@ def test_a_MISSPELT_setting_fails_the_deployment():
         pool_links.parse("drect")
 
 
-def test_every_WEIGHTS_file_uses_the_setting_and_no_other_file_does():
-    """Read off the source, so that a new call for weights cannot be forgotten."""
+def test_WHICH_files_of_a_pool_do_not_use_the_setting():
+    """Read off the source: the calls on a pool that always go through the server. A new
+    one fails here, and whoever adds it has to say what kind of file it is."""
     source = Path(pool_links.__file__).with_name("entry.py").read_text()
-    chosen, fixed = [], []
+    chosen, fixed = 0, []
     for node in ast.walk(ast.parse(source)):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
         call = ast.unparse(node)
-        if ast.unparse(node.func.value) == "pool_links" and node.func.attr in (
-            "get",
-            "put",
-        ):
-            chosen.append(call)
-        elif node.func.attr in ("get_file", "put_file"):
-            fixed.append(call)
-    assert len(chosen) == 5, chosen
-    assert fixed, "the scan found no other call, so it proves nothing"
-    assert not [c for c in fixed if "weights" in c and "pool" in c], fixed
+        if ast.unparse(node.func.value) == "pool_links":
+            chosen += node.func.attr in ("get", "put")
+        elif node.func.attr in ("get_file", "put_file") and "pool_artifact_id" in call:
+            fixed.append(call.split("file_path=")[1].rstrip(")"))
+    assert chosen == 5
+    assert sorted(fixed) == [
+        "path",  # a member's metadata
+        "paths['manifest']",
+        "paths['manifest']",
+        "paths['metadata']",
+        "pool.MERGE_JOURNAL",
+        "pool.MERGE_JOURNAL",
+        "pool.POOL_INDEX",
+        "pool.POOL_INDEX",
+        "pool.POOL_INDEX",
+    ]
 
 
 @pytest.mark.asyncio
@@ -149,7 +164,6 @@ async def _start(monkeypatch, way):
     )
     inst._pool_service, inst._read_pool_index = service, index
     del inst._resolve_pool_init  # the real one
-    inst._pool_weights_links = {}
     assert entry
     with pytest.raises(_Stop):
         await fn(
@@ -179,7 +193,7 @@ class _Run:
 
         self._training_tasks = {}
         self._training_sem = asyncio.Semaphore(1)
-        self._pool_weights_links = {SID: LINK}
+        pool_links.keep(SID, LINK)
         self.answer, self.fetched = answer, []
 
     async def _preparing_heartbeat(self, *a, **k):
@@ -231,26 +245,11 @@ async def test_a_link_that_FAILS_is_named_without_its_signature(
     assert HOST in status["message"] and "pool:ws/pool@v3" in status["message"]
     # Said where it applies, and the weights are not tried the other way.
     assert ("MODEL_FINETUNE_POOL_LINKS" in status["message"]) == bool(way)
-    assert run.fetched == [LINK] and not run._pool_weights_links
+    assert run.fetched == [LINK] and not pool_links.KEPT
     written = "".join(p.read_text() for p in tmp_path.rglob("*") if p.is_file())
     assert "FAILED" in written
     assert log, "nothing was logged, so the next line would prove nothing"
     assert MARKER not in written + "".join(log)
-
-
-@pytest.mark.asyncio
-async def test_a_run_whose_link_was_lost_SAYS_so(monkeypatch, tmp_path):
-    import entry
-
-    monkeypatch.setattr(training, "sessions_root", lambda: tmp_path)
-    run = _Run(httpx.Response(200))
-    run._pool_weights_links = {}
-    args = {"model_type": "cpsam", "init_checkpoint": "pool:ws/pool@v3"}
-    await entry.EntryApp.func_or_class._run_training(
-        run, SID, "cpsam", [], [], [], [], args
-    )
-    assert "Start the run again" in training.get_status(SID)["message"]
-    assert not run.fetched
 
 
 def _runtime():
@@ -290,9 +289,222 @@ def test_the_RUNTIME_names_the_store_without_the_signature(
     assert MARKER not in str(e.value) + "".join(log)
 
 
-def test_redact_removes_what_follows_the_question_mark_and_nothing_else():
-    text = f"GET '{LINK}' and https://x.example/a.pt failed? yes"
-    clean = pool_links.redact(text)
-    assert MARKER not in clean and "X-Amz" not in clean
-    assert f"https://{HOST}/bucket/weights.pt" in clean
-    assert clean.endswith("and https://x.example/a.pt failed? yes")
+class _Trainer:
+    def __init__(self):
+        self.params = None
+
+    async def train(self, session_id, model_type, params):
+        self.params = params
+
+
+async def _whole_run(monkeypatch, tmp_path, answer, **start):
+    """start_training and the run it starts, on ONE app object: nothing is handed over
+    by the test."""
+    import asyncio
+
+    import pool
+
+    write = training.write_status
+    fn, inst, _ = _capture_preparing_write(monkeypatch)
+    monkeypatch.setattr(training, "write_status", write)
+    monkeypatch.setattr(training, "sessions_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        pool, "current_community", lambda i: {"path": "c/v3.pt", "version": "v3"}
+    )
+    store, trainer, fetched = _Store(), _Trainer(), []
+
+    class Client:
+        async def disconnect(self):
+            pass
+
+    async def service(token):
+        return store, Client()
+
+    async def index(am, artifact):
+        return {"model_type": "cpsam"}
+
+    async def nothing(*a, **k):
+        return None
+
+    async def prepared(*a, **k):
+        return {
+            "train_images": [],
+            "train_labels": [],
+            "val_images": None,
+            "val_labels": None,
+            "patch_shape": (512, 512),
+        }
+
+    async def http(method, url, **kwargs):
+        fetched.append(url)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    del inst._resolve_pool_init  # the real one
+    inst._pool_service, inst._read_pool_index = service, index
+    inst._training_tasks = {}
+    inst._training_sem = asyncio.Semaphore(1)
+    inst._preparing_heartbeat = inst._require_runtime_store_writable = nothing
+    inst._prepare_training_data = start.pop("prepare", prepared)
+    inst._http_retry, inst._runtime_for = http, lambda model_type: trainer
+    inst._bump_transport = lambda **k: None
+    run = await fn(
+        inst,
+        train_images=["a.tif"],
+        train_labels=["b.tif"],
+        model_type="cpsam",
+        context=None,
+        **{"init_from_pool_version": None, **start},
+    )
+    sid = run["session_id"]
+    for task in list(inst._training_tasks.values()):
+        await task
+    files = "".join(p.read_text("utf-8", "ignore") for p in tmp_path.rglob("*.json"))
+    return inst, trainer, fetched, training.get_status(sid), files
+
+
+@pytest.mark.asyncio
+async def test_a_run_from_a_pool_TRAINS_from_the_link_it_was_given(
+    monkeypatch, tmp_path, log, way
+):
+    answer = httpx.Response(200, content=b"weights")
+    inst, trainer, fetched, status, files = await _whole_run(
+        monkeypatch, tmp_path, answer, init_from_pool="ws/pool"
+    )
+    assert fetched == [LINK], status
+    assert trainer.params is not None
+    params = training.read_training_params(status["session_id"])
+    assert Path(params["checkpoint_path"]).read_bytes() == b"weights"
+    assert "pool:ws/pool@v3" in files and MARKER not in files + "".join(log)
+    assert not pool_links.KEPT
+
+
+@pytest.mark.asyncio
+async def test_a_link_does_not_stay_when_the_images_FAIL(monkeypatch, tmp_path):
+    async def broken(*a, **k):
+        raise RuntimeError("no such image")
+
+    inst, _, fetched, status, _ = await _whole_run(
+        monkeypatch, tmp_path, None, init_from_pool="ws/pool", prepare=broken
+    )
+    assert status["status"] == "FAILED" and not fetched
+    assert not pool_links.KEPT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("ok", [True, False])
+async def test_a_signed_link_of_the_CALLER_is_in_no_record(
+    monkeypatch, tmp_path, log, name, ok
+):
+    link = f"https://{HOST}/b/{name}?X-Amz-Signature={MARKER}"
+    answer = (
+        httpx.Response(200, content=b"w") if ok else RuntimeError(f"403 for '{link}'")
+    )
+    _, trainer, fetched, status, files = await _whole_run(
+        monkeypatch, tmp_path, answer, init_checkpoint=link
+    )
+    assert fetched == [link] and (trainer.params is not None) == ok
+    assert HOST in files, "the record still names the file"
+    assert MARKER not in files + repr(status) + "".join(log)
+
+
+@pytest.mark.asyncio
+async def test_the_form_of_a_RECORD_is_not_taken_as_a_checkpoint(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="init_from_pool"):
+        await _whole_run(monkeypatch, tmp_path, None, init_checkpoint="pool:ws/pool@v3")
+
+
+@pytest.mark.asyncio
+async def test_SCORING_a_pool_names_the_store_without_the_signature(monkeypatch, way):
+    import entry
+    import pool
+
+    monkeypatch.setattr(pool, "current_community", lambda i: {"path": "c/v3.pt"})
+    cls = entry.EntryApp.func_or_class
+    inst, store = object.__new__(cls), _Store()
+
+    class Client:
+        async def disconnect(self):
+            pass
+
+    async def service(token):
+        return store, Client()
+
+    async def index(am, artifact):
+        return {"model_type": "cpsam"}
+
+    async def refuse(url, **kwargs):
+        raise _refused()
+
+    inst._pool_service, inst._read_pool_index = service, index
+    inst._get_verified = refuse
+    with pytest.raises(pool_links.PoolLinkFailed) as e:
+        await cls.evaluate_community(
+            inst,
+            pool_artifact_id="ws/pool",
+            pool_token="t",
+            val_images=[],
+            community_version=None,
+            diam_mean=30.0,
+        )
+    assert store.asked == [("get", "c/v3.pt", way)]
+    assert HOST in str(e.value) and MARKER not in str(e.value)
+
+
+def _no_route(url, path):
+    raise OSError(f"no route to {url}")
+
+
+@pytest.mark.asyncio
+async def test_a_CONTRIBUTION_that_cannot_be_sent_names_the_store(
+    runtime_cls, way  # noqa: F811
+):
+    rt = _contributing(runtime_cls)
+    rt._upload_weights = _no_route
+    with pytest.raises(Exception, match=HOST) as e:
+        await rt.prepare_contribution("sess", LINK)
+    assert type(e.value).__name__ == "PoolLinkFailed" and MARKER not in str(e.value)
+
+
+@pytest.mark.asyncio
+async def test_MERGED_weights_that_cannot_be_sent_name_the_store(
+    monkeypatch, tmp_path, way
+):
+    import asyncio
+
+    torch = pytest.importorskip("torch")
+    _, rt = _runtime()
+    rt._soup_sem, rt._soup_dl_bytes = asyncio.Semaphore(1), 0
+    monkeypatch.setattr(type(rt), "_soup_dir", lambda self: tmp_path)
+
+    def soup(members, base, member_non_learned):
+        member_non_learned.append({"diam_labels": 30.0})
+        return {"w": torch.ones(2), "diam_labels": torch.tensor([30.0])}
+
+    rt._build_soup, rt._upload_weights = soup, _no_route
+    with pytest.raises(pool_links.PoolLinkFailed, match=HOST) as e:
+        await rt.materialize_soup([{"key": "m"}], LINK)
+    assert MARKER not in str(e.value)
+
+
+def test_a_MISSING_local_file_is_no_fault_of_the_store(tmp_path):
+    with pytest.raises(FileNotFoundError, match="gone.pt"):
+        _runtime()[1]._send_weights(LINK, tmp_path / "gone.pt")
+
+
+def test_the_HTTP_client_does_not_log_its_links():
+    """It writes every request at the level INFO."""
+    import entry  # noqa: F401
+
+    for name in ("httpx", "httpcore.connection"):
+        assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_redact_is_the_rule_of_the_run_records(name):
+    text = f"GET 'https://{HOST}/b/{name}?X-Amz-Signature={MARKER}' failed. Why?"
+    assert pool_links.redact(text) == training.redact_urls(text)
+    assert MARKER not in pool_links.redact(RuntimeError(text))
+    assert f"https://{HOST}/b/{name}" in pool_links.redact(text)

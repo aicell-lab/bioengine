@@ -643,6 +643,7 @@ class CellposeRuntime:
             time.sleep(_WEIGHTS_PUT_BACKOFF_S * 2**attempt)
 
     def _send_weights(self, url: str, path: Path) -> None:
+        path.stat()  # a missing file is no fault of the store
         try:
             self._upload_weights(url, path)
         except Exception as e:
