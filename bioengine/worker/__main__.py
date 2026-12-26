@@ -60,7 +60,12 @@ import shlex
 import signal
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
+
+from bioengine.worker.private_start import take_credentials
+
+# Before the worker is imported: this may start the process once more.
+_credentials = take_credentials() if __name__ == "__main__" else None
 
 from bioengine.worker import BioEngineWorker
 
@@ -604,7 +609,9 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
     return parser
 
 
-def get_args_by_group(parser: argparse.ArgumentParser) -> Dict[str, Dict[str, any]]:
+def get_args_by_group(
+    parser: argparse.ArgumentParser, args: Optional[List[str]] = None
+) -> Dict[str, Dict[str, any]]:
     """
     Parse command-line arguments and organize them by argument group.
 
@@ -617,6 +624,7 @@ def get_args_by_group(parser: argparse.ArgumentParser) -> Dict[str, Dict[str, an
 
     Args:
         parser: Configured ArgumentParser instance
+        args: Arguments to parse. Default: those of this process.
 
     Returns:
         Dictionary mapping argument group names to their respective arguments:
@@ -637,8 +645,7 @@ def get_args_by_group(parser: argparse.ArgumentParser) -> Dict[str, Dict[str, an
         hypha_config = groups["Hypha Options"]
         ```
     """
-    args = parser.parse_args()
-    args_dict = vars(args)
+    args_dict = vars(parser.parse_args(args))
 
     group_configs = {}
     for group in parser._action_groups:
@@ -691,6 +698,15 @@ def resolve_token(
             raise ValueError(f"Could not read --token-file '{token_file}': {e}")
         if not token:
             raise ValueError(f"--token-file '{token_file}' is empty")
+        mode = group_configs.get("Core Options", {}).get("mode")
+        if mode in ("single-machine", "slurm"):
+            print(
+                f"SECURITY WARNING: in {mode} mode, apps can run beside the worker, as "
+                "the same user, and can open the file given with --token-file. Use the "
+                "HYPHA_TOKEN environment variable instead: the worker keeps that "
+                "token to itself.",
+                file=sys.stderr,
+            )
     elif token:
         print(
             "SECURITY WARNING: --token places the token in /proc/<pid>/cmdline, "
@@ -962,13 +978,15 @@ if __name__ == "__main__":
     """
     try:
         parser = create_parser()
-        group_configs = get_args_by_group(parser)
+        group_configs = get_args_by_group(parser, _credentials.args)
 
-        group_configs = resolve_token(group_configs)
+        with _credentials.in_environment():
+            group_configs = resolve_token(group_configs)
+
+            # Process startup applications if provided
+            group_configs = read_startup_applications(group_configs)
+
         group_configs = resolve_server_url(group_configs)
-
-        # Process startup applications if provided
-        group_configs = read_startup_applications(group_configs)
 
         # Split shell-style SLURM args into List[str]
         group_configs = split_slurm_string_args(group_configs)

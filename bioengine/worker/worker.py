@@ -37,6 +37,7 @@ from bioengine.utils import (
     create_logger,
 )
 from bioengine.worker.code_executor import CodeExecutor
+from bioengine.worker.private_start import is_environment_token
 
 # How often the worker asks Hypha whether it still serves the worker's own
 # service. hypha-rpc keeps the socket alive and re-registers on reconnect, so
@@ -1375,7 +1376,7 @@ class BioEngineWorker:
             "A server refusing it is behaving correctly, so look at the "
             "credential rather than at the server or the network."
         )
-        if self._token and self._token == os.environ.get("HYPHA_TOKEN"):
+        if is_environment_token(self._token):
             source = "it is the value in the HYPHA_TOKEN environment variable"
         elif self._token and bootstrap is not None and self._token != bootstrap:
             source = (

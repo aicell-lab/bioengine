@@ -104,6 +104,29 @@ _FIRST_REFUSING_WORKER = "0.16.142"
 _LAST_DELETING_WORKER = "0.16.141"
 
 
+def _resolve_app_token(
+    hypha_token: Optional[str], own_token: Optional[str], may_update: bool
+) -> Optional[str]:
+    """The token for the app. ``None`` leaves the choice to the worker: none for a new
+    app, and the stored one for an app that is updated."""
+    if hypha_token is None:
+        click.echo(
+            "Note: no --hypha-token was given. "
+            + (
+                "A new app gets no token, a running one keeps the token it has. "
+                if may_update
+                else "The app gets no token. "
+            )
+            + "To give it the token of this command: --hypha-token same"
+        )
+        return None
+    if hypha_token == "same":
+        if not own_token:
+            error_exit("--hypha-token same needs --token or HYPHA_TOKEN.")
+        return own_token
+    return hypha_token
+
+
 def _validate_manifest_or_exit(manifest_path: Path) -> dict:
     """Read ``manifest_path`` and run ``validate_manifest``, exit on failure."""
     import yaml
@@ -346,7 +369,7 @@ def upload(app_dir, public, worker_service_id, token, server_url):
         "(e.g. --env DEBUG=true). Repeat for multiple variables. "
         "Prefix with _ to mark as secret (hidden in status output). "
         "Note: use --hypha-token to pass HYPHA_TOKEN — --env HYPHA_TOKEN=... is overwritten "
-        "by --hypha-token, which defaults to --token."
+        "by --hypha-token."
     ),
 )
 @click.option(
@@ -357,11 +380,9 @@ def upload(app_dir, public, worker_service_id, token, server_url):
     help=(
         "Hypha token to inject into the deployment as the HYPHA_TOKEN environment variable. "
         "Required for apps that connect back to Hypha (artifact access, dataset streaming, etc.). "
-        "Defaults to the value of --token / HYPHA_TOKEN if not set. "
-        "Pass --hypha-token '' to deploy without one: no token is injected, and "
-        "updating a running app clears the token it currently holds instead of "
-        "reusing it. A plain --env HYPHA_TOKEN=... does reach the deployment in "
-        "that case, since nothing overwrites it."
+        "Default: no token for a new app, and an app that is updated keeps the one it "
+        "has. Pass 'same' to give the app the token of this command (--token / "
+        "HYPHA_TOKEN), or '' to also clear the token of an app that is updated."
     ),
 )
 @add_worker_options
@@ -384,24 +405,22 @@ def run_app(
     BioEngine worker; check status with `bioengine apps status <app-id>`.
 
     Apps that connect back to Hypha (to access artifacts, datasets, or other
-    services) need HYPHA_TOKEN set inside the Ray actor. Pass --hypha-token to
-    inject it. If omitted, the auth token (--token / HYPHA_TOKEN env var) is
-    used automatically.
+    services) need HYPHA_TOKEN set inside the Ray actor. Without --hypha-token a
+    new app gets no token. '--hypha-token same' gives it the token this command
+    uses, and '--hypha-token TOKEN' any other one.
 
     \b
     Examples:
       bioengine apps run my-workspace/my-app
       bioengine apps run my-workspace/my-app --app-id production-v1
       bioengine apps run my-workspace/my-app --no-gpu --env DEBUG=true
-      bioengine apps run my-workspace/my-app --hypha-token $HYPHA_TOKEN
+      bioengine apps run my-workspace/my-app --hypha-token same
     """
     server_url, worker_service_id, token = require_worker(
         worker_service_id, token, server_url
     )
 
-    # Default hypha_token to the auth token unless explicitly set to empty string
-    if hypha_token is None:
-        hypha_token = token
+    hypha_token = _resolve_app_token(hypha_token, token, bool(application_id))
 
     # Parse KEY=VALUE env vars
     parsed_env: dict = {}
@@ -417,8 +436,9 @@ def run_app(
             run_kwargs = {
                 "artifact_id": artifact_id,
                 "disable_gpu": disable_gpu,
-                "hypha_token": hypha_token,
             }
+            if hypha_token is not None:
+                run_kwargs["hypha_token"] = hypha_token
             if application_id:
                 run_kwargs["application_id"] = application_id
             if version:
@@ -941,7 +961,7 @@ def stop(app_id, yes, wait, timeout, worker_service_id, token, server_url):
     help=(
         "Environment variable for the deployment (repeat for multiple). "
         "Note: use --hypha-token to pass HYPHA_TOKEN — --env HYPHA_TOKEN=... is overwritten "
-        "by --hypha-token, which defaults to --token."
+        "by --hypha-token."
     ),
 )
 @click.option(
@@ -952,11 +972,9 @@ def stop(app_id, yes, wait, timeout, worker_service_id, token, server_url):
     help=(
         "Hypha token to inject into the deployment as the HYPHA_TOKEN environment variable. "
         "Required for apps that connect back to Hypha (artifact access, dataset streaming, etc.). "
-        "Defaults to the value of --token / HYPHA_TOKEN if not set. "
-        "Pass --hypha-token '' to deploy without one: no token is injected, and "
-        "updating a running app clears the token it currently holds instead of "
-        "reusing it. A plain --env HYPHA_TOKEN=... does reach the deployment in "
-        "that case, since nothing overwrites it."
+        "Default: no token for a new app, and an app that is updated keeps the one it "
+        "has. Pass 'same' to give the app the token of this command (--token / "
+        "HYPHA_TOKEN), or '' to also clear the token of an app that is updated."
     ),
 )
 @add_worker_options
@@ -979,15 +997,15 @@ def deploy(
     an already-running application rolls it forward to the newly uploaded code.
 
     Apps that connect back to Hypha (to access artifacts, datasets, or other
-    services) need HYPHA_TOKEN set inside the Ray actor. Pass --hypha-token to
-    inject it. If omitted, the auth token (--token / HYPHA_TOKEN env var) is
-    used automatically.
+    services) need HYPHA_TOKEN set inside the Ray actor. Without --hypha-token a
+    new app gets no token. '--hypha-token same' gives it the token this command
+    uses, and '--hypha-token TOKEN' any other one.
 
     \b
     Examples:
       bioengine apps deploy ./my-app/
       bioengine apps deploy ./my-pipeline/ --app-id pipeline-v1 --no-gpu
-      bioengine apps deploy ./my-app/ --hypha-token $HYPHA_TOKEN
+      bioengine apps deploy ./my-app/ --hypha-token same
     """
     server_url, worker_service_id, token = require_worker(
         worker_service_id, token, server_url
@@ -1007,9 +1025,7 @@ def deploy(
     manifest = _validate_manifest_or_exit(manifest_path)
     manifest_version = manifest.get("version")
 
-    # Default hypha_token to the auth token unless explicitly set to empty string
-    if hypha_token is None:
-        hypha_token = token
+    hypha_token = _resolve_app_token(hypha_token, token, bool(application_id))
 
     parsed_env: dict = {}
     for kv in env_vars:
@@ -1041,12 +1057,13 @@ def deploy(
         run_kwargs = {
             "artifact_id": artifact_id,
             "disable_gpu": disable_gpu,
-            "hypha_token": hypha_token,
             # Pin the version just uploaded. Without it, targeting a running
             # --app-id inherits that app's version, so this command would report
             # success while redeploying the code it just replaced.
             "version": manifest_version,
         }
+        if hypha_token is not None:
+            run_kwargs["hypha_token"] = hypha_token
         if application_id:
             run_kwargs["application_id"] = application_id
         if parsed_env:
