@@ -387,6 +387,8 @@ def test_every_change_to_a_patch_follows_the_SEED(tmp_path):
 
 @needs_plantseg
 def test_the_same_SEED_gives_the_same_training(tmp_path, monkeypatch):
+    import random
+
     import torch
 
     files = [write(tmp_path, f"v{i}.npz", i) for i in range(2)]
@@ -413,7 +415,9 @@ def test_the_same_SEED_gives_the_same_training(tmp_path, monkeypatch):
         )
         return out["history"][0]["train_loss"]
 
+    random.seed(1)  # what other code left behind: here the first patch is blurred
     first = losses(0)
+    random.seed(2)  # and here it is not
     assert losses(0) == pytest.approx(first, abs=1e-5)
     assert abs(losses(1) - first) > 1e-4
     assert asked[:2] == [(files[:1], True), (files[1:], False)]
