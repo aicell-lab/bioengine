@@ -2048,6 +2048,31 @@ def shape_status(
     return st
 
 
+#: How long another node's network disk may answer from its cache that a file does not
+#: exist. The usual limit is 60 s; doubled for clocks that differ.
+DISK_CACHE_SECONDS = 120.0
+
+
+def has_checkpoint(session_id: str, status: Dict[str, Any]) -> bool:
+    """Whether the run left a checkpoint, asked on a node that did not train it.
+
+    The entry polls a run while it trains, so its network disk remembers "no such file"
+    and can go on saying so after the checkpoint is written. The record that says a run
+    is complete was written after the checkpoint, so for as long as such a cache can
+    last, that record is believed. The runtime opens the file and says if it is gone.
+    """
+    if checkpoint_path(session_id, status=status).exists():
+        return True
+    if trainers.builtin_spec(session_backend(session_id, status=status)) is None:
+        return False  # an external trainer leaves no file here
+    ended = status.get("end_time")
+    return (
+        status.get("status") == "COMPLETED"
+        and isinstance(ended, (int, float))
+        and time.time() - ended < DISK_CACHE_SECONDS
+    )
+
+
 def get_status(session_id: str, *, include_private: bool = False) -> Dict[str, Any]:
     st = read_status(session_id)
     if not st:
@@ -2065,7 +2090,7 @@ def get_status(session_id: str, *, include_private: bool = False) -> Dict[str, A
         # parsed is read a SECOND time, once per run in every listing. The read
         # count is pinned by a test, which is what caught it.
         # An external trainer keeps its checkpoint and hands back a reference.
-        checkpoint_available=checkpoint_path(session_id, status=st).exists()
+        checkpoint_available=has_checkpoint(session_id, st)
         or bool(st.get("checkpoint_ref")),
     )
     if not include_private:

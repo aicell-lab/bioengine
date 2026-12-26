@@ -19,6 +19,7 @@ import io
 import json
 import pathlib
 import re
+import time
 import zipfile
 
 import numpy as np
@@ -1503,3 +1504,57 @@ async def test_the_published_calls_REFUSE_data_of_other_dimensions(
         assert code == trainers.RefusalCode.IMAGE_DIMENSIONS_MISMATCH
     root = training.sessions_root()
     assert not root.exists() or not list(root.iterdir()), "a run was recorded"
+
+
+@pytest.mark.parametrize(
+    "status,ago,found",
+    [
+        ("COMPLETED", 5, True),  # the disk of this node has not noticed the file yet
+        ("COMPLETED", 3600, False),  # it had an hour: the file is gone
+        ("COMPLETED", None, False),
+        ("COMPLETED", "soon", False),
+        ("FAILED", 5, False),
+        ("STOPPED", 5, False),
+        ("TRAINING", None, False),
+    ],
+)
+@pytest.mark.parametrize("backend", ["microsam", "cellpose"])
+def test_a_checkpoint_this_node_does_not_SEE_yet(
+    monkeypatch, tmp_path, backend, status, ago, found
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _, cls = _entry()
+    inst, sid = cls.__new__(cls), training.new_session_id()
+    end = {}
+    if ago is not None:
+        end["end_time"] = time.time() - ago if isinstance(ago, int) else ago
+    training.write_status(sid, status=status, backend=backend, **end)
+    path = training.checkpoint_path(sid)
+    assert not path.exists()
+    assert training.has_checkpoint(sid, training.read_status(sid)) is found
+    if ago != "soon":
+        assert training.get_status(sid)["checkpoint_available"] is found
+    if found:
+        assert inst._session_checkpoint(sid) == str(path)
+        return
+    with pytest.raises(FileNotFoundError, match="No trained checkpoint"):
+        inst._session_checkpoint(sid)
+    # A file that is there counts, whatever the record says.
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert inst._session_checkpoint(sid) == str(path)
+
+
+def test_an_EXTERNAL_trainers_run_has_only_the_reference_it_gave(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _, cls = _entry()
+    inst, sid = cls.__new__(cls), training.new_session_id()
+    training.write_status(
+        sid, status="COMPLETED", backend="toy", end_time=time.time() - 5
+    )
+    assert not training.get_status(sid)["checkpoint_available"]
+    with pytest.raises(FileNotFoundError):
+        inst._session_checkpoint(sid)
+    training.write_status(sid, checkpoint_ref="toy-ckpt:1")
+    assert training.get_status(sid)["checkpoint_available"]
+    assert inst._session_checkpoint(sid) == "toy-ckpt:1"

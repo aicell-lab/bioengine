@@ -1835,11 +1835,11 @@ class EntryApp:
         built-in, the reference an external trainer handed back otherwise."""
         import training
 
-        ckpt = training.checkpoint_path(session_id)
-        if not ckpt.exists():
-            ref = training.read_status(session_id).get("checkpoint_ref")
-            if ref:
-                return str(ref)
+        status = training.read_status(session_id)
+        ckpt = training.checkpoint_path(session_id, status=status)
+        if not ckpt.exists() and status.get("checkpoint_ref"):
+            return str(status["checkpoint_ref"])
+        if not training.has_checkpoint(session_id, status):
             raise FileNotFoundError(
                 f"No trained checkpoint for session '{session_id}' "
                 "(training may be unfinished or failed)."
