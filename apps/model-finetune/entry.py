@@ -127,6 +127,9 @@ SERVER_URL = "https://hypha.aicell.io"
 # as UNHEALTHY by this check rather than timing the check itself out. Matches
 # annotation-broker's `_HEALTH_CALL_TIMEOUT_S`, which guards the same shape.
 _HEALTH_CALL_TIMEOUT_S = 15.0
+# How long another node's network disk may answer from its cache that a file does not
+# exist. The usual limit is 60 s; doubled for clocks that differ.
+_DISK_CACHE_SECONDS = 120.0
 
 # How long `get_training_capabilities` waits for a backend's store verdict, and
 # how long it then stops asking a backend that did not answer.
@@ -1837,9 +1840,21 @@ class EntryApp:
 
         ckpt = training.checkpoint_path(session_id)
         if not ckpt.exists():
-            ref = training.read_status(session_id).get("checkpoint_ref")
+            status = training.read_status(session_id)
+            ref = status.get("checkpoint_ref")
             if ref:
                 return str(ref)
+            # On a network disk this node may still remember "no such file" from while
+            # the run was training, for up to about a minute. The record that says the
+            # run is complete was written after the checkpoint, so believe that. The
+            # runtime, which wrote the file, opens it.
+            ended = status.get("end_time")
+            if (
+                status.get("status") == "COMPLETED"
+                and isinstance(ended, (int, float))
+                and time.time() - ended < _DISK_CACHE_SECONDS
+            ):
+                return str(ckpt)
             raise FileNotFoundError(
                 f"No trained checkpoint for session '{session_id}' "
                 "(training may be unfinished or failed)."
