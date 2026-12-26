@@ -50,6 +50,7 @@ from runtime import (
     RuntimeDeployment,
     model_declares_own_environment,
     cap_open_python,
+    local_build_env,
     pin_bioimageio_conda_env,
     rdf_declares_own_environment,
     resolve_conda_binary,
@@ -2534,18 +2535,24 @@ class EntryDeployment:
                 shutil.rmtree(env_dir, ignore_errors=True)
 
             logger.info(f"🐍 {conda_bin} env create ({wf!r}) → {env_name}")
-            proc = await asyncio.create_subprocess_exec(
-                conda_bin,
-                "env",
-                "create",
-                "--yes",
-                f"--file={tmp_path}",
-                f"--name={env_name}",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env_vars,
-            )
-            _, stderr = await proc.communicate()
+            # In a thread: removing what a build left behind can take seconds.
+            build = local_build_env(env_vars)
+            build_env = await asyncio.to_thread(build.__enter__)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    conda_bin,
+                    "env",
+                    "create",
+                    "--yes",
+                    f"--file={tmp_path}",
+                    f"--name={env_name}",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=build_env,
+                )
+                _, stderr = await proc.communicate()
+            finally:
+                await asyncio.to_thread(build.__exit__, None, None, None)
             if proc.returncode != 0:
                 text = (stderr or b"").decode(errors="replace")
                 # Match on the FULL stderr, not the tail below: a noisy build

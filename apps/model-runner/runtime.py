@@ -18,14 +18,17 @@ inside method bodies (or, for prediction, inside the child process).
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Dict, Iterator, List, Literal, Optional
 
 import bioengine
 
@@ -660,6 +663,60 @@ def _read_pip(name: str) -> List[str]:
 #: each call site fills them from its own interpreter, so the hashes agree only while
 #: both deployments install the same core.
 CUSTOM_ENV_PYDANTIC_PIN = "pydantic<2.14"
+
+
+#: Where environment builds keep their temporary files: the node's own disk.
+LOCAL_BUILD_ROOT = "/tmp"
+_BUILD_DIR_PREFIX = "mr-build-"
+#: Below this the node could run full, which stops every pod on it.
+_MIN_LOCAL_FREE_GB = 15.0
+
+
+@contextlib.contextmanager
+def local_build_env(env: Dict[str, str]) -> Iterator[Dict[str, str]]:
+    """``env`` for a build, with its temporary folder on the node's own disk.
+
+    The replica's ``TMPDIR`` is on the app's shared folder. A package compiled
+    there gets its file times from the file server, and where that clock runs
+    ahead, meson and make refuse source files "from the future".
+
+    Falls back to ``env`` as it is when the local disk is short or not usable.
+    The folder is removed afterwards. One that a killed replica left behind is
+    removed by a later build, after a day.
+    """
+    root, folder = Path(LOCAL_BUILD_ROOT), None
+    try:
+        for old in root.glob(_BUILD_DIR_PREFIX + "*"):
+            if time.time() - old.stat().st_mtime > 86400:
+                shutil.rmtree(old, ignore_errors=True)
+        free = shutil.disk_usage(root).free / 1024**3
+        if free >= _MIN_LOCAL_FREE_GB:
+            folder = tempfile.mkdtemp(prefix=_BUILD_DIR_PREFIX, dir=root)
+        else:
+            logger.warning(
+                f"⚠️ [build] Only {free:.1f} GB free on the local disk; building in "
+                f"{env.get('TMPDIR')} instead."
+            )
+    except OSError as e:
+        logger.warning(
+            f"⚠️ [build] The local disk cannot be used ({type(e).__name__}); "
+            f"building in {env.get('TMPDIR')} instead."
+        )
+    if folder is None:
+        yield dict(env)
+        return
+    try:
+        yield {**env, "TMPDIR": folder, "TMP": folder, "TEMP": folder}
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _run_conda(args: List[str], env: Dict[str, str]) -> "subprocess.CompletedProcess":
+    """Run a conda command. Only ``env create`` builds, so only it gets the
+    local temporary folder."""
+    build = args[1:3] == ["env", "create"]
+    with local_build_env(env) if build else contextlib.nullcontext(env) as env:
+        return subprocess.run(args, capture_output=True, text=True, env=env)
 
 
 def _alt_venv_dirname(name: str, requirements: bytes) -> str:
@@ -1894,9 +1951,7 @@ class RuntimeDeployment:
                 if "-n" in args and args.index("-n") + 1 < len(args):
                     solved_env_names.add(args[args.index("-n") + 1])
                 logger.info(f"🐍 [conda] running: {' '.join(args)}")
-                proc = subprocess.run(
-                    args, capture_output=True, text=True, env=mamba_env_vars
-                )
+                proc = _run_conda(args, mamba_env_vars)
                 # Route child stdio through the replica logger — a
                 # compact tail is enough to diagnose mamba failures
                 # without flooding the log ring with libmamba trace
@@ -2514,16 +2569,18 @@ class RuntimeDeployment:
                     text=True,
                     timeout=300,
                 )
-                subprocess.run(
-                    # Not ``bin/pip``: under a path too long for a ``#!`` line that
-                    # script is a shell launcher which does not quote the path,
-                    # and a personal workspace's name puts a ``|`` in it.
-                    [str(python), "-m", "pip", "install", "-r", str(req)],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=2700,
-                )
+                with local_build_env(dict(os.environ)) as env:
+                    subprocess.run(
+                        # Not ``bin/pip``: under a path too long for a ``#!`` line that
+                        # script is a shell launcher which does not quote the path,
+                        # and a personal workspace's name puts a ``|`` in it.
+                        [str(python), "-m", "pip", "install", "-r", str(req)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=2700,
+                        env=env,
+                    )
             except subprocess.TimeoutExpired as e:
                 shutil.rmtree(target, ignore_errors=True)
                 raise RuntimeError(
@@ -2582,23 +2639,25 @@ class RuntimeDeployment:
                         logger.info(
                             f"📦 [nodeps] Installing --no-deps overlay at {target}"
                         )
-                        subprocess.run(
-                            [
-                                sys.executable,
-                                "-m",
-                                "pip",
-                                "install",
-                                "--no-deps",
-                                "--target",
-                                str(target),
-                                "-r",
-                                str(req),
-                            ],
-                            check=True,
-                            capture_output=True,
-                            text=True,
-                            timeout=600,
-                        )
+                        with local_build_env(dict(os.environ)) as env:
+                            subprocess.run(
+                                [
+                                    sys.executable,
+                                    "-m",
+                                    "pip",
+                                    "install",
+                                    "--no-deps",
+                                    "--target",
+                                    str(target),
+                                    "-r",
+                                    str(req),
+                                ],
+                                check=True,
+                                capture_output=True,
+                                text=True,
+                                timeout=600,
+                                env=env,
+                            )
                         (target / ".ready").write_text("")
                         logger.info(f"✅ [nodeps] Overlay ready at {target}")
         except Exception as e:
