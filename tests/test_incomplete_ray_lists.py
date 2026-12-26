@@ -141,7 +141,9 @@ def test_a_worker_with_a_real_ray_that_has_dropped_tasks_goes_on_scaling():
     assert dropped["demands"] == 3  # Tasks that wait for a GPU are not lost.
     assert dropped["decided"] == ["up", ["down", False]]
 
-    assert answer["dashboards"] >= 1 and silent["failed"] is None
+    # Its own dashboard was stopped, another process of that name was not.
+    assert answer["states"][0] == "T" and answer["states"][1] != "T"
+    assert silent["failed"] is None
     assert silent["incomplete"] == ["actors", "jobs", "tasks"]
     assert silent["decided"] == ["up", ["down", False]]
     assert silent["seconds"] < CLUSTER_STATE_TIMEOUT_S

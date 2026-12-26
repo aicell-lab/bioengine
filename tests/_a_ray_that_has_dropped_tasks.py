@@ -7,8 +7,11 @@ import os
 os.environ["RAY_task_events_max_num_task_in_gcs"] = "20"
 
 import asyncio
+import contextlib
 import logging
 import signal
+import subprocess
+import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -111,17 +114,32 @@ def step(cluster):
 
 
 answer = {"ray says": error, "dropped": step(Cluster())}
-# A dashboard that does not answer: it takes the question and is silent.
-dashboard = [
-    int(p.parent.name)
-    for p in Path("/proc").glob("[0-9]*/cmdline")
-    if b"dashboard/dashboard.py" in p.read_bytes()
-]
-for pid in dashboard:
-    os.kill(pid, signal.SIGSTOP)
-answer["silent"] = step(Cluster())
-for pid in dashboard:
-    os.kill(pid, signal.SIGCONT)
-answer["dashboards"] = len(dashboard)
+
+
+# A dashboard that does not answer: it takes the question and is silent. Only that of the
+# Ray started above, by the folder of its session. Other people's workers may run here.
+def state_of(pid):
+    return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+
+
+name = "dashboard/dashboard.py"
+bystander = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(99)", name]
+)
+session = ray._private.worker.global_worker.node.get_session_dir_path().encode()
+own = []
+for path in Path("/proc").glob("[0-9]*/cmdline"):
+    with contextlib.suppress(OSError):  # It has ended since, or is somebody else's.
+        command = path.read_bytes()
+        if name.encode() in command and session in command:
+            own.append(int(path.parent.name))
+assert len(own) == 1, own
+try:
+    os.kill(own[0], signal.SIGSTOP)
+    answer["silent"] = step(Cluster())
+    answer["states"] = [state_of(own[0]), state_of(bystander.pid)]
+finally:
+    os.kill(own[0], signal.SIGCONT)
+    bystander.kill()
 print("ANSWER " + json.dumps(answer))
 ray.shutdown()

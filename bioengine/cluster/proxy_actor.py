@@ -30,6 +30,7 @@ logger = logging.getLogger("ray")
 
 #: For each of the three lists of what is pending. The worker waits for the whole state of
 #: the cluster no longer than ``CLUSTER_STATE_TIMEOUT_S``, so all three have to fit into it.
+#: A list may be read twice, so do not raise this without counting. Ray takes off a second.
 _PENDING_LIST_TIMEOUT_S = 4
 
 #: How many DEAD actors one death-cause query may return. The query is filtered
