@@ -504,11 +504,10 @@ Before deploying, upload the latest application code to the artifact store:
 # Set your token first (if not already set)
 export HYPHA_TOKEN=$(grep HYPHA_TOKEN .env | cut -d '=' -f2)
 
-# Upload the folder content
+# Upload the folder content (the script reads HYPHA_TOKEN from the environment)
 python scripts/upload_app.py \
     --directory "apps/cellpose-finetuning" \
-    --server-url "https://hypha.aicell.io" \
-    --token "$HYPHA_TOKEN"
+    --server-url "https://hypha.aicell.io"
 ```
 
 ### Deploy or Redeploy the Service

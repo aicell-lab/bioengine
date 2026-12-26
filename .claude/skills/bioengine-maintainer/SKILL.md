@@ -295,8 +295,8 @@ For app-side changes (anything under `apps/<name>/**` that changes the deploymen
 
 ```sh
 set -a; . ./.env; set +a    # from the repo root
-PYTHONPATH="$(pwd -P)" python3 scripts/upload_app.py \
-  -d apps/<name> --workspace bioimage-io --token "$BIOIMAGE_IO_TOKEN"
+HYPHA_TOKEN="$BIOIMAGE_IO_TOKEN" PYTHONPATH="$(pwd -P)" python3 scripts/upload_app.py \
+  -d apps/<name> --workspace bioimage-io
 ```
 
 1. **`PYTHONPATH` is needed again, for a different reason than before.** Two separate things have been true here, and the second one reverses the practical advice:
@@ -309,7 +309,7 @@ PYTHONPATH="$(pwd -P)" python3 scripts/upload_app.py \
     Do not "fix" this by reordering the append to an insert: that would overturn the decision that `pip install "bioengine[cli]"` gives you the package you installed. Pass `PYTHONPATH` instead.
 
 2. **`--workspace bioimage-io` is required.** The flag is passed to `connect_to_server`, and the script then rebinds `workspace = server.config.workspace` from the live connection and publishes *there*. The workspace is **encoded in the token**, so the flag does not select a destination — it **asserts** one, and a mismatch is refused before anything is written: `Current workspace encoded in the token (ws-user-…) does not match the specified workspace (bioimage-io)`. Omit it and you silently publish into whatever workspace the token carries, **while reporting success**. With `$BIOIMAGE_IO_TOKEN` that happens to be `bioimage-io` and no harm is done; with `$HYPHA_TOKEN` it is your personal workspace. An artifact version is immutable, so a rung burned that way is unrecoverable — which is why you pass the flag every time rather than reasoning about which token you have.
-3. **Use `--token "$BIOIMAGE_IO_TOKEN"`,** not `HYPHA_TOKEN`. The script falls back to `os.environ["HYPHA_TOKEN"]` and then to an interactive `login()`, neither of which is what you want in a worktree. Together with (2) this is belt and braces: the wrong token alone fails loudly, and the missing flag alone is harmless with the right token — it takes *both* mistakes to publish to the wrong place quietly.
+3. **Hand the script `$BIOIMAGE_IO_TOKEN` through the environment, scoped to this one command,** not your own `HYPHA_TOKEN` and not `--token`. With no `--token` the script reads `os.environ["HYPHA_TOKEN"]` and then falls back to an interactive `login()`, so the `HYPHA_TOKEN="$BIOIMAGE_IO_TOKEN"` prefix is what selects the publishing credential; without it you get your personal token or a login prompt, neither of which is what you want in a worktree. Never pass the token as `--token`: argv is world-readable in `/proc/<pid>/cmdline` and lands in shell history, while the prefix puts the value only in that one process's environment. Together with (2) this is belt and braces: the wrong token alone fails loudly, and the missing flag alone is harmless with the right token — it takes *both* mistakes to publish to the wrong place quietly.
 
 **Then assert the workspace from the script's own log** rather than trusting exit 0 — `INFO - Connected to workspace bioimage-io as user …`, followed by `Editing existing artifact 'bioimage-io/<name>' (new version: X.Y.Z)` and `Successfully committed artifact … (version=X.Y.Z)`.
 
