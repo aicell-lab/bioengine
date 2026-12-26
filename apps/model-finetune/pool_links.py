@@ -12,23 +12,30 @@ error message: :func:`redact` before any text leaves, :data:`LINKS` for the sett
 """
 
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 ENV_VAR = "MODEL_FINETUNE_POOL_LINKS"
 SERVER, DIRECT = "server", "direct"
+#: Its links can point to itself, whatever was asked for.
+HYPHA = "hypha.aicell.io"
 
 
-def parse(raw: Optional[str]) -> str:
-    """The setting. A misspelt value fails the deployment rather than sending the
+def parse(raw: Optional[str]) -> Tuple[str, Optional[str]]:
+    """The setting: the way, and the only host a direct link may have if one is named
+    (``direct:<host>``). A misspelt value fails the deployment rather than sending the
     weights a way nobody asked for."""
     value = (raw or "").strip().lower() or SERVER
-    if value not in (SERVER, DIRECT):
-        raise ValueError(f"{ENV_VAR} must be '{SERVER}' or '{DIRECT}', got {raw!r}")
-    return value
+    way, _, host = value.partition(":")
+    if way not in (SERVER, DIRECT) or (host and way == SERVER) or value.endswith(":"):
+        raise ValueError(
+            f"{ENV_VAR} must be '{SERVER}', '{DIRECT}' or '{DIRECT}:<host of the "
+            f"store>', got {raw!r}"
+        )
+    return way, host or None
 
 
-LINKS = parse(os.getenv(ENV_VAR))
+LINKS, STORE = parse(os.getenv(ENV_VAR))
 
 
 def redact(text: Any) -> str:
@@ -63,12 +70,24 @@ def _way() -> Dict[str, Any]:
     return {"use_proxy": False} if LINKS == DIRECT else {}
 
 
+def _checked(link: str) -> str:
+    """*link*, if it goes where the setting says. A direct link to the Hypha server would
+    send the weights through its memory, which is what the setting is there to avoid."""
+    host = urlsplit(link).netloc.lower()
+    if LINKS == DIRECT and (host != STORE if STORE else host == HYPHA):
+        raise PoolLinkFailed(
+            f"the weights were not sent or fetched: {ENV_VAR} asks for a link straight "
+            f"to the store{' ' + STORE if STORE else ''}, and Hypha gave one to {host}"
+        )
+    return link
+
+
 async def get(am, artifact_id: str, path: str) -> str:
-    return await am.get_file(artifact_id, file_path=path, **_way())
+    return _checked(await am.get_file(artifact_id, file_path=path, **_way()))
 
 
 async def put(am, artifact_id: str, path: str) -> str:
-    return await am.put_file(artifact_id, file_path=path, **_way())
+    return _checked(await am.put_file(artifact_id, file_path=path, **_way()))
 
 
 #: session id -> the link its starting weights come from. In memory only: the record of

@@ -57,15 +57,64 @@ def way(request, monkeypatch):
 
 @pytest.mark.parametrize(
     "raw,value",
-    [(None, "server"), ("", "server"), (" Direct ", "direct"), ("server", "server")],
+    [
+        (None, ("server", None)),
+        ("", ("server", None)),
+        ("server", ("server", None)),
+        (" Direct ", ("direct", None)),
+        ("direct:Store.example", ("direct", "store.example")),
+        ("direct:127.0.0.1:9000", ("direct", "127.0.0.1:9000")),
+    ],
 )
 def test_the_setting(raw, value):
     assert pool_links.parse(raw) == value
 
 
-def test_a_MISSPELT_setting_fails_the_deployment():
+@pytest.mark.parametrize("raw", ["drect", "direct:", "server:store.example"])
+def test_a_MISSPELT_setting_fails_the_deployment(raw):
     with pytest.raises(ValueError, match="MODEL_FINETUNE_POOL_LINKS"):
-        pool_links.parse("drect")
+        pool_links.parse(raw)
+
+
+def test_the_server_is_the_one_the_app_connects_to():
+    import entry
+
+    assert entry.SERVER_URL == f"https://{pool_links.HYPHA}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["get", "put"])
+@pytest.mark.parametrize(
+    "links,store,host,fine",
+    [
+        ("direct", None, HOST, True),
+        ("direct", None, pool_links.HYPHA, False),
+        ("direct", HOST, HOST, True),
+        ("direct", HOST, "other.example", False),
+        ("direct", HOST, pool_links.HYPHA, False),
+        ("server", None, pool_links.HYPHA, True),
+    ],
+)
+async def test_a_DIRECT_link_to_another_place_is_not_used(
+    monkeypatch, call, links, store, host, fine
+):
+    """Hypha decides what a link points to; the app looks before it moves 1.2 GB."""
+    monkeypatch.setattr(pool_links, "LINKS", links)
+    monkeypatch.setattr(pool_links, "STORE", store)
+    link = f"https://{host}/w.pt?X-Amz-Signature={MARKER}"
+
+    class Hypha:
+        async def get_file(self, *a, **k):
+            return link
+
+        put_file = get_file
+
+    if fine:
+        assert await getattr(pool_links, call)(Hypha(), "ws/pool", "w.pt") == link
+        return
+    with pytest.raises(pool_links.PoolLinkFailed) as e:
+        await getattr(pool_links, call)(Hypha(), "ws/pool", "w.pt")
+    assert host in str(e.value) and MARKER not in str(e.value)
 
 
 def test_WHICH_files_of_a_pool_do_not_use_the_setting():

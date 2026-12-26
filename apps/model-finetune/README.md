@@ -774,6 +774,8 @@ behind it, so the server does not carry the file. Set it for a deployment with
   merging. The small index and metadata files always go through the server.
 - The worker must reach the store itself. Where a firewall allows only the Hypha server,
   keep `server`.
+- `direct:<host>` names the only store the links may point to. Without a host, a direct
+  link to the Hypha server itself is refused. Both are looked at before each transfer.
 - A failed direct link is an error that names the store. The app never sends the weights
   the other way by itself.
 - A signed link is the access to the file, so none is written down: a run that starts
