@@ -16,12 +16,18 @@ Reads its configuration from env_vars set by the BioEngine worker:
 * ``BIOENGINE_ARTIFACT_ID``             — artifact id (cache identity)
 * ``BIOENGINE_ARTIFACT_VERSION``        — committed version to materialise
 * ``BIOENGINE_ARTIFACT_FILES_URL``      — Hypha ``/files`` listing endpoint
-* ``BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN`` — read token (absent ⇒ anonymous/public)
+* ``BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN`` — read token, in the worker's own tasks only
+* ``BIOENGINE_ARTIFACT_TOKEN_STORED``   — "1": fetch that token from the proxy actor
 
-Hypha is already a hard dependency (an app cannot register its service without
-it), so pulling source from Hypha at replica start adds no new availability
-surface: if Hypha is unreachable the replica fails to materialise, the
-deployment fails, and ``auto_redeploy`` retries.
+With neither of the last two the artifact is read without a token (public).
+
+If the source cannot be brought up to date, because Hypha is unreachable or the token
+has ended, a replica starts from the complete copy of its version on the disk. Without
+one the replica fails, the deployment fails, and ``auto_redeploy`` retries.
+
+The proxy actor holds the token in memory. It loses it if Ray restarts the actor, and a
+new version of the worker has an actor of its own. A private app that this worker has not
+deployed again since then starts new replicas only where its source is on the disk.
 """
 
 from __future__ import annotations
@@ -579,15 +585,50 @@ def _acquire_claim(app_dir: Path, logger: logging.Logger) -> Tuple[_Claim, bool]
         _wait_or_give_up(claim, deadline, age, None)
 
 
-def _ensure_source(app_dir: Path, version: str, logger: logging.Logger) -> Path:
+def _download_token(logger: logging.Logger) -> Optional[str]:
+    """The token to read the artifact with, None if it is public.
+
+    A replica gets it from the proxy actor and not from its environment: Ray writes the
+    environment of every replica into a log on each node.
+    """
+    token = os.environ.get("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN")
+    if token or not os.environ.get("BIOENGINE_ARTIFACT_TOKEN_STORED"):
+        return token or None
+    try:
+        import ray
+
+        actor = ray.get_actor(
+            os.environ["BIOENGINE_PROXY_ACTOR_NAME"], namespace="bioengine"
+        )
+        stored = ray.get(
+            actor.get_app_secret_env_vars.remote(
+                application_id=os.environ["BIOENGINE_APPLICATION_ID"]
+            ),
+            timeout=30,
+        )
+        return stored["BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN"]
+    except Exception as exc:
+        logger.warning(
+            f"BioEngine: the token for the source of the app cannot be fetched from "
+            f"the BioEngineProxyActor ({exc!r}); reading the artifact without one."
+        )
+        return None
+
+
+def _ensure_source(
+    app_dir: Path, version: str, logger: logging.Logger, copy_will_do: bool = False
+) -> Path:
     """Populate ``app_dir/source`` so it matches the artifact's ``version``.
 
     Backends, picked in order:
 
     1. ``BIOENGINE_LOCAL_ARTIFACT_PATH`` — dev override, short-circuits to a
        locally-mounted artifact root.
-    2. ``BIOENGINE_ARTIFACT_FILES_URL`` (+ optional ``_DOWNLOAD_TOKEN``) —
+    2. ``BIOENGINE_ARTIFACT_FILES_URL`` (+ :func:`_download_token`) —
        per-file incremental Hypha sync (:func:`_sync_source_from_hypha`).
+
+    ``copy_will_do`` is for a replica that starts: if the sync fails, it uses a complete
+    copy of this version that is on the disk. A deployment fails instead.
 
     Concurrent same-store starts are serialised by :func:`_acquire_claim`, an atomic
     ``mkdir``. A byte-range lock is deliberately not used: it raises ``ENOLCK`` on an NFS
@@ -648,14 +689,34 @@ def _ensure_source(app_dir: Path, version: str, logger: logging.Logger) -> Path:
         if not files_url:
             raise RuntimeError(
                 "BIOENGINE_ARTIFACT_FILES_URL is not set; cannot materialise "
-                "the app source. The worker is expected to populate it (and "
-                "optionally BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN) when "
+                "the app source. The worker is expected to populate it when "
                 "constructing the runtime_env for the task or deployment."
             )
-        token = os.environ.get("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN") or None
-        _sync_source_from_hypha(
-            files_url, version, token, source, snapshot_path, logger
-        )
+        token = _download_token(logger)
+        try:
+            _sync_source_from_hypha(
+                files_url, version, token, source, snapshot_path, logger
+            )
+        except Exception as exc:
+            if not token and os.environ.get("BIOENGINE_ARTIFACT_TOKEN_STORED"):
+                exc = RuntimeError(
+                    f"The source of {identity} cannot be read without a token, and the "
+                    f"BioEngineProxyActor has none any more. Deploy the app again. ({exc!r})"
+                )
+            # The sync removes the marker before it changes a file. So the marker of this
+            # version, if it is still there, belongs to a complete copy of it.
+            if not (
+                copy_will_do
+                and source.is_dir()
+                and version_marker.is_file()
+                and version_marker.read_text().strip() == identity
+            ):
+                raise exc
+            logger.warning(
+                f"BioEngine: the source cannot be compared with Hypha ({exc!r}); "
+                f"starting from the copy of {identity} on the disk"
+            )
+            return source
         version_marker.write_text(identity)
         return source
     finally:
@@ -711,7 +772,7 @@ def setup_replica_environment() -> None:
     os.environ["TMP"] = str(tmp)
     os.environ["TEMP"] = str(tmp)
 
-    source = _ensure_source(app_dir, version, logger)
+    source = _ensure_source(app_dir, version, logger, copy_will_do=True)
 
     src_str = str(source)
     if src_str not in sys.path:
