@@ -799,7 +799,9 @@ class SlurmWorkers:
                 '"$CONTAINER_CMD" exec',
                 "--nv",
                 "--cleanenv",
-                "--env=SLURM_JOB_ID='${SLURM_JOB_ID}'",
+                # In double quotes, or the container gets the text ${SLURM_JOB_ID},
+                # which apptainer expands to nothing.
+                '--env=SLURM_JOB_ID="${SLURM_JOB_ID}"',
                 # Without this, Ray's runtime_env pip step resolves against the
                 # submitting user's ~/.local and skips as "already satisfied"
                 # packages the replica cannot import — its HOME is rebound per
@@ -2990,7 +2992,10 @@ class SlurmWorkers:
 
         - **queued** (pending in the SLURM queue, state ``PD``/``CF``):
           ``job_id``, ``state``, ``submit_time`` (epoch s, may be ``None``),
-          ``pending_seconds`` (int, may be ``None``), ``reason`` (str).
+          ``pending_seconds`` (int, may be ``None``), ``reason`` (str),
+          ``estimated_start_time`` (epoch s, SLURM's estimate, ``None`` when
+          SLURM has none) and ``estimated_start_in_seconds`` (int, may be
+          ``None``; 0 once the estimate has passed).
         - **running** (state ``R``): ``job_id``, ``state``, ``node``,
           ``start_time`` (epoch s, may be ``None``), ``time_limit_seconds``
           (int, may be ``None``), ``elapsed_seconds`` (int),
@@ -3092,6 +3097,16 @@ class SlurmWorkers:
                     pending_secs = max(0, int(now - submit_t))
                 else:
                     pending_secs = None
+                # For a pending job squeue's %S is SLURM's own estimate of when
+                # it will start (the backfill scheduler's answer, as with
+                # `squeue --start`), or N/A when it has none. Without it a
+                # caller cannot tell a job queued until tomorrow from a broken
+                # worker: both read as "0 GPUs, one job pending".
+                starts_in: Optional[int]
+                if start_t is not None:
+                    starts_in = max(0, int(start_t - now))
+                else:
+                    starts_in = None
                 queued.append(
                     {
                         "job_id": job_id,
@@ -3099,6 +3114,8 @@ class SlurmWorkers:
                         "submit_time": submit_t,
                         "pending_seconds": pending_secs,
                         "reason": reason,
+                        "estimated_start_time": start_t,
+                        "estimated_start_in_seconds": starts_in,
                     }
                 )
             elif state not in ENDED_JOB_STATES:

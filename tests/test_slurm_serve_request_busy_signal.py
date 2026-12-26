@@ -21,6 +21,7 @@ use, rather than failing to import.
 
 import asyncio
 import enum
+import itertools
 import logging
 import time
 from types import SimpleNamespace
@@ -737,3 +738,45 @@ async def test_a_replica_without_a_node_is_skipped_not_guessed():
         }
     )
     assert got == {"nodeA": {"r2": None}}
+
+
+# --------------------------------------------------------------------------- #
+# Several nodes in the same turn
+# --------------------------------------------------------------------------- #
+
+
+class _AskingScaler(_Scaler):
+    """Asks the replicas of each node whether a request runs, like production."""
+
+    _serve_request_running = SlurmWorkers._serve_request_running
+
+
+@pytest.mark.parametrize(
+    "order", itertools.permutations(["idle", "call", "count", "gpu", "blind"])
+)
+async def test_each_of_several_nodes_is_judged_by_its_own_signals(monkeypatch, order):
+    """Only the idle one goes, wherever it stands among the others.
+
+    On ``call`` a request runs, on ``count`` one ended since the last turn, on ``gpu``
+    the GPU works, and the GPU of ``blind`` cannot be read.
+    """
+    actors = {f"a-{node}": int(node == "call") for node in order}
+    monkeypatch.setattr(slurm_workers_module, "ray", _FakeActors(actors))
+    totals = {node: [5.0, 5.0] for node in order}
+    totals["count"] = [5.0, 6.0]
+    scaler = _AskingScaler(
+        {"idle": False, "call": False, "count": False, "gpu": True, "blind": None},
+        serve_totals=totals,
+        replicas={node: {f"r-{node}": f"a-{node}"} for node in order},
+    )
+    nodes = {node: _node(node) for node in order}
+
+    assert await _find(scaler, nodes) == set()  # the first turn only sets baselines
+    _turn(scaler)
+    scaler.gpu_observed_busy.clear()
+    for node in order:
+        scaler.gpu_idle_since[node] = time.time() - (THRESHOLD + 100)
+
+    assert await _find(scaler, nodes) == {"idle"}
+    # A node that could not be read is kept, but does not count as used.
+    assert scaler.gpu_observed_busy == {"call", "count", "gpu"}

@@ -22,6 +22,7 @@ from bioengine.apps.usage_ledger import (
     ledger_dir_for_app,
     read_usage,
 )
+from bioengine.utils.hypha_manager import calls_an_old_manager, follow_manager
 from bioengine.utils.registration_verdict import (
     RegistrationVerdict,
     is_definitive_absence,
@@ -82,8 +83,10 @@ _PROBE_TIMEOUT_S = 5.0
 # connection is usable and fall back to a full rebuild. The in-place repair
 # assumes the transport is fine and only the registration was lost; if that
 # assumption is wrong there is no other path back, because the rebuild branch
-# is reached through _connection_lost, which this path deliberately does not
-# set. Three attempts at _REREGISTER_BACKOFF_S apart is ~90 s of insisting.
+# is reached through _connection_lost, which a failure does not set by itself.
+# Three attempts at _REREGISTER_BACKOFF_S apart is ~90 s of insisting. If the
+# server answers right after the register that it has no such service, it has
+# removed this client, and the rebuild follows at once.
 _INPLACE_FAILURES_BEFORE_REBUILD = 3
 
 # How many CONSECUTIVE unanswered verifies before the in-place path gives up.
@@ -1527,6 +1530,7 @@ class ProxyDeployment:
                         "client_id": self.client_id,
                     }
                 )
+                follow_manager(self.server)
                 connected_workspace = self.server["config"]["workspace"]
                 if connected_workspace != self.workspace:
                     raise _PermanentRegistrationError(
@@ -1620,10 +1624,6 @@ class ProxyDeployment:
                 raise _PermanentRegistrationError(
                     f"Service ID mismatch: expected '{self.websocket_service_id}', got '{websocket_service_info['id']}'"
                 )
-            logger.info(
-                f"✅ Successfully registered WebSocket service for '{self.application_id}' "
-                f"with ID: {self.websocket_service_id}"
-            )
 
         except Exception as e:
             self.service_id = None
@@ -1723,7 +1723,7 @@ class ProxyDeployment:
                     f"RTC Service ID mismatch: expected '{self.rtc_service_id}', got '{rtc_service_info['id']}'"
                 )
             logger.info(
-                f"✅ Registered WebRTC service for '{self.application_id}' with ID: {self.rtc_service_id}"
+                f"ℹ️ Asked Hypha to register the WebRTC service for '{self.application_id}' with ID: {self.rtc_service_id}"
             )
 
         except Exception as e:
@@ -1963,6 +1963,68 @@ class ProxyDeployment:
                 f"{_REREGISTER_BACKOFF_S}s: {detail}"
             )
 
+    async def _rebuild_client(self) -> None:
+        """Connect to Hypha again and register, not more often than the backoff allows."""
+        if time.time() < self._next_register_at:
+            return
+        async with self._registration_lock:
+            try:
+                await self._register_services()
+            except Exception as e:
+                if self._is_permanent_registration_error(e):
+                    logger.error(
+                        f"❌ Hypha registration for '{self.application_id}' failed "
+                        f"permanently and will not be retried: {e}"
+                    )
+                    self._registration_failure = e
+                else:
+                    logger.warning(
+                        f"⚠️ Hypha registration for '{self.application_id}' failed; "
+                        f"retrying in {_REREGISTER_BACKOFF_S}s: {e}"
+                    )
+                    # From now, not from the start: a slow server takes longer than
+                    # the backoff for one attempt.
+                    self._next_register_at = time.time() + _REREGISTER_BACKOFF_S
+                return
+
+            # Before the question: if the worker asks for a rebuild meanwhile, it counts.
+            self._connection_lost = False
+            # A server that has removed our client refuses the service without an error.
+            verdict, error = await self._ask_for_our_service()
+            if verdict is RegistrationVerdict.ABSENT:
+                logger.warning(
+                    f"⚠️ Hypha does not have the service of '{self.application_id}' "
+                    f"right after its registration on a new connection; connecting "
+                    f"again in {_REREGISTER_BACKOFF_S}s: {error}"
+                )
+                self._connection_lost = True
+                self._next_register_at = time.time() + _REREGISTER_BACKOFF_S
+                return
+            if verdict is RegistrationVerdict.PRESENT:
+                logger.info(
+                    f"✅ Successfully registered WebSocket service for "
+                    f"'{self.application_id}' with ID: {self.websocket_service_id}"
+                )
+            else:
+                logger.warning(
+                    f"⚠️ Registered '{self.websocket_service_id}', but Hypha has not "
+                    f"confirmed it yet; the next probe asks again: "
+                    f"{type(error).__name__}: {error}"
+                )
+            self._probe_due_at = time.time() + _REACHABILITY_PROBE_INTERVAL_S
+            self._next_register_at = 0.0
+            self._report_service_registration(True)
+
+    async def _ask_for_our_service(
+        self,
+    ) -> Tuple[RegistrationVerdict, Optional[BaseException]]:
+        """Ask the server, not ourselves, whether it has our service."""
+        verdict, error, _ = await verify_registration(
+            lambda: self.server.get_service_info(self.websocket_service_id),
+            timeout=_PROBE_TIMEOUT_S,
+        )
+        return verdict, error
+
     async def _maintenance_tick(self) -> None:
         """One pass of connection upkeep. Never raises.
 
@@ -1986,29 +2048,7 @@ class ProxyDeployment:
         )
 
         if needs_registration:
-            now = time.time()
-            if now < self._next_register_at:
-                return
-            self._next_register_at = now + _REREGISTER_BACKOFF_S
-            async with self._registration_lock:
-                try:
-                    await self._register_services()
-                    self._connection_lost = False
-                    self._probe_due_at = time.time() + _REACHABILITY_PROBE_INTERVAL_S
-                    self._next_register_at = 0.0
-                    self._report_service_registration(True)
-                except Exception as e:
-                    if self._is_permanent_registration_error(e):
-                        logger.error(
-                            f"❌ Hypha registration for '{self.application_id}' failed "
-                            f"permanently and will not be retried: {e}"
-                        )
-                        self._registration_failure = e
-                    else:
-                        logger.warning(
-                            f"⚠️ Hypha registration for '{self.application_id}' failed; "
-                            f"retrying in {_REREGISTER_BACKOFF_S}s: {e}"
-                        )
+            await self._rebuild_client()
             return
 
         # Hypha answered that our services are gone while the CONNECTION is
@@ -2024,6 +2064,7 @@ class ProxyDeployment:
             if now < self._next_register_at:
                 return
             self._next_register_at = now + _REREGISTER_BACKOFF_S
+            refused = False
             # Same lock as the full rebuild: an in-flight rebuild and an
             # in-place re-assert must not interleave on ``self.server``.
             async with self._registration_lock:
@@ -2058,10 +2099,7 @@ class ProxyDeployment:
                 # Reading a non-raising call as a registration that took is the
                 # exact bug this verify was added to close, so the stricter
                 # reading is the correct one here.
-                verdict, verify_error, _ = await verify_registration(
-                    lambda: self.server.get_service_info(self.websocket_service_id),
-                    timeout=_PROBE_TIMEOUT_S,
-                )
+                verdict, verify_error = await self._ask_for_our_service()
                 if verdict is RegistrationVerdict.PRESENT:
                     # A REGISTER THAT DID NOT RAISE IS NOT A REGISTER THAT
                     # WORKED, and treating it as one cost a 10-minute KTH
@@ -2144,14 +2182,31 @@ class ProxyDeployment:
                             f"absent registration. Retrying in "
                             f"{_REREGISTER_BACKOFF_S}s"
                         )
-                else:
-                    # ABSENT or UNREACHABLE: the server ANSWERED that it does
-                    # not hold the service, or something answered fast and
-                    # badly. Both are confirmed in-place failures, which is
-                    # where the old catch-all sent them too.
+                elif verdict is RegistrationVerdict.UNREACHABLE:
+                    # Something answered fast and badly, which is a confirmed
+                    # in-place failure.
                     self._note_inplace_failure(
                         stage, verify_error or RuntimeError(verdict.value)
                     )
+                else:
+                    # ABSENT right after our register: the server has removed this
+                    # client and refuses every service on this connection, so another
+                    # try cannot work. The service is gone for its users already, so a
+                    # rebuild takes nothing from them.
+                    logger.warning(
+                        f"⚠️ Hypha does not have the service of "
+                        f"'{self.application_id}' right after its registration, so "
+                        f"it has removed this client; connecting again now: "
+                        f"{verify_error}"
+                    )
+                    self._registration_absent = False
+                    self._inplace_failures = 0
+                    self._verify_timeouts = 0
+                    self._connection_lost = True
+                    self._next_register_at = 0.0
+                    refused = True
+            if refused:  # Outside the lock, which the rebuild takes itself.
+                await self._rebuild_client()
             return
 
         if time.time() < self._probe_due_at:
@@ -2202,6 +2257,19 @@ class ProxyDeployment:
             elif verdict is RegistrationVerdict.UNANSWERED:
                 self._probe_timeouts += 1
                 self._probe_timeouts_consecutive += 1
+                if self._probe_timeouts_consecutive >= 2 and calls_an_old_manager(
+                    self.server
+                ):
+                    # Not a slow server: nobody is there who could answer. The first
+                    # time it may still be the library that is at it.
+                    logger.warning(
+                        f"⚠️ The Hypha calls of '{self.application_id}' go to a manager "
+                        f"that is gone since the server was restarted; rebuilding the "
+                        f"client"
+                    )
+                    self._probe_timeouts_consecutive = 0
+                    self._connection_lost = True
+                    return
                 # Loud, and counted: this is the branch that does NOTHING, so
                 # without a running total a server that is permanently too slow
                 # to answer looks identical to a healthy one.

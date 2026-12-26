@@ -1284,7 +1284,7 @@ class RuntimeApp:
         )
 
     async def export_bioimageio(
-        self, session_id: str, request: Dict[str, Any]
+        self, session_id: str, request: Dict[str, Any], export_id: str
     ) -> Dict[str, Any]:
         """Build a standard combined SAM+decoder BioImage.IO package (interactive
         prompt head + AIS decoder in one checkpoint) from a trained session in a
@@ -1297,8 +1297,8 @@ class RuntimeApp:
 
         import training
 
-        export_dir = training.session_dir(session_id) / "export"
-        export_dir.mkdir(parents=True, exist_ok=True)
+        export_dir = training.export_dir(session_id, export_id)
+        export_dir.mkdir(parents=True)  # raises if it exists: never share a folder
         (export_dir / "request.json").write_text(json.dumps(request))
 
         proc = await asyncio.to_thread(
