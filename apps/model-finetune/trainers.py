@@ -286,6 +286,9 @@ class TrainerSpec:
     runtime: Optional[str] = None
     #: Public model type -> the name the runtime knows it by.
     runtime_model_types: Mapping[str, str] = field(default_factory=dict)
+    #: An epoch is every training image once, so the steps of a run are known before
+    #: its images are read.
+    epoch_is_every_image_once: bool = False
     #: Written into a run's training params over the caller's, so the
     #: training subprocess can tell this trainer's runs apart.
     training_overrides: Mapping[str, Any] = field(default_factory=dict)
@@ -366,6 +369,7 @@ CELLPOSE = TrainerSpec(
     checkpoint_relpath="models/model",
     serve_session_model_type=True,
     session_generate_kwargs={"diam_mean": "diameter"},
+    epoch_is_every_image_once=True,
     local_gpu=True,
 )
 

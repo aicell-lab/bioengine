@@ -3821,8 +3821,12 @@ class EntryApp:
             resume_session_id=resume_session_id,
             init_checkpoint=init_checkpoint,
             pool_provenance=pool_provenance,
-            **self._length_at_the_start(
-                backend, n_epochs, n_samples, batch_size, n_training
+            **training_length.at_the_start(
+                trainer_spec.epoch_is_every_image_once,
+                n_epochs,
+                n_samples,
+                batch_size,
+                n_training,
             ),
         )
         params = dict(
@@ -3858,30 +3862,6 @@ class EntryApp:
         )
         self._training_tasks[session_id] = task
         return training.get_status(session_id)
-
-    @staticmethod
-    def _length_at_the_start(
-        backend: str,
-        n_epochs: Optional[int],
-        n_samples: Optional[int],
-        batch_size: int,
-        n_training: int,
-    ) -> Dict[str, Any]:
-        """The steps of a run as far as they are known before its images are read, for
-        the reply of start_training. The trainer writes the exact number later."""
-        import math
-
-        steps, epochs = None, n_epochs or training_length.DEFAULT_EPOCHS
-        if backend == "cellpose":
-            steps = epochs * math.ceil(n_training / batch_size)
-            if not n_epochs and not n_samples:
-                steps = max(steps, training_length.MIN_STEPS)
-        elif n_samples:
-            steps = epochs * math.ceil(n_samples / batch_size)
-        out = {"length_warning": training_length.warning(steps, n_training)}
-        if steps is not None:
-            out["n_steps"] = steps
-        return out
 
     @bioengine.method
     async def preflight_training_dataset(

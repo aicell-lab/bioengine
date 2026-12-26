@@ -7,7 +7,7 @@ length the caller gives is never changed, only commented on.
 """
 
 import math
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 #: Used when the caller gives no ``n_epochs``.
 DEFAULT_EPOCHS = 5
@@ -70,3 +70,23 @@ def warning(n_steps: Optional[int], n_train: int) -> Optional[str]:
     if not said:
         return None
     return " ".join(said) + " Compare the result with the untouched model."
+
+
+def at_the_start(
+    epoch_is_every_image_once: bool,
+    n_epochs: Optional[int],
+    n_samples: Optional[int],
+    batch_size: int,
+    n_train: int,
+) -> Dict[str, Any]:
+    """The steps of a run as far as they are known before its images are read, for the
+    reply of start_training. The trainer writes the exact number later."""
+    steps, epochs = None, n_epochs or DEFAULT_EPOCHS
+    if epoch_is_every_image_once:
+        steps = epochs * math.ceil(n_train / batch_size)
+        if not n_epochs and not n_samples:
+            steps = max(steps, MIN_STEPS)
+    elif n_samples:
+        steps = epochs * math.ceil(n_samples / batch_size)
+    known = {} if steps is None else {"n_steps": steps}
+    return {**known, "length_warning": warning(steps, n_train)}
