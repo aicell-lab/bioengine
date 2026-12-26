@@ -1004,6 +1004,10 @@ class CellTracker:
             runner = j.get("model_runner") or MODEL_RUNNER_ID
             mr = await self._svc(runner)
             spec = j.get("model_spec")  # absent on runs from before 1.3.0: curated
+            if spec and spec.get("derived") and "output_axes" not in spec:
+                # stored by a version before 1.5.1, resumed by this one
+                spec = await self._resolve_model(runner, j["model_id"])
+                j["model_spec"] = spec
             masks: List[Optional[Any]] = [None] * n
             sem = asyncio.Semaphore(SEG_CONCURRENCY)
 

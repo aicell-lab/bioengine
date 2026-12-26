@@ -2582,7 +2582,7 @@ def test_a_failed_run_stops_calling_the_model_runner(ct_module, monkeypatch):
     # calling (and retrying) for a run that nobody could collect.
     t = ct_module.CellTracker()
     t._store = None
-    calls = []
+    calls, stopped = [], []
 
     async def svc(_):
         return "MR"
@@ -2590,8 +2590,14 @@ def test_a_failed_run_stops_calling_the_model_runner(ct_module, monkeypatch):
     async def seg(mr, model_id, img, spec, runner):
         calls.append(int(img.flat[0]))
         if len(calls) == 1:
+            await asyncio.sleep(0.01)  # the frames sent with it are under way
             raise RuntimeError("Model Runner failed 3 times")
-        await asyncio.sleep(0.02)
+        try:
+            await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)  # a frame that is slow to stop
+            stopped.append(1)
+            raise
         return np.zeros((8, 8), np.uint16)
 
     monkeypatch.setattr(t, "_svc", svc)
@@ -2615,11 +2621,81 @@ def test_a_failed_run_stops_calling_the_model_runner(ct_module, monkeypatch):
 
     async def go():
         await t._run("job-f", False)
-        at_end = len(calls)
-        await asyncio.sleep(0.3)  # long enough for the other frames to start
-        return at_end
+        at_end, stopped_at_end = len(calls), len(stopped)
+        await asyncio.sleep(0.5)  # long enough for the other frames to start
+        return at_end, stopped_at_end
 
-    at_end = run(go())
+    at_end, stopped_at_end = run(go())
     assert t._jobs["job-f"]["state"] == "failed"
     assert "failed 3 times" in str(t._jobs["job-f"]["error"])
     assert len(calls) == at_end <= ct_module.SEG_CONCURRENCY + 1
+    # the frames under way had stopped before the run was reported as failed
+    assert stopped_at_end == at_end - 1 > 0
+
+
+def test_a_run_stored_by_1_5_0_resumes_with_the_models_output_axes(
+    ct_module, monkeypatch
+):
+    # The deploy of a new version restarts the app, which resumes unfinished runs from
+    # their stored record. One written by 1.5.0 has no output axes.
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    rdf = _rdf04("bxyc", [1, 256, 256, 1])
+    mr = _echo_runner()
+
+    async def get_model_rdf(model_id):
+        return rdf
+
+    mr.get_model_rdf = get_model_rdf
+
+    async def svc(_):
+        return mr
+
+    t = ct_module.CellTracker()
+    monkeypatch.setattr(t, "_svc", svc)
+    t._store = store.JobStore(SlowArrayBackend(), root="r")
+    jid = "job-cccccccccccc"
+    _stored_job(t, "user-a", jid, n=2, side=16, state="running")
+    ha = store.owner_hash("user-a")
+    frame = np.zeros((600, 900), np.uint16)
+    for y, x in ((40, 700), (300, 150), (560, 860)):
+        frame[y - 10 : y + 10, x - 20 : x + 20] = 1
+    old = dict(core.spec_from_rdf("echo", rdf), name="echo")
+    del old["output_axes"]
+    meta = run(t._store.get_meta(ha, jid))
+    meta.update(
+        model_id="echo",
+        model_runner=ct_module.MODEL_RUNNER_ID,
+        model_spec=old,
+        params={
+            "tracker": "lap",
+            "max_link_distance": 12.0,
+            "max_frame_gap": 2,
+            "allow_splitting": True,
+        },
+    )
+    run(t._store.put_meta(ha, meta))
+    run(t._store.put_inputs(ha, jid, [frame, frame]))
+
+    async def go():
+        await t._resume_stale()
+        await t._job_tasks[jid]
+
+    run(go())
+    j = t._jobs[jid]
+    assert j["state"] == "completed", j.get("error")
+    assert j["model_spec"]["output_axes"] == ["batch", "x", "y", "channel"]
+    for m in j["_masks"]:
+        assert m.max() == 3 and np.array_equal(np.asarray(m) > 0, frame > 0)
+
+
+def test_an_x_first_output_of_another_shape_is_refused_not_guessed():
+    spec = {
+        "name": "m",
+        "kind": "labels",
+        "output_axes": ["batch", "x", "y", "channel"],
+    }
+    with pytest.raises(core.ResultRefused, match="transposed"):
+        core.output_to_labels(np.ones((8, 8), np.uint16), spec, (8, 8))
+    # y before x: leading axes may be dropped, as before
+    spec["output_axes"] = ["batch", "channel", "y", "x"]
+    assert core.output_to_labels(np.ones((8, 8), np.uint16), spec, (8, 8)).max() == 1

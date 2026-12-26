@@ -432,6 +432,11 @@ def output_to_labels(
     if axes and a.ndim == len(axes):  # the model's own axis order -> (..., y, x)
         yx = [axes.index("y"), axes.index("x")]
         a = a.transpose([i for i in range(a.ndim) if i not in yx] + yx)
+    elif axes and axes.index("x") < axes.index("y"):
+        raise ResultRefused(
+            f"{model_id}: the output has shape {a.shape}, but the model describes the "
+            f"axes {', '.join(axes)}; it could come back transposed."
+        )
     h, w = shape
     if spec["kind"] == "probability":
         a = np.squeeze(a)
