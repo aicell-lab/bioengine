@@ -263,9 +263,41 @@ def test_cells_come_back_from_a_perfect_boundary_map():
 
 
 @needs_elf
+def test_a_seed_is_compared_with_its_SIX_face_neighbours():
+    """As in PlantSeg's release. With all 26, the lower of two peaks that touch at an
+    edge would be no seed."""
+    distance = np.zeros((9, 9, 9), "float32")
+    distance[2, 2, 2], distance[3, 3, 2] = 2.0, 1.5  # two peaks, touching at an edge
+    distance[6, 6, 5:8] = 1.0  # one flat peak
+    distance[6, 2, 5:8] = 1.0, 1.0, 1.5  # flat, but beside something higher
+    seeds = plantseg3d._seeds(distance)
+    peaks = [seeds[2, 2, 2], seeds[3, 3, 2], seeds[6, 6, 5], seeds[6, 2, 7]]
+    assert 0 not in peaks and len(set(peaks)) == 4
+    assert len(set(seeds[6, 6, 5:8])) == 1
+    assert not seeds[6, 2, 5:7].any()
+
+
+@needs_elf
 def test_an_empty_map_is_one_cell():
     found = plantseg3d.segment(np.zeros((16, 32, 32), "float32"))
     assert np.unique(found).tolist() == [1]
+
+
+@needs_plantseg
+def test_training_patches_VARY_with_their_labels_and_check_patches_do_not(tmp_path):
+    file = write(tmp_path, "v.npz", 0)
+
+    def draws(augment, n=4):
+        (data,) = plantseg3d._patches([file], (24, 64, 64), augment)
+        return [tuple(np.asarray(t) for t in data[0]) for _ in range(n)]
+
+    varied, fixed = draws(True), draws(False)
+    assert len({raw.tobytes() for raw, _ in varied}) == 4
+    assert len({walls.tobytes() for _, walls in varied}) > 1
+    assert len({raw.tobytes() + walls.tobytes() for raw, walls in fixed}) == 1
+    for raw, walls in varied + fixed:
+        # The walls are the bright voxels, so they must have moved together.
+        assert raw[walls > 0].mean() > raw[walls == 0].mean() + 0.5
 
 
 @needs_plantseg
@@ -334,6 +366,57 @@ def test_the_check_applies_the_sigmoid_ONCE(tmp_path):
     )
     assert out["n_check_patches"] == 1
     assert out["start_val_loss"] == pytest.approx(float(dice), abs=1e-4)
+
+
+@needs_plantseg
+def test_every_change_to_a_patch_follows_the_SEED(tmp_path):
+    """Forty patches: PlantSeg adds noise to one in ten."""
+    import random
+
+    file = write(tmp_path, "v.npz", 0)
+
+    def draws(seed):
+        random.seed(0)
+        (data,) = plantseg3d._patches([file], (24, 64, 64), True, seed)
+        return [np.asarray(data[0][0]) for _ in range(40)]
+
+    a, again, other = draws(0), draws(0), draws(1)
+    assert all(np.array_equal(x, y) for x, y in zip(a, again))
+    assert sum(np.array_equal(x, y) for x, y in zip(a, other)) < 10
+
+
+@needs_plantseg
+def test_the_same_SEED_gives_the_same_training(tmp_path, monkeypatch):
+    import torch
+
+    files = [write(tmp_path, f"v{i}.npz", i) for i in range(2)]
+    real, asked = plantseg3d._patches, []
+
+    def patches(which, patch, augment, seed=0):
+        asked.append((which, augment))
+        return real(which, patch, augment, seed)
+
+    monkeypatch.setattr(plantseg3d, "_patches", patches)
+
+    def losses(seed):
+        torch.manual_seed(0)  # the same random weights at the start each time
+        out = plantseg3d.train(
+            plantseg3d.build_network(),
+            files[:1],
+            files[1:],
+            tmp_path / "net",
+            n_epochs=1,
+            iterations_per_epoch=3,
+            patch=(24, 64, 64),
+            device="cpu",
+            seed=seed,
+        )
+        return out["history"][0]["train_loss"]
+
+    first = losses(0)
+    assert losses(0) == pytest.approx(first, abs=1e-5)
+    assert abs(losses(1) - first) > 1e-4
+    assert asked[:2] == [(files[:1], True), (files[1:], False)]
 
 
 @needs_plantseg

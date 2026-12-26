@@ -16,6 +16,7 @@ read by a process that has none of them.
 import hashlib
 import math
 import os
+import random
 import sys
 import types
 from pathlib import Path
@@ -319,6 +320,25 @@ def segment(
     return cells.astype("uint32")
 
 
+def _varied(seed: int):
+    """PlantSeg's augmenter with every random choice tied to *seed*. As it comes, it
+    draws its noise from the clock, so no training could be repeated."""
+    augs = _plantseg().augs
+
+    class Seeded(augs.Augmenter):
+        def __init__(self):
+            self.seed = seed
+
+        def raw_transform(self, stats):
+            transform = super().raw_transform(stats)
+            for i, step in enumerate(transform.transforms):
+                if type(step).__name__.startswith("Additive"):
+                    step.random_state = np.random.RandomState(seed + i)
+            return transform
+
+    return Seeded()
+
+
 class _Unchanged:
     """PlantSeg's augmenter for a check set: no random change, so that two checks of
     the same weights give the same number."""
@@ -352,13 +372,16 @@ def _hdf5(path: Any) -> str:
     return str(out)
 
 
-def _patches(files: Sequence[Any], patch: Shape, augment: bool) -> List[Any]:
+def _patches(
+    files: Sequence[Any], patch: Shape, augment: bool, seed: int = 0
+) -> List[Any]:
     ps = _plantseg()
     return [
+        # Each volume its own sequence of changes.
         ps.HDF5Dataset(
-            _hdf5(f), ps.augs.Augmenter() if augment else _Unchanged(), patch
+            _hdf5(f), _varied(1000 * seed + i) if augment else _Unchanged(), patch
         )
-        for f in files
+        for i, f in enumerate(files)
     ]
 
 
@@ -392,10 +415,9 @@ def train(
         raise ValueError("n_epochs must be at least 1")
     ps = _plantseg()
     torch.manual_seed(seed)
-    ps.augs.GLOBAL_RANDOM_STATE = np.random.RandomState(seed)
-    np.random.seed(seed)
+    random.seed(seed)  # PlantSeg's blur draws from here
     # No worker processes: each would start every epoch from the same random state.
-    data = ConcatDataset(_patches(train_files, tuple(patch), augment=True))
+    data = ConcatDataset(_patches(train_files, tuple(patch), augment=True, seed=seed))
     loader = DataLoader(data, batch_size=batch_size, shuffle=True)
     checks = (
         DataLoader(ConcatDataset(_patches(val_files, tuple(patch), augment=False)))
