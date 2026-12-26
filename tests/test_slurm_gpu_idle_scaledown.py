@@ -405,10 +405,11 @@ async def test_the_reservation_check_still_closes_when_the_probe_is_skipped():
 
 
 class _Dispatcher:
-    def __init__(self, pending_total):
+    def __init__(self, pending_total, **more):
         self.calls = []
+        view = {"total": pending_total, **more}
         self.ray_cluster = SimpleNamespace(
-            status={"cluster": {"pending_resources": {"total": pending_total}}}
+            status={"cluster": {"pending_resources": view}}
         )
 
     async def _check_scale_up(self):
@@ -430,6 +431,25 @@ async def test_scale_down_is_checked_even_while_something_is_pending():
 
 async def test_scale_up_is_not_checked_when_nothing_is_pending():
     worker = _Dispatcher(pending_total=0)
+    await SlurmWorkers.check_scaling(worker)
+    assert worker.calls == [("down", True)]
+
+
+async def test_a_list_that_is_not_complete_does_not_hide_a_request_for_a_node():
+    worker = _Dispatcher(0, incomplete=["tasks"], demands=[{"GPU": 1}])
+    await SlurmWorkers.check_scaling(worker)
+    assert worker.calls == ["up", ("down", False)]
+
+
+async def test_no_job_ends_for_a_quiet_gpu_while_nobody_knows_what_is_pending():
+    """Its replica may be about to start. A job that Ray reports as idle still ends."""
+    worker = _Dispatcher(0, incomplete=["tasks"])
+    await SlurmWorkers.check_scaling(worker)
+    assert worker.calls == [("down", False)]
+
+
+async def test_an_incomplete_list_changes_nothing_if_ray_has_no_request_to_place():
+    worker = _Dispatcher(0, incomplete=["tasks"], demands=[])
     await SlurmWorkers.check_scaling(worker)
     assert worker.calls == [("down", True)]
 
