@@ -97,6 +97,16 @@ Substitute your own secret name and key. `items` maps a key in the Secret to a f
 >
 > **Redeploy any app that was deployed while the wildcard was in effect.** The admin list is injected into each app's `authorized_users` once, at deploy time, so an app deployed under a wildcard admin list has `*` baked into its own rules — and a rule that already contains `*` is left alone by later injection, including the re-injection that happens when the worker recovers running apps after a restart. Those apps therefore stay callable by anyone after this upgrade, even though the worker itself no longer honours the wildcard. Upgrading the worker does not fix them; redeploying them does.
 
+### Who can see the worker
+
+`--service-visibility` sets the Hypha visibility of the worker service. The default, `public`, lists the worker to every client of the Hypha server, anonymous ones included, and lets anyone call its read-only methods such as `get_status` and `get_app_status`. That is what a worker offered to the community wants. An internal worker, one that should only serve its own team, starts with `--service-visibility protected`: only members of the worker's workspace can then find it or call any of its methods, and it no longer shows up when the public workers are listed.
+
+`protected` limits **every** method, admin ones included. A user named in `--admin-users` who is not a member of the worker's workspace is refused before the admin check runs, so they lose control of the worker; make every admin a workspace member first. Likewise `--enable-access-requests` only reaches workspace members.
+
+> **A tokenless health probe breaks under `protected`.** The Kubernetes startup probe, and the manifests the website's worker guide generates, curl `get_status` without a token. A protected worker refuses that call, so such a pod never passes its startup probe and is restarted in a loop. Before switching a Kubernetes worker to `protected`, change its probes to read the heartbeat file (`python -m bioengine.heartbeat`) or give them a token. Workers started by SLURM or by hand have no such probe and are not affected.
+
+The option covers the worker service only. Each deployed app registers its own services, and those are always public: an app on a protected worker can still be listed by anyone, and who may call it is decided by the `authorized_users` it was deployed with.
+
 ### Letting users ask for access
 
 `--enable-access-requests` is off by default. Turning it on adds two public methods to the worker service — `request_admin_access`, which any logged-in caller may invoke, and `get_admin_access_request`, which returns only the caller's own request — plus `list_access_requests` and `resolve_access_request` for admins. With the flag off none of the four is registered, so there is no request surface at all.
@@ -197,6 +207,21 @@ apptainer exec \
     --head-num-gpus 1
 ```
 
+### Restarting after a crash
+
+A single-machine worker runs its own Ray cluster. If that cluster dies, the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and ends with an error, usually after 3 to 5 minutes, or after about one minute if Ray's control store died. Give the container a restart policy, so that it starts again by itself:
+
+```bash
+docker run -d --restart on-failure --name bioengine-worker ... \
+  ghcr.io/aicell-lab/bioengine-worker:latest \
+  python -m bioengine.worker --mode single-machine --token-file /path/to/token ...
+```
+
+- `--restart` replaces `--rm`; Docker refuses the two together.
+- The worker must find its token without asking, see [Supplying the token](#supplying-the-token).
+- Apps from `--startup-applications` are deployed again. Apps that you deployed by hand are not.
+- `bioengine worker start` sets no restart policy. After such an exit, start the worker again yourself.
+
 ### Key parameters
 
 | Parameter | Default | Description |
@@ -209,6 +234,7 @@ apptainer exec \
 | `--token-file` | — | File holding the Hypha authentication token — see [Supplying the token](#supplying-the-token) |
 | `--token` | prompt | Hypha authentication token, visible in the process table — see [Supplying the token](#supplying-the-token) |
 | `--admin-users` | current user | Space-separated emails; `*` is not honoured — see [Who can control the worker](#who-can-control-the-worker) |
+| `--service-visibility` | `public` | `public` or `protected` — see [Who can see the worker](#who-can-see-the-worker) |
 | `--enable-access-requests` | off | Let non-admins ask to become admins — see [Letting users ask for access](#letting-users-ask-for-access) |
 | `--client-id` | auto | Unique service identifier |
 
@@ -286,6 +312,22 @@ spec:
 
 See [Supplying the token](#supplying-the-token) for why the token is mounted rather than passed as `--token=$(HYPHA_TOKEN)`.
 
+### Replacing a worker
+
+During a rolling update the old and the new worker run side by side on the same Ray cluster. The worker that deploys an application last looks after it. The other one neither repairs nor replaces it, and its `get_app_status` names that worker in `handed_over_to`.
+
+- An app whose pinned version changes is interrupted once.
+- A pinned app that already runs as it is pinned is not interrupted, and jobs on it go on. That needs the same version of the worker, the same settings and source, a healthy app, and tokens with more than a third of their life left. In every other case the app is deployed again, which is one interruption. The log of the worker names the reason.
+- A secret of an app is compared too: a variable with a name like `HF_TOKEN` or `api_key`, with an underscore in front, or with a value that looks like a token, and the `hypha_token` of its pin. The worker asks the running replicas, also while they work, and stores nothing for this comparison. If one of the deployments of the app has scaled to zero, it cannot answer, and the whole app is deployed again.
+- Put an underscore in front of every secret variable. The value of any other variable is stored in clear text with the running app, also if its name is `HF_TOKEN`.
+- An app with a secret in its `application_kwargs` is deployed again at every restart. Use a variable with an underscore in front for the secret.
+- An app that is left alone keeps the `BIOENGINE_WORKER_SERVICE_ID` of the worker that deployed it, also when the new worker has another one.
+- The tokens of an app end 30 days after its deployment. From day 20 on, `get_app_status` and the log say so. Restart the worker, or deploy the app again.
+- Once the worker that looks after an app has ended, the other one takes over and restores the version that it deployed itself. So the app ends at the version of the worker that is left, also after a rollback.
+- If a worker ends without a goodbye, the other one notices it after about two minutes and repairs the app from then on. A running app keeps its version until ten minutes have passed, because a crashed worker is usually started again. The message of `get_app_status` says so.
+- `deploy_app` and `stop_app` work on either worker. What you deploy on the worker that is about to end lasts until it ends. An app that was stopped stays stopped.
+- Both workers need a version that knows this. In a roll from an older version, the old worker can still replace the app.
+
 ### Key parameters
 
 | Parameter | Default | Description |
@@ -328,15 +370,117 @@ The script handles container image download (via Singularity/Apptainer), Ray clu
 |-----------|-------------|
 | `--workspace-dir PATH` | Shared filesystem path used by all nodes |
 | `--image IMAGE` | Container image for worker jobs |
-| `--default-num-gpus N` | GPUs requested per SLURM job |
+| `--default-num-gpus N` | GPUs requested per SLURM job, as a minimum (default 1) |
 | `--default-num-cpus N` | CPUs requested per SLURM job |
 | `--default-mem-in-gb-per-cpu GB` | Memory per CPU for SLURM jobs |
-| `--default-time-limit HH:MM:SS` | Time limit per worker job |
+| `--default-time-limit HH:MM:SS` | Time limit per worker job, see [below](#what-the-time-limit-of-a-job-means) |
 | `--min-workers N` | Minimum number of worker nodes |
 | `--max-workers N` | Maximum number of worker nodes |
 | `--further-slurm-args ...` | Extra arguments passed to `sbatch` |
 
 Monitor submitted jobs with `squeue -u $USER`.
+
+> **One head per workspace folder.** The jobs of a worker carry a name that comes from
+> `--worker-workspace-dir`, and a worker cancels every job of that name when it stops. Two heads
+> that run at the same time need two folders, or the first to stop cancels the jobs of the other.
+
+A job that runs for 15 minutes without joining the cluster is cancelled, and a new one is
+submitted if the work is still waiting.
+
+An application that needs no GPU gets a job with one all the same, if it fits on no running node: `--default-num-gpus` applies to every job. Only replicas that ask for at most 1 CPU [try the head first](#when-an-idle-worker-job-is-released).
+
+#### When no job comes
+
+The message of a deploying application, and `ray_cluster.slurm_jobs` in the worker's `get_status`, say what the worker waits for:
+
+- `queued`: jobs that wait, with SLURM's reason, such as `(Priority)`.
+- `other`: jobs in a rare state, such as `SUSPENDED`.
+- `last_refusal`: SLURM did not accept a job. The worker tries the same resources again after 1, 2, 4 and 8 minutes, then every 10 minutes; requests for other resources do not wait. With `--slurm-accounts` it tries the next account within seconds.
+- `error`: the queue could not be read. The lists are empty then, although jobs may exist.
+
+Reasons are given in SLURM's own words. A text that is not SLURM's own, such as one from a site plugin, can name accounts or paths, so it is only in the worker's log.
+
+#### What the time limit of a job means
+
+SLURM ends a worker job at `--default-time-limit`, also while an application is working in it. The worker does not move the work and cannot save it. A long run, such as a training, has to fit into the time that is left in its job, or has to save checkpoints that it can continue from. The application itself starts again in a new job.
+
+If the worker itself runs in a SLURM job, that job has a time limit too. At its end the launcher script cancels the worker jobs, and by default SLURM allows only 30 seconds for that. Ask for the end signal earlier, here 3 minutes before the limit, and pass it on to the launcher:
+
+```bash
+#SBATCH --signal=B:TERM@180
+
+bash start_hpc_worker.sh --mode slurm ... &
+launcher=$!
+trap 'kill -TERM $launcher; wait $launcher' TERM
+wait $launcher
+```
+
+#### When an idle worker job is released
+
+The worker gives a job back after `--scale-down-threshold-seconds` (default 300) without
+use. A job whose node holds no application is simply idle. For a GPU job that hosts a
+deployed application, "without use" depends on whether the site has a power limit.
+
+**Without a power limit (the default).** The node is kept while one of these holds, and
+released once none of them has held for the whole threshold:
+
+- one of its replicas is still starting: its environment is being built, or its `__init__` runs;
+- a request is running on one of its replicas, for however long, even while the GPU is idle;
+- a request finished on one of its replicas since the last check;
+- a GPU of the job is working.
+
+If one of these cannot be read, the node is kept. A replica whose `__init__` never finishes
+therefore keeps its node until you stop the application or the job reaches its time limit.
+When the node of a deployed application is released, its replica stops, and the application
+asks for a new GPU job at once.
+
+**Replicas without a GPU.** A GPU job counts as unused when its GPU is, whatever else runs
+there. So a replica without a GPU that asks for at most 1 CPU goes to the head node first, and
+so does the application's proxy, which holds its Hypha service. If the head has no room, they
+take a worker job, and stop with it when it is given back. The log then names them, and Ray
+Serve starts them again elsewhere. A replica that asks for more than 1 CPU, or sets its own
+`label_selector`, is placed as Ray decides. This needs Ray 2.54 or newer, which the worker image
+has.
+
+Give the head room for them with `--head-num-cpus`: the CPUs of all such replicas, plus those of
+the application you redeploy, because the old and the new replica run side by side for a moment.
+On a head that is exactly full, the new replica goes to a worker job. With the default of 0, only
+the proxy and replicas that ask for no CPU fit on the head.
+
+**Memory on the head.** Ray books at most 70 % of what the head's job may use for replicas, and
+uses 10 % as shared memory for the objects it passes between processes. Objects beyond that go to
+disk, into Ray's temporary directory, which must not be a memory file system. The rest is for Ray's
+own processes. `--head-memory-in-gb` and `--head-object-store-memory-in-gb` change the two values.
+
+**Memory in GPU jobs.** The same shares apply to `--default-num-cpus` times
+`--default-mem-in-gb-per-cpu`, so two replicas that together ask for more than 70 % of a job get
+two jobs. A job that is started for a larger replica offers what that one needs, up to the whole
+job. Once `--max-workers` jobs exist, no such job can be started: an application with more than
+70 % is then refused, even if a job is empty. More jobs, or larger ones, make room for it. A `--mem` or `--mem-per-cpu` in
+`--further-slurm-args` is not seen here.
+
+`--min-workers` keeps that many jobs, whichever rule finds the others unused. Only a job that
+the site's power policy is about to cancel is released regardless, also when that leaves fewer.
+The worker submits a new job only when work is waiting, such as the replica that ran there. It
+does not fill up to the minimum by itself.
+
+> **Work the worker cannot see.** If a method starts work in the background and returns
+> before that work is done, no request is running any more. While such work does not use the
+> GPU, the node can be released under it. Keep the call open until the work is finished.
+
+**With a power limit (`--gpu-min-power-watts`).** Set this at a site that cancels GPU jobs
+whose average power is too low. A node that hosts a replica is then released only for low
+power, and only shortly before the site would cancel the job itself
+(`--gpu-power-grace-seconds`, default one hour after the job started). A running request does
+not keep it: the site does not look at requests and would end the job anyway.
+
+#### When the worker loses its own Ray
+
+The worker runs the Ray head node in its own process tree. If that Ray dies, its apps cannot be reached any more and the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and exits with code 1 after 3 to 5 minutes. The last log line then names the SLURM jobs it leaves. If Ray's control store died, Ray itself ends the worker after about one minute, without that line.
+
+`start_hpc_worker.sh` then cancels those jobs and ends with the same code. Work that still runs in them is lost, except for what it has saved. If the worker itself runs in a SLURM job, that job ends, and a successor that you queued with `--dependency=afterany` can start.
+
+A Ray that only answers slowly does not end the worker.
 
 #### Surviving site policies that kill idle GPU jobs
 

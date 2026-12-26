@@ -2,9 +2,11 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
@@ -23,11 +25,29 @@ from ray.serve._private.constants import SERVE_CONTROLLER_NAME, SERVE_NAMESPACE
 from ray.serve.config import AutoscalingConfig
 
 from bioengine import __version__
+from bioengine.apps.app_claims import (
+    KEEP_VERSION_FOR_S,
+    WORKER_SILENT_AFTER_S,
+    AppClaims,
+)
 from bioengine.apps.builder import AppBuilder
 from bioengine.apps.placement import describe_placement
 from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
+from bioengine.apps.unchanged import (
+    TOKEN_RENEW_AFTER_FRACTION,
+    secrets_of,
+    token_renewal_is_due,
+    what_changed,
+    what_differs_in_the_secrets,
+)
+from bioengine.cluster.job_memory import ray_memory_of_job
 from bioengine.cluster.ray_cluster import RayCluster
+from bioengine.utils.registration_verdict import (
+    RegistrationVerdict,
+    verify_registration,
+)
 from bioengine.utils import (
+    CLUSTER_STATE_TIMEOUT_S,
     check_permissions,
     create_application_from_files,
     create_context,
@@ -199,6 +219,76 @@ def _serve_controller_is_missing() -> bool:
         return False
 
 
+def slurm_wait_note(jobs: Optional[Dict[str, Any]]) -> str:
+    """What a deploying application may be waiting for on SLURM, in one or two sentences.
+
+    About the worker and not about the application: SLURM does not know which application
+    a job is for.
+
+    Args:
+        jobs: The last reading of ``SlurmWorkers.get_job_status``, None without SLURM.
+    """
+    if not jobs:
+        return ""
+    notes = []
+    if jobs.get("error"):
+        notes.append(f"The SLURM queue cannot be read: {jobs['error']}.")
+    elif jobs["queued"]:
+        waiting = ", ".join(
+            f"{job['job_id']} {job['reason'] or job['state']}" for job in jobs["queued"]
+        )
+        notes.append(f"SLURM jobs of this worker that wait to start: {waiting}.")
+    refusal = jobs.get("last_refusal")
+    if refusal:
+        at, again = (
+            time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(refusal[key]))
+            for key in ("time", "next_attempt")
+        )
+        due = refusal["next_attempt"] <= time.time()
+        notes.append(
+            f"SLURM did not accept a job with {refusal['num_gpus']} GPU(s) and "
+            f"{refusal['num_cpus']} CPU(s) at {at}: {refusal['reason']}. "
+            f"The next attempt is {'due now' if due else f'at {again} or later'}."
+        )
+    return " ".join(notes)
+
+
+def _token_note(application_info: Dict[str, Any]) -> str:
+    """What to say of an application whose tokens end before long, else nothing."""
+    dates = application_info.get("token_dates")
+    if not dates or not token_renewal_is_due(dates):
+        return ""
+    ends = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(dates[1]))
+    return (
+        f"The tokens that the application was deployed with end at {ends}. Deploy it "
+        "again before that. For an application that is pinned at the worker's start, "
+        "a restart of the worker is enough."
+    )
+
+
+# Set while a worker deploys a pin of its start, which nobody has asked for just now: to
+# "caller" if the pin has a Hypha token of its own, to "worker" if the worker has made one.
+# Another call has a context of its own.
+_PIN_OF_THE_START: ContextVar[Optional[str]] = ContextVar("pin", default=None)
+
+
+async def _read_proxy_actor(ray_cluster, reference):
+    """Await an answer of the proxy actor, with a limit if this worker started the Ray.
+
+    An external cluster has none on purpose, see ``LOCAL_RAY_CALL_TIMEOUT_S``.
+    """
+    if getattr(ray_cluster, "mode", None) not in ("single-machine", "slurm"):
+        return await reference
+    try:
+        # Not ``wait_for``: on Python 3.11 it can drop a cancel, see the monitoring loop.
+        async with asyncio.timeout(CLUSTER_STATE_TIMEOUT_S):
+            return await reference
+    except TimeoutError as exc:
+        raise RuntimeError(
+            f"The Ray proxy actor did not answer within {CLUSTER_STATE_TIMEOUT_S:.0f}s."
+        ) from exc
+
+
 async def _controller_is_missing_off_loop() -> bool:
     """``_serve_controller_is_missing`` without blocking the event loop.
 
@@ -343,6 +433,73 @@ _REDEPLOY_BACKOFF_MAX_SECONDS = 600.0
 # was never retried at all.
 _REDEPLOY_MAX_ATTEMPTS = 10
 
+# How long Ray Serve is left to repair an UNHEALTHY application by itself before
+# the monitor redeploys it. Serve reports the whole application as UNHEALTHY while
+# it replaces a single replica, and it goes on replacing without a limit. A
+# redeploy replaces EVERY replica, healthy ones and the entry included, and ends
+# the work running on them. Measured with three replicas and one failing its
+# health check: Serve alone replaced that one, and the application was RUNNING
+# after 49 s with the other jobs intact; with a redeploy on top it took 69 s and
+# every job was lost.
+#
+# So the monitor steps in only for an application that is really down, i.e. one
+# with a deployment that has no running replica, and only once Serve has tried to
+# start each of its replicas this many times, or has not brought one up in this
+# time. The time is generous because a replacement may load a model for minutes,
+# and a redeploy would begin that again.
+_SERVE_REPAIR_MAX_FAILED_STARTS = 3
+_SERVE_REPAIR_MAX_SECONDS = 600.0
+# How long ONE replica has to serve before its deployment counts as repaired. Serve
+# stops a replica after three failed health checks, by default about 30 s after it
+# broke, so a replacement with the same fault is gone well within this time. It has
+# to be the same replica: the monitor looks only every few seconds, and a row of
+# replicas that each break after 30 s can be running at every look.
+_SERVE_REPAIR_LASTING_SECONDS = 120.0
+
+# Whether an app's proxy is registered is asked of HYPHA, from the worker's own
+# connection, not taken from the proxy's self-report. The self-report is what the
+# proxy last WROTE, and it stays True through exactly the failures that matter: a
+# registration Hypha dropped while the proxy's socket stayed open, or a proxy whose
+# own reachability probe keeps timing out (its do-nothing branch). An app then read
+# RUNNING with service_registered True while every call to it failed with "Service
+# not found".
+#
+# The bound on one check. A healthy server answers get_service_info in ~0.0 s, so
+# this is a ceiling for a slow server, never a latency allowance.
+_REGISTRATION_CHECK_TIMEOUT_S = 5.0
+# How old a check a status read may reuse. A dashboard polls get_app_status every
+# few seconds for every app; without this each poll is one Hypha round trip per
+# app. 30 s is half the proxy's own probe interval, so the worker's view is never
+# staler than the proxy's.
+_REGISTRATION_CHECK_MAX_AGE_S = 30.0
+# How often the monitor re-checks every running app, whether or not anybody is
+# reading its status. Detection must not depend on a dashboard being open.
+_REGISTRATION_CHECK_INTERVAL_S = 60.0
+# When the worker asks the proxy to rebuild its Hypha client. The proxy repairs a
+# lost registration itself as soon as ITS probe sees it (every 60 s, then in-place
+# re-asserts 30 s apart), so the worker steps in only once Hypha has answered
+# "not found" this many times in a row AND for at least this long -- past the
+# point where the proxy's own repair should have landed. Only a definitive ABSENT
+# counts: a check that timed out says nothing about the registration.
+_REGISTRATION_NUDGE_AFTER_ABSENT = 3
+_REGISTRATION_NUDGE_MIN_ABSENT_S = 150.0
+# At most one rebuild request per app per this long, so an app whose proxy cannot
+# re-register (Hypha refusing it, a dead replica) is not asked every tick.
+_REGISTRATION_NUDGE_COOLDOWN_S = 600.0
+
+# What Ray Serve says when the proxy's code predates request_reregistration.
+_PROXY_LACKS_REREGISTRATION = (
+    "Tried to call a method 'request_reregistration' that does not exist"
+)
+
+
+def _last_line(text: str, limit: int = 300) -> str:
+    """The last non-empty line of an error's text, cut to ``limit`` chars."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    line = lines[-1] if lines else ""
+    return line if len(line) <= limit else line[: limit - 3] + "..."
+
+
 # Grace and backoff for the artifact-manager resolution done at BOOT, which is
 # the only caller that opts into this wait. Every *later* call on a resolved
 # proxy is covered by _ReconnectingArtifactManager, which re-resolves on demand;
@@ -395,6 +552,15 @@ _CONTROLLER_RECOVERY_COOLDOWN_SECONDS = 25.0
 # At the default 10s interval that is six identical error lines a minute, which is how a real
 # signal becomes noise an operator filters. Long enough to stay visible, rare enough to read.
 _ORPHAN_REPORT_COOLDOWN_SECONDS = 300.0
+
+# Whether ``delete_app_version`` may delete anything. Off, because deleting any version
+# of a Hypha artifact, even the newest, can damage a released one: the deleted version's
+# files stay behind, the next upload finds and removes them, and Hypha then also removes
+# files of the same name from the version before it (amun-ai/hypha#1072).
+# Switch it on only when the Hypha server runs the fix for that issue AND a delete
+# followed by an upload was checked there on a throwaway artifact: every other version
+# keeps its files, and the new version holds exactly what was uploaded.
+_VERSION_DELETES_ARE_SAFE = False
 
 # How long absence must HOLD after a delete before the application counts as gone. ray.cancel
 # requests cancellation and does not prove the task is dead, and the measured re-creation landed
@@ -476,7 +642,7 @@ APP_STATUS_UNAVAILABLE = "STATUS_UNAVAILABLE"
 # UNHEALTHY, which points at the app rather than at the credential. Renewed at
 # two thirds, so a worker down for a week still has ten days of margin when it
 # returns; the margin is the point rather than the cadence.
-_TOKEN_RENEW_AFTER_FRACTION = 2 / 3
+_TOKEN_RENEW_AFTER_FRACTION = TOKEN_RENEW_AFTER_FRACTION
 
 
 # What ``get_app_status`` tells a caller who is neither a worker admin nor named
@@ -516,6 +682,11 @@ PUBLIC_APP_STATUS_FIELDS = (
     "static_site_url",
     "service_ids",
     "service_registered",
+    # Generated by the worker from Hypha's answer: a verdict word, a timestamp and
+    # a count. The server's error text is deliberately NOT in it (it goes to the
+    # worker log), so publishing it discloses nothing a caller cannot already
+    # learn by calling the service id above.
+    "service_registration_check",
     # `self_registration` is deliberately NOT here. This tuple is what an
     # ANONYMOUS caller receives, and its own rule is that adding a name is the
     # decision to publish it. The record carries a `note` built from a server
@@ -526,6 +697,7 @@ PUBLIC_APP_STATUS_FIELDS = (
     "last_updated_at",
     "auto_redeploy",
     "deployed_by_worker_client_id",
+    "handed_over_to",
     "proxy_service_token_issued_at",
     "proxy_service_token_ttl_seconds",
     # Published deliberately, and it discloses nothing the two fields above it
@@ -885,6 +1057,9 @@ class AppsManager:
             Used for authenticating to BioEngine datasets and Hypha APIs as the logged-in user.
     """
 
+    # None where no other worker can meet this one.
+    app_claims: Optional[AppClaims] = None
+
     def __init__(
         self,
         ray_cluster: RayCluster,
@@ -978,10 +1153,18 @@ class AppsManager:
         # an unlocked read cannot observe a half-applied change.
         self._deploying_application_ids = {}
 
+        # Only on a cluster of its own can Ray outlive a worker, so that two meet there.
+        if ray_cluster.mode == "external-cluster":
+            self.app_claims = AppClaims(self.logger)
+
         # Per-app auto-redeploy backoff state. Keyed by application_id; each
         # entry holds {consecutive_failures, next_attempt_at}. Cleared the
         # moment an app is observed healthy again. See monitor_applications.
         self._redeploy_backoff: Dict[str, Dict[str, Any]] = {}
+
+        # Per-app record of the last time Hypha was asked whether the app's proxy
+        # service is registered. See _check_service_registration.
+        self._registration_checks: Dict[str, Dict[str, Any]] = {}
 
         # Application ids already warned about an identity mismatch the monitor
         # cannot self-heal. Both such conditions persist until a human
@@ -1083,6 +1266,120 @@ class AppsManager:
             if self._get_full_artifact_id(config_artifact_id) == artifact_id:
                 return app_config.get("version")
         return None
+
+    async def _is_left_running(
+        self, application_id: str, app: Any, hypha_token: Optional[str], runs_as: str
+    ) -> bool:
+        """Leave an adopted application alone if it is what this worker has just built.
+
+        Its replicas, and the jobs on them, then live through a restart of the worker.
+        The new build is kept, so that the monitor can repair the application.
+        """
+        running = self._deployed_applications[application_id]
+        if not running["recovered_app"]:
+            return False
+        try:
+            # Again, since the other worker may have deployed it after the adoption.
+            handle = await self.ray_cluster.call_with_reconnect(
+                serve.get_app_handle, application_id
+            )
+            async with asyncio.timeout(10):
+                app_data = await handle.get_app_data.remote()
+            reason = what_changed(app_data, app.metadata)
+        except Exception as e:
+            reason = f"what it was made of cannot be read ({e!r})"
+        if reason is None:
+            reason = await self._what_is_not_healthy(
+                application_id, app_data, secrets_of(app, runs_as)
+            )
+        if reason is None:
+            # The actor that holds them forgets them if Ray restarts it. An application
+            # that has scaled to zero could then not start a replica again.
+            try:
+                await self.app_builder._store_replica_secrets(
+                    application_id, app.replica_secret_env_vars
+                )
+            except Exception as e:
+                reason = f"its secrets cannot be stored for new replicas ({e!r})"
+        if reason:
+            self.logger.info(
+                f"Application '{application_id}' runs already, but is deployed again: "
+                f"{reason}."
+            )
+            return False
+        running.update(
+            {
+                key: value
+                for key, value in app_data.items()
+                if key in running and key != "authorized_users"
+            }
+        )
+        running.update(
+            built_app=app,
+            hypha_token=hypha_token,
+            runs_as=runs_as,
+            application_env_vars=app.metadata["application_env_vars"],
+            redacted_env_var_keys={},
+            recovered_app=False,
+        )
+        self.logger.info(
+            f"Application '{application_id}' runs already with version "
+            f"'{running['version']}' and the same settings. It is left alone."
+        )
+        return True
+
+    async def _what_is_not_healthy(
+        self, application_id: str, running: Dict[str, Any], secrets: Dict[str, str]
+    ) -> Optional[str]:
+        try:
+            status = await self.ray_cluster.call_with_reconnect(serve.status)
+            application = status.applications[application_id]
+            deployments = application.deployments.values()
+            if application.status.value != "RUNNING" or any(
+                deployment.status.value not in ("HEALTHY", "UPSCALING", "DOWNSCALING")
+                for deployment in deployments
+            ):
+                return "Ray Serve does not report it as healthy"
+            details = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote(),
+            )
+            identities = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_replica_identities.remote(
+                    application_id
+                ),
+            )
+            replicas = {
+                (name, replica["replica_id"]): replica.get("actor_name")
+                for name, info in details["applications"][application_id][
+                    "deployments"
+                ].items()
+                for replica in info["replicas"]
+                if name != "ProxyDeployment" and replica["state"] == "RUNNING"
+            }
+        except Exception as e:
+            return f"its state cannot be read ({e!r})"
+        # None of them runs if all have scaled to zero.
+        for name, replica_id in replicas:
+            identity = identities.get(name, {}).get(replica_id) or {}
+            if (identity.get("version"), identity.get("code_hash")) != (
+                running["version"],
+                running["source_signature"],
+            ):
+                return "a replica runs something else, or does not say what"
+        if not secrets:
+            return None
+        if {name for name, _ in replicas} != set(application.deployments) - {
+            "ProxyDeployment"
+        }:
+            return "no replica runs that could compare its secrets"
+        try:
+            return await self.ray_cluster.call_with_reconnect(
+                what_differs_in_the_secrets, list(replicas.values()), secrets
+            )
+        except Exception as e:
+            return f"its secrets cannot be compared ({type(e).__name__})"
 
     def _warn_on_startup_pin_divergence(self, app_config: Dict[str, Any]) -> None:
         """Report a startup pin that is about to move a running app to another version.
@@ -1303,6 +1600,7 @@ class AppsManager:
             ):
                 insufficient_resources = False
 
+        slurm_note = ""
         if self.ray_cluster.mode == "slurm" and insufficient_resources:
             # Check if additional SLURM workers can be created that meet the resource requirements
             # TODO: Remove resource check when SLURM workers can adjust resources dynamically
@@ -1326,11 +1624,22 @@ class AppsManager:
                 if node.get("slurm_job_id")
             }
             pending_worker_jobs = max(0, num_worker_jobs - len(registered_jobs))
-            if (
-                (
-                    num_worker_jobs < self.ray_cluster.slurm_workers.max_workers
-                    or pending_worker_jobs > 0
+            # A new job offers what its replica needs, up to all of it. One that is
+            # on the way was made for another request and may offer the usual share.
+            can_add_job = num_worker_jobs < self.ray_cluster.slurm_workers.max_workers
+            if not can_add_job:
+                default_memory_bytes, _ = ray_memory_of_job(default_memory_bytes)
+                slurm_note = (
+                    "\n  SLURM: this worker already has all of the "
+                    f"{self.ray_cluster.slurm_workers.max_workers} worker jobs it may "
+                    "have, so none can be started for this application. A job that was "
+                    "started for something else offers replicas up to "
+                    f"{default_memory_bytes / 1024**2:.0f} MiB. To make room, stop another "
+                    "application, or start the worker with more jobs (--max-workers) or "
+                    "larger ones (--default-mem-in-gb-per-cpu)."
                 )
+            if (
+                (can_add_job or pending_worker_jobs > 0)
                 and default_num_cpus >= required_resources["num_cpus"]
                 and default_num_gpus >= required_resources["num_gpus"]
                 and default_memory_bytes >= required_resources["memory"]
@@ -1345,6 +1654,7 @@ class AppsManager:
                     free_per_node,
                     proxy_memory_in_gb,
                 )
+                detail += slurm_note
                 self.logger.error(detail)
                 raise ValueError(detail)
             else:
@@ -1370,6 +1680,7 @@ class AppsManager:
     async def _deploy_application(
         self,
         application_id: str,
+        repair: bool = False,
     ) -> None:
         """
         Execute the deployment of a BioEngine application and manage its lifecycle.
@@ -1397,6 +1708,8 @@ class AppsManager:
 
         Args:
             application_id: Unique identifier for the application deployment
+            repair: Nobody asked for this deployment. It is dropped if another worker
+                has claimed the application since the monitor found it broken.
 
         Raises:
             RuntimeError: If deployment validation fails
@@ -1419,7 +1732,19 @@ class AppsManager:
             # runtime_env. The split exists so ``_check_resources`` runs
             # *before* the cluster resources are claimed.
             built_app = self._deployed_applications[application_id]["built_app"]
+            if repair and await self._is_left_to_another_worker(application_id):
+                return
+            if self.app_claims:
+                await self.app_claims.claim(
+                    application_id, "deploy", version, artifact_id
+                )
             await self.app_builder.submit(built_app, application_id)
+            if repair:
+                # An application that was left alone runs with the tokens of this build now.
+                self._deployed_applications[application_id].update(
+                    token_dates=built_app.metadata.get("token_dates"),
+                    token_note_logged=False,
+                )
 
             # ``submit`` ends in serve.run(blocking=False), so the replicas are
             # only starting here and the Hypha service does not exist until the
@@ -1934,6 +2259,9 @@ class AppsManager:
         self._missing_from_status.pop(application_id, None)
         self._deleted_pending_redeploy.discard(application_id)
 
+        if self.app_claims:
+            await self.app_claims.claim(application_id, "stop")
+
         delete_failed = False
         try:
             await self.ray_cluster.call_with_reconnect(
@@ -1950,8 +2278,11 @@ class AppsManager:
             )
 
         try:
-            await self.ray_cluster.proxy_actor_handle.clear_application_replicas.remote(
-                application_id
+            await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.clear_application_replicas.remote(
+                    application_id
+                ),
             )
             self.logger.info(
                 f"Cleared application replica history for '{application_id}'."
@@ -2397,7 +2728,9 @@ class AppsManager:
         return filtered_env_vars
 
     async def _get_application_service_ids(
-        self, application_id: str
+        self,
+        application_id: str,
+        check_max_age: float = _REGISTRATION_CHECK_MAX_AGE_S,
     ) -> Tuple[Dict[str, Optional[str]], Optional[bool]]:
         """Service ids to advertise for an app, and whether its proxy has
         registered them.
@@ -2414,13 +2747,15 @@ class AppsManager:
         # is therefore stable across ProxyDeployment restarts and doesn't
         # need the live replica_tag; we still gate on "is a replica alive"
         # so the dashboard doesn't advertise a URL that would 404 right now.
-        replica_ids = (
-            await self.ray_cluster.proxy_actor_handle.get_deployment_replicas.remote(
+        replica_ids = await _read_proxy_actor(
+            self.ray_cluster,
+            self.ray_cluster.proxy_actor_handle.get_deployment_replicas.remote(
                 application_id=application_id,
                 deployment_name="ProxyDeployment",
-            )
+            ),
         )
         if not replica_ids:
+            self._forget_registration_check(application_id)
             return no_ids, None
 
         # A live proxy replica is a precondition for registration, not proof of
@@ -2429,22 +2764,184 @@ class AppsManager:
         # id in between hands out an address that does not resolve yet.
         registered = None
         try:
-            registered = await self.ray_cluster.proxy_actor_handle.get_service_registration.remote(
-                application_id
+            registered = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_service_registration.remote(
+                    application_id
+                ),
             )
         except Exception as exc:
             self.logger.debug(
                 f"Could not read service registration for '{application_id}': {exc}"
             )
         if registered is False:
+            # Deregistered on purpose (the sibling gate) or not registered yet:
+            # nothing to check, and an older check no longer describes it.
+            self._forget_registration_check(application_id)
             return no_ids, False
 
+        ids = self._derive_service_ids(application_id)
+
+        # The self-report is what the proxy last wrote, not what Hypha holds. Ask
+        # Hypha. Only an ANSWER overrides the self-report: PRESENT makes it True,
+        # ABSENT makes it False and withholds the ids exactly as a False
+        # self-report does. A check that was not answered leaves the self-report
+        # standing, and says so in service_registration_check rather than
+        # guessing.
+        check = await self._check_service_registration(
+            application_id,
+            ids["websocket_service_id"],
+            max_age=check_max_age,
+        )
+        if check["verdict"] == RegistrationVerdict.ABSENT.value:
+            return no_ids, False
+        if check["verdict"] == RegistrationVerdict.PRESENT.value:
+            registered = True
+        return ids, registered
+
+    async def _check_service_registration(
+        self, application_id: str, service_id: str, *, max_age: float
+    ) -> Dict[str, Any]:
+        """Ask Hypha, over the WORKER's connection, whether ``service_id`` exists.
+
+        Returns this app's check record: ``verdict`` (a ``RegistrationVerdict``
+        value), ``checked_at``, ``consecutive_absent``, ``first_absent_at`` and
+        ``nudged_at``. A record younger than ``max_age`` for the same service id
+        is returned without asking again.
+
+        The worker's connection is deliberately not the proxy's: a proxy whose
+        own client is wedged or evicted is the case being caught, and asking
+        through that client would report its view back to itself.
+        """
+        checks = self.__dict__.setdefault("_registration_checks", {})
+        previous = checks.get(application_id)
+        if previous is not None and previous.get("service_id") != service_id:
+            # A different address (an app re-deployed under another worker client
+            # id) starts a fresh history; an old absence is not this one's.
+            previous = None
+        now = time.time()
+        if previous is not None and now - previous["checked_at"] < max_age:
+            return previous
+
+        verdict, error, _ = await verify_registration(
+            lambda: self.server.get_service_info(service_id),
+            timeout=_REGISTRATION_CHECK_TIMEOUT_S,
+        )
+        previous = previous or {}
+        absent = verdict is RegistrationVerdict.ABSENT
+        record = {
+            "service_id": service_id,
+            "verdict": verdict.value,
+            "checked_at": now,
+            "consecutive_absent": (
+                previous.get("consecutive_absent", 0) + 1 if absent else 0
+            ),
+            "first_absent_at": (
+                (previous.get("first_absent_at") or now) if absent else None
+            ),
+            "nudged_at": previous.get("nudged_at") if absent else None,
+        }
+        checks[application_id] = record
+
+        if absent and record["consecutive_absent"] == 1:
+            self.logger.warning(
+                f"Hypha reports the service of application '{application_id}' is "
+                f"NOT registered ('{service_id}'), although its proxy replica is "
+                f"alive. Reporting service_registered False until Hypha says "
+                f"otherwise: {error}"
+            )
+        elif not absent and previous.get("consecutive_absent"):
+            self.logger.info(
+                f"Hypha reports the service of application '{application_id}' as "
+                f"{verdict.value} again, after {previous['consecutive_absent']} "
+                f"consecutive 'not registered' answers."
+            )
+        if not verdict.is_answer:
+            self.logger.debug(
+                f"Registration check for '{application_id}' got no answer "
+                f"({verdict.value}): {type(error).__name__}: {error}"
+            )
+        return record
+
+    def _registration_check_summary(
+        self, application_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """The public part of the last registration check, or None if none ran."""
+        record = self.__dict__.get("_registration_checks", {}).get(application_id)
+        if record is None:
+            return None
+        return {
+            "verdict": record["verdict"],
+            "checked_at": record["checked_at"],
+            "consecutive_absent": record["consecutive_absent"],
+        }
+
+    async def _check_proxy_registrations(self) -> None:
+        """Re-check every running app against Hypha; ask a proxy to re-register
+        once Hypha has said "not found" for long enough.
+
+        Runs on every monitor tick but asks Hypha at most once per
+        ``_REGISTRATION_CHECK_INTERVAL_S`` per app. Never raises: a failure here
+        must not stop the monitor's redeploy sweep.
+        """
+        app_ids = []
+        for app_id, info in list(self._deployed_applications.items()):
+            deployed = info.get("is_deployed") if isinstance(info, dict) else None
+            if deployed is not None and deployed.is_set():
+                app_ids.append(app_id)
+        # Forget apps that are no longer tracked.
+        checks = self.__dict__.setdefault("_registration_checks", {})
+        for stale in set(checks) - set(app_ids):
+            checks.pop(stale, None)
+        if not app_ids:
+            return
+
+        async def one(app_id: str) -> None:
+            try:
+                await self._resolve_registration_for_monitor(app_id)
+            except Exception as exc:
+                self.logger.debug(
+                    f"Registration check for '{app_id}' failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+
+        await asyncio.gather(*(one(app_id) for app_id in app_ids))
+
+    async def _resolve_registration_for_monitor(self, application_id: str) -> None:
+        # The same path a status read takes, with the monitor's interval as the
+        # reuse bound, so the two can never disagree on what was asked.
+        await self._get_application_service_ids(
+            application_id, check_max_age=_REGISTRATION_CHECK_INTERVAL_S
+        )
+        record = self.__dict__.get("_registration_checks", {}).get(application_id)
+        if record is None:
+            return
+        now = time.time()
+        if (
+            record["verdict"] == RegistrationVerdict.ABSENT.value
+            and record["consecutive_absent"] >= _REGISTRATION_NUDGE_AFTER_ABSENT
+            and now - record["first_absent_at"] >= _REGISTRATION_NUDGE_MIN_ABSENT_S
+            and (
+                record["nudged_at"] is None
+                or now - record["nudged_at"] >= _REGISTRATION_NUDGE_COOLDOWN_S
+            )
+        ):
+            record["nudged_at"] = now
+            await self._nudge_proxy_reregistration(application_id, record)
+
+    def _forget_registration_check(self, application_id: str) -> None:
+        self.__dict__.get("_registration_checks", {}).pop(application_id, None)
+
+    def _derive_service_ids(self, application_id: str) -> Dict[str, str]:
+        """The proxy's service ids. Derived, never looked up.
+
+        For a recovered app, the ProxyDeployment is still registered under the
+        previous worker's client_id — advertise the URL that is actually serving
+        right now (not the URL that a fresh deploy under THIS worker would
+        produce). The client_id mismatch is surfaced separately via
+        deployed_by_worker_client_id.
+        """
         workspace = self.server.config.workspace
-        # For a recovered app, the ProxyDeployment is still registered
-        # under the previous worker's client_id — advertise the URL that
-        # is actually serving right now (not the URL that a fresh deploy
-        # under THIS worker would produce). The client_id mismatch is
-        # surfaced separately via deployed_by_worker_client_id.
         info = self._deployed_applications.get(application_id, {})
         base_worker_client_id = (
             info.get("deployed_by_worker_client_id") or self.server.config.client_id
@@ -2454,7 +2951,47 @@ class AppsManager:
         return {
             "websocket_service_id": f"{workspace}/{proxy_client_id}:{application_id}",
             "webrtc_service_id": f"{workspace}/{proxy_client_id}:{application_id}-rtc",
-        }, registered
+        }
+
+    async def _nudge_proxy_reregistration(
+        self, application_id: str, record: Dict[str, Any]
+    ) -> None:
+        """Ask the app's proxy to rebuild its Hypha client and register again."""
+        absent_for = time.time() - record["first_absent_at"]
+        self.logger.warning(
+            f"Hypha has reported the service of application '{application_id}' as "
+            f"NOT registered {record['consecutive_absent']} times over "
+            f"{absent_for:.0f}s while its proxy replica is alive; asking the proxy "
+            f"to rebuild its Hypha connection and register again."
+        )
+        try:
+            handle = await self.ray_cluster.call_with_reconnect(
+                serve.get_app_handle, application_id
+            )
+            await asyncio.wait_for(
+                handle.request_reregistration.remote(
+                    f"the worker's check found '{record['service_id']}' absent "
+                    f"{record['consecutive_absent']} times over {absent_for:.0f}s"
+                ),
+                timeout=10.0,
+            )
+        except Exception as exc:
+            # A RayTaskError's text carries the replica's whole traceback, so
+            # only its last line is logged, once per cooldown.
+            text = str(exc)
+            if _PROXY_LACKS_REREGISTRATION in text:
+                self.logger.warning(
+                    f"The proxy of '{application_id}' cannot re-register: it was "
+                    f"deployed by a worker that predates the re-registration request. "
+                    f"Its service "
+                    f"stays unreachable until the app is redeployed."
+                )
+                return
+            self.logger.error(
+                f"Could not ask the proxy of '{application_id}' to re-register "
+                f"({type(exc).__name__}: {_last_line(text)}). Its service stays "
+                f"unreachable; the next request is in {_REGISTRATION_NUDGE_COOLDOWN_S:.0f}s."
+            )
 
     async def _verify_running_identities(
         self,
@@ -2493,10 +3030,11 @@ class AppsManager:
         expected_signature = info.get("source_signature")
         entry_name = info.get("entry_deployment_name")
         try:
-            identities = (
-                await self.ray_cluster.proxy_actor_handle.get_replica_identities.remote(
+            identities = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_replica_identities.remote(
                     application_id
-                )
+                ),
             )
         except Exception as exc:
             self.logger.debug(
@@ -2531,6 +3069,60 @@ class AppsManager:
         if not checked:
             return running_version, None, None
         return running_version, verified, code_verified
+
+    _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+    _EXCEPTION_LINE = re.compile(r"^[\w.]*(?:Error|Exception)(?::|$)")
+
+    @classmethod
+    def _failed_deployment_cause(cls, message: str, max_chars: int = 300) -> str:
+        """The one line of a failing deployment's message that names the cause.
+
+        Serve's message for a deployment that failed to start is a summary line
+        followed by a traceback, and the cause is the exception it ends with --
+        thousands of characters in. The last exception line is taken; failing
+        that, the last non-empty line.
+        """
+        lines = [
+            line.strip()
+            for line in cls._ANSI_ESCAPE.sub("", message or "").splitlines()
+            if line.strip()
+        ]
+        if not lines:
+            return ""
+        cause = next(
+            (line for line in reversed(lines) if cls._EXCEPTION_LINE.match(line)),
+            lines[-1],
+        )
+        if len(cause) > max_chars:
+            cause = cause[: max_chars - 1] + "…"
+        return cause
+
+    @classmethod
+    def _with_failed_deployment_causes(
+        cls, message: str, deployments: Dict[str, Any]
+    ) -> str:
+        """Append each failing deployment's cause to a DEPLOY_FAILED message.
+
+        Ray Serve's application-level message for DEPLOY_FAILED only names the
+        deployments ("Failed to update the deployments ['EntryApp']."); the cause,
+        such as a token that cannot open a Hypha connection, sits one level down in
+        ``deployments.<name>.message``, at the end of a traceback. A caller or
+        dashboard that reads the top-level message alone sees no cause and guesses
+        one. The full message stays where it was.
+        """
+        causes = []
+        for name, info in (deployments or {}).items():
+            if not isinstance(info, dict):
+                continue
+            if info.get("status") not in ("DEPLOY_FAILED", "UNHEALTHY"):
+                continue
+            cause = cls._failed_deployment_cause(info.get("message") or "")
+            if not cause or cause in (message or ""):
+                continue
+            causes.append(f"{name}: {cause}")
+        if not causes:
+            return message
+        return (f"{message} " if message else "") + "Cause: " + " | ".join(causes)
 
     async def _get_app_status(
         self,
@@ -2585,6 +3177,16 @@ class AppsManager:
             application_id
         )
 
+        # A living worker that has deployed this application after this one. Of the version
+        # here, nothing runs any more.
+        handed_over_to = application_info.get("handed_over_to")
+        version = application_info["version"]
+        version_kept = application_info.get("version_kept")
+        # A claim for a stop names no version.
+        version = (handed_over_to or version_kept or {}).get("version") or version
+        if handed_over_to and handed_over_to.get("former"):
+            handed_over_to = None  # An earlier process of this worker, not another one.
+
         if application_details:
             status = application_details.get("status")
             message = application_details.get("message", "")
@@ -2615,8 +3217,13 @@ class AppsManager:
                 death_causes=death_causes,
                 death_cause_query_failed=death_cause_query_failed,
             )
+            if status == "DEPLOY_FAILED":
+                message = self._with_failed_deployment_causes(message, deployments)
         else:
-            if application_info["is_deployed"].is_set():
+            if application_info["is_deployed"].is_set() and handed_over_to:
+                status = "DEPLOYING"
+                message = f"Application '{application_id}' is not in Ray Serve."
+            elif application_info["is_deployed"].is_set():
                 status = "UNHEALTHY"
                 message = f"Application '{application_id}' is marked as deployed but not found in Ray Serve status."
                 if application_id in self._in_flight_deploys():
@@ -2724,8 +3331,27 @@ class AppsManager:
                 version_verified,
                 code_verified,
             ) = await self._verify_running_identities(
-                application_id, application_details, application_info["version"]
+                application_id, application_details, version
             )
+        if version_kept:
+            code_verified = None
+            message = (f"{message} " if message else "") + (
+                f"Version '{version}' was deployed by the worker "
+                f"'{version_kept['client_id']}', which gives no sign of life. If that "
+                f"stays so, this worker puts its own version "
+                f"'{application_info['version']}' back."
+            )
+        if handed_over_to:
+            code_verified = None  # Only that worker knows the source it deployed.
+            message = (f"{message} " if message else "") + (
+                f"The worker '{handed_over_to['client_id']}' is stopping the application."
+                if handed_over_to["action"] == "stop"
+                else f"The worker '{handed_over_to['client_id']}' has deployed version "
+                f"'{version}' since, and looks after the application now."
+            )
+        token_note = _token_note(application_info)
+        if token_note:
+            message = (f"{message} " if message else "") + token_note
 
         # The version a worker restart would restore. Differs from ``version``
         # only when the app was rolled out over the API without updating the
@@ -2747,11 +3373,15 @@ class AppsManager:
             )
             static_site_url = f"{base_static_url}?{params}"
 
+        if status == "DEPLOYING":
+            note = slurm_wait_note(getattr(self.ray_cluster, "_last_slurm_jobs", None))
+            message = " ".join(text for text in (message, note) if text)
+
         return {
             "display_name": application_info["display_name"],
             "description": application_info["description"],
             "artifact_id": application_info["artifact_id"],
-            "version": application_info["version"] or "latest",
+            "version": version or "latest",
             "running_version": running_version,
             "version_verified": version_verified,
             "code_verified": code_verified,
@@ -2763,6 +3393,9 @@ class AppsManager:
             # deploy in flight, and what is it heading for". The caller cannot derive it --
             # `version` above is what is RUNNING, still the old one during an update.
             "updating_to_version": self._in_flight_deploys().get(application_id),
+            # The worker that has deployed this application since, None if this one did.
+            # `version` is then the one that worker has deployed.
+            "handed_over_to": handed_over_to and handed_over_to["client_id"],
             "status": status,
             "message": message,
             "deployments": deployments,
@@ -2787,6 +3420,15 @@ class AppsManager:
             # None while the proxy has never reported, so a client can tell
             # "not registered yet" from "this worker cannot tell".
             "service_registered": service_registered,
+            # How the value above was established. None when no check ran (no live
+            # proxy replica, or the proxy itself reported unregistered). Otherwise
+            # verdict is Hypha's answer to the worker: "present" / "absent" are
+            # answers and decide service_registered; "unanswered" / "unreachable"
+            # mean Hypha could not be asked, so service_registered above is still
+            # only the proxy's self-report.
+            "service_registration_check": self._registration_check_summary(
+                application_id
+            ),
             # What the APP says about the registration IT owns, which is a
             # different registration from `service_registered` above. None means
             # NEVER REPORTED and is the normal answer for every app that does
@@ -2850,8 +3492,11 @@ class AppsManager:
         a status call must not fail because a diagnostic was unavailable.
         """
         try:
-            return await self.ray_cluster.proxy_actor_handle.get_app_self_registration.remote(
-                application_id
+            return await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_app_self_registration.remote(
+                    application_id
+                ),
             )
         except Exception as exc:
             self.logger.debug(
@@ -2876,8 +3521,11 @@ class AppsManager:
         under-states the remaining life, which errs toward alerting.
         """
         try:
-            reported = await self.ray_cluster.proxy_actor_handle.get_reported_token_issued_at.remote(
-                application_id
+            reported = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_reported_token_issued_at.remote(
+                    application_id
+                ),
             )
         except Exception as exc:
             self.logger.debug(
@@ -3007,6 +3655,9 @@ class AppsManager:
 
         # Store server connection and list of admin users
         self.server = server
+        if self.app_claims:
+            self.app_claims.workspace = server.config.workspace
+            self.app_claims.client_id = server.config.client_id
         self.admin_users = admin_users
 
         try:
@@ -3144,6 +3795,9 @@ class AppsManager:
                     "artifact_id": app_data["artifact_id"],
                     "version": app_data["version"],
                     "source_signature": app_data.get("source_signature"),
+                    "framework_id": app_data.get("framework_id"),
+                    "settings_fingerprint": app_data.get("settings_fingerprint"),
+                    "token_dates": app_data.get("token_dates"),
                     "application_kwargs": app_data["application_kwargs"],
                     "application_env_vars": app_data["application_env_vars"],
                     # Names the builder stripped out of application_env_vars
@@ -3156,6 +3810,7 @@ class AppsManager:
                     # the token is not in the blob. Updating a recovered app
                     # therefore has to pass hypha_token again.
                     "hypha_token": None,
+                    "runs_as": None,
                     "disable_gpu": app_data["disable_gpu"],
                     "max_ongoing_requests": app_data["max_ongoing_requests"],
                     "proxy_memory_in_gb": app_data.get("proxy_memory_in_gb", 0.5),
@@ -3263,8 +3918,13 @@ class AppsManager:
 
                 self._warn_on_startup_pin_divergence(app_config)
 
+                runs_as = "caller"
                 if "hypha_token" not in app_config:
-                    app_config["hypha_token"] = startup_applications_token
+                    runs_as = "worker"
+                    app_config = {
+                        **app_config,
+                        "hypha_token": startup_applications_token,
+                    }
 
                 admin_context = create_context(
                     self.admin_users[0] if len(self.admin_users) > 0 else None,
@@ -3277,7 +3937,7 @@ class AppsManager:
                 deploy_app_kwargs["context"] = admin_context
 
                 try:
-                    await self.deploy_app(**deploy_app_kwargs)
+                    await self._deploy_pin(deploy_app_kwargs, runs_as)
                 except Exception as e:
                     # One application's bad minute must not take the worker
                     # and its other applications down with it.
@@ -3285,7 +3945,7 @@ class AppsManager:
                         f"Failed to start deployment of startup application "
                         f"'{app_config['artifact_id']}': {e}. Continuing without it."
                     )
-                    failed_configs.append(deploy_app_kwargs)
+                    failed_configs.append((deploy_app_kwargs, runs_as))
 
             if failed_configs:
                 self._startup_retry_task = asyncio.create_task(
@@ -3293,8 +3953,23 @@ class AppsManager:
                     name="Retry_startup_applications",
                 )
 
+    async def _deploy_pin(
+        self, deploy_app_kwargs: Dict[str, Any], runs_as: str
+    ) -> None:
+        """Deploy a pin of the start, unless it runs already.
+
+        Args:
+            runs_as: Whose Hypha token it has, "caller" for that of the pin itself or
+                "worker"
+        """
+        before = _PIN_OF_THE_START.set(runs_as)
+        try:
+            await self.deploy_app(**deploy_app_kwargs)
+        finally:
+            _PIN_OF_THE_START.reset(before)
+
     async def _retry_startup_applications(
-        self, app_configs: List[Dict[str, Any]]
+        self, app_configs: List[Tuple[Dict[str, Any], str]]
     ) -> None:
         """Keep retrying startup applications whose deployment never started.
 
@@ -3303,7 +3978,7 @@ class AppsManager:
         this reuses that method's backoff schedule to retry it instead.
 
         Args:
-            app_configs: ``deploy_app`` keyword arguments of the failed applications.
+            app_configs: The arguments of ``_deploy_pin`` for the failed applications.
         """
         pending = list(app_configs)
         delay = _REDEPLOY_BACKOFF_INITIAL_SECONDS
@@ -3314,10 +3989,10 @@ class AppsManager:
             attempts += 1
 
             still_pending = []
-            for app_config in pending:
+            for app_config, runs_as in pending:
                 artifact_id = app_config["artifact_id"]
                 try:
-                    await self.deploy_app(**app_config)
+                    await self._deploy_pin(app_config, runs_as)
                     self.logger.info(
                         f"Startup application '{artifact_id}' deployed on retry."
                     )
@@ -3325,7 +4000,7 @@ class AppsManager:
                     self.logger.warning(
                         f"Retry of startup application '{artifact_id}' failed: {e}"
                     )
-                    still_pending.append(app_config)
+                    still_pending.append((app_config, runs_as))
             pending = still_pending
 
         if pending:
@@ -3335,7 +4010,7 @@ class AppsManager:
             self.logger.error(
                 f"Giving up on {len(pending)} startup application(s) after "
                 f"{_REDEPLOY_MAX_ATTEMPTS} failed attempts: "
-                f"{', '.join(c['artifact_id'] for c in pending)}. They will NOT be "
+                f"{', '.join(c['artifact_id'] for c, _ in pending)}. They will NOT be "
                 f"retried again; deploy them explicitly once the cause is fixed."
             )
 
@@ -3373,6 +4048,10 @@ class AppsManager:
         ):
             if not application_info["is_deployed"].is_set():
                 continue
+            token_note = _token_note(application_info)
+            if token_note and not application_info.get("token_note_logged"):
+                application_info["token_note_logged"] = True
+                self.logger.warning(f"Application '{application_id}': {token_note}")
             ttl_seconds = application_info.get("proxy_service_token_ttl_seconds")
             if not ttl_seconds or ttl_seconds <= 0:
                 continue
@@ -3387,7 +4066,9 @@ class AppsManager:
                     continue
                 if now - issued_at < ttl_seconds * _TOKEN_RENEW_AFTER_FRACTION:
                     continue
-                if await handle.has_pending_token.remote(application_id):
+                if await _read_proxy_actor(
+                    self.ray_cluster, handle.has_pending_token.remote(application_id)
+                ):
                     continue
 
                 token = await self.server.generate_token(
@@ -3397,11 +4078,14 @@ class AppsManager:
                         "expires_in": int(ttl_seconds),
                     }
                 )
-                await handle.set_pending_token.remote(
-                    application_id=application_id,
-                    token=token,
-                    issued_at=time.time(),
-                    ttl_seconds=ttl_seconds,
+                await _read_proxy_actor(
+                    self.ray_cluster,
+                    handle.set_pending_token.remote(
+                        application_id=application_id,
+                        token=token,
+                        issued_at=time.time(),
+                        ttl_seconds=ttl_seconds,
+                    ),
                 )
             except Exception as exc:
                 self.logger.warning(
@@ -3416,7 +4100,9 @@ class AppsManager:
 
         Each monitor tick walks every app whose ``deploy_app(..., auto_redeploy=True)``
         flag is set and pulls its Ray Serve status. An app is considered unhealthy
-        when ``serve.status`` reports ``DEPLOY_FAILED`` / ``UNHEALTHY``, or when it
+        when ``serve.status`` reports ``DEPLOY_FAILED``, when it reports ``UNHEALTHY``
+        and Ray Serve cannot repair it by itself (see ``_serve_cannot_repair``; one
+        failed replica among healthy ones is Serve's to replace), or when it
         has been missing from the response for ``_MISSING_FROM_STATUS_TOLERANCE``
         consecutive ticks — absence is treated as unknown until then, since a
         momentarily incomplete report is not a failure verdict. The recovery rule:
@@ -3460,6 +4146,15 @@ class AppsManager:
         # expires whether or not the app opted into auto-redeploy, and the app
         # that hit this first was an adopted one with the flag unset.
         await self._renew_proxy_tokens()
+        if self.app_claims:
+            await self.app_claims.beat()
+            for application_id, app_info in list(self._deployed_applications.items()):
+                if not app_info["auto_redeploy"]:  # the others follow below
+                    await self._is_left_to_another_worker(application_id)
+        # Also ahead of the filter: an app that opted out of auto-redeploy can
+        # still lose its Hypha registration, and the remedy is a re-register, not
+        # a redeploy.
+        await self._check_proxy_registrations()
 
         apps_to_redeploy = [
             app_id
@@ -3557,8 +4252,9 @@ class AppsManager:
                 return
 
         try:
-            instance_details = (
-                await self.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote()
+            instance_details = await _read_proxy_actor(
+                self.ray_cluster,
+                self.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote(),
             )
         except Exception:
             instance_details = {}
@@ -3573,6 +4269,8 @@ class AppsManager:
                 continue
 
             application = serve_status.applications.get(application_id)
+            if await self._is_left_to_another_worker(application_id):
+                continue
             state = application.status.value if application else None
             backoff_state = self._redeploy_backoff.get(application_id)
 
@@ -3580,6 +4278,19 @@ class AppsManager:
                 self._missing_from_status.pop(application_id, None)
 
             if state == "RUNNING":
+                # Between two short-lived replicas the application reads RUNNING
+                # most of the time, so this is where such a row is usually seen.
+                reason = self._serve_keeps_failing(
+                    application_info,
+                    (instance_details.get("applications") or {}).get(application_id),
+                    now,
+                )
+                if reason is not None:
+                    self._fire_redeploy(
+                        application_id, application_info, attempt=1, reason=reason
+                    )
+                    application_info.pop("serve_repair", None)
+                    continue
                 # Truly healthy — reset the backoff so the next failure
                 # restarts from the initial delay.
                 if backoff_state is not None:
@@ -3624,6 +4335,8 @@ class AppsManager:
                             f"deployed bundle. Redeploy it to load the current "
                             f"source."
                         )
+                if version_verified is False and application_info.get("version_kept"):
+                    continue
                 if version_verified is False:
                     if application_info.get("built_app") is None:
                         # Recovered app: deleting it would strand it, since the
@@ -3687,12 +4400,23 @@ class AppsManager:
                     f"absent from the Ray Serve status report for "
                     f"{missing_ticks} consecutive checks"
                 )
-            elif state in ("DEPLOY_FAILED", "UNHEALTHY"):
+            elif state == "UNHEALTHY":
+                reason = self._serve_cannot_repair(
+                    application_id,
+                    application_info,
+                    (instance_details.get("applications") or {}).get(application_id),
+                    now,
+                )
+                if reason is None:
+                    continue
+            elif state == "DEPLOY_FAILED":
                 reason = f"Ray Serve reports status {state}"
             else:
                 # Transitional state (NOT_STARTED, DEPLOYING, DELETING) —
                 # keep any existing backoff state but wait for the in-flight
-                # transition to settle before deciding to retry.
+                # transition to settle before deciding to retry. The replicas are
+                # new ones after it, so Serve gets a fresh chance to repair them.
+                application_info.pop("serve_repair", None)
                 continue
 
             # A retry budget belongs to ONE deploy. `deploy_app` bumps
@@ -3714,6 +4438,9 @@ class AppsManager:
                 fired = self._fire_redeploy(
                     application_id, application_info, attempt=1, reason=reason
                 )
+                # The replicas are new ones after it. The transitional state may
+                # be too short for a turn to see, so do not wait for that.
+                application_info.pop("serve_repair", None)
                 self._redeploy_backoff[application_id] = {
                     "consecutive_failures": 1,
                     # How many of the counted attempts never actually ran. An
@@ -3775,6 +4502,7 @@ class AppsManager:
             fired = self._fire_redeploy(
                 application_id, application_info, attempt=attempt, reason=reason
             )
+            application_info.pop("serve_repair", None)
             if not fired:
                 backoff_state["skipped"] = backoff_state.get("skipped", 0) + 1
             delay = min(
@@ -3783,6 +4511,279 @@ class AppsManager:
             )
             backoff_state["consecutive_failures"] = attempt
             backoff_state["next_attempt_at"] = now + delay
+
+    def _serve_cannot_repair(
+        self,
+        application_id: str,
+        application_info: Dict[str, Any],
+        application_details: Optional[Dict[str, Any]],
+        now: float,
+    ) -> Optional[str]:
+        """Decide whether an UNHEALTHY application needs a redeploy.
+
+        Ray Serve reports an application as UNHEALTHY from the moment one replica
+        fails its health check until the replacement runs. It repairs that by
+        itself and keeps trying. A redeploy adds nothing then, and it replaces the
+        healthy replicas too, with everything that runs on them.
+
+        Args:
+            application_id: The application Serve reports as UNHEALTHY
+            application_info: Its tracking entry; the repair is recorded there as
+                ``serve_repair`` until it has lasted, or until a redeploy
+            application_details: Its entry in Serve's instance details, or None if
+                they could not be read
+            now: Current time
+
+        Returns:
+            The reason for a redeploy, or None while Serve is left to repair it.
+            Each deployment is judged by its own replicas. One is beyond repair if
+
+            - it has no running replica now, and ``_SERVE_REPAIR_MAX_FAILED_STARTS``
+              replacements per replica have failed; or
+            - no replica of it has stayed up for ``_SERVE_REPAIR_LASTING_SECONDS``
+              in the last ``_SERVE_REPAIR_MAX_SECONDS``. That ends a slow start
+              that never finishes, and also a row of replacements that each run
+              for a moment, whether or not a turn of the monitor finds it down.
+
+            Unreadable details say neither, so only that time limit applies then.
+        """
+        repair = application_info.setdefault(
+            "serve_repair", {"deployments": {}, "unread_since": None, "logged": None}
+        )
+        # No deployments listed is not the same as none of them being down.
+        deployments = (application_details or {}).get("deployments")
+        if not deployments:
+            if repair["unread_since"] is None:
+                repair["unread_since"] = now
+            unread_for = now - repair["unread_since"]
+            if unread_for >= _SERVE_REPAIR_MAX_SECONDS:
+                return (
+                    f"Ray Serve reports status UNHEALTHY, and its replicas could not "
+                    f"be read for {unread_for:.0f}s"
+                )
+            self._log_serve_repair(application_id, repair, None)
+            return None
+
+        repair["unread_since"] = None
+        down = self._update_serve_repair(repair, deployments, now)
+        for name, record in sorted(repair["deployments"].items()):
+            if name in down and record["failed"] >= record["limit"]:
+                return (
+                    f"Ray Serve reports status UNHEALTHY, '{name}' has no running "
+                    f"replica, and {record['failed']} replacements of it failed"
+                )
+            since = record["trouble_since"]
+            if since is not None and now - since >= _SERVE_REPAIR_MAX_SECONDS:
+                return (
+                    f"Ray Serve reports status UNHEALTHY, and no replica of '{name}' "
+                    f"has stayed up in the last {now - since:.0f}s"
+                )
+        self._log_serve_repair(application_id, repair, down)
+        return None
+
+    def _log_serve_repair(
+        self, application_id: str, repair: Dict[str, Any], down: Optional[List[str]]
+    ) -> None:
+        """Say once per situation why an UNHEALTHY application is left alone."""
+        situation = "serving" if down == [] else "down"
+        if repair["logged"] == situation:
+            return
+        repair["logged"] = situation
+        if situation == "serving":
+            self.logger.warning(
+                f"Application '{application_id}' is UNHEALTHY, but every deployment "
+                f"still has a running replica. Ray Serve replaces the failed one; not "
+                f"redeploying, which would restart the healthy replicas too."
+            )
+            return
+        what = f"no running replica in {down}" if down else "its replicas are unknown"
+        self.logger.warning(
+            f"Application '{application_id}' is UNHEALTHY: {what}. Leaving the repair "
+            f"to Ray Serve for up to {_SERVE_REPAIR_MAX_FAILED_STARTS} failed starts "
+            f"per replica or {_SERVE_REPAIR_MAX_SECONDS:.0f}s before redeploying."
+        )
+
+    @staticmethod
+    def _update_serve_repair(
+        repair: Dict[str, Any], deployments: Dict[str, Any], now: float
+    ) -> List[str]:
+        """Bring the repair record up to date with one look at Serve's replicas.
+
+        Returns:
+            The deployments that have no running replica now, sorted.
+        """
+        down = []
+        for name, deployment in deployments.items():
+            # A replica that Serve is stopping does not count as there.
+            states = {}
+            for replica in deployment.get("replicas") or []:
+                state = replica.get("state")
+                state = getattr(state, "value", state)
+                if state != "STOPPING":
+                    states[replica.get("replica_id")] = state
+            # PENDING_MIGRATION still serves, on a node that is about to go.
+            serving = {
+                replica_id
+                for replica_id, state in states.items()
+                if state in ("RUNNING", "PENDING_MIGRATION")
+            }
+            target = deployment.get("target_num_replicas")
+            is_down = not serving and target != 0
+            if is_down:
+                down.append(name)
+
+            first_look = name not in repair["deployments"]
+            record = repair["deployments"].setdefault(
+                name, {"trouble_since": None, "failed": 0, "replicas": {}}
+            )
+            record["limit"] = _SERVE_REPAIR_MAX_FAILED_STARTS * max(target or 1, 1)
+            # Replicas that go because fewer are wanted did not fail.
+            scaled_down = (target or 0) < record.get("target", 0)
+            record["target"] = target or 0
+            failed_before = record["failed"]
+
+            known = record["replicas"]
+            for replica_id in set(known) - set(states):
+                gone = known.pop(replica_id)
+                # One that never ran, beside another that does, says nothing about
+                # whether the deployment can run.
+                if scaled_down or not gone["replacement"]:
+                    continue
+                if is_down or gone["up_since"] is not None:
+                    record["failed"] += 1
+            record["failing_now"] = record["failed"] > failed_before
+            for replica_id in states:
+                replica = known.setdefault(
+                    replica_id,
+                    {
+                        "up_since": None,
+                        # What already ran when the trouble began is no replacement.
+                        "replacement": not (first_look and replica_id in serving),
+                    },
+                )
+                if replica_id in serving and replica["up_since"] is None:
+                    replica["up_since"] = now
+
+            lasting = [
+                known[replica_id]
+                for replica_id in serving
+                if now - known[replica_id]["up_since"] >= _SERVE_REPAIR_LASTING_SECONDS
+            ]
+            for replica in lasting:
+                replica["replacement"] = False
+            if lasting or target == 0:
+                record.update(trouble_since=None, failed=0)
+            elif record["trouble_since"] is None:
+                record["trouble_since"] = now
+        return sorted(down)
+
+    def _serve_keeps_failing(
+        self,
+        application_info: Dict[str, Any],
+        application_details: Optional[Dict[str, Any]],
+        now: float,
+    ) -> Optional[str]:
+        """Follow the repair of an application that Serve reports as RUNNING.
+
+        The repair is forgotten once each deployment has a replica that stayed up.
+        If none has for ``_SERVE_REPAIR_MAX_SECONDS``, and this look finds one more
+        replacement gone, RUNNING is only the moment between two failures.
+        Measured with replicas that each broke after about 30 s: the application
+        read UNHEALTHY for 14 % of the time, so waiting for a look that finds it so
+        would have made the time limit 11 to 28 minutes.
+
+        Returns:
+            The reason for a redeploy, or None.
+        """
+        repair = application_info.get("serve_repair")
+        deployments = (application_details or {}).get("deployments")
+        if repair is None or not deployments:
+            return None
+        repair["unread_since"] = None
+        self._update_serve_repair(repair, deployments, now)
+        for name, record in sorted(repair["deployments"].items()):
+            since = record["trouble_since"]
+            if (
+                since is not None
+                and record["failing_now"]
+                and now - since >= _SERVE_REPAIR_MAX_SECONDS
+            ):
+                return (
+                    f"Ray Serve reports status RUNNING, but no replica of '{name}' "
+                    f"has stayed up in the last {now - since:.0f}s"
+                )
+        if all(
+            record["trouble_since"] is None for record in repair["deployments"].values()
+        ):
+            application_info.pop("serve_repair", None)
+        return None
+
+    async def _is_left_to_another_worker(self, application_id: str) -> bool:
+        """Whether another living worker has deployed or stopped this application later.
+
+        Then it is that worker's to repair. Once it is gone, this worker repairs the
+        application again, and puts its own version back: at once if the other one has
+        ended normally, else after ``KEEP_VERSION_FOR_S``.
+        """
+        claim = self.app_claims and await self.app_claims.of_another_worker(
+            application_id
+        )
+        if claim and claim["action"] == "stop":
+            names = await self._serve_application_names()
+            if names is not None and application_id not in names:
+                # Also if that worker is gone: a stopped application stays stopped.
+                self.logger.info(
+                    f"Application '{application_id}' was stopped by the worker "
+                    f"'{claim['client_id']}'. This worker no longer tracks it."
+                )
+                self._deployed_applications.pop(application_id, None)
+                self._forget_repairs(application_id)
+                return True
+
+        info = self._deployed_applications.get(application_id)
+        if info is None:
+            return False
+        before = info.pop("handed_over_to", None)
+        kept = info.pop("version_kept", None)
+        if claim and claim["silent_for"] < WORKER_SILENT_AFTER_S:
+            info["handed_over_to"] = claim
+            if not before and not claim["former"]:
+                self.logger.info(
+                    f"The worker '{claim['client_id']}' looks after application "
+                    f"'{application_id}' now (version '{claim['version']}'). This "
+                    "worker neither repairs nor replaces it."
+                )
+            self._forget_repairs(application_id)
+            return True
+
+        # Else this worker cannot or shall not put another version back.
+        repairs = info["auto_redeploy"] and info.get("built_app") is not None
+        if claim and repairs and claim["version"] != info["version"]:
+            versions = (
+                f"Application '{application_id}' was last deployed with version "
+                f"'{claim['version']}' by the worker '{claim['client_id']}'"
+            )
+            if claim["silent_for"] < KEEP_VERSION_FOR_S:
+                info["version_kept"] = claim
+                if not kept:
+                    self.logger.warning(
+                        f"{versions}, which gives no sign of life. This worker keeps "
+                        f"that version for {KEEP_VERSION_FOR_S / 60:.0f} minutes in "
+                        "all, if it works, and then puts its own version "
+                        f"'{info['version']}' back."
+                    )
+            elif before or kept:
+                self.logger.warning(
+                    f"{versions}, which has ended. This worker puts its own version "
+                    f"'{info['version']}' back."
+                )
+        return False
+
+    def _forget_repairs(self, application_id: str) -> None:
+        """Drop what the monitor has counted for a repair of this application."""
+        self._redeploy_backoff.pop(application_id, None)
+        self._missing_from_status.pop(application_id, None)
+        self._deleted_pending_redeploy.discard(application_id)
 
     async def _recover_from_controller_loss(self, application_ids: List[str]) -> bool:
         """Re-establish Ray Serve in-place after the controller was lost.
@@ -3812,6 +4813,8 @@ class AppsManager:
         for application_id in application_ids:
             info = self._deployed_applications.get(application_id)
             if not info:
+                continue
+            if await self._is_left_to_another_worker(application_id):
                 continue
             if info.get("built_app") is not None:
                 self.logger.error(
@@ -3867,7 +4870,7 @@ class AppsManager:
             f"triggering redeployment (attempt #{attempt})."
         )
         deployment_task = asyncio.create_task(
-            self._deploy_application(application_id=application_id),
+            self._deploy_application(application_id=application_id, repair=True),
             name=f"Deploy_{application_id}",
         )
         application_info["deployment_task"] = deployment_task
@@ -4441,7 +5444,7 @@ class AppsManager:
         ),
         version: str = Field(
             ...,
-            description="Pre-release version to delete. Its tag must contain 'dev' (e.g. '1.2.3-dev1') — released versions are immutable and cannot be deleted through this method. It must also be the artifact's newest committed version, because deleting it would otherwise corrupt every version committed after it.",
+            description="Pre-release version to delete. Currently EVERY version is refused: deleting one, even the newest, can remove files from a released version and leaves files behind that the next upload contains (amun-ai/hypha#1072). Leave the version in place. Once deletes are possible again: the tag must contain 'dev' (e.g. '1.2.3-dev1'), because released versions are immutable, and it must be the artifact's newest committed version.",
         ),
         context: Dict[str, Any] = Field(
             ...,
@@ -4451,21 +5454,29 @@ class AppsManager:
         """
         Delete a single PRE-RELEASE version of an application artifact.
 
-        For the dev-iteration workflow: iterate on 'X.Y.Z-devN' pre-releases,
-        drop the throwaway pre-releases with this method, and only then publish
-        the verified bundle as 'X.Y.Z'. Only versions whose tag contains 'dev'
-        are deletable, so released versions stay permanent; the version must not
-        be currently deployed on this worker; and nothing may have been committed
-        after it, so delete pre-releases newest-first and before the release.
+        CURRENTLY REFUSES EVERY VERSION. Publish 'X.Y.Z' and leave its 'X.Y.Z-devN'
+        pre-releases in place. Deleting a version, even the newest, leaves its files
+        behind on Hypha. The next upload then contains them, and a released version
+        can lose files of the same name (amun-ai/hypha#1072).
+
+        The refusal can be lifted (``_VERSION_DELETES_ARE_SAFE``) when the Hypha server
+        runs the fix for that issue and a delete followed by an upload was checked
+        there on a throwaway artifact.
+
+        The rules that apply then: only versions whose tag contains 'dev' are
+        deletable, so released versions stay permanent; the version must not be
+        currently deployed on this worker; and nothing may have been committed
+        after it.
 
         Args:
             artifact_id: The artifact whose version to delete (current workspace).
             version: The pre-release version tag (must contain 'dev').
 
         Raises:
-            ValueError: version isn't a 'dev' pre-release, is currently deployed,
-                has later committed versions that the delete would corrupt, or
-                the artifact isn't in this workspace.
+            ValueError: always, for now (see above). Otherwise: version isn't a
+                'dev' pre-release, is currently deployed, has later committed
+                versions that the delete would corrupt, or the artifact isn't in
+                this workspace.
             PermissionError: If the caller lacks admin permissions.
             RuntimeError: If the worker is not initialized.
         """
@@ -4476,6 +5487,15 @@ class AppsManager:
             authorized_users=self.admin_users,
             resource_name=f"deleting version '{version}' of artifact '{artifact_id}'",
         )
+
+        if not _VERSION_DELETES_ARE_SAFE:
+            raise ValueError(
+                f"Refusing to delete version '{version}' of '{artifact_id}': deleting "
+                f"any version, even the newest, can remove files from a released "
+                f"version, and the next upload would contain files of the deleted one "
+                f"(https://github.com/amun-ai/hypha/issues/1072). Leave the version in "
+                f"place."
+            )
 
         # Only pre-releases are deletable — a released version is immutable and
         # something may reference it (test-reports, the website version list).
@@ -4522,8 +5542,7 @@ class AppsManager:
                     f"{len(later)} version(s) were committed after it "
                     f"({', '.join(later)}), and deleting it would make each of them "
                     f"serve the preceding version's files under its own label, with "
-                    f"no error anywhere. Delete versions newest-first, and drop "
-                    f"pre-releases before publishing the release that follows them."
+                    f"no error anywhere. Leave the version in place."
                 )
 
         await self.artifact_manager.delete(artifact_id, version=version)
@@ -4707,7 +5726,7 @@ class AppsManager:
         ),
         auto_redeploy: bool = Field(
             None,
-            description="If set to true, the worker's monitoring loop fires a fresh deploy_app whenever Ray Serve reports this application as DEPLOY_FAILED, UNHEALTHY, or missing. Subsequent failures back off exponentially per-app (10s, 20s, 40s, … capped at 10 min) so a persistently broken app does not retry-storm; the backoff clears the moment the app is observed healthy again. If not specified, uses True for a new application (including --startup-applications entries), or preserves the previous setting if updating an existing application (only when application_id is specified). Pass false explicitly to opt out. Attempts are bounded: after repeated consecutive failures the worker gives up and reports auto_redeploy_exhausted_at rather than retrying forever.",
+            description="If set to true, the worker's monitoring loop fires a fresh deploy_app whenever Ray Serve reports this application as DEPLOY_FAILED or missing, or as UNHEALTHY without being able to repair it itself. A single failed replica is replaced by Ray Serve alone, and the healthy replicas and their running work are kept. Subsequent failures back off exponentially per-app (10s, 20s, 40s, … capped at 10 min) so a persistently broken app does not retry-storm; the backoff clears the moment the app is observed healthy again. If not specified, uses True for a new application (including --startup-applications entries), or preserves the previous setting if updating an existing application (only when application_id is specified). Pass false explicitly to opt out. Attempts are bounded: after repeated consecutive failures the worker gives up and reports auto_redeploy_exhausted_at rather than retrying forever.",
         ),
         debug: bool = Field(
             None,
@@ -4866,6 +5885,8 @@ class AppsManager:
             if not application_id:
                 application_id = await self._generate_application_id()
 
+            runs_as = _PIN_OF_THE_START.get() or "caller"
+
             # Check if this is an update to an existing application
             is_update = application_id in self._deployed_applications
 
@@ -4911,6 +5932,7 @@ class AppsManager:
                 # would silently hand the app back the token it asked to drop.
                 if hypha_token is None:
                     hypha_token = existing_app["hypha_token"]
+                    runs_as = existing_app.get("runs_as") or runs_as
                 elif hypha_token == "" and existing_app["hypha_token"]:
                     self.logger.info(
                         f"Update to application '{application_id}' carries an "
@@ -5073,6 +6095,7 @@ class AppsManager:
                 deploying_user=(user_id, user_email),
                 admin_users=self.admin_users,
                 scaling=scaling,
+                runs_as=runs_as,
             )
 
             # Validate scaling map against the user @bioengine.app classes the
@@ -5122,10 +6145,16 @@ class AppsManager:
             # application and no new one.
             if is_update:
                 new_signature = app.metadata.get("source_signature")
-                old_signature = existing_app.get("source_signature")
+                # What runs is what the last worker has deployed.
+                running = (
+                    existing_app.get("handed_over_to")
+                    or existing_app.get("version_kept")
+                    or existing_app
+                )
+                old_signature = running.get("source_signature")
                 content_changed = (
-                    artifact_id != existing_app["artifact_id"]
-                    or app.metadata["version"] != existing_app["version"]
+                    artifact_id != running["artifact_id"]
+                    or app.metadata["version"] != running["version"]
                     # Both known and different: files changed under one version.
                     # Either unknown: fall back to the identity check above
                     # rather than restarting a healthy app on a config-only
@@ -5137,6 +6166,20 @@ class AppsManager:
                         and new_signature != old_signature
                     )
                 )
+                if self.app_claims:
+                    # Before the delete, which the other worker must not repair.
+                    await self.app_claims.claim(
+                        application_id, "deploy", app.metadata["version"], artifact_id
+                    )
+                if _PIN_OF_THE_START.get() is not None and await self._is_left_running(
+                    application_id, app, hypha_token, runs_as
+                ):
+                    return {
+                        "application_id": application_id,
+                        "artifact_id": artifact_id,
+                        "version": app.metadata["version"],
+                        "version_source": version_source,
+                    }
                 if content_changed:
                     # Remember whether this application was actually serving, so a failed delete
                     # can put the flag back exactly as it found it rather than guessing.
@@ -5218,10 +6261,14 @@ class AppsManager:
                 "artifact_id": artifact_id,
                 "version": app.metadata["version"],
                 "source_signature": app.metadata.get("source_signature"),
+                "framework_id": app.metadata.get("framework_id"),
+                "settings_fingerprint": app.metadata.get("settings_fingerprint"),
+                "token_dates": app.metadata.get("token_dates"),
                 "application_kwargs": app.metadata["application_kwargs"],
                 "application_env_vars": app.metadata["application_env_vars"],
                 "redacted_env_var_keys": {},
                 "hypha_token": hypha_token,
+                "runs_as": runs_as,
                 "disable_gpu": disable_gpu,
                 "max_ongoing_requests": max_ongoing_requests,
                 "proxy_memory_in_gb": proxy_memory_in_gb,

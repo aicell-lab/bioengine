@@ -1,4 +1,4 @@
-# BioImageIO Fine-tune (μSAM + Cellpose) 🔬
+# Model Fine-tune (μSAM + Cellpose) 🔬
 
 Serves [micro-sam](https://github.com/computational-cell-analytics/micro-sam)
 (μSAM) for microscopy segmentation and interactive annotation, and adds in-app
@@ -268,6 +268,13 @@ launch instead of OOMing mid-train.
   low-contrast fluorescence. Returns `{ok, train_pair_count, train_pair_ok,
   val_pair_count, pairs:[...], message, train_images?, train_labels?, ...}`.
 - **`get_training_status(session_id)`** → `{status, elapsed_s, n_epochs, n_epochs_completed, n_epochs_completed_basis, checkpoint_available, message, ...}`. `status` ∈ `PREPARING | TRAINING | COMPLETED | FAILED | STOPPED`. `n_epochs` is the requested count; `n_epochs_completed` is how many actually ran (updated live during training) — for micro-SAM this can be below `n_epochs` when early stopping fires, so a COMPLETED run with `n_epochs_completed < n_epochs` is expected, not a truncation. **`n_epochs_completed_basis` tells you which kind of number that is**, because the two backends produce different kinds under one name: `measured` (micro-SAM — read from torch_em's per-epoch `latest.pt`, an observation that can disagree with the request) versus `floor_if_completed` (cellpose — `train_seg` has no early stopping and only checkpoints after the full loop, so on COMPLETED the count *equals* `n_epochs` and is a guaranteed lower bound, **not** a measurement that the epochs ran; cellpose exposes no per-epoch counter). Do not read a `floor_if_completed` value as evidence of how long the run ran — it can only ever equal the request. A terminal status carries `terminated_by` (`child` | `supervisor` | `user_stop` | `entry`) recording who wrote it; the child's outcome overrides a bystander's premature terminal, while a user stop is never overwritten by a late completion. For runs that predate this field, retrospective recovery starts by matching an absent `end_time`. Recovering the *epoch count* from there is **micro-SAM only** — read the host-mount `train.log` for its "Finished training after N epochs" line; cellpose's `train_seg` emits no such line. Recovering only the *yes/no* — did the trainer outlive its terminal record — is backend-independent and needs no log parsing: a newest-checkpoint mtime (`latest.pt`/`best.pt`) later than the last `status.json` write means the run kept training past a bystander's premature terminal. Both signals read host-mount files, so neither is reachable through an RPC handle — which is why `n_epochs_completed` is surfaced in status going forward. A COMPLETED cellpose status also carries `metrics_requested` (the normalised selection, so you can tell what was actually computed from what you asked for) plus one field per selected metric. `"loss"` → `train_losses`/`test_losses`, per-epoch, with `test_losses` entries `null` for epochs where `train_seg` skipped validation (it validates only on its `validation_interval` cadence and reports `0.0` off-cadence; a real segmentation loss is never exactly `0.0`, so those are surfaced as `null` rather than as a loss of zero). `"pixel"` → `pixel_metrics` (`{n_val, n_true, n_pred, pixel_accuracy, precision, recall, f1, iou}`) — a foreground/background scorecard pooled over the validation split, **not** an instance metric: a high `iou` there says nothing about whether touching cells were separated. `"instance"` → `instance_metrics` (`{n_val, n_true, n_pred, thresholds, mean_ap, f1, tp, fp, fn}`, the last six keyed by IoU threshold `"0.5"`/`"0.75"`/`"0.9"`) — `mean_ap` is averaged over images, `f1` is micro-averaged from pooled `tp`/`fp`/`fn` so one sparse image cannot outweigh a crowded one. Both held-out metrics are best-effort: if the eval cannot run, the field carries `{error}` and the training run still reports COMPLETED, because a checkpoint that exists must not be reported as a failure over an unscored metric. Note that when no `val_images` are supplied and the train/val split cannot produce a held-out set, status carries `val_reused_train: true` — the validation metrics are then measured on training data and are not a generalisation estimate.
+- **Channels, in `get_training_status`.** micro-SAM takes images of 1 or 3 channels.
+  For any other count it trains on channel 1 only, and `channels_message` says how many
+  images that applied to and how many channels were ignored. Inference does the same and
+  says so in the app log. Cellpose is given every channel. A multi-channel TIFF is read
+  whole up to 8 channels; one with more pages than that, or with pages labelled as z or
+  time, is read as its first page. A label TIFF is always read as its first page: its
+  pages are separate masks, not channels.
 - **Contention, in `get_training_status`.** `slot_busy` is true when all training
   slots were held at the moment this one started, and `slot_busy_message` says
   so in words. It answers "was my run sharing a worker?", which `status` cannot answer
@@ -309,6 +316,19 @@ launch instead of OOMing mid-train.
   the package's resumable weights file (micro-sam: the combined
   `{model_state, decoder_state}` checkpoint; cellpose: `model_weights.pth`) — to
   feed back into `start_training(init_checkpoint=<presigned url of that file>)`.
+
+  **Several exports of one run do not disturb each other.** Each builds in a folder
+  of its own, with its own name, description and authors. Asking again for the
+  *same* export while it is still being built — a page that was reloaded does this —
+  returns the `export_id` that already runs instead of starting a second build. Any
+  difference in the request, or another caller, is a build of its own.
+
+  **How long the files stay.** A package is over 1 GB, so old ones are removed
+  whenever an export ends: the files of a failed export at once, those of any other
+  export once it ended more than 6 hours ago (as long as `download_url` lives),
+  except the newest READY export of each run, which stays. An export that is still
+  being built or pushed is never touched. `push_export` of a removed package says
+  that it is gone; call `export_model` again and push the new one.
 
   **An `export_id` is bound to the identity that created it.** Unlike a `session_id`, it is not a shareable link: `get_export_status` and `push_export` are allowed only for the caller `export_model` recorded, or for a holder of `rw`/admin on `bioimage-io`. That is because the READY record carries a presigned `download_url` to the packaged weights with a six-hour life, plus `resume_checkpoint_file`, and `push_export` streams the whole package to any presigned URL the caller supplies — so the id would otherwise hand over the trained weights to whoever learned it. A refusal does not say whether the export exists, so a wrong id and somebody else's id are answered identically. An export minted before this rule existed records no creator and is admin-only; those expire within hours.
 

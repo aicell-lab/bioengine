@@ -5,25 +5,31 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import ray
 from ray import serve
 
 import bioengine
 from bioengine.cluster._ray_compat import RAY_PROCESSES, psutil
+from bioengine.cluster.head_preference import HEAD_LABEL_ARG
+from bioengine.cluster.job_memory import ray_memory_of_job
 from bioengine.cluster.proxy_actor import BioEngineProxyActor
 from bioengine.cluster.slurm_workers import SlurmWorkers
 from bioengine.utils import (
     CLUSTER_STATE_TIMEOUT_S,
+    LOCAL_RAY_CALL_TIMEOUT_S,
+    LOCAL_RAY_DELETE_TIMEOUT_S,
     RECONNECT_BUDGET_S,
     STARTUP_CONNECT_BUDGET_S,
     acquire_free_port,
+    cgroup_memory_limit,
     connect_with_retry,
     create_logger,
     date_format,
@@ -93,6 +99,57 @@ def _is_stale_handle_error(exc: BaseException) -> bool:
     return "doesn't have a handle for" in str(exc)
 
 
+class RayCallTimeoutError(RuntimeError):
+    """A call into Ray did not return in time, or was not started because of that."""
+
+
+class LocalRayLostError(RuntimeError):
+    """The Ray that this worker started itself is gone and cannot come back."""
+
+
+# A call that ran into its limit leaves a blocked thread behind, because a thread cannot
+# be cancelled. This many may be left. After that, one new call per interval is tried, so
+# that a Ray which answers again is noticed, up to the maximum. This holds for calls one
+# after the other, as in the monitoring loop. Calls that run at the same time are not
+# held back, because none of them has reached its limit yet.
+_ABANDONED_CALLS_FREE = 4
+_ABANDONED_CALLS_MAX = 20
+_ABANDONED_CALL_RETRY_S = 300.0
+
+
+async def _run_in_daemon_thread(fn, *args, **kwargs):
+    """Like ``asyncio.to_thread``, but a call that never returns blocks nobody else.
+
+    The shared thread pool has few threads and the interpreter waits for them at exit.
+    """
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(result, error):
+        if future.done():
+            return
+        if error is None:
+            future.set_result(result)
+        else:
+            future.set_exception(error)
+
+    def run():
+        result, error = None, None
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as exc:
+            error = exc
+        try:
+            loop.call_soon_threadsafe(deliver, result, error)
+        except RuntimeError:
+            pass  # the loop is closed: nobody waits for the answer any more
+
+    threading.Thread(
+        target=run, name=f"ray-{getattr(fn, '__name__', 'call')}", daemon=True
+    ).start()
+    return await future
+
+
 class RayCluster:
     """
     Manages Ray cluster lifecycle across different deployment environments.
@@ -145,6 +202,7 @@ class RayCluster:
         head_num_cpus: int = 0,
         head_num_gpus: int = 0,
         head_memory_in_gb: Optional[int] = None,
+        head_object_store_memory_in_gb: Optional[float] = None,
         head_memory_budget_fraction: float = 0.9,
         # `None` means "not passed", which is NOT the same as `DEFAULT_RUNTIME_ENV_PIP_CACHE_SIZE_GB`
         # and is why this default is not that number: the two have to be told apart so the worker
@@ -172,6 +230,12 @@ class RayCluster:
         scale_down_check_interval_seconds: int = 60,
         scale_down_threshold_seconds: int = 300,
         enable_gpu_churn_brake: bool = False,
+        gpu_min_power_watts: Optional[float] = None,
+        gpu_power_ema_seconds: float = 300.0,
+        gpu_power_grace_seconds: float = 3600.0,
+        max_pending_workers: int = 4,
+        slurm_accounts: Optional[List[str]] = None,
+        account_overflow_after_seconds: int = 1800,
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -196,7 +260,10 @@ class RayCluster:
                 which is REFUSED in single-machine mode -- that mode runs tasks on the
                 head node, so it needs a value above 0 and has no usable default.
             head_num_gpus: Number of GPUs for head node (single-machine mode). Default 0.
-            head_memory_in_gb: Memory limit for head node in GB. If not set, Ray will auto-detect available memory.
+            head_memory_in_gb: Memory limit for head node in GB. If not set, Ray will auto-detect available memory;
+                in SLURM mode it is a share of what the job may use.
+            head_object_store_memory_in_gb: Size of Ray's object store on the head node in GB, with the same
+                default. Objects beyond it are written to disk.
             head_memory_budget_fraction: Fraction of the host's MemTotal that the head
                 memory reservation plus the memory already held by other tenants of the
                 host may occupy before a startup warning is logged. Default 0.9. Set to
@@ -244,6 +311,22 @@ class RayCluster:
                 and expected to stay off; see ``SlurmWorkers.__init__`` for why.
                 ``slurm`` mode only -- the other two modes do not provision
                 worker nodes themselves, so there is nothing to brake.
+            gpu_min_power_watts: Opt-in SLURM site power policy: release a GPU job
+                before its moving-average power per GPU falls below this floor.
+                Default None (off). ``slurm`` mode only; see
+                ``SlurmWorkers.__init__``.
+            gpu_power_ema_seconds: Time constant of that average. Default 300.
+            gpu_power_grace_seconds: Time after a job starts during which the
+                site does not cancel it. Default 3600.
+            max_pending_workers: Most SLURM worker jobs pending at once; the
+                scaler submits one per pending request, in parallel, up to
+                this, for each of ``slurm_accounts``. Default 4. ``slurm``
+                mode only.
+            slurm_accounts: Ordered SLURM accounts for worker jobs; a job
+                spills over to the next account when one of the worker's jobs
+                has waited on the previous one longer than
+                ``account_overflow_after_seconds`` (default 1800). Default None:
+                the account comes from ``further_slurm_args``.
             log_file: File path for logging output. Uses console if None.
             debug: Enable debug-level logging. Default False.
 
@@ -275,6 +358,13 @@ class RayCluster:
         # Serializes reconnect paths; concurrent callers each racing into
         # ray.init() trigger "Ray Client is already connected".
         self._connect_lock = asyncio.Lock()
+
+        # The raylet and GCS processes of the Ray this worker started, and since when one
+        # of them has been missing. See `local_ray_lost_seconds`.
+        self._local_ray_processes: List["psutil.Process"] = []
+        self._local_ray_lost_at: Optional[float] = None
+        self._abandoned_calls: List["asyncio.Task"] = []
+        self._last_abandoned_at = 0.0
         # Version-suffix the actor name so workers on different BioEngine
         # versions get their own detached actor — they don't fight over the
         # same one. Strip characters that aren't safe in a Ray actor name.
@@ -401,6 +491,13 @@ class RayCluster:
                     "workers elsewhere and are unaffected."
                 )
 
+            if self.mode == "slurm":
+                replicas_in_gb, object_store_in_gb = self._head_memory_of_job()
+                if head_memory_in_gb is None:
+                    head_memory_in_gb = replicas_in_gb
+                if head_object_store_memory_in_gb is None:
+                    head_object_store_memory_in_gb = object_store_in_gb
+
             # Set cluster configuration
             self.ray_cluster_config.update(
                 {
@@ -412,6 +509,7 @@ class RayCluster:
                         if head_memory_in_gb is not None
                         else None
                     ),
+                    "head_object_store_memory_in_gb": head_object_store_memory_in_gb,
                     "head_memory_budget_fraction": float(head_memory_budget_fraction),
                     "force_clean_up": bool(force_clean_up),
                 }
@@ -465,6 +563,18 @@ class RayCluster:
                             scale_down_threshold_seconds
                         ),
                         "enable_gpu_churn_brake": bool(enable_gpu_churn_brake),
+                        "gpu_min_power_watts": (
+                            float(gpu_min_power_watts)
+                            if gpu_min_power_watts is not None
+                            else None
+                        ),
+                        "gpu_power_ema_seconds": float(gpu_power_ema_seconds),
+                        "gpu_power_grace_seconds": float(gpu_power_grace_seconds),
+                        "max_pending_workers": int(max_pending_workers),
+                        "slurm_accounts": list(slurm_accounts or []),
+                        "account_overflow_after_seconds": int(
+                            account_overflow_after_seconds
+                        ),
                         "log_file": log_file,
                         "debug": bool(debug),
                     }
@@ -531,10 +641,13 @@ class RayCluster:
         status["nodes"] = last_status["nodes"] if last_status else {}
 
         # SLURM job snapshot (only populated in slurm mode). Always present as
-        # an empty {queued: [], running: []} so UI code can render unconditionally.
+        # empty lists so UI code can render unconditionally.
         status["slurm_jobs"] = getattr(self, "_last_slurm_jobs", None) or {
             "queued": [],
             "running": [],
+            "other": [],
+            "error": None,
+            "last_refusal": None,
         }
 
         # Co-tenancy warnings from the host census. Always present as a list so
@@ -967,6 +1080,25 @@ class RayCluster:
             return None
         return mems[0]
 
+    def _head_memory_of_job(self) -> Tuple[Optional[int], Optional[float]]:
+        """What Ray may use on the head of a SLURM cluster, see job_memory.py.
+
+        Returns the memory for replicas and for the object store in GB, or None for
+        both, and with it Ray's own guess, if the job has no limit.
+        """
+        limit = cgroup_memory_limit()
+        if limit is None:
+            return None, None
+        replicas, object_store = ray_memory_of_job(limit)
+        memory_in_gb = max(1, int(replicas / 1024**3))
+        self.logger.info(
+            f"This job may use {limit / 1024**3:.1f} GB of memory. By default Ray books "
+            f"at most {memory_in_gb} GB of it on the head node for replicas "
+            f"(--head-memory-in-gb) and uses {object_store / 1024**3:.1f} GB for its "
+            "object store (--head-object-store-memory-in-gb)."
+        )
+        return memory_in_gb, object_store / 1024**3
+
     def _check_head_memory_budget(self) -> None:
         """Log a warning if the head memory reservation does not fit the host.
 
@@ -993,9 +1125,15 @@ class RayCluster:
 
     def _own_advertisement(self) -> Dict[str, Any]:
         """This worker's resource claim, as the census publishes it."""
+        shm_size = host_census.shm_size_bytes()
+        object_store_in_gb = self.ray_cluster_config["head_object_store_memory_in_gb"]
+        if object_store_in_gb is not None:
+            # A size of its own is all that Ray uses of the mount.
+            object_store = int(object_store_in_gb * 1024**3)
+            shm_size = object_store if shm_size is None else min(shm_size, object_store)
         return {
             "head_memory_in_gb": self.ray_cluster_config["head_memory_in_gb"],
-            "shm_size_bytes": host_census.shm_size_bytes(),
+            "shm_size_bytes": shm_size,
             "head_num_cpus": self.ray_cluster_config["head_num_cpus"],
             "head_num_gpus": self.ray_cluster_config["head_num_gpus"],
             "gpu_device_ids": host_census.visible_gpu_device_ids(),
@@ -1121,10 +1259,21 @@ class RayCluster:
                 f"--temp-dir={ray_temp_dir}",
             ]
 
+            # Replicas without a GPU ask for this label, see head_preference.py.
+            if self.mode == "slurm":
+                args.append(HEAD_LABEL_ARG)
+
             # Add memory limit if specified
             if self.ray_cluster_config["head_memory_in_gb"] is not None:
                 memory_limit = self.ray_cluster_config["head_memory_in_gb"] * 1024**3
                 args.append(f"--memory={memory_limit}")
+
+            object_store_in_gb = self.ray_cluster_config[
+                "head_object_store_memory_in_gb"
+            ]
+            if object_store_in_gb is not None:
+                object_store_memory = int(object_store_in_gb * 1024**3)
+                args.append(f"--object-store-memory={object_store_memory}")
 
             # Advertise real VRAM as a custom resource so apps declaring
             # gpu_memory_mb pack by memory. Only for a single-GPU head, where
@@ -1687,6 +1836,9 @@ class RayCluster:
             The exception ``fn`` raises if it is not a stale-handle error, or
             if the retry after reconnect also fails.
         """
+        if getattr(self, "mode", None) in ("single-machine", "slurm"):
+            return await self._call_local_ray(fn, *args, **kwargs)
+
         try:
             return await asyncio.to_thread(fn, *args, **kwargs)
         except Exception as exc:
@@ -1699,6 +1851,100 @@ class RayCluster:
             )
             await self.reconnect()
             return await asyncio.to_thread(fn, *args, **kwargs)
+
+    async def _call_local_ray(self, fn, *args, **kwargs):
+        """Run a blocking call into the Ray this worker started, with a time limit.
+
+        There is no reconnect here: ``ray.shutdown()`` would stop the cluster itself.
+
+        Raises:
+            RayCallTimeoutError: The call did not return in time, or earlier calls are
+                still stuck and no new one is started.
+        """
+        name = getattr(fn, "__name__", repr(fn))
+        self._abandoned_calls = [t for t in self._abandoned_calls if not t.done()]
+        stuck = len(self._abandoned_calls)
+        waited = time.monotonic() - self._last_abandoned_at
+        if stuck >= _ABANDONED_CALLS_MAX or (
+            stuck >= _ABANDONED_CALLS_FREE and waited < _ABANDONED_CALL_RETRY_S
+        ):
+            raise RayCallTimeoutError(
+                f"Not calling {name!r}: {stuck} earlier calls into Ray have not returned."
+            )
+
+        timeout = (
+            LOCAL_RAY_DELETE_TIMEOUT_S if name == "delete" else LOCAL_RAY_CALL_TIMEOUT_S
+        )
+        task = asyncio.ensure_future(_run_in_daemon_thread(fn, *args, **kwargs))
+        # Read the outcome in any case, so that a late failure is not reported as unhandled.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        done = ()
+        try:
+            done, _ = await asyncio.wait({task}, timeout=timeout)
+        finally:
+            if not task.done():
+                self._abandoned_calls.append(task)
+                self._last_abandoned_at = time.monotonic()
+        if not done:
+            raise RayCallTimeoutError(
+                f"Ray did not answer {name!r} within {timeout:.0f}s."
+            )
+        return task.result()
+
+    def _remember_local_ray_processes(self) -> None:
+        """Keep hold of the raylet and the GCS server that this worker just started.
+
+        The processes themselves are remembered, not how to find them: a lookup by
+        session directory comes back empty for a healthy cluster whose directory in the
+        temp folder was cleaned away.
+        """
+        try:
+            raylets, _, gcs = self._find_cluster_processes()
+        except Exception as e:  # must not stop a worker whose Ray just started
+            self.logger.warning(f"Could not list the processes of this Ray: {e}")
+            return
+        if len(raylets) == 1 and len(gcs) == 1:
+            self._local_ray_processes = [raylets[0], gcs[0]]
+        else:
+            self.logger.warning(
+                f"Found {len(raylets)} raylet and {len(gcs)} GCS processes of this "
+                "worker, expected one of each. The worker will not notice by itself if "
+                "its Ray is lost."
+            )
+
+    def local_ray_lost_seconds(self) -> Optional[float]:
+        """For how long the Ray this worker started has been gone. None if it is alive.
+
+        Gone means that its raylet or its GCS server no longer exists as a process. Ray
+        starts neither of them again, so this cannot be confused with a slow answer. None
+        also stands for "not known": an external cluster, or processes never found.
+        """
+        for process in self._local_ray_processes:
+            try:
+                alive = (
+                    process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+                )
+            except psutil.NoSuchProcess:
+                alive = False
+            except psutil.Error:
+                continue
+            if not alive:
+                now = time.monotonic()
+                if self._local_ray_lost_at is None:
+                    self._local_ray_lost_at = now
+                return now - self._local_ray_lost_at
+        self._local_ray_lost_at = None
+        return None
+
+    async def discard_lost_local_ray(self) -> None:
+        """Clean up after a lost local Ray without calling into it, before an exit."""
+        self.is_ready.clear()
+        self._withdraw_host_census()
+        try:
+            await self._shutdown_head_node(grace_period=-1)
+        finally:
+            if self.lock_file and self.lock_file.exists():
+                self.lock_file.unlink()
 
     async def _get_cluster_state_bounded(self):
         """Fetch cluster state with a ceiling on the round trip.
@@ -1833,6 +2079,8 @@ class RayCluster:
             self._set_head_node_address()
             self._set_serve_http_url()
             await self._connect_to_cluster(STARTUP_CONNECT_BUDGET_S)
+            if self.mode != "external-cluster":
+                await asyncio.to_thread(self._remember_local_ray_processes)
 
             # Do a first cluster status check
             await self.monitor_cluster()

@@ -58,6 +58,8 @@ LEGITIMATELY_NULL_AFTER_ADOPTION = {
     # The builder strips secrets from the recovery blob, so the token the app
     # was deployed with is simply not retrievable from the running app.
     "hypha_token",
+    # Whose token that was. Without the token it says nothing.
+    "runs_as",
     # The built Ray Serve application object lives in the worker process that
     # deployed it; an adopting worker cannot reconstruct it, which is what
     # _fire_redeploy and _recover_from_controller_loss both gate on.
@@ -146,6 +148,9 @@ def _built_app() -> SimpleNamespace:
             "description": "Segment nuclei.",
             "version": VERSION,
             "source_signature": SOURCE_SIGNATURE,
+            "framework_id": "framework",
+            "settings_fingerprint": "fingerprint",
+            "token_dates": (1.0, 2.0),
             "application_kwargs": {},
             "application_env_vars": {},
             "resources": {"num_cpus": 1},
@@ -205,6 +210,9 @@ def _app_data() -> dict:
         "entry": ENTRY_ID,
         "spec_hash": "abc123",
         "source_signature": SOURCE_SIGNATURE,
+        "framework_id": "framework",
+        "settings_fingerprint": "fingerprint",
+        "token_dates": (1.0, 2.0),
         "display_name": "Nuclei Seg",
         "description": "Segment nuclei.",
         "frontend_entry": "frontend/index.html",

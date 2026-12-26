@@ -36,6 +36,7 @@ def _bare_worker(tmp_path, admin_users, **attrs):
     worker._founding_admin_users = ()
     worker._wildcard_admin_users_warned = False
     worker.enable_access_requests = False
+    worker.service_visibility = "public"
     for key, value in attrs.items():
         setattr(worker, key, value)
     return worker

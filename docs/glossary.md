@@ -75,7 +75,7 @@ Fully qualified handle for a service. Grammar:
 }
 ```
 
-Both are `None` until the proxy has actually registered the services with Hypha, which happens after every deployment of the app has a running replica — so an app can read `RUNNING` while its ids are still `None`. Poll for a non-`None` `websocket_service_id` rather than for `status == "RUNNING"`; the companion `service_registered` field says whether the proxy has reported registering (`None` if it has never reported, e.g. an app recovered under a newer worker).
+Both are `None` until the proxy has actually registered the services with Hypha, which happens after every deployment of the app has a running replica — so an app can read `RUNNING` while its ids are still `None`. Poll for a non-`None` `websocket_service_id` rather than for `status == "RUNNING"`; the companion `service_registered` field says whether the service is registered. The worker asks Hypha for the proxy's service id, and Hypha's answer decides: if Hypha says the service does not exist, `service_registered` is `False` and both ids are `None`, even when the app reads `RUNNING`. `service_registration_check.verdict` says how the value was reached: `present` and `absent` are Hypha's answers, while `unanswered` and `unreachable` mean Hypha could not be asked, so `service_registered` is only the proxy's own last report. `service_registered` is `None` if the proxy has never reported, for example for an app recovered under a newer worker.
 
 - **WebSocket** — `get_service(service_ids["websocket_service_id"])`. No selection mode needed; one concrete client.
 - **WebRTC** — `get_rtc_service(hypha_client, service_ids["webrtc_service_id"])`. Same concrete replica; peer-connection handshake addresses it directly.

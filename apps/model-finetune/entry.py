@@ -13,6 +13,7 @@ ndarrays.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -442,14 +443,20 @@ def _apply_clahe(img_array: np.ndarray) -> np.ndarray:
     if arr.ndim == 3 and arr.shape[0] in (1, 2, 3, 4) and arr.shape[0] < arr.shape[1]:
         arr = arr.transpose(1, 2, 0)
     if arr.ndim == 3:
-        if arr.shape[2] == 1:
+        if arr.shape[2] < 3:
+            # One channel, or two: two have no luminance, so the first is used.
             arr = arr[:, :, 0]
-        elif arr.shape[2] >= 3:
+        else:
+            was_uint8 = arr.dtype == np.uint8
             arr = (
                 0.299 * arr[:, :, 0].astype(np.float32)
                 + 0.587 * arr[:, :, 1].astype(np.float32)
                 + 0.114 * arr[:, :, 2].astype(np.float32)
-            ).astype(np.uint8)
+            )
+            # Only 8-bit luminance fits uint8. Casting a uint16 image's here
+            # wrapped it round; it is left to the rescale below instead.
+            if was_uint8:
+                arr = arr.astype(np.uint8)
     if arr.dtype != np.uint8:
         lo, hi = float(arr.min()), float(arr.max())
         if hi > lo:
@@ -532,6 +539,92 @@ def _is_missing_file(exc: BaseException) -> bool:
         return True
     lines = [line for line in str(exc).splitlines() if line.strip()]
     return bool(lines) and lines[-1].startswith("FileNotFoundError:")
+
+
+def _record_digest(record: Any) -> str:
+    """A run record as one comparable string, the same before and after storage:
+    JSON turns a tuple into a list and an integer key into a string."""
+    return json.dumps(json.loads(json.dumps(record)), sort_keys=True)
+
+
+def _record_rank(record: Any) -> tuple:
+    """Which of two different copies of one run is kept: the larger rank.
+
+    The time the run last wrote its status, then the record's format version, then
+    the content itself. The last one says nothing about which copy is better. It is
+    there because every instance has to reach the SAME answer, also after a
+    restart, or two of them overwrite each other in turn.
+    """
+
+    def _number(value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0.0
+        return float(value)
+
+    record = record if isinstance(record, dict) else {}
+    status = record.get("status")
+    updated = status.get("updated_at") if isinstance(status, dict) else None
+    return (
+        _number(updated),
+        _number(record.get("record_version")),
+        _record_digest(record),
+    )
+
+
+#: The most channels a TIFF is read as having. See ``_read_channelled_tiff``.
+_MAX_TIFF_CHANNELS = 8
+
+
+def _read_channelled_tiff(content: bytes) -> Optional[np.ndarray]:
+    """A multi-channel TIFF as ``(H, W, C)``, or None if it is not one.
+
+    ``iio.imread(buffer)`` gets no file name, so imageio picks Pillow, and Pillow
+    reads page 0 and nothing else. Measured on ``(700, 900, 2)`` uint16 images:
+
+    * channels stored as one interleaved page: Pillow raises "unknown pixel mode";
+    * channels stored as separate pages: only the first channel comes back;
+    * the annotation tool's older copies, which hold one page per image ROW and
+      label them as channels: ``(900, 2)`` comes back, silently the wrong image,
+      although the file as a whole still holds every pixel in the right order;
+    * uint16 RGB: 8-bit values come back.
+
+    tifffile reads all four exactly, so it is used when the first series is
+    labelled ``YXS`` or ``CYX``.
+
+    THE CHANNELS ARE MOVED LAST HERE, not left to the trainer's normaliser. Every
+    caller takes ``shape[:2]`` as the image size before that normaliser runs: a
+    label is rasterised on it and compared with it.
+
+    WHICH AXIS HOLDS THE CHANNELS IS READ FROM THE SHAPE, not from the ``CYX``
+    label, because the label is wrong on the older copies above: their array is
+    already ``(H, W, C)``. The channel axis is the first or the last one, holds at
+    most ``_MAX_TIFF_CHANNELS`` and is smaller than both others.
+
+    KNOWN LIMIT. tifffile labels ANY unlabelled OME page stack ``CYX``, so a z
+    stack written that way looks exactly like channels. More than
+    ``_MAX_TIFF_CHANNELS`` pages are taken as slices and read as before, the
+    first page only. A mislabelled stack of 2 to 8 slices is read as channels;
+    nothing in the file tells the two apart. Stacks labelled z or time are never
+    affected, and neither is anything tifffile cannot decode here, such as a
+    compression that needs imagecodecs: both keep today's path.
+    """
+    import tifffile
+
+    try:
+        with tifffile.TiffFile(BytesIO(content)) as tf:
+            series = tf.series[0]
+            if series.axes == "YXS":
+                return series.asarray()
+            if series.axes != "CYX":
+                return None
+            first, middle, last = series.shape
+            if first <= _MAX_TIFF_CHANNELS and first < min(middle, last):
+                return np.moveaxis(series.asarray(), 0, 2)
+            if last <= _MAX_TIFF_CHANNELS and last < min(first, middle):
+                return series.asarray()
+            return None
+    except Exception:
+        return None
 
 
 def _write_file_atomic(path: Path, content: bytes) -> None:
@@ -818,6 +911,7 @@ class EntryApp:
         # same path since. Starting empty after a restart therefore costs one
         # re-push per run and cannot lose anything.
         self._runs_pushed: Dict[str, str] = {}
+        self._runs_waits: Dict[str, tuple] = {}
         self._runs_sync_task: Optional[asyncio.Task] = None
         # The shared history as last read. None means "never read": distinct
         # from {} so the first listing refreshes rather than reporting an empty
@@ -1460,9 +1554,16 @@ class EntryApp:
             timeout=timeout,
         )
 
-    async def _load_image_from_source(self, source: str, raw: bool = False) -> Any:
+    async def _load_image_from_source(
+        self, source: str, raw: bool = False, is_label: bool = False
+    ) -> Any:
         """The decoded array at *source*; with ``raw``, its bytes (any suffix),
-        with the same staged-source error handling."""
+        with the same staged-source error handling.
+
+        ``is_label`` keeps a multi-page TIFF at its FIRST page. The pages of an
+        image are its channels, but the pages of a label file are separate masks
+        (cells, nuclei): stacked, three of them pass for an RGB-coloured instance
+        map and train on the wrong objects without an error."""
         ext = Path(source.split("?")[0]).suffix.lower()
         if not raw and ext not in SUPPORTED_FILE_TYPES.__args__:
             raise ValueError(
@@ -1509,6 +1610,10 @@ class EntryApp:
         buffer = BytesIO(resp.content)
         if ext == ".npy":
             return await asyncio.to_thread(np.load, buffer)
+        if ext in (".tif", ".tiff") and not is_label:
+            arr = await asyncio.to_thread(_read_channelled_tiff, resp.content)
+            if arr is not None:
+                return arr
         import imageio.v3 as iio
 
         return await asyncio.to_thread(iio.imread, buffer)
@@ -1628,7 +1733,7 @@ class EntryApp:
             return training.decode_staged_label(
                 await self._load_image_from_source(source, raw=True)
             )
-        return await self._load_image_from_source(source)
+        return await self._load_image_from_source(source, is_label=True)
 
     async def _save_staged_label_to_temp(self, label: np.ndarray) -> str:
         """Stage a prepared label. One that carries an ignore mask goes up as
@@ -2315,6 +2420,12 @@ class EntryApp:
             )
             if data.get("val_reused_train"):
                 training.write_status(session_id, val_reused_train=True)
+            if data.get("channels_message"):
+                # Channels the model cannot take were left out: say so on the
+                # record the user polls, not only in a log.
+                training.write_status(
+                    session_id, channels_message=data["channels_message"]
+                )
             resolved = {}
             resume_id = params.get("resume_session_id")
             init_checkpoint = params.get("init_checkpoint")
@@ -2508,6 +2619,18 @@ class EntryApp:
     #: no-op lambda ends up calling the function it replaced, which recurses.
     RUNS_RETRY_DELAY_S = 2.0
 
+    #: The longest a record that cannot be shared or read waits before the next
+    #: try. The wait doubles from two sync intervals up to this.
+    RUNS_BACKOFF_MAX_S = 3600.0
+
+    #: How many records one pass shares, all in ONE commit. The rest wait for the
+    #: next pass, so a large backlog cannot hold the artifact's stage for minutes.
+    RUNS_MAX_PER_PASS = 100
+
+    #: How often one batch may stage the artifact, the first time included. Each
+    #: commit by another instance costs a batch one more.
+    RUNS_STAGES_PER_BATCH = 5
+
     #: How stale a cached copy of the shared history may be before a listing
     #: refreshes it. The sync loop refreshes it unconditionally each pass, so
     #: this only bounds the gap for a listing that arrives between passes.
@@ -2536,6 +2659,15 @@ class EntryApp:
     #: load, so the bound is 4 and the read-back is the only judge.
     RUNS_MIGRATE_CONCURRENCY = 4
 
+    #: How many records a refresh downloads at once. One at a time took 269 s for
+    #: 360 records on a production instance. Kept small, because the shared server
+    #: carries every download too.
+    RUNS_READ_CONCURRENCY = 8
+
+    #: How many download links one call asks for. A call per record was most of the
+    #: time a full read took.
+    RUNS_LINKS_PER_CALL = 100
+
     #: Seconds to wait after the commit before the first read-back. The ruling
     #: that shaped this asked for "a short settle"; the repair pass covers a
     #: record that is late rather than absent, but a settle costs one second and
@@ -2560,6 +2692,13 @@ class EntryApp:
     _runs_meta: Dict[str, Any] = {}
     _runs_cache_at: float = 0.0
     _runs_pushed: Dict[str, str] = {}
+    #: session id -> (failures in a row, monotonic time it is due again).
+    _runs_waits: Dict[str, tuple] = {}
+    #: Records the last listing named and this replica could not read.
+    _runs_unread: frozenset = frozenset()
+    _runs_listing_complete: bool = False
+    #: The refresh now running, if any. Readers share it.
+    _runs_reading: Optional[asyncio.Task] = None
 
     async def _runs_artifact_manager(self):
         """The artifact manager on the APP's own connection.
@@ -2578,82 +2717,169 @@ class EntryApp:
         session_id: str,
         status: Optional[Dict[str, Any]] = None,
         *,
-        log_failure: bool = False,
         record: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Share one run's record. True if it landed.
+        """Share ONE run's record now. True if the store holds it afterwards.
 
-        Returns rather than raises, because every caller is doing something
-        else that must not fail with it: a finished run, or a poll that will
-        come round again.
+        A batch of one: see :meth:`_share_run_records`, which the sync uses for
+        many at once. ``record`` supplies the document instead of building it, so
+        a caller can hash the exact bytes that will be written.
+        """
+        import training
 
-        `record` SUPPLIES THE DOCUMENT INSTEAD OF BUILDING ONE, and exists so a
-        caller can hash the exact bytes that will be written. Rebuilding the
-        record here would re-read the run, and a document built twice is not
-        necessarily the same document twice: a run that moved on, or merely an
-        `elapsed_s` derived from the clock, makes the second build differ from
-        the first. A caller that hashed the first and then wrote the second
-        would be attesting to bytes that never existed.
+        if training.record_store_id() is None:
+            return False
+        try:
+            if record is None:
+                record = training.run_record(session_id, status)
+        except training.InvalidSessionId:
+            # Not this method's business to repair: the id never came from this
+            # server, and it would become a path inside the artifact.
+            logger.warning(
+                f"refusing to share a record for an id that is not a "
+                f"session (length {len(str(session_id))})"
+            )
+            return False
+        return session_id in await self._share_run_records({session_id: record})
 
-        A commit can legitimately lose a race -- two instances can hold
-        `stage=True` on one artifact, and the first commit clears the single
-        artifact-level flag, so the second can find nothing staged. The bytes
-        are already uploaded at that point and the other commit may well have
-        published them, so one retry is attempted and then it is left to the
-        next poll.
+    async def _share_run_records(self, records: Dict[str, Dict[str, Any]]) -> set:
+        """Write *records* in one stage and one commit. The ids the store holds.
+
+        THE READ-BACK DECIDES, NOT THE COMMIT. Measured on a throwaway artifact:
+        an uploaded record is readable at once, before any commit, and a commit
+        fails for reasons that say nothing about it. Another instance's commit
+        clears the one artifact-level stage flag ("must be in staging mode"), and
+        a file another instance has announced but not finished uploading fails
+        everybody's commit ("does not exist in the artifact"). Treating that as
+        "not shared" re-pushed every record on the next pass, which loaded the
+        store, which failed more commits: a production instance kept rewriting its
+        329 unchanged records, at about 28 commits a minute.
+
+        A read-back that itself fails is not a match. That record stays unshared
+        and is retried with a growing delay, as is one the store does not hold.
+
+        Never raises: its callers are doing something that must not fail with it.
         """
         import json as _json
         import training
 
         store = training.record_store_id()
-        if store is None:
-            # Sharing is OFF rather than guessed. See `record_store_id`: a
-            # replica that cannot tell which deployment it is must not write
-            # into another deployment's history.
-            return False
-        for attempt in (1, 2):
-            try:
-                if record is None:
-                    record = training.run_record(session_id, status)
-                path = training.run_record_path(session_id, store)
-                am = await self._runs_artifact_manager()
-                await am.edit(artifact_id=training.RUNS_ARTIFACT_ID, stage=True)
-                url = await am.put_file(training.RUNS_ARTIFACT_ID, file_path=path)
-                resp = await self._http.put(
-                    url, content=_json.dumps(record).encode("utf-8")
-                )
-                resp.raise_for_status()
-                await am.commit(artifact_id=training.RUNS_ARTIFACT_ID)
-                # REPLACED, not mutated: `_runs_pushed` has a class-level
-                # fallback for an instance whose __init__ did not run, and
-                # writing into it there would share one replica's bookkeeping
-                # with every other. A review caught the comment claiming these
-                # are never mutated in place while this line did exactly that.
-                self._runs_pushed = {
-                    **self._runs_pushed,
-                    session_id: _json.dumps(record, sort_keys=True),
-                }
-                return True
-            except training.InvalidSessionId:
-                # Not retryable and not this method's business to repair: the
-                # id never came from this server.
-                logger.warning(
-                    f"refusing to share a record for an id that is not a "
-                    f"session (length {len(str(session_id))})"
-                )
-                return False
-            except Exception as exc:
-                if attempt == 1:
-                    await asyncio.sleep(self.RUNS_RETRY_DELAY_S)
-                    continue
-                if log_failure:
-                    logger.warning(
-                        f"could not share the run record for {session_id}: "
-                        f"{type(exc).__name__}: {str(exc)[:200]}. The run is "
-                        "unaffected; the next sync retries."
+        if store is None or not records:
+            return set()
+        artifact = training.RUNS_ARTIFACT_ID
+        limit = asyncio.Semaphore(max(1, int(self.RUNS_MIGRATE_CONCURRENCY)))
+        problem: Optional[str] = None
+
+        async def _put(sid: str) -> None:
+            # Nothing between the two calls: a file announced and not yet uploaded
+            # is what fails another instance's commit.
+            url = await am.put_file(
+                artifact, file_path=training.run_record_path(sid, store)
+            )
+            resp = await self._http.put(
+                url, content=_json.dumps(records[sid]).encode("utf-8")
+            )
+            resp.raise_for_status()
+
+        staging = asyncio.Lock()
+        stages = 1
+
+        async def _upload(sid: str) -> Optional[str]:
+            """The error, or None. ANOTHER INSTANCE'S COMMIT CAN CLEAR THE STAGE
+            HALFWAY through this batch, so a failed upload stages again and tries
+            once more. Uploads that fail together share one new stage, and a batch
+            stages at most RUNS_STAGES_PER_BATCH times, so a store that refuses
+            everything is not asked once per record."""
+            nonlocal stages
+            async with limit:
+                seen = stages
+                try:
+                    return await _put(sid)
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                try:
+                    async with staging:
+                        if stages == seen:
+                            if stages >= self.RUNS_STAGES_PER_BATCH:
+                                return error
+                            stages += 1
+                            await am.edit(artifact_id=artifact, stage=True)
+                    return await _put(sid)
+                except Exception as exc:
+                    return f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        async def _held(sid: str) -> bool:
+            async with limit:
+                try:
+                    url = await am.get_file(
+                        artifact_id=artifact,
+                        file_path=training.run_record_path(sid, store),
                     )
-                return False
-        return False
+                    resp = await self._http.get(url)
+                    resp.raise_for_status()
+                    return _record_digest(_json.loads(resp.text)) == _record_digest(
+                        records[sid]
+                    )
+                except Exception:
+                    return False
+
+        landed: set = set()
+        try:
+            am = await self._runs_artifact_manager()
+            for attempt in (1, 2):
+                try:
+                    await am.edit(artifact_id=artifact, stage=True)
+                    break
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(self.RUNS_RETRY_DELAY_S)
+            ids = list(records)
+            errors = await asyncio.gather(*(_upload(sid) for sid in ids))
+            problem = next((e for e in errors if e), None)
+            for attempt in (1, 2):
+                try:
+                    await am.commit(artifact_id=artifact)
+                    break
+                except Exception as exc:
+                    problem = problem or f"{type(exc).__name__}: {str(exc)[:160]}"
+                    if attempt == 1:
+                        await asyncio.sleep(self.RUNS_RETRY_DELAY_S)
+            held = await asyncio.gather(*(_held(sid) for sid in ids))
+            landed = {sid for sid, ok in zip(ids, held) if ok}
+        except Exception as exc:
+            problem = f"{type(exc).__name__}: {str(exc)[:160]}"
+
+        # REPLACED, not mutated: see the class-level fallbacks above.
+        self._runs_pushed = {
+            **self._runs_pushed,
+            **{sid: _record_digest(records[sid]) for sid in landed},
+        }
+        for sid in records:
+            self._note_run_record(sid, ok=sid in landed)
+        if len(landed) < len(records):
+            logger.warning(
+                f"{len(records) - len(landed)} of {len(records)} run record(s) "
+                f"could not be shared ({problem or 'the read-back did not match'}). "
+                "The runs are unaffected; each is retried with a growing delay."
+            )
+        return landed
+
+    def _note_run_record(self, session_id: str, *, ok: bool) -> None:
+        """Clear, or lengthen, the delay before *session_id* is tried again."""
+        waits = {k: v for k, v in self._runs_waits.items() if k != session_id}
+        if not ok:
+            count = self._runs_waits.get(session_id, (0, 0.0))[0] + 1
+            delay = min(
+                self.RUNS_SYNC_INTERVAL_S * 2 ** min(count, 16),
+                self.RUNS_BACKOFF_MAX_S,
+            )
+            waits[session_id] = (count, time.monotonic() + delay)
+        self._runs_waits = waits
+
+    def _run_record_waits(self, session_id: str) -> bool:
+        """Whether *session_id* failed recently and is not due yet."""
+        return time.monotonic() < self._runs_waits.get(session_id, (0, 0.0))[1]
 
     async def _list_run_record_files(self, am, store) -> tuple:
         """``(entries, complete)`` for a deployment's record directory.
@@ -2753,16 +2979,35 @@ class EntryApp:
 
         A record that will not parse is COUNTED and skipped rather than
         dropping the whole read: one bad file must not empty a run history.
+
+        ONE REFRESH AT A TIME, SHARED. A listing and the sync used to download the
+        whole history side by side after a start. Whoever comes while a refresh runs
+        now gets its result, a failure included: queueing for a refresh each would
+        make every reader wait out the same stalled store in turn. A copy in memory
+        that is fresh enough is answered at once, whatever is running. The refresh
+        outlives a caller that gives up, so its work is not lost.
+
+        THE HISTORY IS ALSO KEPT ON DISK (:func:`training.load_run_record_cache`).
+        This process stops when the app is idle, and the next one used to download
+        every record again before it could answer. The store's list stays the
+        truth: a copy from disk counts only for a record the store still lists
+        with the same size and time.
         """
+        if max_age_s is None:
+            max_age_s = self.RUNS_CACHE_TTL_S
+        age = time.time() - self._runs_cache_at
+        if self._runs_cache is not None and age <= max_age_s:
+            return self._runs_cache
+        if self._runs_reading is None or self._runs_reading.done():
+            self._runs_reading = asyncio.create_task(self._refresh_run_records())
+        return await asyncio.shield(self._runs_reading)
+
+    async def _refresh_run_records(self) -> Optional[Dict[str, Dict[str, Any]]]:
+        """Bring the copy in memory up to date. Only :meth:`_read_run_records` calls it."""
         import json as _json
         import training
 
-        if max_age_s is None:
-            max_age_s = self.RUNS_CACHE_TTL_S
         now = time.time()
-        if self._runs_cache is not None and (now - self._runs_cache_at) <= max_age_s:
-            return self._runs_cache
-
         store = training.record_store_id()
         if store is None:
             logger.warning(
@@ -2785,6 +3030,13 @@ class EntryApp:
 
         cached = dict(self._runs_cache or {})
         meta = dict(self._runs_meta)
+        if self._runs_cache is None:
+            on_disk = await asyncio.to_thread(training.load_run_record_cache, store)
+            for name, (stamp, record) in on_disk.items():
+                if entries.get(name) == stamp:
+                    meta[name] = stamp
+                    cached[name[: -len(".json")]] = record
+        kept = dict(meta)
         # A record removed from the artifact leaves the cache with it, so a
         # deleted run does not live on in this replica's answer.
         #
@@ -2807,29 +3059,87 @@ class EntryApp:
             )
 
         unreadable = fetched = 0
+        unread = set()
+        wanted = []
         for name, stamp in entries.items():
             session_id = name[: -len(".json")]
             if meta.get(name) == stamp and session_id in cached:
                 continue
+            if self._run_record_waits(session_id):
+                unread.add(session_id)
+                continue
+            wanted.append(name)
+
+        # `silent`: this app reading its own records is not a download to count, and
+        # counting is a write on the server.
+        folder = training.run_record_dir(store)
+        links: Dict[str, str] = {}
+        for i in range(0, len(wanted), self.RUNS_LINKS_PER_CALL):
             try:
-                url = await am.get_file(
-                    artifact_id=training.RUNS_ARTIFACT_ID,
-                    file_path=f"{training.run_record_dir(store)}/{name}",
+                links.update(
+                    await am.get_file(
+                        artifact_id=training.RUNS_ARTIFACT_ID,
+                        file_path=[
+                            f"{folder}/{name}"
+                            for name in wanted[i : i + self.RUNS_LINKS_PER_CALL]
+                        ],
+                        silent=True,
+                    )
                 )
-                resp = await self._http.get(url)
-                resp.raise_for_status()
-                record = _json.loads(resp.text)
+            except Exception as exc:
+                # One file that is gone since the listing fails the call for all of
+                # them, so each is asked for on its own below.
+                logger.info(
+                    f"no download links for a batch of run records "
+                    f"({type(exc).__name__}); asking one by one"
+                )
+
+        limit = asyncio.Semaphore(max(1, int(self.RUNS_READ_CONCURRENCY)))
+
+        async def _download(name: str) -> Optional[str]:
+            """The record's text, or None when it could not be read."""
+            async with limit:
+                try:
+                    path = f"{folder}/{name}"
+                    url = links.get(path) or await am.get_file(
+                        artifact_id=training.RUNS_ARTIFACT_ID, file_path=path
+                    )
+                    resp = await self._http.get(url)
+                    resp.raise_for_status()
+                    return resp.text
+                except Exception:
+                    return None
+
+        texts = await asyncio.gather(*(_download(name) for name in wanted))
+        for name, text in zip(wanted, texts):
+            session_id = name[: -len(".json")]
+            if text is None:
+                # NOT READ, so nothing is known about it, and asking again every
+                # pass is load on a store that is already failing.
+                unreadable += 1
+                unread.add(session_id)
+                self._note_run_record(session_id, ok=False)
+                continue
+            try:
+                record = _json.loads(text)
                 key = (record or {}).get("session_id") or session_id
                 cached[key] = record
-                meta[name] = stamp
+                meta[name] = entries[name]
                 fetched += 1
+                if session_id in self._runs_waits:
+                    self._note_run_record(session_id, ok=True)
             except Exception:
+                # READ, AND NOT A RECORD. It leaves the cache, so the sync sees a
+                # run the store does not hold and replaces the bad file.
                 unreadable += 1
+                cached.pop(session_id, None)
         if unreadable:
             logger.warning(
                 f"{unreadable} shared run record(s) could not be read; the rest "
                 f"({len(cached)}) are listed"
             )
+        self._runs_unread = frozenset(unread)
+        self._runs_listing_complete = listing_complete
         self._runs_cache = cached
         self._runs_meta = meta
         self._runs_cache_at = now
@@ -2837,41 +3147,90 @@ class EntryApp:
             logger.info(
                 f"shared run history: {len(cached)} record(s), {fetched} refreshed"
             )
+        if fetched or meta != kept:
+            await asyncio.to_thread(
+                training.save_run_record_cache,
+                store,
+                {
+                    name: (stamp, cached[name[: -len(".json")]])
+                    for name, stamp in meta.items()
+                    if name[: -len(".json")] in cached
+                },
+            )
         return cached
 
     async def _sync_run_records(self) -> Dict[str, int]:
-        """Push the records whose content has changed since the last push.
+        """Share the records the store does not hold yet, in one commit.
 
-        Content-addressed rather than time-addressed: a record is pushed when
-        its JSON differs from what this instance last pushed. A poll that
-        re-pushed everything would rewrite 261 files a minute, and one that
-        pushed only on a status TRANSITION would miss a per-epoch metric, which
-        is most of what a run history is for.
+        COMPARED WITH THE STORE, not with this process's memory of what it pushed.
+        That memory is empty after every restart, so each one rewrote the whole
+        history. The store is listed once per pass, and only records that changed
+        are downloaded (:meth:`_read_run_records`).
+
+        THE NEWER OF TWO DIFFERENT COPIES WINS (:func:`_record_rank`). Two instances
+        can hold the same run, one of them an older copy: pushing "whatever differs
+        from the store" would have them overwrite each other for ever, and could
+        replace a finished run with an earlier state of it. So an older copy is
+        never pushed, and a newer one that was overwritten is pushed again. Every
+        status write moves the time forward, so a run's own changes always win.
+
+        A record whose stored copy could not be read is left alone: an unread copy
+        is neither a match nor proof that there is none. When the store cannot be
+        listed, or not completely, nothing is pushed in this pass.
         """
-        import json as _json
         import training
 
-        pushed = skipped = failed = 0
         root = training.sessions_root()
+        local: Dict[str, Dict[str, Any]] = {}
+        failed = 0
         for d in sorted(root.iterdir()) if root.exists() else []:
             if not (d.is_dir() and (d / "status.json").exists()):
                 continue
             if not training.SESSION_ID_PATTERN.match(d.name):
                 continue
             try:
-                record = training.run_record(d.name)
+                local[d.name] = training.run_record(d.name)
             except Exception:
                 failed += 1
+        stored = await self._read_run_records(max_age_s=0)
+        if stored is None or not self._runs_listing_complete:
+            return {"pushed": 0, "unchanged": 0, "failed": failed + len(local)}
+
+        due: Dict[str, Dict[str, Any]] = {}
+        settled: Dict[str, str] = {}
+        unshared = waiting = 0
+        for sid, record in local.items():
+            digest = _record_digest(record)
+            known = self._runs_pushed.get(sid) == digest
+            if sid in self._runs_unread:
+                unshared += not known
                 continue
-            digest = _json.dumps(record, sort_keys=True)
-            if self._runs_pushed.get(d.name) == digest:
-                skipped += 1
-                continue
-            if await self._persist_run_record(d.name):
-                pushed += 1
+            held = stored.get(sid)
+            if held is None:
+                needed = not known
+            elif _record_digest(held) == digest:
+                needed = False
             else:
-                failed += 1
-        return {"pushed": pushed, "unchanged": skipped, "failed": failed}
+                needed = _record_rank(record) > _record_rank(held)
+            if not needed:
+                settled[sid] = digest
+            elif self._run_record_waits(sid):
+                unshared += 1
+            elif len(due) >= self.RUNS_MAX_PER_PASS:
+                waiting += 1
+            else:
+                due[sid] = record
+        self._runs_pushed = {**self._runs_pushed, **settled}
+        landed = await self._share_run_records(due)
+        counts = {
+            "pushed": len(landed),
+            "unchanged": len(local) - len(due) - unshared - waiting,
+            "failed": failed + unshared + len(due) - len(landed),
+        }
+        if waiting:
+            # Next in line, not in trouble: a backlog must not read as failures.
+            counts["waiting"] = waiting
+        return counts
 
     async def _runs_sync_loop(self) -> None:
         """The poll clause 3 is measured against.
@@ -2883,11 +3242,10 @@ class EntryApp:
         while True:
             try:
                 await asyncio.sleep(self.RUNS_SYNC_INTERVAL_S)
+                # Reads the store before it pushes, so a run started on another
+                # replica is also in this one's cache within a poll of being
+                # shared -- the clause this interval is measured against.
                 counts = await self._sync_run_records()
-                # Pull as well as push, so a run started on another replica is
-                # in this one's cache within a poll of being shared -- the
-                # clause this interval is measured against.
-                await self._read_run_records(max_age_s=0)
                 if counts["pushed"] or counts["failed"]:
                     logger.info(f"shared run records: {counts}")
             except asyncio.CancelledError:
@@ -3852,7 +4210,7 @@ class EntryApp:
 
             # ONE STAGE, MANY UPLOADS, ONE COMMIT.
             #
-            # This loop used to call `_persist_run_record` per record, and that
+            # This loop used to call `_persist_run_record` per record, and at the time that
             # helper wraps `edit(stage=True)` ... `commit()` around a SINGLE file.
             # That is right for its other caller -- one run finishing on its own --
             # and ruinous here: a 313-record backfill became 313 artifact commits,
@@ -3861,16 +4219,15 @@ class EntryApp:
             # production scale. The write itself was never the problem; the number
             # of round trips was.
             #
-            # `_persist_run_record` is deliberately NOT changed. The bulk shape
-            # belongs here, where the records are known to be independent of one
-            # another and a single stage/commit pair covers all of them.
+            # `_share_run_records` now batches too, for the sync. The backfill keeps its
+            # own upload because it reports per record what was planned, landed and read.
             written, failed, put_unknown = [], [], []
             am = await self._runs_artifact_manager()
 
             # NEITHER THE STAGE NOR THE COMMIT MAY RAISE OUT OF HERE.
             #
             # The stage flag is ARTIFACT-LEVEL, and another instance's commit clears
-            # it -- `_persist_run_record`'s docstring documents that race, and this
+            # it -- `_share_run_records`'s docstring documents that race, and this
             # replica's own `_runs_sync_loop` is a concurrent stage/commit writer
             # every `RUNS_SYNC_INTERVAL_S`. Holding the flag open for the whole
             # upload phase instead of one file makes that window much wider, so the
@@ -3952,11 +4309,10 @@ class EntryApp:
             #
             # It retries the commit ALONE, so it covers a TRANSIENT commit failure
             # and nothing else. It cannot win the race named in
-            # `_persist_run_record`'s docstring: there, another writer's commit
+            # `_share_run_records`'s docstring: there, another writer's commit
             # clears the ARTIFACT-LEVEL stage flag, and that flag stays cleared
             # until somebody re-stages -- so a second `commit` fails for exactly
-            # the reason the first did. The per-record path survives that race
-            # because its retry repeats `edit(stage=True)` as well.
+            # the reason the first did.
             #
             # Re-staging here would mean calling `edit(stage=True)` AFTER the
             # uploads, and whether that preserves or discards a staged upload is
@@ -4232,7 +4588,7 @@ class EntryApp:
             by_id = {e["id"]: e["record"] for e in planned}
             for sid, digest in verified.items():
                 if sid in by_id and digest == plan["hashes"].get(sid):
-                    pushed[sid] = _json.dumps(by_id[sid], sort_keys=True)
+                    pushed[sid] = _record_digest(by_id[sid])
             self._runs_pushed = pushed
         # COMPLETE IS THE CONJUNCTION, and every term is load-bearing: nothing
         # failed to write, the id set that landed is the id set that was
@@ -4563,7 +4919,6 @@ class EntryApp:
         self._session_checkpoint(session_id)  # raises if no trained checkpoint
         served = _probe_model_type(self, training.session_backend(session_id))
         await self._check_runtime_available(served)
-        export_id = uuid.uuid4().hex
         # WHO asked, recorded from the injected context at creation time. The
         # export id is a handle to this run's weights, so the handle has to be
         # bound to an identity -- `export_model` being owner-or-admin says
@@ -4579,6 +4934,27 @@ class EntryApp:
             "license": license,
             "provenance": provenance,
         }
+        # THE SAME REQUEST WHILE IT IS STILL BEING BUILT gets the build that runs: a
+        # page that is reloaded asks again. No await between this look and the task
+        # below, so two calls cannot both find nothing. A caller without a recorded
+        # identity shares nothing.
+        request_key = None
+        if creator.get("owner"):
+            request_key = hashlib.sha256(
+                json.dumps(
+                    [creator["owner"], session_id, request],
+                    sort_keys=True,
+                    default=str,
+                ).encode()
+            ).hexdigest()
+            for running, task in self._export_tasks.items():
+                rec = {} if task.done() else training.read_export(running)
+                if rec.get("_request_key") == request_key and rec.get("status") in (
+                    "PENDING",
+                    "BUILDING",
+                ):
+                    return {"export_id": running, "status": rec["status"]}
+        export_id = uuid.uuid4().hex
         training.write_export(
             export_id,
             status="PENDING",
@@ -4589,6 +4965,7 @@ class EntryApp:
             error=None,
             _owner=creator.get("owner"),
             _owner_anonymous=creator.get("owner_anonymous"),
+            _request_key=request_key,
         )
         self._export_tasks[export_id] = asyncio.create_task(
             self._run_export(export_id, session_id, request)
@@ -4627,7 +5004,7 @@ class EntryApp:
             # Stage 4 of the trainer interface, on the trainer the session used.
             served = _probe_model_type(self, training.session_backend(session_id))
             res = await self._runtime_for(served).export(
-                session_id=session_id, request=request
+                session_id=session_id, request=request, export_id=export_id
             )
             training.write_export(
                 export_id,
@@ -4641,6 +5018,10 @@ class EntryApp:
             resp = await self._put_file(upload_url, zip_path, timeout=600.0)
             resp.raise_for_status()
             download_url = await self._get_download_url(file_path)
+            # Staged for download, and a push reads the unpacked files: the zip is
+            # a second copy of over 1 GB.
+            if training.export_dir(session_id, export_id) in zip_path.parents:
+                zip_path.unlink(missing_ok=True)
             training.write_export(
                 export_id,
                 status="READY",
@@ -4656,8 +5037,15 @@ class EntryApp:
             training.write_export(
                 export_id, status="FAILED", progress=1.0, message="failed", error=str(e)
             )
+            await asyncio.to_thread(training.discard_export_dir, session_id, export_id)
         finally:
             export_hb.cancel()
+        try:
+            removed = await asyncio.to_thread(training.remove_old_export_dirs)
+            if removed:
+                logger.info(f"removed the files of {len(removed)} old export(s)")
+        except Exception as e:  # the export itself has ended by now
+            logger.warning(f"old export files were not removed: {e}")
 
     @bioengine.method(context=True)
     async def get_export_status(
@@ -4716,36 +5104,43 @@ class EntryApp:
                 f"Export '{export_id}' is not READY (status={rec.get('status')})."
             )
         pkg_dir = Path(rec["_package_dir"])
-        # EVERY name is bounded BEFORE the first byte moves, not as each file
-        # comes up. `files` keys come from the caller: before this bound
-        # existed, a key was joined to the package directory unchecked and a
-        # caller holding any READY export of their own could push
-        # "../../<another run>/best.pt" -- another run's checkpoint -- to a URL
-        # of their choosing. `package_member_path` requires the name to be one
-        # this export ANNOUNCED and to resolve inside the package.
-        #
-        # Validating the whole mapping first is the review's point and it is
-        # right: checking inside the loop meant a push whose last key was bad
-        # had already streamed the earlier files. Nothing leaked -- they were
-        # the caller's own announced files -- but a refused push that half
-        # happened is a worse thing to explain than one that did nothing.
-        resolved = []
-        for rel in files:
-            fpath = training.package_member_path(
-                pkg_dir, rel, announced=rec.get("files")
-            )
-            if not fpath.is_file():
-                raise FileNotFoundError(
-                    f"Package file '{rel}' not found for export '{export_id}'."
+        async with training.pushing_export(pkg_dir) as there:
+            if not there:
+                raise RuntimeError(
+                    f"The package of export '{export_id}' is gone: old packages are "
+                    "removed to free disk space. Call export_model again and push the "
+                    "new export."
                 )
-            resolved.append((rel, files[rel], fpath))
+            # EVERY name is bounded BEFORE the first byte moves, not as each file
+            # comes up. `files` keys come from the caller: before this bound
+            # existed, a key was joined to the package directory unchecked and a
+            # caller holding any READY export of their own could push
+            # "../../<another run>/best.pt" -- another run's checkpoint -- to a URL
+            # of their choosing. `package_member_path` requires the name to be one
+            # this export ANNOUNCED and to resolve inside the package.
+            #
+            # Validating the whole mapping first is the review's point and it is
+            # right: checking inside the loop meant a push whose last key was bad
+            # had already streamed the earlier files. Nothing leaked -- they were
+            # the caller's own announced files -- but a refused push that half
+            # happened is a worse thing to explain than one that did nothing.
+            resolved = []
+            for rel in files:
+                fpath = training.package_member_path(
+                    pkg_dir, rel, announced=rec.get("files")
+                )
+                if not fpath.is_file():
+                    raise FileNotFoundError(
+                        f"Package file '{rel}' not found for export '{export_id}'."
+                    )
+                resolved.append((rel, files[rel], fpath))
 
-        pushed = []
-        for rel, url, fpath in resolved:
-            resp = await self._put_file(url, fpath, timeout=600.0)
-            resp.raise_for_status()
-            pushed.append(rel)
-        return {"pushed": pushed, "n_files": len(pushed)}
+            pushed = []
+            for rel, url, fpath in resolved:
+                resp = await self._put_file(url, fpath, timeout=600.0)
+                resp.raise_for_status()
+                pushed.append(rel)
+            return {"pushed": pushed, "n_files": len(pushed)}
 
     # === community model-soup pool (async, at-your-own-pace) ===
     #

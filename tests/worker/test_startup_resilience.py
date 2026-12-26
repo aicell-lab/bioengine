@@ -212,6 +212,9 @@ def _startup_manager(startup_applications, deploy_app):
         # Absorbed here so this test stays about retry, not about them.
         _warn_on_startup_pin_divergence=lambda _app_config: None,
     )
+    manager._deploy_pin = lambda pin, runs_as: AppsManager._deploy_pin(
+        manager, pin, runs_as
+    )
     manager._retry_startup_applications = (
         lambda configs: AppsManager._retry_startup_applications(manager, configs)
     )
@@ -268,7 +271,7 @@ async def test_a_failed_startup_application_is_retried(monkeypatch):
     manager = _startup_manager([], deploy_app)
 
     await AppsManager._retry_startup_applications(
-        manager, [{"artifact_id": "ws/model-runner"}]
+        manager, [({"artifact_id": "ws/model-runner"}, "worker")]
     )
 
     assert attempts == ["ws/model-runner"] * 3
@@ -443,7 +446,7 @@ async def test_cleanup_cancels_a_pending_startup_retry():
 
     task = asyncio.create_task(_never())
     await asyncio.sleep(0)
-    manager = SimpleNamespace(_startup_retry_task=task)
+    manager = SimpleNamespace(_startup_retry_task=task, app_claims=None)
     manager.cancel_startup_retry = lambda: AppsManager.cancel_startup_retry(manager)
 
     worker = BioEngineWorker.__new__(BioEngineWorker)
