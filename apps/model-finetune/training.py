@@ -3300,7 +3300,9 @@ def materialize_pairs(
 ) -> Dict[str, Any]:
     """Write (image, instance-label) arrays to per-split TIFFs, drop empty-label
     pairs, split train/val when val is not supplied, and clamp the patch shape to
-    the smallest image so training never requests a crop larger than an image.
+    the smallest TRAINING image so training never requests a crop larger than one. A
+    validation image has no say: one of 100 x 100 made a whole training use crops of
+    that size. Where it is smaller than the patch, the loader pads it.
 
     IGNORE MASKS. A label that carries one (:func:`ignore_mask_of`, set by
     `rasterize_geojson` for a payload with regions) puts the whole run in ignore
@@ -3391,18 +3393,15 @@ def materialize_pairs(
         return imgs, lbls, igns
 
     train_imgs, train_lbls, train_igns = dump("train", train)
+    # The size of the image AS WRITTEN: read off the raw array, a channel-first
+    # (C, H, W) image clamped the patch to C pixels.
+    ph = tuple(min(p, *sides) for p, sides in zip(patch_shape, zip(*image_sizes)))
     val_imgs, val_lbls, val_igns = dump("val", val)
     manifest = ignore_manifest_path(session_id)
     if with_ignore:
         manifest.write_text(json.dumps({"train": train_igns, "val": val_igns}))
     elif manifest.exists():
         manifest.unlink()
-
-    # The size of the image AS WRITTEN: read off the raw array, a channel-first
-    # (C, H, W) image clamped the patch to C pixels.
-    min_h = min(h for h, _ in image_sizes)
-    min_w = min(w for _, w in image_sizes)
-    ph = (min(patch_shape[0], min_h), min(patch_shape[1], min_w))
 
     prepared = {
         "train_images": train_imgs,

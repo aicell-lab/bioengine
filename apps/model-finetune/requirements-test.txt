@@ -4,3 +4,8 @@
 # named: the image's own version is the one production runs.
 imageio>=2.37.0
 tifffile
+# test_micro_sam_crops.py: the loader and label transform that micro-SAM builds on, with the
+# torchvision for the CPU build of torch. micro-SAM itself needs a font library of the
+# system that the test image does not have; one test, which compares the two, is skipped.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch-em==0.11.2
