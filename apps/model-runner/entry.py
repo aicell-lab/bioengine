@@ -2406,6 +2406,16 @@ class EntryDeployment:
         except OSError as e:
             logger.debug(f"could not mark env {env_name} complete: {e}")
 
+    def _building_mark(self, env_name: str) -> Path:
+        """Exists from before a build starts until it has finished.
+
+        Beside the environments, not inside: conda refuses a prefix that is
+        already there. What a cancelled build or a killed replica leaves can
+        hold ``bioimageio`` and still lack the model's own packages, so without
+        this it would pass for an environment from before the marker existed.
+        """
+        return self._conda_root_dir() / f".building-{env_name}"
+
     async def _mamba_env_exists(self, env_name: str, env_vars: Dict[str, str]) -> bool:
         """True only for a *complete* env — one whose build finished.
 
@@ -2430,6 +2440,11 @@ class EntryDeployment:
         if (env_dir / self._ENV_COMPLETE_MARKER).exists():
             return True
         if not env_dir.is_dir():
+            return False
+        if self._building_mark(env_name).exists():
+            logger.warning(
+                f"♻️ The build of conda env {env_name} did not finish — rebuilding"
+            )
             return False
         conda_bin = resolve_conda_binary()
         if conda_bin is None:
@@ -2525,6 +2540,9 @@ class EntryDeployment:
             tmp.write(yaml_bytes)
             tmp_path = tmp.name
         try:
+            building = self._building_mark(env_name)
+            building.parent.mkdir(parents=True, exist_ok=True)
+            building.touch()
             # Reached only when ``_mamba_env_exists`` said no, so any directory
             # still sitting here is a failed build — clear it so mamba starts
             # from scratch rather than layering onto a partial prefix.
@@ -2557,8 +2575,8 @@ class EntryDeployment:
                     _, stderr = await proc.communicate()
                 except asyncio.CancelledError:
                     # Stop the build and everything it started before its folder
-                    # is removed. The half-built environment has no marker, so
-                    # the next test discards it and starts again.
+                    # is removed. The mark of an unfinished build stays, so the
+                    # next test discards the half-built environment.
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
                     await proc.wait()
@@ -2577,6 +2595,7 @@ class EntryDeployment:
                     env_name=env_name,
                 )
             self._mark_env_complete(env_name)
+            building.unlink(missing_ok=True)
             logger.info(f"✅ Built conda env for {wf!r}: {env_name}")
         finally:
             try:

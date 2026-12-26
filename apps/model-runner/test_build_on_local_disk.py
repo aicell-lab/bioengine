@@ -7,6 +7,7 @@ meson and make see source files from the future ("Clock skew detected").
 
 import asyncio
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -153,6 +154,18 @@ def test_the_conda_build_uses_it(disks, monkeypatch):
     assert list(local.iterdir()) == []
 
 
+def _record_spawns(monkeypatch):
+    """The processes that have really been started, as the code got them."""
+    started, real = [], asyncio.create_subprocess_exec
+
+    async def spawn(*args, **kw):
+        started.append(await real(*args, **kw))
+        return started[-1]
+
+    monkeypatch.setattr(entry.asyncio, "create_subprocess_exec", spawn)
+    return started
+
+
 def test_a_cancelled_build_is_stopped_before_its_folder_goes(
     disks, monkeypatch, tmp_path
 ):
@@ -175,14 +188,7 @@ def test_a_cancelled_build_is_stopped_before_its_folder_goes(
         except FileNotFoundError:
             return "gone"
 
-    started = []
-    real_spawn = asyncio.create_subprocess_exec
-
-    async def spawn(*args, **kw):
-        started.append(await real_spawn(*args, **kw))
-        return started[0]
-
-    monkeypatch.setattr(entry.asyncio, "create_subprocess_exec", spawn)
+    started = _record_spawns(monkeypatch)
 
     async def go():
         env = inst._mamba_env_vars()
@@ -200,6 +206,55 @@ def test_a_cancelled_build_is_stopped_before_its_folder_goes(
     time.sleep(0.2)
     assert {running(p) for p in pids.read_text().split()} <= {"gone", "Z"}
     assert list(local.iterdir()) == [] and marked == []
+
+
+@pytest.mark.parametrize("end", ["cancelled", "killed", "failed", "finished"])
+def test_only_a_finished_build_is_taken_as_complete(disks, monkeypatch, tmp_path, end):
+    """pip installs ``bioimageio.core`` before the packages that need it. A build
+    that ends right after it leaves an environment that answers the old probe
+    ("bioimageio is inside") and lacks the model's own packages."""
+    _free(monkeypatch, 60)
+    conda = tmp_path / "conda"
+    last = {"failed": "exit 1", "finished": "exit 0"}.get(end, "sleep 60")
+    conda.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = run ] && exit 0\n'  # the probe: bioimageio is found inside
+        '[ "$2" = create ] || exit 0\n'
+        'mkdir -p "$CONDA_ENVS_PATH/e/bin" && touch "$CONDA_ENVS_PATH/e/bin/bioimageio"\n'
+        f"{last}\n"
+    )
+    conda.chmod(0o755)
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: str(conda))
+    inst = object.__new__(_ENTRY)
+    env = inst._mamba_env_vars()
+    inside = Path(env["CONDA_ENVS_PATH"]) / "e" / "bin" / "bioimageio"
+    started = _record_spawns(monkeypatch)
+
+    async def go():
+        task = asyncio.create_task(inst._mamba_env_create("e", b"", env))
+        while not (started and inside.exists()):
+            await asyncio.sleep(0.02)
+        if end == "cancelled":
+            task.cancel()
+        if end != "killed":  # there, none of the replica's code runs any more
+            await asyncio.gather(task, return_exceptions=True)
+        fresh = object.__new__(_ENTRY)  # as a new replica sees it
+        answer = await fresh._mamba_env_exists("e", env)
+        if end == "killed":
+            os.killpg(started[0].pid, signal.SIGKILL)
+            await asyncio.gather(task, return_exceptions=True)
+        return answer
+
+    assert asyncio.run(go()) is (end == "finished")
+    assert inst._building_mark("e").exists() is (end != "finished")
+
+
+def test_an_environment_from_before_the_mark_is_still_accepted(disks, monkeypatch):
+    inst = object.__new__(_ENTRY)
+    env = inst._mamba_env_vars()
+    (Path(env["CONDA_ENVS_PATH"]) / "old").mkdir()
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "true")
+    assert asyncio.run(inst._mamba_env_exists("old", env)) is True
 
 
 def test_the_folder_is_made_and_removed_off_the_event_loop(disks, monkeypatch):
