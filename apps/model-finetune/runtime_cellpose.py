@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 
 import bioengine
 import busy
+import pool_links
 import numpy as np
 
 logger = bioengine.logger
@@ -601,7 +602,8 @@ class CellposeRuntime:
                     raise
                 logger.warning(
                     f"⚠️ Member download attempt {attempt + 1}/"
-                    f"{_MEMBER_DOWNLOAD_ATTEMPTS} failed ({type(e).__name__}: {e}); "
+                    f"{_MEMBER_DOWNLOAD_ATTEMPTS} failed ({type(e).__name__}: "
+                    f"{pool_links.redact(e)}); "
                     f"retrying..."
                 )
                 time.sleep(_MEMBER_DOWNLOAD_BACKOFF_S * 2**attempt)
@@ -633,12 +635,18 @@ class CellposeRuntime:
             except (URLError, OSError) as e:
                 if attempt == _WEIGHTS_PUT_ATTEMPTS - 1:
                     raise
-                reason = f"{type(e).__name__}: {e}"
+                reason = f"{type(e).__name__}: {pool_links.redact(e)}"
             logger.warning(
                 f"⚠️ Weights upload attempt {attempt + 1}/{_WEIGHTS_PUT_ATTEMPTS} "
                 f"failed ({reason}); retrying..."
             )
             time.sleep(_WEIGHTS_PUT_BACKOFF_S * 2**attempt)
+
+    def _send_weights(self, url: str, path: Path) -> None:
+        try:
+            self._upload_weights(url, path)
+        except Exception as e:
+            raise pool_links.failed(url, e, "Sending the weights") from None
 
     def _member_cache_path(self, key: str) -> Path:
         """Where this replica caches the member at pool path ``key``."""
@@ -679,7 +687,10 @@ class CellposeRuntime:
         if cached.exists():
             os.utime(cached)  # mark as most-recently-used for _evict_members
             return cached
-        content = self._download_member(url)
+        try:
+            content = self._download_member(url)
+        except Exception as e:
+            raise pool_links.failed(url, e, f"Fetching member '{key}'") from None
         if expected_sha256 is not None:
             got = hashlib.sha256(content).hexdigest()
             if got.lower() != str(expected_sha256).lower():
@@ -911,7 +922,7 @@ class CellposeRuntime:
             n_bytes = path.stat().st_size
 
             try:
-                await asyncio.to_thread(self._upload_weights, put_url, path)
+                await asyncio.to_thread(self._send_weights, put_url, path)
             finally:
                 path.unlink()
             return {
@@ -1065,7 +1076,7 @@ class CellposeRuntime:
         weights_sha256 = await asyncio.to_thread(pool.sha256_file, ckpt)
         n_bytes = Path(ckpt).stat().st_size
 
-        await asyncio.to_thread(self._upload_weights, weights_put_url, Path(ckpt))
+        await asyncio.to_thread(self._send_weights, weights_put_url, Path(ckpt))
 
         try:
             import importlib.metadata as _im

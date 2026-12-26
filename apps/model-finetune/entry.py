@@ -32,6 +32,7 @@ import httpx
 import ngff_region
 import numpy as np
 import pool_authority
+import pool_links
 import trainers
 import training_switch
 import yaml
@@ -871,6 +872,9 @@ class EntryApp:
         self._http: Optional[httpx.AsyncClient] = None
         self._training_tasks: Dict[str, asyncio.Task] = {}
         self._export_tasks: Dict[str, asyncio.Task] = {}
+        # session_id -> the signed link its starting weights come from. In memory only:
+        # it is the access to the weights and belongs in no record.
+        self._pool_weights_links: Dict[str, str] = {}
         # Bound concurrent GPU fine-tuning. Default 1 serializes training so
         # autoscaled replicas stay free to serve inference during a long run
         # (mirrors model-runner's _env_build_lock); MODEL_FINETUNE_MAX_CONCURRENT_TRAINING
@@ -2438,16 +2442,26 @@ class EntryApp:
                     )
                 resolved["checkpoint_path"] = self._session_checkpoint(resume_id)
             elif init_checkpoint:
-                url = (
-                    init_checkpoint
-                    if init_checkpoint.startswith(("http://", "https://"))
-                    else await self._get_download_url(init_checkpoint)
-                )
-                resp = await self._http_retry("GET", url, timeout=600.0)
-                if resp.status_code != 200:
-                    raise FileNotFoundError(
-                        f"init_checkpoint download failed ({resp.status_code}) for {init_checkpoint}"
+                url = pool_url = self._pool_weights_links.pop(session_id, None)
+                if url is None:
+                    url = (
+                        init_checkpoint
+                        if init_checkpoint.startswith(("http://", "https://"))
+                        else await self._get_download_url(init_checkpoint)
                     )
+                try:
+                    resp = await self._http_retry("GET", url, timeout=600.0)
+                    if resp.status_code != 200:
+                        raise FileNotFoundError(
+                            f"init_checkpoint download failed ({resp.status_code}) "
+                            f"for {pool_links.redact(init_checkpoint)}"
+                        )
+                except Exception as e:
+                    if pool_url is None:
+                        raise
+                    raise pool_links.failed(
+                        pool_url, e, f"Fetching {init_checkpoint}"
+                    ) from None
                 dest = training.session_dir(session_id) / "init_checkpoint.pt"
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 # dest reaches a train worker as the params' checkpoint_path, so a
@@ -2466,6 +2480,8 @@ class EntryApp:
                     # or one the caller passed, is never overridden by it.
                     **_prepared_extras(data),
                     **params,
+                    "init_checkpoint": init_checkpoint
+                    and pool_links.redact(init_checkpoint),
                     "model_type": model_type,
                     "patch_shape": list(data["patch_shape"]),
                     "train_images": data["train_images"],
@@ -2527,7 +2543,7 @@ class EntryApp:
             # can list sessions. The region reader already refuses without
             # quoting the URL. This catches the paths nobody has thought of,
             # which is the only kind that matters for a credential.
-            safe = ngff_region.redact_store_credential(e)
+            safe = pool_links.redact(ngff_region.redact_store_credential(e))
             # THE CONTENTION IS APPENDED, NOT SUBSTITUTED. The underlying error
             # is the diagnostic and a caller needs it; what it does not say, and
             # cannot, is that this run was sharing a worker with another one.
@@ -3727,10 +3743,15 @@ class EntryApp:
                 code=trainers.RefusalCode.FIXED_TILE_SIZE,
             )
 
-        pool_provenance = None
+        pool_provenance = pool_weights = None
         if init_from_pool:
-            init_checkpoint, pool_provenance = await self._resolve_pool_init(
+            pool_weights, pool_provenance = await self._resolve_pool_init(
                 model_type, init_from_pool, pool_token, init_from_pool_version
+            )
+            # What the run record names. The link itself is the access to the weights,
+            # and anyone holding the run id can read the record.
+            init_checkpoint = (
+                f"pool:{init_from_pool}@{pool_provenance.get('community_version')}"
             )
 
         await self._check_runtime_available(model_type)
@@ -3807,9 +3828,12 @@ class EntryApp:
             label=label,
             n_train_inputs=len(train_images),
             resume_session_id=resume_session_id,
-            init_checkpoint=init_checkpoint,
+            # A link given by the caller can be signed as well.
+            init_checkpoint=init_checkpoint and pool_links.redact(init_checkpoint),
             pool_provenance=pool_provenance,
         )
+        if pool_weights:
+            self._pool_weights_links[session_id] = pool_weights
         params = dict(
             # Which trainer's stages run this; `_prepare_training_data` routes on it.
             model_type=model_type,
@@ -5451,7 +5475,7 @@ class EntryApp:
                         f"the index pointer, name the version directly with "
                         f"init_from_pool_version='v1'."
                     )
-            url = await am.get_file(init_from_pool, file_path=cc["path"])
+            url = await pool_links.get(am, init_from_pool, cc["path"])
             provenance = {
                 "pool_artifact_id": init_from_pool,
                 "community_version": cc.get("version"),
@@ -5568,7 +5592,7 @@ class EntryApp:
             except FileNotFoundError:
                 index = None  # uninitialized pool: the first contribution bootstraps it
             async with self._staged(am, pool_artifact_id):
-                w_url = await am.put_file(pool_artifact_id, file_path=paths["weights"])
+                w_url = await pool_links.put(am, pool_artifact_id, paths["weights"])
                 # The checkpoint is torch + a runtime-local file, neither reachable from
                 # the torch-free CPU entry; the GPU runtime inspects it, PUTs the weights
                 # to the presigned URL, and returns the signature + hashes, so nothing
@@ -5814,8 +5838,13 @@ class EntryApp:
                         f"pool '{pool_artifact_id}' has no community checkpoint to evaluate."
                     )
                 weights_rel = cc["path"]
-            w_url = await am.get_file(pool_artifact_id, file_path=weights_rel)
-            content = await self._get_verified(w_url, timeout=600.0)
+            w_url = await pool_links.get(am, pool_artifact_id, weights_rel)
+            try:
+                content = await self._get_verified(w_url, timeout=600.0)
+            except Exception as e:
+                raise pool_links.failed(
+                    w_url, e, f"Fetching the weights of pool '{pool_artifact_id}'"
+                ) from None
         finally:
             try:
                 await asyncio.wait_for(client.disconnect(), timeout=2.0)
@@ -6055,7 +6084,7 @@ class EntryApp:
                 out = []
                 for p in paths:
                     if p not in url_cache:
-                        url_cache[p] = await am.get_file(pool_artifact_id, file_path=p)
+                        url_cache[p] = await pool_links.get(am, pool_artifact_id, p)
                     spec = {"key": p, "url": url_cache[p]}
                     recorded = sha_by_path.get(p)
                     if pool.is_usable_digest(recorded):
@@ -6368,9 +6397,7 @@ class EntryApp:
                 # builds the soup and PUTs it straight to the pool, so the head weights
                 # never traverse the CPU entry.
                 async with self._staged(am, pool_artifact_id):
-                    w_url = await am.put_file(
-                        pool_artifact_id, file_path=paths["weights"]
-                    )
+                    w_url = await pool_links.put(am, pool_artifact_id, paths["weights"])
                     mat = _fold(
                         await runtime.materialize_soup(
                             await _specs(s_paths),

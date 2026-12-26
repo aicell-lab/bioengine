@@ -71,6 +71,8 @@ class _Stub:
     propagate out, and the recorded status is how the test knows it fired.
     """
 
+    _pool_weights_links: dict = {}
+
     def __init__(self):
         self._training_tasks = {}
         # `_run_training` reads this before it prepares, to record whether
