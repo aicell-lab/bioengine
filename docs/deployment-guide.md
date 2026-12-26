@@ -209,18 +209,19 @@ apptainer exec \
 
 ### Restarting after a crash
 
-A single-machine worker runs its own Ray cluster. If that cluster dies, the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and ends with an error, usually after 3 to 5 minutes, or after about one minute if Ray's control store died. Give the container a restart policy, so that it starts again by itself:
+A single-machine worker runs its own Ray cluster. If that cluster dies, the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and ends with an error, usually after 3 to 5 minutes, or after about one minute if Ray's control store died. Let it start again by itself:
 
 ```bash
-docker run -d --restart on-failure --name bioengine-worker ... \
-  ghcr.io/aicell-lab/bioengine-worker:latest \
-  python -m bioengine.worker --mode single-machine --token-file /path/to/token ...
+bioengine worker start --detach --restart -- --mode single-machine ...
 ```
 
-- `--restart` replaces `--rm`; Docker refuses the two together.
-- The worker must find its token without asking, see [Supplying the token](#supplying-the-token).
+- The worker is started again whenever it ends with an error, without a limit. `bioengine worker stop` ends it for good.
+- After a failed start it waits a minute first. A worker that lost its Ray does not: finding that out has taken minutes already. A worker that can never start, for example because its token has expired, therefore tries about 45 times an hour, and each try leaves a file in `~/.bioengine/logs`. Read `bioengine worker logs` to see why, then stop it with `bioengine worker stop`.
+- The container is kept until `bioengine worker stop` removes it, with the token in its settings: anyone who may use Docker on the machine can read it.
+- Docker does not start it again after a reboot. Run `bioengine worker stop` and then the start command.
 - Apps from `--startup-applications` are deployed again. Apps that you deployed by hand are not.
-- `bioengine worker start` sets no restart policy. After such an exit, start the worker again yourself.
+
+With your own `docker run` command, use `--restart on-failure` instead of `--rm`, and `-e BIOENGINE_RESTART_PAUSE=60` for the wait. The worker must find its token without asking, see [Supplying the token](#supplying-the-token).
 
 ### Key parameters
 

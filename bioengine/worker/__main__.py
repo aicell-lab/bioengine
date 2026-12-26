@@ -59,10 +59,46 @@ import os
 import shlex
 import signal
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict
 
 from bioengine.worker import BioEngineWorker
+
+# Seconds to wait after a failed start. ``bioengine worker start --restart`` sets it.
+RESTART_PAUSE_VARIABLE = "BIOENGINE_RESTART_PAUSE"
+# After a longer life the worker is started again without a wait.
+RESTART_PAUSE_LIFE_LIMIT_S = 600
+
+# The signals that asked this process to stop.
+_stop_signals = []
+
+
+def pause_before_restart(started: float) -> None:
+    """Wait before a worker that failed soon after its start is started again.
+
+    Docker makes its own pauses longer only for a container that ends within 10 s. A
+    worker with a bad token lives for 20 s, and came back about 180 times an hour.
+
+    Args:
+        started: When the process started, by ``time.monotonic``
+    """
+    try:
+        pause = float(os.environ.get(RESTART_PAUSE_VARIABLE) or 0)
+    except ValueError:
+        return
+    young = time.monotonic() - started < RESTART_PAUSE_LIFE_LIMIT_S
+    if _stop_signals or not young or not 0 < pause <= 3600:
+        return
+
+    def stop(*_):
+        sys.exit(1)
+
+    # As process 1 of a container, Python ignores SIGTERM unless it is handled.
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    print(f"The worker waits {pause:.0f}s before it is started again.", flush=True)
+    time.sleep(pause)
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -937,6 +973,7 @@ async def main(group_configs):
 
     def _request_shutdown(signame: str) -> None:
         print(f"Received {signame}, initiating graceful worker shutdown...")
+        _stop_signals.append(signame)
         asyncio.create_task(bioengine_worker._stop(blocking=False))
 
     for signame in ("SIGTERM", "SIGINT"):
@@ -960,6 +997,7 @@ if __name__ == "__main__":
 
     Parses command-line arguments, validates configuration, and starts the worker.
     """
+    started = time.monotonic()
     try:
         parser = create_parser()
         group_configs = get_args_by_group(parser)
@@ -981,5 +1019,6 @@ if __name__ == "__main__":
         asyncio.run(main(group_configs))
 
     except Exception as e:
-        print(f"Failed to start BioEngine worker: {e}")
+        print(f"Failed to start BioEngine worker: {e}", flush=True)
+        pause_before_restart(started)
         sys.exit(1)

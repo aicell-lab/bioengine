@@ -1880,10 +1880,11 @@ class BioEngineWorker:
                 self.logger.error(f"Error stopping Ray cluster: {e}")
 
         # Disconnect from the Hypha server
-        if hasattr(self, "_server") and self.server:
+        if getattr(self, "server", None):
             try:
                 self.logger.info("Disconnecting from Hypha server...")
-                await self.server.disconnect()
+                async with asyncio.timeout(_DISCONNECT_TIMEOUT_S):
+                    await self.server.disconnect()
             except Exception as e:
                 self.logger.error(f"Error disconnecting from Hypha server: {e}")
 
