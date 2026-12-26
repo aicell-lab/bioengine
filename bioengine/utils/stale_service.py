@@ -4,6 +4,8 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
+from bioengine.utils.hypha_manager import follow_manager
+
 if TYPE_CHECKING:
     from hypha_rpc.rpc import RemoteService
 
@@ -175,7 +177,11 @@ async def reconnecting_service(
     methods safe to call twice when the first attempt may already have landed —
     for ``public/s3-storage`` that is ``("put_file", "get_file")``, since both
     only mint a presigned URL.
+
+    ``server`` itself also goes on working after a restart of the Hypha server, see
+    ``hypha_manager.py``. Without that, nothing could be resolved again.
     """
+    follow_manager(server)
     proxy = await server.get_service(service_id)
     return ReconnectingService(
         server, service_id, proxy, repeatable=repeatable, logger=logger
