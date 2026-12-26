@@ -9,6 +9,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -94,6 +95,18 @@ def test_what_a_killed_replica_left_is_removed_after_a_day(disks, monkeypatch):
     assert sorted(p.name for p in local.iterdir()) == ["mr-build-new", "x"]
 
 
+def test_an_old_folder_that_vanishes_does_not_decide_where_a_build_goes(
+    disks, monkeypatch
+):
+    """Another build may remove its folder between our listing and our look."""
+    local, _ = disks
+    _free(monkeypatch, 60)
+    real = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda p, x: [p / "mr-build-gone", *real(p, x)])
+    with runtime.local_build_env({}) as env:
+        assert Path(env["TMPDIR"]).parent == local
+
+
 # --- every build uses it -----------------------------------------------------
 
 
@@ -140,6 +153,76 @@ def test_the_conda_build_uses_it(disks, monkeypatch):
     assert list(local.iterdir()) == []
 
 
+def test_a_cancelled_build_is_stopped_before_its_folder_goes(
+    disks, monkeypatch, tmp_path
+):
+    """Real processes: a stand-in conda that starts a child of its own, as pip
+    does. Neither may still run once the folder is gone."""
+    local, _ = disks
+    _free(monkeypatch, 60)
+    pids = tmp_path / "pids"
+    conda = tmp_path / "conda"
+    conda.write_text(f"#!/bin/sh\nsleep 60 &\necho $$ $! > {pids}\nwait\n")
+    conda.chmod(0o755)
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: str(conda))
+    inst = object.__new__(_ENTRY)
+    marked = []
+    inst._mark_env_complete = marked.append
+
+    def running(pid):
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return "gone"
+
+    started = []
+    real_spawn = asyncio.create_subprocess_exec
+
+    async def spawn(*args, **kw):
+        started.append(await real_spawn(*args, **kw))
+        return started[0]
+
+    monkeypatch.setattr(entry.asyncio, "create_subprocess_exec", spawn)
+
+    async def go():
+        env = inst._mamba_env_vars()
+        task = asyncio.create_task(inst._mamba_env_create("e", b"", env))
+        while not (started and pids.exists() and pids.read_text().strip()):
+            await asyncio.sleep(0.02)
+        assert len(list(local.iterdir())) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    begun = time.time()
+    asyncio.run(go())
+    assert time.time() - begun < 30, "it waited for the build instead of stopping it"
+    time.sleep(0.2)
+    assert {running(p) for p in pids.read_text().split()} <= {"gone", "Z"}
+    assert list(local.iterdir()) == [] and marked == []
+
+
+def test_the_folder_is_made_and_removed_off_the_event_loop(disks, monkeypatch):
+    """Removing what a build left can take seconds, and other callers wait on
+    the same loop."""
+    where = []
+
+    class _Watched:
+        def __enter__(self):
+            where.append(threading.current_thread() is threading.main_thread())
+            return {"TMPDIR": "x"}
+
+        def __exit__(self, *exc):
+            where.append(threading.current_thread() is threading.main_thread())
+
+    monkeypatch.setattr(entry, "local_build_env", lambda env: _Watched())
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "true")
+    inst = object.__new__(_ENTRY)
+    inst._mark_env_complete = lambda name: None
+    asyncio.run(inst._mamba_env_create("e", b"", inst._mamba_env_vars()))
+    assert where == [False, False]
+
+
 def test_the_cellpose3_build_uses_it(disks, monkeypatch):
     local, _ = disks
     _free(monkeypatch, 60)
@@ -167,3 +250,39 @@ def test_only_a_build_inside_the_model_test_uses_it(disks, monkeypatch):
     runtime._run_conda(["mamba", "env", "create", "--name=e"], given)
     runtime._run_conda(["mamba", "run", "-n", "e", "bioimageio", "test"], given)
     assert Path(seen[0][1]).parent == local and seen[1][1] == str(shared)
+
+
+def test_the_model_test_runs_its_conda_commands_that_way(disks, monkeypatch, tmp_path):
+    """``_test`` as it is, around a stand-in for bioimageio.core that asks for a
+    build and then for the model's own run."""
+    local, shared = disks
+    _free(monkeypatch, 60)
+    seen = _recorder(monkeypatch)
+
+    def test_description(rdf_path, runtime_env, run_command):
+        run_command(["conda", "env", "create", "--name=e"])
+        run_command(["conda", "run", "-n", "e", "bioimageio", "test"])
+        return types.SimpleNamespace(model_dump=lambda mode: {"status": "passed"})
+
+    core = types.ModuleType("bioimageio.core")
+    core.test_description = test_description
+    tests = types.ModuleType("bioimageio.core._resource_tests")
+    tests.get_conda_env = None
+    core._resource_tests = tests
+    package = types.ModuleType("bioimageio")
+    package.core = core
+    for name, module in (
+        ("bioimageio", package),
+        ("bioimageio.core", core),
+        ("bioimageio.core._resource_tests", tests),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr("importlib.metadata.version", lambda name: "1")
+    monkeypatch.setattr(runtime, "resolve_conda_binary", lambda: "mamba")
+    rdf = tmp_path / "rdf.yaml"
+    rdf.write_text("")
+    inst = object.__new__(_RUNTIME)
+    inst._conda_list = lambda *a: ""
+    assert inst._test(str(rdf), custom_environment=True) == {"status": "passed"}
+    assert [Path(folder).parent == local for _, folder, _ in seen] == [True, False]
+    assert seen[1][1] == str(shared)

@@ -687,8 +687,11 @@ def local_build_env(env: Dict[str, str]) -> Iterator[Dict[str, str]]:
     root, folder = Path(LOCAL_BUILD_ROOT), None
     try:
         for old in root.glob(_BUILD_DIR_PREFIX + "*"):
-            if time.time() - old.stat().st_mtime > 86400:
-                shutil.rmtree(old, ignore_errors=True)
+            # One at a time: another build may just be removing its folder, and
+            # cleaning must never decide where this build goes.
+            with contextlib.suppress(OSError):
+                if time.time() - old.stat().st_mtime > 86400:
+                    shutil.rmtree(old, ignore_errors=True)
         free = shutil.disk_usage(root).free / 1024**3
         if free >= _MIN_LOCAL_FREE_GB:
             folder = tempfile.mkdtemp(prefix=_BUILD_DIR_PREFIX, dir=root)

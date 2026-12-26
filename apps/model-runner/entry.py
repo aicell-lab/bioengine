@@ -20,11 +20,13 @@ Heavier helper modules:
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import random
 import shutil
+import signal
 import time
 import traceback
 import uuid
@@ -2549,8 +2551,18 @@ class EntryDeployment:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=build_env,
+                    start_new_session=True,
                 )
-                _, stderr = await proc.communicate()
+                try:
+                    _, stderr = await proc.communicate()
+                except asyncio.CancelledError:
+                    # Stop the build and everything it started before its folder
+                    # is removed. The half-built environment has no marker, so
+                    # the next test discards it and starts again.
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    await proc.wait()
+                    raise
             finally:
                 await asyncio.to_thread(build.__exit__, None, None, None)
             if proc.returncode != 0:
