@@ -3143,9 +3143,12 @@ class SlurmWorkers:
         pending = view["total"] > 0 or bool(demands)
         if pending:
             await self._check_scale_up()
-        if view.get("incomplete") and demands is None:
-            # Nobody knows whether something waits. So do not end a job because its GPU
-            # draws no power: it may be about to start. An idle one still ends.
+        incomplete = view.get("incomplete") or ()
+        if "actors" in incomplete or (incomplete and demands is None):
+            # A replica that builds its environment already has its node, so Ray has no
+            # request for it. Only the list of actors shows it, and its GPU draws no
+            # power. Without that list do not end a job for a quiet GPU. A job that Ray
+            # reports as idle still ends.
             pending = True
         # Scale-down is checked either way. Pending demand that no permitted worker
         # can satisfy — a request above `max_workers`, or above what one node holds —

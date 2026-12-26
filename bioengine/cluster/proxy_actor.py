@@ -28,6 +28,10 @@ from ray.util.state.exception import RayStateApiException, ServerUnavailable
 
 logger = logging.getLogger("ray")
 
+#: For each of the three lists of what is pending. The worker waits for the whole state of
+#: the cluster no longer than ``CLUSTER_STATE_TIMEOUT_S``, so all three have to fit into it.
+_PENDING_LIST_TIMEOUT_S = 4
+
 #: How many DEAD actors one death-cause query may return. The query is filtered
 #: to dead actors and the result is intersected with this deployment's own
 #: replicas, so this is a safety bound on the response size rather than a tuning
@@ -535,7 +539,11 @@ class BioEngineProxyActor:
     _incomplete_lists = frozenset()
 
     def _list_state(
-        self, resource: StateResource, filters: List[Tuple[str, str, Any]], detail: bool
+        self,
+        resource: StateResource,
+        filters: List[Tuple[str, str, Any]],
+        detail: bool,
+        timeout: int = DEFAULT_RPC_TIMEOUT,
     ) -> Tuple[List[Any], bool]:
         """Records from Ray's state API, and whether they are all there are.
 
@@ -548,7 +556,7 @@ class BioEngineProxyActor:
                 resource=resource,
                 options=ListApiOptions(
                     limit=DEFAULT_LIMIT,
-                    timeout=DEFAULT_RPC_TIMEOUT,
+                    timeout=timeout,
                     filters=filters,
                     detail=detail,
                     explain=False,
@@ -572,7 +580,9 @@ class BioEngineProxyActor:
         ``_incomplete_lists`` has the name of a list that is not complete.
         """
         try:
-            records, complete = self._list_state(resource, filters, detail=True)
+            records, complete = self._list_state(
+                resource, filters, detail=True, timeout=_PENDING_LIST_TIMEOUT_S
+            )
             why = "Ray has dropped some of its records"
         except Exception as exc:
             records, complete, why = [], False, repr(exc)

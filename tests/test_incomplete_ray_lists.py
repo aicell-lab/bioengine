@@ -17,6 +17,7 @@ from ray.util.state.exception import RayStateApiException, ServerUnavailable
 
 from bioengine.cluster import proxy_actor as module
 from bioengine.cluster.ray_cluster import RayCluster
+from bioengine.utils.network import CLUSTER_STATE_TIMEOUT_S
 
 ProxyActor = module.BioEngineProxyActor.__ray_metadata__.modified_class
 MISSING = RayStateApiException("Failed to retrieve all 44 tasks from the cluster")
@@ -103,16 +104,19 @@ def _cluster(**slurm):
     return cluster
 
 
-async def test_a_failed_look_for_other_workers_does_not_stop_scaling():
+async def test_a_failed_look_for_other_workers_does_not_stop_scaling(caplog):
     cluster = _cluster()
     cluster._publish_host_census.side_effect = OSError("disk full")
-    await cluster.monitor_cluster()
-    cluster.slurm_workers.check_scaling.assert_awaited_once()
+    with caplog.at_level(logging.WARNING, logger="test.incomplete"):
+        for _ in range(3):
+            await cluster.monitor_cluster()
+    assert cluster.slurm_workers.check_scaling.await_count == 3
+    assert len(caplog.records) == 1
 
 
-def test_a_real_ray_that_has_dropped_tasks():
-    """With today's Ray: it does raise, and the state of the cluster comes all the same,
-    with the requests that wait for a node."""
+def test_a_worker_with_a_real_ray_that_has_dropped_tasks_goes_on_scaling():
+    """The whole way: from Ray's records over the state of the cluster and the monitoring
+    step to the decision. Then the same with a dashboard that does not answer."""
     root = Path(__file__).parents[1]
     env = {
         k: v for k, v in os.environ.items() if not k.startswith(("BIOENGINE_", "RAY_"))
@@ -129,7 +133,15 @@ def test_a_real_ray_that_has_dropped_tasks():
         )
     answer = [x for x in run.stdout.splitlines() if x.startswith("ANSWER ")]
     assert answer, run.stderr[-3000:]
-    error, incomplete, demands = json.loads(answer[0][7:])
-    assert "data truncation" in error
-    assert incomplete == ["tasks"]
-    assert demands == 3
+    answer = json.loads(answer[0][7:])
+    assert "data truncation" in answer["ray says"]
+    dropped, silent = answer["dropped"], answer["silent"]
+    assert dropped["failed"] is None
+    assert dropped["incomplete"] == ["tasks"]
+    assert dropped["demands"] == 3  # Tasks that wait for a GPU are not lost.
+    assert dropped["decided"] == ["up", ["down", False]]
+
+    assert answer["dashboards"] >= 1 and silent["failed"] is None
+    assert silent["incomplete"] == ["actors", "jobs", "tasks"]
+    assert silent["decided"] == ["up", ["down", False]]
+    assert silent["seconds"] < CLUSTER_STATE_TIMEOUT_S

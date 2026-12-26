@@ -448,7 +448,18 @@ async def test_no_job_ends_for_a_quiet_gpu_while_nobody_knows_what_is_pending():
     assert worker.calls == [("down", False)]
 
 
-async def test_an_incomplete_list_changes_nothing_if_ray_has_no_request_to_place():
+@pytest.mark.parametrize("demands", [[], None])
+async def test_no_job_ends_for_a_quiet_gpu_without_the_list_of_actors(demands):
+    """A replica that builds its environment holds its GPU, so Ray has no request to place
+    for it (``demands`` is empty). Only the list of actors shows it."""
+    more = {} if demands is None else {"demands": demands}
+    worker = _Dispatcher(0, incomplete=["actors", "tasks"], **more)
+    await SlurmWorkers.check_scaling(worker)
+    assert worker.calls == [("down", False)]
+
+
+async def test_missing_tasks_change_nothing_if_ray_has_no_request_to_place():
+    """Or a cluster that has dropped tasks once would keep every quiet GPU."""
     worker = _Dispatcher(0, incomplete=["tasks"], demands=[])
     await SlurmWorkers.check_scaling(worker)
     assert worker.calls == [("down", True)]
