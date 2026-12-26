@@ -87,7 +87,7 @@
 <header>
   <div>
     <h1>Cell Tracker</h1>
-    <div class="sub">Segment with a BioImage Model Zoo model, then link the cells over time with TrackMate's tracking algorithms.<br><span id="versions">page 1.5.0</span></div>
+    <div class="sub">Segment with a BioImage Model Zoo model, then link the cells over time with TrackMate's tracking algorithms.<br><span id="versions">page 1.5.1</span></div>
   </div>
   <div class="spacer"></div>
   <div id="statusLine"><span class="dot" id="statusDot"></span><span id="status">Starting…</span></div>
@@ -259,7 +259,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 let server = null, svc = null;
-const PAGE_VERSION = "1.5.0"; // equals manifest.yaml version (tested)
+const PAGE_VERSION = "1.5.1"; // equals manifest.yaml version (tested)
 let anyZoo = false;           // the service takes any zoo model and a Model Runner service id (1.3.0+)
 let files = [];               // File objects, sorted by name
 let job = null;               // current completed job record

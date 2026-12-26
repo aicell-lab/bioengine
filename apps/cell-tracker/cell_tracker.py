@@ -1014,7 +1014,15 @@ class CellTracker:
                     )
                     j["frames_segmented"] += 1
 
-            await asyncio.gather(*(one(i) for i in range(n)))
+            frames = [asyncio.ensure_future(one(i)) for i in range(n)]
+            try:
+                await asyncio.gather(*frames)
+            finally:
+                # gather leaves the other frames running when one fails; a failed run
+                # must stop calling the Model Runner
+                for f in frames:
+                    f.cancel()
+                await asyncio.gather(*frames, return_exceptions=True)
 
             # ---- link the cells over time (TrackMate's LAP / Kalman trackers),
             # in this replica: a worker thread, so the event loop stays free

@@ -234,6 +234,7 @@ def spec_from_rdf(model_id: str, rdf: Dict[str, Any]) -> Dict[str, Any]:
         "kind": kind,
         "label": str(rdf.get("name") or model_id)[:80],
         "axes": [a["name"] for a in ia],
+        "output_axes": [a["name"] for a in oa],
         "dtype": idtype,
         "derived": True,
     }
@@ -427,6 +428,10 @@ def output_to_labels(
     if isinstance(model_id, dict):
         model_id = spec.get("name") or spec.get("label") or "model"
     a = np.asarray(value)
+    axes = spec.get("output_axes")
+    if axes and a.ndim == len(axes):  # the model's own axis order -> (..., y, x)
+        yx = [axes.index("y"), axes.index("x")]
+        a = a.transpose([i for i in range(a.ndim) if i not in yx] + yx)
     h, w = shape
     if spec["kind"] == "probability":
         a = np.squeeze(a)
@@ -1453,7 +1458,9 @@ async def segment_frame(
         key = spec["output"] if spec["output"] in res else next(iter(res))
         val = res[key]
         res = None
-        n = int(np.prod(next(iter(inputs.values())).shape[-2:]))
+        sent = next(iter(inputs.values()))
+        axes = list(spec.get("axes") or ["batch", "channel", "y", "x"])
+        n = int(sent.shape[axes.index("y")] * sent.shape[axes.index("x")])
         cap = 2 * n * 8 + 2**20  # two float64 channels of the padded frame + header
         if isinstance(val, str):
             val = await loop.run_in_executor(None, fetch_npy, val, allowed_host, cap)
