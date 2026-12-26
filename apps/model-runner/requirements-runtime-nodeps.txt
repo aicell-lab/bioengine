@@ -1,0 +1,17 @@
+# Installed WITHOUT dependencies (pip install --no-deps --target) into an overlay
+# directory on the shared HOME, and put on PYTHONPATH for inference children that
+# run in the DEFAULT environment only. Built by RuntimeDeployment on first use;
+# see runtime.py _ensure_nodeps_overlay.
+#
+# Only for packages whose DECLARED dependencies cannot be resolved against
+# requirements-runtime.txt, but whose imported code path needs nothing the
+# runtime does not already have. Each line needs a measurement that says so.
+#
+# empanada-dl: imported by stupendous-sheep (MitoNet 2D, architecture
+# infer_2d.py -> empanada.models.quantization). Every 0.1.x release declares
+# numpy==1.22, which conflicts with numpy==1.26.4 here and has no Python 3.11
+# wheel, so a normal resolve fails. empanada.models imports only torch and
+# numpy. Measured 2026-12-15 (row 1651): with this overlay, bioimageio.core
+# 0.11.0 / torch 2.7.1 reproduce the model's declared test output bit-exactly
+# (34 objects, 0 mismatched elements).
+empanada-dl==0.1.7

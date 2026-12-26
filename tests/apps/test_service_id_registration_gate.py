@@ -554,6 +554,7 @@ async def test_a_successor_that_never_registers_cannot_pin_a_serving_app_at_fals
     old._register_services = _register
     await old._maintenance_tick()
     assert actor.get_service_registration(APP_ID) is True
+    server.probes = 0  # of the confirmation after the registration
 
     _construct_proxy(monkeypatch, _ActorHandle(actor), replica_tag="new")
     # Asserted mid-way: without the claim actually landing there is no

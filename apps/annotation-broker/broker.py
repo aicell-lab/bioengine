@@ -30,6 +30,7 @@ from hypha_rpc import connect_to_server
 from pydantic import Field
 
 import broker_core as core
+from pending_images import PendingImages
 
 logger = bioengine.logger
 
@@ -39,6 +40,11 @@ COLLECTION_ID = "bioimage-io/colab-annotations"
 # app restarts.
 STATE_ROOT = Path.home() / "annotation_broker"
 MANIFEST_CACHE_TTL_S = 60.0
+
+#: While somebody waits for an image, the dataset's image list is read again at
+#: most this often. The page that waits and the page that uploads both ask every
+#: few seconds, and one read is several calls to the artifact manager.
+PENDING_CHECK_S = 5.0
 
 #: How long the public gallery may reuse one dataset's name and description.
 #: The gallery is an anonymous read whose cost was one uncached artifact read
@@ -123,6 +129,10 @@ class _ReconnectingService:
         self._resolve = resolve
         self._svc = None
 
+    def forget(self) -> None:
+        """Resolve the service again at the next call."""
+        self._svc = None
+
     async def _service(self):
         if self._svc is None:
             self._svc = await self._resolve()
@@ -140,7 +150,7 @@ class _ReconnectingService:
                     f"annotation-broker: artifact-manager.{name} failed at send time "
                     f"({exc}); re-resolving the service and retrying once"
                 )
-                self._svc = None
+                self.forget()
                 svc = await self._service()
                 return await getattr(svc, name)(*args, **kwargs)
 
@@ -194,16 +204,41 @@ class AnnotationBroker:
         # read per dataset between them rather than K. Same shape as
         # `_image_manifest_locks`, and the reason is the same.
         self._public_card_locks: Dict[str, asyncio.Lock] = {}
+        # One lock per (dataset, label) around the examples.json read-modify-write.
+        # Enough because the broker runs exactly one replica (max_replicas: 1);
+        # without it two managers marking at once could both read 2 and write 3.
+        self._label_example_locks: Dict[tuple, asyncio.Lock] = {}
         self._image_manifest_locks: Dict[str, asyncio.Lock] = {}
+        # Images in a folder mounted in a provider's browser, not uploaded yet.
+        # In memory: right only because one replica serves everybody.
+        self._pending = PendingImages()
+        # dataset -> when its image list was last read for a waiting image
+        self._pending_checked: Dict[str, float] = {}
 
     @bioengine.async_init
     async def _connect(self) -> None:
-        self._hypha = await connect_to_server(
-            {"server_url": SERVER_URL, "token": self._hypha_token}
-        )
+        self._hypha = await self._open_connection()
         self._am = _ReconnectingService(self._resolve_artifact_manager)
         self._http = httpx.AsyncClient(timeout=60.0)
         logger.info(f"annotation-broker connected to Hypha server at {SERVER_URL}")
+
+    async def _open_connection(self):
+        """Connect to Hypha, with a connection that survives a restart of the server.
+
+        The library connects again by itself then. But its calls go on to the manager
+        of the old server, and the artifact manager has a new address too. Both calls
+        time out, which is no send failure, so nothing here would look again.
+        """
+        server = await connect_to_server(
+            {"server_url": SERVER_URL, "token": self._hypha_token}
+        )
+        try:
+            from bioengine.utils.hypha_manager import follow_manager
+        except ImportError:
+            return server  # An older worker: the health check replaces this replica.
+        follow_manager(server)
+        server.rpc.on("manager_refreshed", lambda _event: self._am.forget())
+        return server
 
     async def _resolve_artifact_manager(self):
         """Rebuild the Hypha connection too if the socket itself is gone."""
@@ -213,9 +248,7 @@ class AnnotationBroker:
             if not _is_send_failure(exc):
                 raise
             logger.warning(f"annotation-broker: reconnecting to {SERVER_URL} ({exc})")
-            self._hypha = await connect_to_server(
-                {"server_url": SERVER_URL, "token": self._hypha_token}
-            )
+            self._hypha = await self._open_connection()
             return await self._hypha.get_service("public/artifact-manager")
 
     @bioengine.health_check
@@ -804,6 +837,23 @@ class AnnotationBroker:
         self._image_manifest_cache[artifact_id] = (time.time(), entries)
         return entries
 
+    async def _manifest_while_waiting(
+        self, artifact_id: str, stem: str
+    ) -> Dict[str, Dict[str, Any]]:
+        """The image list, new enough to see *stem* soon after it has arrived."""
+        cached = self._image_manifest_cache.get(artifact_id)
+        now = time.time()
+        if cached is not None and (
+            now - self._pending_checked.get(artifact_id, 0.0) < PENDING_CHECK_S
+            or (
+                stem in cached[1]
+                and core.is_cache_fresh(cached[0], ttl_s=MANIFEST_CACHE_TTL_S)
+            )
+        ):
+            return cached[1]
+        self._pending_checked[artifact_id] = now
+        return await self._image_manifest(artifact_id, require_stem=stem)
+
     async def _image_entry(self, artifact_id: str, stem: str) -> Dict[str, Any]:
         entries = await self._image_manifest(artifact_id, require_stem=stem)
         entry = entries.get(stem)
@@ -896,6 +946,20 @@ class AnnotationBroker:
                 )
                 await self._am.remove_file(artifact_id=artifact_id, file_path=missing)
                 prunes += 1
+
+    def _write_roles(
+        self, artifact_id: str, meta: Dict[str, Any], managers_before: List[Any]
+    ) -> Dict[str, Any]:
+        """Store a record whose roles were changed.
+
+        If somebody is no longer a manager, the lists of waiting images are
+        dropped: that person's page could not take its own back any more. The
+        pages of the others send theirs again with their next call.
+        """
+        meta = core.write_metadata(meta, root=STATE_ROOT)
+        if any(m not in (meta.get("managers") or []) for m in managers_before):
+            self._pending.forget_dataset(artifact_id)
+        return meta
 
     async def _apply_permissions(self, artifact_id: str, meta: Dict[str, Any]) -> None:
         """Mirror broker-metadata roles into the Hypha ACL.
@@ -1730,6 +1794,27 @@ class AnnotationBroker:
                 "Only managers or the annotation's author may delete an annotation."
             )
         base = f"{core.label_folder(label)}/{user_folder}/{stem}-{timestamp}"
+        # An example pointing at this save would keep one of the label's 3
+        # slots and serve annotators a pair that no longer exists. Unmark it
+        # BEFORE removing the files: if the examples cannot be read, the delete
+        # is refused with nothing changed, rather than leaving a dangling
+        # pointer behind a delete that succeeded.
+        unmarked = False
+        if core.is_safe_path_component(
+            user_folder
+        ) and not core.stem_can_aim_a_storage_key(stem):
+            async with self._label_example_lock(artifact_id, label):
+                current = await self._read_label_examples_for_write(artifact_id, label)
+                if current is not None:
+                    doc, unmarked = core.remove_label_example(current, f"{base}.png")
+                    if unmarked:
+
+                        async def _write_examples():
+                            await self._write_json_file(
+                                artifact_id, core.label_examples_path(label), doc
+                            )
+
+                        await self._ensure_staged(artifact_id, _write_examples)
         removed = []
         for ext in ("png", "geojson"):
             path = f"{base}.{ext}"
@@ -1747,7 +1832,7 @@ class AnnotationBroker:
         if not removed:
             raise ValueError(f"No annotation files found for {base}.*")
         await self._apply_permissions(artifact_id, meta)
-        return {"deleted": removed}
+        return {"deleted": removed, "unmarked_example": unmarked}
 
     @bioengine.method(context=True)
     async def delete_label(
@@ -1849,6 +1934,7 @@ class AnnotationBroker:
         changes returns the metadata without touching the artifact."""
         artifact_id = self._canonical_id(artifact_id)
         meta, _caller, caller_role = self._require_role(context, artifact_id, "manager")
+        managers_before = list(meta.get("managers") or [])
         # Omitted optional params arrive as pydantic FieldInfo (truthy!), not
         # None — the classic bioengine decorator trap. Normalize by type.
         add = add if isinstance(add, list) else []
@@ -1891,7 +1977,7 @@ class AnnotationBroker:
 
         if not changed:
             return meta
-        meta = core.write_metadata(meta, root=STATE_ROOT)
+        meta = self._write_roles(artifact_id, meta, managers_before)
         await self._apply_permissions(artifact_id, meta)
         return meta
 
@@ -1948,6 +2034,7 @@ class AnnotationBroker:
         remove the manager role (either direction)."""
         artifact_id = self._canonical_id(artifact_id)
         meta, _caller, caller_role = self._require_role(context, artifact_id, "manager")
+        managers_before = list(meta.get("managers") or [])
         if role not in core.ROLE_LIST_KEYS:
             raise ValueError(
                 f"Invalid role '{role}'; expected 'manager' or 'annotator'."
@@ -1959,7 +2046,7 @@ class AnnotationBroker:
 
         core.set_user_role(meta, user, role)
         core.remove_access_request(meta, user)
-        meta = core.write_metadata(meta, root=STATE_ROOT)
+        meta = self._write_roles(artifact_id, meta, managers_before)
         await self._apply_permissions(artifact_id, meta)
         return meta
 
@@ -1974,12 +2061,13 @@ class AnnotationBroker:
         owner may remove a manager."""
         artifact_id = self._canonical_id(artifact_id)
         meta, _caller, caller_role = self._require_role(context, artifact_id, "manager")
+        managers_before = list(meta.get("managers") or [])
         target_role = core.resolve_role(meta, user.get("id"), user.get("email"))
         if caller_role != "owner" and target_role == "manager":
             raise PermissionError("Only the dataset owner may remove a manager.")
 
         core.remove_user_role(meta, user)
-        meta = core.write_metadata(meta, root=STATE_ROOT)
+        meta = self._write_roles(artifact_id, meta, managers_before)
         await self._apply_permissions(artifact_id, meta)
         return meta
 
@@ -3839,6 +3927,351 @@ class AnnotationBroker:
         return meta
 
     @bioengine.method(context=True)
+    async def update_label_description(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        name: str = Field(..., description="Name of an existing label."),
+        description: str = Field(
+            ..., description="New human-readable description (may be empty)."
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Change an existing label's description (manager or owner).
+
+        Updates BOTH places the description lives: the broker record's
+        ``labels`` entry (what ``get_dataset`` and ``get_dataset_index`` serve)
+        and ``label_<name>/metadata.json`` (what ``create_label`` wrote). The
+        file keeps its ``created_at`` and gains ``updated_at``. Refuses an
+        unknown label with ``unknown_label`` rather than creating it."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "manager")
+        self._require_label(meta, name)
+
+        def _set(record):
+            core.set_label_description(record, name, description)
+            return record
+
+        meta = core.update_metadata(artifact_id, _set, root=STATE_ROOT)
+
+        async def _put_label_metadata():
+            path = core.label_metadata_path(name)
+            current = await self._read_json_file(artifact_id, path, None)
+            doc = dict(current) if isinstance(current, dict) else {"name": name}
+            doc["name"] = name
+            doc["description"] = description
+            doc["updated_at"] = core.now_iso()
+            await self._write_json_file(artifact_id, path, doc)
+
+        await self._ensure_staged(artifact_id, _put_label_metadata)
+        return meta
+
+    @bioengine.method(context=True)
+    async def set_label_colour(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        name: str = Field(..., description="Name of an existing label."),
+        colour: Optional[str] = Field(
+            None,
+            description="'#rrggbb', or null to go back to the colour of the palette.",
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Set the colour everybody sees for a label by default (manager or owner).
+
+        Kept on the label's entry in the broker record, which ``get_dataset``
+        and ``get_dataset_index`` serve. A person can still pick another colour
+        for their own screen; that never reaches the broker."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "manager")
+        self._require_label(meta, name)
+
+        def _set(record):
+            return core.set_label_colour(record, name, colour)
+
+        return core.update_metadata(artifact_id, _set, root=STATE_ROOT)
+
+    @bioengine.method(context=True)
+    async def sync_pending_images(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        provider_id: str = Field(
+            ...,
+            description="A random id the page makes once, 8 to 64 of [A-Za-z0-9_-].",
+        ),
+        stems: Optional[List[str]] = Field(
+            None,
+            description=(
+                "Names (without extension) of the images in the mounted folder "
+                "that are not uploaded. Replaces the last list. Null: no change, "
+                "still here. Empty: the folder is unmounted."
+            ),
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Say which images wait in a folder mounted in this page, and learn
+        which of them somebody has asked for (manager or owner).
+
+        Called every few seconds while the folder is mounted. Without a call for
+        two minutes the images show as not connected. ``requested`` only ever holds
+        names this page has listed. ``resend`` true: the broker does not know
+        this page (it was restarted), so the next call has to carry the list.
+
+        Nothing is written into the dataset. The page uploads a requested image
+        the way it uploads any other.
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        _meta, caller, _role = self._require_role(context, artifact_id, "manager")
+        user = str(caller["id"] or caller["email"])
+        resend = self._pending.sync(artifact_id, user, provider_id, stems, time.time())
+        waiting = self._pending.open_requests(artifact_id, time.time())
+        if waiting:
+            self._pending.arrived(
+                artifact_id,
+                await self._manifest_while_waiting(artifact_id, waiting[0]),
+            )
+        return {
+            "requested": self._pending.requested_of(
+                artifact_id, user, provider_id, time.time()
+            ),
+            "resend": resend,
+        }
+
+    @bioengine.method(context=True)
+    async def request_pending_image(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        image_stem: str = Field(..., description="Name of a waiting image."),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Ask the provider's page to upload one image that waits in its mounted
+        folder (annotator or above).
+
+        Returns ``{"state": "uploaded" | "pending", "online"}``. Poll
+        ``get_image_url`` until its ``kind`` is no longer ``pending``. A request
+        is passed on for two minutes; asking again keeps it alive. Refused for a
+        name no page has listed, and when the caller waits for too many already.
+        """
+        artifact_id = self._canonical_id(artifact_id)
+        _meta, caller, _role = self._require_role(context, artifact_id, "annotator")
+        manifest = await self._manifest_while_waiting(artifact_id, image_stem)
+        self._pending.arrived(artifact_id, manifest)
+        if image_stem in manifest:
+            return {"state": "uploaded", "online": True}
+        user = str(caller["id"] or caller["email"])
+        online = self._pending.request(artifact_id, user, image_stem, time.time())
+        return {"state": "pending", "online": online}
+
+    def _label_example_lock(self, artifact_id: str, label: str) -> asyncio.Lock:
+        key = (artifact_id, label)
+        lock = self._label_example_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._label_example_locks[key] = lock
+        return lock
+
+    async def _read_label_examples_for_write(self, artifact_id: str, label: str) -> Any:
+        """The current ``examples.json`` of *label*, or ``None`` when it does
+        not exist -- and a REFUSAL when the answer is not known.
+
+        `_read_json_file` returns its default both for an absent file and for a
+        read that failed, so a read-modify-write built on it alone would turn
+        one failed read into "no examples" and overwrite the real list. The
+        listing tells the two apart, and only a COMPLETE listing without the
+        file counts as "absent"; an incomplete one refuses.
+        """
+        # ALL pages: `list_files` answers one page (1000 by default), and a
+        # label folder holds one directory per annotator, so a single call
+        # could miss examples.json and this would overwrite the real list.
+        entries, complete = await self._list_files_all(
+            artifact_id, core.label_folder(label)
+        )
+        names = {e.get("name") if isinstance(e, dict) else str(e) for e in entries}
+        if "examples.json" not in names:
+            if not complete:
+                raise RuntimeError(
+                    f"Could not list the whole folder of label '{label}', so its "
+                    "examples are not known and nothing was changed. Retry."
+                )
+            return None
+        doc = await self._read_json_file(
+            artifact_id, core.label_examples_path(label), _UNREADABLE
+        )
+        if doc is _UNREADABLE:
+            raise RuntimeError(
+                f"The examples of label '{label}' exist but could not be read, so "
+                "nothing was changed. Retry."
+            )
+        return doc
+
+    def _example_target(self, user_folder: Any, stem: Any, timestamp: Any) -> None:
+        if not core.is_safe_path_component(user_folder):
+            raise ValueError(f"Invalid annotator folder {user_folder!r}.")
+        if core.stem_can_aim_a_storage_key(stem):
+            raise ValueError(
+                f"{core.REFUSED_UNKNOWN_IMAGE_STEM}: Invalid image stem {stem!r}."
+            )
+        if not isinstance(timestamp, str) or not core.is_valid_timestamp(timestamp):
+            raise ValueError(
+                f"Invalid timestamp {timestamp!r}; expected YYYYMMDD-HHMMSS."
+            )
+
+    @bioengine.method(context=True)
+    async def mark_label_example(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        label: str = Field(..., description="Label the annotation belongs to."),
+        user_folder: str = Field(
+            ..., description="Annotator folder of the save, e.g. 'user-github-12345'."
+        ),
+        stem: str = Field(..., description="Image stem the annotation belongs to."),
+        timestamp: str = Field(
+            ..., description="Timestamp of the save pair (YYYYMMDD-HHMMSS)."
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Mark one saved annotation (its png + geojson pair) as an EXAMPLE of
+        *label* (manager or owner). At most 3 per label: a fourth is refused
+        with ``too_many_examples``. The pair must exist, or the call is
+        refused with ``annotation_not_found``. Marking an already-marked pair
+        changes nothing and reports ``added: false``. No annotation file is
+        written; only ``label_<label>/examples.json``."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, caller, _role = self._require_role(context, artifact_id, "manager")
+        self._require_label(meta, label)
+        self._example_target(user_folder, stem, timestamp)
+        entry = core.example_entry(
+            label, user_folder, stem, timestamp, caller.get("id") or caller.get("email")
+        )
+
+        # The pair has to be there: an example pointing at nothing would show
+        # annotators a broken image, and the caller would not find out.
+        # ALL pages: an annotator folder holds two files per save, so an
+        # active annotator passes one 1000-entry page within 500 saves, and a
+        # pair past it would be refused as absent.
+        listing, complete = await self._list_files_all(
+            artifact_id, f"{core.label_folder(label)}/{user_folder}"
+        )
+        present = {e.get("name") if isinstance(e, dict) else str(e) for e in listing}
+        wanted = {f"{stem}-{timestamp}.png", f"{stem}-{timestamp}.geojson"}
+        if not wanted <= present:
+            if not complete:
+                raise RuntimeError(
+                    "Could not list the whole annotator folder, so the "
+                    "annotation could not be checked and nothing was marked. "
+                    "Retry."
+                )
+            raise ValueError(
+                f"{core.REFUSED_ANNOTATION_NOT_FOUND}: no saved annotation "
+                f"{stem}-{timestamp} (png and geojson) for label '{label}' in "
+                f"'{user_folder}'."
+            )
+
+        async with self._label_example_lock(artifact_id, label):
+            current = await self._read_label_examples_for_write(artifact_id, label)
+            doc, added = core.add_label_example(current, entry)
+            if added:
+
+                async def _write():
+                    await self._write_json_file(
+                        artifact_id, core.label_examples_path(label), doc
+                    )
+
+                await self._ensure_staged(artifact_id, _write)
+        return {
+            "added": added,
+            "examples": [
+                core.public_example_view(e, with_location=True) for e in doc["examples"]
+            ],
+        }
+
+    @bioengine.method(context=True)
+    async def unmark_label_example(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        label: str = Field(..., description="Label the example belongs to."),
+        user_folder: str = Field(..., description="Annotator folder of the save."),
+        stem: str = Field(..., description="Image stem of the example."),
+        timestamp: str = Field(
+            ..., description="Timestamp of the save pair (YYYYMMDD-HHMMSS)."
+        ),
+        context=None,
+    ) -> Dict[str, Any]:
+        """Stop using one saved annotation as an example of *label* (manager
+        or owner). Removes the pointer from ``examples.json`` and touches no
+        annotation file. Unmarking something that is not marked changes
+        nothing and reports ``removed: false``."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "manager")
+        self._require_label(meta, label)
+        self._example_target(user_folder, stem, timestamp)
+        png = core.example_entry(label, user_folder, stem, timestamp, None)["png"]
+
+        async with self._label_example_lock(artifact_id, label):
+            current = await self._read_label_examples_for_write(artifact_id, label)
+            doc, removed = core.remove_label_example(current, png)
+            if removed:
+
+                async def _write():
+                    await self._write_json_file(
+                        artifact_id, core.label_examples_path(label), doc
+                    )
+
+                await self._ensure_staged(artifact_id, _write)
+        return {
+            "removed": removed,
+            "examples": [
+                core.public_example_view(e, with_location=True) for e in doc["examples"]
+            ],
+        }
+
+    @bioengine.method(context=True)
+    async def get_label_example_urls(
+        self,
+        artifact_id: str = Field(..., description="Dataset artifact id."),
+        label: str = Field(..., description="Label whose examples to fetch."),
+        context=None,
+    ) -> List[Dict[str, Any]]:
+        """Presigned GET URLs for every example of *label* (at most 3), for
+        the annotation page's "what this label looks like" panel. Annotator or
+        above: a read URL names the annotator's folder in its key, which a
+        public visitor is not shown."""
+        artifact_id = self._canonical_id(artifact_id)
+        meta, _caller, _role = self._require_role(context, artifact_id, "annotator")
+        self._require_label(meta, label)
+        doc = await self._read_json_file(
+            artifact_id, core.label_examples_path(label), None
+        )
+        out = []
+        for e in core.parse_label_examples(doc):
+            view = core.public_example_view(e, with_location=True)
+            view["png_read_url"] = await self._am.get_file(
+                artifact_id=artifact_id, file_path=e["png"], stage=True
+            )
+            view["geojson_read_url"] = await self._am.get_file(
+                artifact_id=artifact_id, file_path=e["geojson"], stage=True
+            )
+            out.append(view)
+        return out
+
+    async def _label_examples_by_name(
+        self, artifact_id: str, label_names: List[str], *, with_location: bool
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Each label's examples, read concurrently. A label whose file is
+        absent or unreadable has none, so the index still renders."""
+
+        async def _one(name: str):
+            doc = await self._read_json_file(
+                artifact_id, core.label_examples_path(name), None
+            )
+            return name, [
+                core.public_example_view(e, with_location=with_location)
+                for e in core.parse_label_examples(doc)
+            ]
+
+        pairs = await asyncio.gather(*(_one(n) for n in label_names))
+        return dict(pairs)
+
+    @bioengine.method(context=True)
     async def get_dataset_index(
         self,
         artifact_id: str = Field(..., description="Dataset artifact id."),
@@ -3964,13 +4397,36 @@ class AnnotationBroker:
                         stem: {"latest_ts": pairs[stem]["timestamp"]} for stem in pairs
                     }
 
-        return {
+        # Each label's EXAMPLES (pointers only; URLs via get_label_example_urls),
+        # so the page can show them and leave them out of that label's
+        # progress. One small read per label, concurrent.
+        label_list = [dict(l) for l in meta.get("labels", []) or []]
+        examples = await self._label_examples_by_name(
+            artifact_id,
+            [l["name"] for l in label_list if l.get("name")],
+            with_location=core.role_at_least(role, "annotator"),
+        )
+        for l in label_list:
+            l["examples"] = examples.get(l.get("name"), [])
+
+        # Apart from `images` on purpose: splits, training, counts and progress
+        # all read that list as "these files are here". A name can say something
+        # about its content and the provider has not uploaded it, so a public
+        # visitor is told how many there are and no more.
+        pending = self._pending.listed(artifact_id, manifest, time.time())
+        payload = {
             "images": images,
             "embeddings": embeddings,
-            "labels": meta.get("labels", []),
+            "labels": label_list,
             "my_annotations": my_annotations,
             "role": role,
+            "pending_count": len(pending),
         }
+        if core.role_at_least(role, "annotator"):
+            payload["pending_images"] = [
+                {"stem": stem, "online": pending[stem]} for stem in sorted(pending)
+            ]
+        return payload
 
     @bioengine.method(context=True)
     async def get_my_annotation_url(
@@ -4059,11 +4515,22 @@ class AnnotationBroker:
 
         For a remote source any credential is spliced in **here**, after the
         role check, and never stored in the artifact (design §12).
+
+        A third shape, for annotators and above (0.15.0): ``{"stem", "kind":
+        "pending", "online"}`` for an image in a folder mounted in the
+        provider's browser. See ``request_pending_image``. Anybody else gets
+        the same error as for a name that does not exist.
         """
         artifact_id = self._canonical_id(artifact_id)
-        meta, _caller, _role = await self._authorise_image(
+        meta, _caller, role = await self._authorise_image(
             context, artifact_id, image_stem, screening_token, "public"
         )
+        if core.role_at_least(role, "annotator"):
+            online = self._pending.online(artifact_id, image_stem, time.time())
+            if online is not None and image_stem not in (
+                await self._manifest_while_waiting(artifact_id, image_stem)
+            ):
+                return {"stem": image_stem, "kind": "pending", "online": online}
         entry = await self._image_entry(artifact_id, image_stem)
 
         if not core.image_entry_is_local(entry):
@@ -4589,5 +5056,7 @@ class AnnotationBroker:
         deleted = core.delete_metadata(artifact_id, root=STATE_ROOT)
         self._manifest_name_cache.pop(artifact_id, None)
         self._image_manifest_cache.pop(artifact_id, None)
+        self._pending.forget_dataset(artifact_id)
+        self._pending_checked.pop(artifact_id, None)
         self._image_manifest_locks.pop(artifact_id, None)
         return {"deleted": deleted}

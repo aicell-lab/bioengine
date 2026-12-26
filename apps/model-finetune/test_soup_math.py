@@ -12,6 +12,7 @@ regression guard for that — it fails if the members outlive the call.
 
 from __future__ import annotations
 
+import ast
 import gc
 import pathlib
 import weakref
@@ -454,20 +455,22 @@ def test_base_is_required_so_a_caller_cannot_default_into_averaging() -> None:
 def test_the_declared_non_learned_set_is_what_the_model_registers() -> None:
     """One declaration, not two.
 
-    cellpose_model.py registers these by iterating pool.NON_WEIGHT_PARAMS, so a
-    non-learned Parameter cannot be added to the architecture without also being
-    excluded from the soup. This asserts the registration site still reads the
-    declaration rather than naming fields literally — the drift this guards is a
-    future edit that hardcodes a third name in one place only.
+    cellpose_model.py is copied into every exported package, where ``pool`` does not
+    exist, so it names the parameters itself. This holds its list equal to the one
+    the merge excludes: a name added in one place only fails here.
     """
     src = pathlib.Path(__file__).with_name("cellpose_model.py").read_text()
+    (names,) = [
+        ast.literal_eval(node.value)
+        for node in ast.parse(src).body
+        if isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", None) == "NON_WEIGHT_PARAMS"
+    ]
 
-    assert "for _name in sorted(pool.NON_WEIGHT_PARAMS):" in src
-    # Control: the literal per-field registration must be gone, or the loop could
-    # have been added beside it and the two would drift exactly as before.
-    assert "self.net.diam_labels = nn.Parameter" not in src
-    assert "self.net.diam_mean = nn.Parameter" not in src
-    assert pool.NON_WEIGHT_PARAMS == frozenset({"diam_labels", "diam_mean"})
+    assert frozenset(names) == pool.NON_WEIGHT_PARAMS
+    # Control: the model registers what that list names, and nothing beside it.
+    assert "for _name in NON_WEIGHT_PARAMS:" in src
+    assert src.count("nn.Parameter(") == 1
 
 
 def test_the_published_digest_is_the_same_for_two_merges_of_the_same_members() -> None:

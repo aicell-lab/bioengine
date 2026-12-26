@@ -3,15 +3,19 @@ import hashlib
 import logging
 import math
 import os
+import re
 import subprocess
 import tempfile
 import time
+import weakref
+from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Union
 
 import ray
 
 from bioengine import __version__
+from bioengine.cluster.job_memory import ray_memory_of_job
 from bioengine.utils import create_logger
 
 # A GPU drawing at least this much is doing real work by the same rule HPC sites
@@ -30,6 +34,74 @@ SLURM_JOB_NAME_FILE = ".bioengine_slurm_job_name"
 # answer within this is reported as unmeasurable, never as idle.
 GPU_PROBE_TIMEOUT_SECONDS = 30
 
+# Ray Serve's per-replica request counter, as exported by each node's own
+# metrics agent. It is CUMULATIVE, which is the property this signal is chosen
+# for: a request that starts and finishes between two sampling turns still
+# leaves the count higher than it was, whereas an instantaneous GPU power
+# reading misses it entirely. The series carries a ``replica`` label that is
+# byte-equal to ``ReplicaDetails.replica_id``, which is how a count is
+# attributed to the node Serve says the replica runs on.
+#
+# It rises only when a request ENDS, so it cannot show one that is still running.
+# That is asked of the replica itself, see ``_serve_request_running``.
+#
+# ``ray_serve_replica_processing_queries`` is NOT used for either. It is a gauge,
+# so a short call slips past it, and it does not show a long one reliably: Ray
+# exports it only about every 10 s and it is absent from the endpoint in between
+# (measured on Ray 2.55.1: present in 4 of 36 one-second scrapes of a running call).
+SERVE_REQUEST_COUNTER_METRIC = "ray_serve_deployment_request_counter_total"
+
+# Upper bound for one node-local read of that counter. Shorter than the GPU
+# probe: this is an HTTP GET against a loopback port on the node itself, with no
+# driver call behind it. A node that cannot answer in this window is reported as
+# unmeasurable, never as idle.
+SERVE_COUNTER_PROBE_TIMEOUT_SECONDS = 15
+
+# Waits after a job that SLURM refused: 1, 2, 4, 8 minutes, then 10 each time.
+# A refusal is forgotten when 10 more minutes pass without another attempt.
+REFUSAL_WAIT_SECONDS = 60
+REFUSAL_WAIT_MAX_SECONDS = 600
+
+# States of a job that has ended or is ending. It holds nothing worth waiting for.
+ENDED_JOB_STATES = frozenset(
+    "BOOT_FAIL CANCELLED COMPLETED COMPLETING DEADLINE FAILED NODE_FAIL "
+    "OUT_OF_MEMORY REVOKED SPECIAL_EXIT TIMEOUT".split()
+)
+
+# SLURM's own texts for "nobody answered". They say nothing about the account.
+SLURM_IS_SILENT = (
+    "Unable to contact slurm controller",
+    "Socket timed out",
+    "Zero Bytes",
+)
+
+
+def slurm_error_reason(stderr: str) -> Optional[str]:
+    """The reason in SLURM's own words, or None if the text is not SLURM's.
+
+    The status of the worker is readable by its users, and an error text can name an
+    account or a path. The part after these two prefixes is a fixed text of the SLURM
+    library, so it is the only part that is passed on.
+    """
+    match = re.search(
+        r"(?:Batch job submission failed|slurm_load_jobs error): *([^\n]+)",
+        stderr or "",
+    )
+    return match.group(1).strip()[:200] if match else None
+
+
+# How long a job may run without joining Ray before it is given up. Joining takes
+# about 20 s with the container image on disk; a first pull of it takes minutes.
+WORKER_JOIN_LIMIT_SECONDS = 900
+
+# A job that is given up is cancelled again until SLURM answers. The breaks add up
+# to 10 minutes, which covers a restart of the SLURM controller.
+CANCEL_ATTEMPTS = 21
+CANCEL_RETRY_SECONDS = 30
+
+# Ray namespace Serve creates its replica actors in.
+SERVE_ACTOR_NAMESPACE = "serve"
+
 # Longest the GPU-churn brake will hold a scale-up back. The brake exists because
 # a request that has already been satisfied and then released as never-used says
 # nothing about whether satisfying it again will help, so asking SLURM at full
@@ -39,6 +111,261 @@ GPU_PROBE_TIMEOUT_SECONDS = 30
 # must still get a GPU. One hour bounds the wait for that caller while cutting
 # an unbounded loop to a handful of submissions.
 GPU_CHURN_BACKOFF_MAX_SECONDS = 3600
+
+# How often the per-job power sampler reads ``nvidia-smi``. A site that reaps on
+# a moving average of power sees every second of a short call, so the sampler
+# has to see it too: one reading per 60 s monitoring turn misses a call that
+# starts and ends between two turns. Five seconds keeps the cost negligible (one
+# ``nvidia-smi`` per GPU job every 5 s) while a call of a few seconds still moves
+# the average.
+GPU_POWER_SAMPLE_INTERVAL_SECONDS = 5.0
+
+# A sampler whose newest reading is older than this is not describing the GPU
+# any more (the thread died, ``nvidia-smi`` hangs), so its node is unmeasurable.
+GPU_POWER_SAMPLE_STALE_SECONDS = 60.0
+
+
+def update_power_ema(
+    ema: Optional[float], sample: float, dt: float, tau: float
+) -> float:
+    """Advance an exponential moving average of power by one reading.
+
+    The weight depends on the time since the previous reading, not on a fixed
+    per-sample factor, so the average decays at the same rate however irregular
+    the sampling is: ``tau`` is the time constant in seconds, and after ``tau``
+    seconds at a new constant power the average has covered 63% of the step.
+    The first reading seeds the average.
+    """
+    if ema is None:
+        return float(sample)
+    alpha = 1.0 - math.exp(-max(dt, 0.0) / tau)
+    return ema + alpha * (float(sample) - ema)
+
+
+def project_power_ema(ema: float, latest: float, horizon: float, tau: float) -> float:
+    """Where the average will be ``horizon`` seconds from now if power stays at ``latest``.
+
+    The worker cannot release a node instantly -- it drains, cancels, and waits
+    for the next monitoring turn first -- so comparing the average as it is NOW
+    against a site's floor answers too late. Projecting over that lead time
+    answers the question that matters: will the average still be above the floor
+    by the time the node is actually gone?
+    """
+    return latest + (ema - latest) * math.exp(-max(horizon, 0.0) / tau)
+
+
+class GpuPowerSampler:
+    """Ray actor that keeps a moving average of the power of the GPUs in one job.
+
+    It runs inside the worker job, pinned there by the job's
+    ``slurm_job_id:<id>`` resource, so ``nvidia-smi`` sees only the devices
+    SLURM's gres cgroup gave this allocation. A daemon thread samples every
+    ``interval`` seconds; ``read`` returns a snapshot. It books no CPU, so a
+    node whose CPUs are fully reserved still gets measured.
+    """
+
+    def __init__(self, interval: float, tau: float):
+        import threading
+
+        self.interval = float(interval)
+        self.tau = float(tau)
+        self.started = time.time()
+        self.ema: Dict[str, float] = {}
+        self.latest: Dict[str, float] = {}
+        self.samples = 0
+        self.last_sample_time: Optional[float] = None
+        self.last_error: Optional[str] = None
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                output = subprocess.run(
+                    [
+                        "nvidia-smi",
+                        "--query-gpu=index,power.draw",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=True,
+                ).stdout
+                self.ingest(output, time.time())
+            except Exception as e:  # keep sampling; ``read`` reports the error
+                with self._lock:
+                    self.last_error = f"{type(e).__name__}: {e}"
+            time.sleep(self.interval)
+
+    def ingest(self, output: str, now: float) -> None:
+        """Fold one ``nvidia-smi`` reading into the averages."""
+        readings = {}
+        for line in output.strip().splitlines():
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) != 2:
+                continue
+            try:
+                readings[fields[0]] = float(fields[1])
+            except ValueError:
+                # MIG instances report "[N/A]"; such a GPU is simply not measured.
+                continue
+        with self._lock:
+            if not readings:
+                self.last_error = f"no usable power reading: {output.strip()!r}"
+                return
+            dt = 0.0 if self.last_sample_time is None else now - self.last_sample_time
+            for gpu, watts in readings.items():
+                self.ema[gpu] = update_power_ema(self.ema.get(gpu), watts, dt, self.tau)
+                self.latest[gpu] = watts
+            self.samples += 1
+            self.last_sample_time = now
+            self.last_error = None
+
+    def read(self) -> Dict[str, Any]:
+        with self._lock:
+            # The age is computed here, on the sampler's own clock, so a clock
+            # offset between the head and the worker node cannot make a live
+            # sampler look stale or a dead one look fresh.
+            sample_age = (
+                None
+                if self.last_sample_time is None
+                else time.time() - self.last_sample_time
+            )
+            return {
+                "ema": dict(self.ema),
+                "latest": dict(self.latest),
+                "samples": self.samples,
+                "sample_age": sample_age,
+                "error": self.last_error,
+            }
+
+
+# Root of each worker job's Ray temp dir; the job id is appended. Shared by the
+# job script and the scoped stop below, which finds a job's processes by it.
+RAY_JOB_TEMP_ROOT = "/tmp/ray-"
+
+# Job-script fragment that gives each worker job its own Ray ports and temp dir.
+# A GPU node on an HPC site usually runs several jobs at once -- several of this
+# worker's own 1-GPU jobs, or other users' Ray -- and they share one network
+# namespace and one /tmp. `ray start` binds some agent ports at FIXED defaults
+# (the dashboard agent's HTTP port is 52365), so the second raylet on a node
+# failed with "bind: Address already in use" and the job ended within a minute.
+# Measured on a SLURM site: two of this worker's jobs on one node, the second
+# exiting after 38 s. Each port is drawn at random and checked free on this
+# node; the temp dir is per job so two raylets never share a session directory.
+# Plain bash on purpose: it runs on the compute node before the container.
+RAY_PORT_SELECTION = r"""
+RAY_PORTS_TAKEN=" "
+RAY_NODE_IP=$(hostname -i 2>/dev/null | awk '{print $1}')
+for RAY_PORT_NAME in NODE_MANAGER OBJECT_MANAGER DASHBOARD_AGENT_LISTEN DASHBOARD_AGENT_GRPC RUNTIME_ENV_AGENT METRICS_EXPORT; do
+    RAY_PORT=""
+    for RAY_PORT_TRY in $(seq 1 200); do
+        # Below Linux's default ephemeral range (32768-60999), where an outbound
+        # connection's source port would be invisible to the probe below.
+        RAY_CANDIDATE=$(( 20000 + RANDOM % 12000 ))
+        case "$RAY_PORTS_TAKEN" in *" $RAY_CANDIDATE "*) continue ;; esac
+        # A connect that succeeds means something already listens there. Ray
+        # binds some listeners to the node IP only, so probe that too.
+        if ! (exec 3<>"/dev/tcp/127.0.0.1/$RAY_CANDIDATE") 2>/dev/null \
+            && { [ -z "$RAY_NODE_IP" ] || ! (exec 3<>"/dev/tcp/$RAY_NODE_IP/$RAY_CANDIDATE") 2>/dev/null; }; then
+            RAY_PORT=$RAY_CANDIDATE
+            break
+        fi
+    done
+    if [ -z "$RAY_PORT" ]; then
+        echo "Could not find a free port for Ray's $RAY_PORT_NAME on $(hostname)" >&2
+        exit 1
+    fi
+    RAY_PORTS_TAKEN="$RAY_PORTS_TAKEN$RAY_PORT "
+    eval "RAY_${RAY_PORT_NAME}_PORT=$RAY_PORT"
+done
+RAY_TEMP_DIR="/tmp/ray-$SLURM_JOB_ID"
+mkdir -p "$RAY_TEMP_DIR"
+# Removed however the job ends short of SIGKILL: it holds the job's pip
+# runtime environments, which can be gigabytes.
+trap 'rm -rf "$RAY_TEMP_DIR"' EXIT
+trap 'exit 143' TERM
+echo "Ray ports:$RAY_PORTS_TAKEN temp dir: $RAY_TEMP_DIR"
+""".strip()
+
+
+# Stops only the Ray processes of ONE worker job, found by that job's temp dir
+# in their command line. `ray stop` takes no selector and kills every Ray
+# process the user owns on the node; two worker jobs of one user on one node
+# share the PID namespace, so it killed the neighbour job's raylet and the
+# replica on it. Runs detached, after a short pause, so the task that starts it
+# can return before its own process is stopped with the rest of the job.
+# It does not end the job: `ray start --block` names the temp dir without the
+# trailing slash and is left alone. `_close_worker` cancels the job right after,
+# and must keep doing so, or the job would hold its node until its time limit.
+SCOPED_RAY_STOP = r"""
+import os, signal, sys, time
+marker = sys.argv[1]
+time.sleep(float(sys.argv[2]) if len(sys.argv) > 2 else 1.0)
+me = os.getpid()
+
+def targets():
+    found = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            continue
+        if marker in cmd:
+            found.append(int(pid))
+    return found
+
+for sig, wait in ((signal.SIGTERM, 10.0), (signal.SIGKILL, 2.0)):
+    pids = targets()
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+    deadline = time.time() + wait
+    while time.time() < deadline and targets():
+        time.sleep(0.2)
+""".strip()
+
+
+def scoped_ray_stop_argv(
+    job_id: str, python: str = "python", delay: float = 1.0
+) -> List[str]:
+    """Command that stops the Ray processes of worker job ``job_id`` only."""
+    return [python, "-c", SCOPED_RAY_STOP, f"{RAY_JOB_TEMP_ROOT}{job_id}/", str(delay)]
+
+
+def _choose_unused(
+    unused: Iterable[str],
+    empty: Sequence[str],
+    released: Set[str],
+    allowance: float,
+    worker_nodes: Dict[str, dict],
+) -> Set[str]:
+    """Which of the ``unused`` nodes may go, if ``allowance`` is not enough for all.
+
+    A node at the site's deadline is in ``released`` already and counts first: the
+    site ends it whatever this worker wants to keep. Then come the nodes that hold
+    nothing, and only then those with a replica nobody uses, because that replica
+    has to start again elsewhere. ``empty`` are nodes the caller is about to close
+    for holding nothing, in its order; they need not be in ``unused``.
+    """
+
+    def holds_something(node_id: str) -> bool:
+        node = worker_nodes[node_id]
+        return bool(node.get("used_cpu") or node.get("used_gpu"))
+
+    chosen = set(released)
+    for node_id in [*empty, *sorted(unused, key=holds_something)]:
+        if len(chosen) >= allowance:
+            break
+        chosen.add(node_id)
+    return chosen & set(unused)
 
 
 class SlurmWorkers:
@@ -87,6 +414,12 @@ class SlurmWorkers:
         scale_down_threshold_seconds: int = 300,  # 5 minutes of idleness before scale down
         grace_period: int = 60,  # Grace period for job cancellation
         enable_gpu_churn_brake: bool = False,  # OFF: see _note_gpu_release
+        gpu_min_power_watts: Optional[float] = None,  # OFF: no site power policy
+        gpu_power_ema_seconds: float = 300.0,
+        gpu_power_grace_seconds: float = 3600.0,
+        max_pending_workers: int = 4,
+        slurm_accounts: Optional[List[str]] = None,
+        account_overflow_after_seconds: int = 1800,
         # Logger configuration
         log_file: Optional[Union[str, Path]] = None,
         debug: bool = False,
@@ -139,6 +472,41 @@ class SlurmWorkers:
                 With this off the scaler's submit decisions are the ones it made
                 before the brake existed; ``test_the_disarmed_brake_changes_no_submit_decision``
                 is what holds that true.
+            gpu_min_power_watts: Opt-in site power policy. Set it on a cluster
+                that cancels GPU jobs whose moving-average power per GPU falls
+                below a floor (NSC Berzelius documents 100 W). When set, a GPU
+                job is released by the worker BEFORE the site would cancel it:
+                each job gets a sampler that averages power every few seconds,
+                and the job is judged by its weakest GPU. Utilization above 0
+                no longer counts as busy, because a site reaping on power does
+                not count it either. Unset (the default) keeps the
+                instantaneous rule and changes nothing.
+            gpu_power_ema_seconds: Time constant of that moving average, in
+                seconds. Sites do not always publish theirs; a SHORTER value
+                makes the worker release earlier, which is the safe direction.
+            gpu_power_grace_seconds: How long after a job starts the site
+                leaves it alone (NSC: one hour). Before this the worker
+                releases a low-power job only after
+                ``scale_down_threshold_seconds``; from shortly before it on,
+                at once, since the site may cancel the job at any check.
+            max_pending_workers: Most worker jobs submitted and not yet joined
+                to Ray at any one time. The scaler submits one job per pending
+                resource request, in parallel, up to this many, so a round that
+                needs eight GPUs waits in the queue once rather than eight times
+                in a row. Every pending job counts toward a site's queue limits,
+                so keep it at or below the share the account may hold pending.
+                With several ``slurm_accounts`` it bounds each account: a job
+                waiting past ``account_overflow_after_seconds`` stays queued
+                and no longer holds a slot, so the next account can take as
+                many again.
+            slurm_accounts: Ordered SLURM accounts to submit worker jobs under.
+                Each job goes to the first one, unless a job on that account has
+                been pending longer than ``account_overflow_after_seconds``, in
+                which case it goes to the next, and so on. Unset: the account
+                is whatever ``further_slurm_args`` says, as before. Must not be
+                combined with an ``--account``/``-A`` in ``further_slurm_args``.
+            account_overflow_after_seconds: How long a job may wait on one
+                account before new jobs spill over to the next.
             log_file: Optional log file to write logs to
             debug: Enable debug logging
 
@@ -215,13 +583,75 @@ class SlurmWorkers:
         self.grace_period = grace_period
         self.enable_gpu_churn_brake = bool(enable_gpu_churn_brake)
 
+        # Site power policy (opt-in). See ``_find_power_policy_nodes``.
+        if gpu_min_power_watts is not None and gpu_min_power_watts <= 0:
+            raise ValueError(
+                f"gpu_min_power_watts must be positive (got: {gpu_min_power_watts!r})"
+            )
+        if gpu_power_ema_seconds <= 0:
+            raise ValueError(
+                f"gpu_power_ema_seconds must be positive (got: {gpu_power_ema_seconds!r})"
+            )
+        if gpu_power_grace_seconds < 0:
+            raise ValueError(
+                "gpu_power_grace_seconds must not be negative "
+                f"(got: {gpu_power_grace_seconds!r})"
+            )
+        self.gpu_min_power_watts = (
+            float(gpu_min_power_watts) if gpu_min_power_watts is not None else None
+        )
+        self.gpu_power_ema_seconds = float(gpu_power_ema_seconds)
+        self.gpu_power_grace_seconds = float(gpu_power_grace_seconds)
+        #: node_id -> (slurm job id, sampler actor handle)
+        self.gpu_power_samplers = {}
+        #: node_id -> wall-clock time the power average was first seen low
+        self.gpu_power_low_since = {}
+        #: node_id -> first time the node was seen, the age fallback when
+        #: ``squeue`` cannot report the job's elapsed time
+        self.gpu_node_first_seen = {}
+        if max_pending_workers < 1:
+            raise ValueError(
+                f"max_pending_workers must be at least 1 (got: {max_pending_workers!r})"
+            )
+        self.max_pending_workers = int(max_pending_workers)
+        self.slurm_accounts = [a for a in (slurm_accounts or []) if a]
+        if self.slurm_accounts and any(
+            token == "-A" or token.startswith(("--account", "-A"))
+            for token in self.further_slurm_args
+        ):
+            raise ValueError(
+                "slurm_accounts and an --account/-A in further_slurm_args both "
+                "choose the account; set only one of them"
+            )
+        if account_overflow_after_seconds < 0:
+            raise ValueError(
+                "account_overflow_after_seconds must not be negative "
+                f"(got: {account_overflow_after_seconds!r})"
+            )
+        self.account_overflow_after = int(account_overflow_after_seconds)
+        #: slurm job id -> the account it was submitted under (``slurm_accounts``)
+        self.submitted_accounts = {}
+
         # Initialize state variables
         self.last_scale_up_time = 0
         self.last_scale_down_check = 0
         self.last_gpu_sample_time = 0
         self.gpu_idle_since = {}
-        self.worker_creation_task = None
+        #: worker jobs being started: submitted, or about to be, and not yet
+        #: joined to Ray. Several run at once, up to ``max_pending_workers``.
+        self.worker_creation_tasks = set()
+        # What the job of each of these tasks asks for.
+        self.creation_shapes = weakref.WeakKeyDictionary()
         self.worker_deletion_tasks = {}
+
+        #: Ray node id -> the cumulative Serve request count last read from the
+        #: replicas on that node. Deliberately NOT cleared when sampling skips a
+        #: turn, unlike ``gpu_idle_since``: the counter is cumulative, so a
+        #: request served during an unobserved interval still shows up in the
+        #: next reading. That is the whole reason this signal exists -- an
+        #: instantaneous GPU sample cannot see a call that began and ended
+        #: between two turns, and a cumulative counter can.
+        self.serve_requests_seen = {}
 
         # GPU-churn brake. A replica that is deployed and never called keeps a
         # GPU requested, so the request is pending the instant the GPU-idle
@@ -240,6 +670,10 @@ class SlurmWorkers:
         self.shape_backoff_until = {}
         #: shape -> whether this brake has already been announced at INFO.
         self.shape_backoff_logged = {}
+
+        # Jobs that SLURM refused, by (account, shape). The key None is for a SLURM
+        # that did not answer, which holds back every job.
+        self.refusals: Dict[Optional[tuple], Dict[str, Any]] = {}
 
     @staticmethod
     def _derive_job_name(worker_workspace_dir: Union[str, Path]) -> str:
@@ -327,6 +761,7 @@ class SlurmWorkers:
         mem_in_gb_per_cpu: int,
         time_limit: str,
         further_slurm_args: List[str],
+        replica_memory: int = 0,
     ) -> str:
         # Ray reports resources as floats; sbatch directives need integers.
         num_gpus = int(num_gpus)
@@ -344,6 +779,7 @@ class SlurmWorkers:
             mem_in_gb_per_cpu: Memory (GB) to allocate per CPU
             time_limit: SLURM job time limit (HH:MM:SS format)
             further_slurm_args: Additional SLURM arguments to include
+            replica_memory: Bytes the replica needs that this job is for
 
         Returns:
             Path to the created temporary batch script file
@@ -363,7 +799,9 @@ class SlurmWorkers:
                 '"$CONTAINER_CMD" exec',
                 "--nv",
                 "--cleanenv",
-                "--env=SLURM_JOB_ID='${SLURM_JOB_ID}'",
+                # In double quotes, or the container gets the text ${SLURM_JOB_ID},
+                # which apptainer expands to nothing.
+                '--env=SLURM_JOB_ID="${SLURM_JOB_ID}"',
                 # Without this, Ray's runtime_env pip step resolves against the
                 # submitting user's ~/.local and skips as "already satisfied"
                 # packages the replica cannot import — its HOME is rebound per
@@ -385,12 +823,25 @@ class SlurmWorkers:
             # Define the Ray worker command that will run inside the container and add it to the command.
             # RAY_RESOURCES is assembled by the job script so it can include the
             # node's real VRAM (see vram_detection below).
+            replicas, object_store = ray_memory_of_job(
+                num_cpus * mem_in_gb_per_cpu * 1024**3, replica_memory
+            )
             ray_worker_cmd = (
                 "ray start "
                 f"--address={self.ray_cluster.address} "
                 f"--num-cpus={num_cpus} "
                 f"--num-gpus={num_gpus} "
+                f"--memory={replicas} "
+                f"--object-store-memory={object_store} "
                 '--resources="$RAY_RESOURCES" '
+                # Per-job ports and temp dir, chosen by RAY_PORT_SELECTION.
+                '--node-manager-port="$RAY_NODE_MANAGER_PORT" '
+                '--object-manager-port="$RAY_OBJECT_MANAGER_PORT" '
+                '--dashboard-agent-listen-port="$RAY_DASHBOARD_AGENT_LISTEN_PORT" '
+                '--dashboard-agent-grpc-port="$RAY_DASHBOARD_AGENT_GRPC_PORT" '
+                '--runtime-env-agent-port="$RAY_RUNTIME_ENV_AGENT_PORT" '
+                '--metrics-export-port="$RAY_METRICS_EXPORT_PORT" '
+                '--temp-dir="$RAY_TEMP_DIR" '
                 "--block"
             )
             # Example: ray start --address='10.81.254.11:6379' --num-cpus=8 --num-gpus=1 --resources='{"slurm_job_id:12345": 1, "VRAM_MB": 40960}' --block
@@ -450,6 +901,8 @@ class SlurmWorkers:
 
             {vram_detection}
 
+            {RAY_PORT_SELECTION}
+
             # Print some diagnostic information
             echo "Host: $(hostname)"
             echo "Date: $(date)"
@@ -495,7 +948,8 @@ class SlurmWorkers:
             {apptainer_cmd}
 
             # Print completion status
-            echo "Job completed with status $?"
+            RAY_EXIT=$?
+            echo "Job completed with status $RAY_EXIT"
             """
 
             # Create a temporary batch script
@@ -557,15 +1011,6 @@ class SlurmWorkers:
             output = stdout.decode().strip()
             self.logger.info(output)
 
-            # Clean up the temporary file
-            if delete_script:
-                try:
-                    await asyncio.to_thread(os.remove, sbatch_script)
-                except Exception:
-                    self.logger.warning(
-                        f"Failed to remove temporary script: {sbatch_script}"
-                    )
-
             # Parse job ID from SlurmManager output (usually "Submitted batch job 12345")
             if output and "Submitted batch job" in output:
                 job_id = output.split()[-1]
@@ -576,6 +1021,18 @@ class SlurmWorkers:
         except Exception as e:
             self.logger.error(f"Failed to submit job: {e}")
             raise e
+        finally:
+            # Also after a refusal, which is repeated for as long as work waits.
+            if delete_script:
+                try:
+                    await asyncio.to_thread(os.remove, sbatch_script)
+                except Exception:
+                    self.logger.warning(
+                        f"Failed to remove temporary script: {sbatch_script}"
+                    )
+
+    # Whether the last read of the queue failed.
+    _job_read_failing = False
 
     async def _get_jobs(self) -> Dict[str, Dict[str, str]]:
         """
@@ -640,9 +1097,13 @@ class SlurmWorkers:
                                 "time_limit": time_limit,
                             }
 
+            self._job_read_failing = False
             return jobs
         except Exception as e:
-            self.logger.error(f"Failed to get jobs: {e}")
+            # Read every few seconds while a job starts, so say it once per outage.
+            log = self.logger.debug if self._job_read_failing else self.logger.error
+            log(f"Failed to get jobs: {e}")
+            self._job_read_failing = True
             raise e
 
     async def _get_job_ids(self) -> List[str]:
@@ -735,6 +1196,40 @@ class SlurmWorkers:
             self.logger.error(f"Failed to cancel jobs: {e}")
             raise e
 
+    def _note_failed_wait(self, job_id: str, error: Exception, failing: bool) -> bool:
+        """Log a failed read for a job that has not joined, once per outage."""
+        (self.logger.debug if failing else self.logger.warning)(
+            f"Could not tell whether job {job_id} has joined the cluster; it is kept, "
+            f"and this is asked again every few seconds: {error}"
+        )
+        return True
+
+    async def _cancel_given_up_job(self, job_id: str) -> None:
+        """Cancel a job that nothing watches any more, until SLURM has answered.
+
+        One attempt is not enough: it begins with a read of the queue, and if that
+        fails, the job would keep its GPU until its time limit.
+        """
+        for attempt in range(CANCEL_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(CANCEL_RETRY_SECONDS)
+            try:
+                # Without a result, the job is gone, or it is still listed at the end
+                # of the grace period although SLURM took the cancel.
+                if await self._cancel_jobs([job_id]) or job_id not in (
+                    await self._get_jobs()
+                ):
+                    return
+                error = "SLURM still lists it"
+            except ValueError:
+                return  # SLURM does not list the job any more.
+            except Exception as e:
+                error = e
+        self.logger.error(
+            f"Could not cancel job {job_id}, which was given up: {error}. It may hold "
+            f"its GPU until its time limit; cancel it by hand: scancel {job_id}"
+        )
+
     async def _add_worker(
         self,
         num_gpus: Optional[int] = None,
@@ -742,6 +1237,8 @@ class SlurmWorkers:
         mem_in_gb_per_cpu: Optional[int] = None,
         time_limit: Optional[str] = None,
         further_slurm_args: Optional[List[str]] = None,
+        account: Optional[str] = None,
+        replica_memory: int = 0,
     ) -> str:
         """
         Start a new SLURM worker as a Ray worker node.
@@ -756,6 +1253,10 @@ class SlurmWorkers:
             mem_in_gb_per_cpu: Memory (GB) to allocate per CPU. Uses default if None
             time_limit: SLURM job time limit (HH:MM:SS format). Uses default if None
             further_slurm_args: Additional SLURM arguments. Uses default if None
+            account: SLURM account to submit under, from ``slurm_accounts``.
+                None leaves the account to ``further_slurm_args``.
+            replica_memory: Bytes the replica needs that this job is for, so that
+                Ray offers at least that much of the job.
 
         Returns:
             The Ray node ID of the started worker
@@ -785,6 +1286,8 @@ class SlurmWorkers:
                 if further_slurm_args is not None
                 else self.further_slurm_args
             )
+            if account:
+                further_slurm_args = [*further_slurm_args, f"--account={account}"]
 
             # Create sbatch script using SlurmManager
             sbatch_script = await asyncio.to_thread(
@@ -794,18 +1297,27 @@ class SlurmWorkers:
                 mem_in_gb_per_cpu=mem_in_gb_per_cpu,
                 time_limit=time_limit,
                 further_slurm_args=further_slurm_args,
+                replica_memory=replica_memory,
             )
 
             # Submit the job
-            submitted_job_id = await self._submit_job(sbatch_script, delete_script=True)
+            shape = self._worker_shape(num_gpus, num_cpus, mem_in_gb_per_cpu)
+            try:
+                submitted_job_id = await self._submit_job(
+                    sbatch_script, delete_script=True
+                )
+            except Exception as e:
+                self._note_refusal(account, shape, e)
+                raise
+            self._note_accepted(account, shape)
             # Remember what this job was asked for. This is the only point
             # where the job id and the shape are both known, and
             # ``_note_gpu_release`` needs the pairing to aim a GPU-churn brake
             # at the shape of the node being released rather than at whatever
             # happened to be submitted last.
-            self.submitted_shapes[submitted_job_id] = self._worker_shape(
-                num_gpus, num_cpus, mem_in_gb_per_cpu
-            )
+            if account:
+                self.submitted_accounts[submitted_job_id] = account
+            self.submitted_shapes[submitted_job_id] = shape
             self.logger.info(
                 f"Worker job submitted successfully. Worker & Job ID: {submitted_job_id}, Resources: {num_gpus} GPU(s), "
                 f"{num_cpus} CPU(s), {mem_in_gb_per_cpu}G mem/CPU, {time_limit} time limit"
@@ -813,12 +1325,20 @@ class SlurmWorkers:
 
             # Wait for the worker to be added to the Ray cluster
             node_is_pending = True
+            failing = False
             while node_is_pending:
                 await asyncio.sleep(5)
 
+                # A read that fails says nothing about the job, which may have
+                # waited in the queue for hours. Giving up here would cancel it.
+                try:
+                    jobs = await self._get_jobs()
+                except Exception as e:
+                    failing = self._note_failed_wait(submitted_job_id, e, failing)
+                    continue
+
                 # Check if the job is still running
-                job_ids = await self._get_job_ids()
-                if submitted_job_id not in job_ids:
+                if submitted_job_id not in jobs:
                     raise RuntimeError(
                         f"Job {submitted_job_id} is no longer running. Worker may not have started successfully."
                     )
@@ -832,20 +1352,31 @@ class SlurmWorkers:
                 # a worker that has not joined Ray yet keeps its pairing; and it
                 # is the read the loop above already makes, so pruning here
                 # costs no extra query.
-                live_jobs = set(job_ids)
+                live_jobs = set(jobs)
                 self.submitted_shapes = {
                     job: shape
                     for job, shape in self.submitted_shapes.items()
+                    if job in live_jobs
+                }
+                self.submitted_accounts = {
+                    job: account
+                    for job, account in self.submitted_accounts.items()
                     if job in live_jobs
                 }
 
                 # Check if the worker node has already been added to the Ray cluster
                 # Bounded, like every other read of this call: an unbounded await here
                 # never returns and never raises, so the `finally` below never clears
-                # ``worker_creation_task``, and ``can_scale_up`` then refuses every
+                # its entry in ``worker_creation_tasks``, which then counts toward
+                # ``max_pending_workers`` for ever; with every slot held so, the scaler refuses every
                 # future scale-up for the lifetime of the worker. The submitted job
                 # stays submitted and nothing logs, retries or recovers.
-                cluster_state = await self.ray_cluster._get_cluster_state_bounded()
+                try:
+                    cluster_state = await self.ray_cluster._get_cluster_state_bounded()
+                except Exception as e:
+                    failing = self._note_failed_wait(submitted_job_id, e, failing)
+                    continue
+                failing = False
                 node_id = None
                 for candidate_id, node_resources in cluster_state["nodes"].items():
                     if node_resources["slurm_job_id"] == submitted_job_id:
@@ -856,6 +1387,23 @@ class SlurmWorkers:
                         node_is_pending = False
                         break
 
+                # Such a job holds its GPU until its time limit, and a pending slot
+                # with it. Only after a good read of the nodes, and by the time it
+                # has run: how long it was queued does not count.
+                job = jobs[submitted_job_id]
+                runtime = self._parse_slurm_duration(job["runtime"])
+                if (
+                    node_is_pending
+                    and job["state"] == "RUNNING"
+                    and runtime is not None
+                    and runtime > WORKER_JOIN_LIMIT_SECONDS
+                ):
+                    raise RuntimeError(
+                        f"Job {submitted_job_id} has run for {runtime} s without joining "
+                        "the Ray cluster. Its log in the slurm_logs folder of the worker says "
+                        "what it did."
+                    )
+
             return node_id
 
         except asyncio.CancelledError:
@@ -865,9 +1413,9 @@ class SlurmWorkers:
         except Exception as e:
             self.logger.error(f"Error starting worker: {e}")
             if submitted_job_id:
-                await self._cancel_jobs([submitted_job_id])
+                await self._cancel_given_up_job(submitted_job_id)
         finally:
-            self.worker_creation_task = None
+            self.worker_creation_tasks.discard(asyncio.current_task())
 
     async def _close_worker(self, node_id: str, job_id: str) -> None:
         """
@@ -894,18 +1442,21 @@ class SlurmWorkers:
             # reserved — booking one for the shutdown task would leave it queued
             # behind the very reservations it is there to release.
             @ray.remote(num_cpus=0, resources={f"slurm_job_id:{job_id}": 0.1})
-            def stop_worker():
-                """Stops the worker node by executing 'ray stop'."""
+            def stop_worker(argv):
+                """Stops this job's Ray processes, and no other job's."""
                 import subprocess
+                import sys
 
+                # This node's own interpreter, not the head's.
+                argv = [sys.executable] + argv[1:]
                 subprocess.Popen(
-                    ["ray", "stop"],
+                    argv,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
 
-            # This should only effect a single worker node if the worker runs in a container
-            obj_ref = stop_worker.remote()
+            obj_ref = stop_worker.remote(scoped_ray_stop_argv(job_id))
             stopped_gracefully = True
             try:
                 await asyncio.wait_for(obj_ref, timeout=self.grace_period)
@@ -962,15 +1513,38 @@ class SlurmWorkers:
         current_time = time.time()
         n_worker_jobs = await self.get_num_worker_jobs()
 
+        self.worker_creation_tasks = {
+            task for task in self.worker_creation_tasks if not task.done()
+        }
+        in_flight = len(self.worker_creation_tasks)
         can_scale_up = (
-            # No worker creation task in progress
-            self.worker_creation_task is None
             # Cooldown period has passed
-            and (current_time - self.last_scale_up_time) > self.scale_up_cooldown
+            (current_time - self.last_scale_up_time) > self.scale_up_cooldown
             # Not at max worker limit
             and n_worker_jobs < self.max_workers
         )
         if not can_scale_up:
+            return
+
+        # A job that has waited past ``account_overflow_after`` on an account
+        # with another one after it neither covers its request nor holds a
+        # pending slot. Its creation task never ends while SLURM still lists the
+        # job, so counting it held its request, and with a full set of stuck
+        # jobs every slot, for as long as that account's queue did: measured,
+        # four hours without a new job while SLURM put the stuck job's start a
+        # day out. The stuck job is left queued, and whichever of the two starts
+        # first serves the request; the other joins idle and is scaled down.
+        #
+        # So ``max_pending_workers`` bounds the pending jobs of each account: no
+        # new job goes to an account that has a stuck one, and on the last
+        # account every job counts.
+        # Read once per turn, for this and for the choice of account below: two
+        # readings can disagree, and then new jobs go to the full account.
+        stuck = await self._jobs_past_overflow() if in_flight else None
+        covering = in_flight - min(
+            in_flight, sum(len(jobs) for jobs in (stuck or {}).values())
+        )
+        if covering >= self.max_pending_workers:
             return
 
         # The GPU-churn brake is applied further down, once the shape of this
@@ -990,15 +1564,34 @@ class SlurmWorkers:
         # braked one. The order is the order that was preferred before -- the
         # last item of `actors`, then `tasks`, then `jobs` -- so when nothing is
         # braked the choice is exactly what it was.
-        candidates = []
-        for resource_type in ("actors", "tasks", "jobs"):
-            pending_items = self.ray_cluster.status["cluster"]["pending_resources"].get(
-                resource_type, []
-            )
-            for item in reversed(pending_items):
-                candidate = item.get("required_resources") if item else None
-                if candidate:
-                    candidates.append(candidate)
+        pending_view = self.ray_cluster.status["cluster"]["pending_resources"]
+        demands = pending_view.get("demands")
+        if demands is not None:
+            # Ray's own list of requests no current node can take. A replica
+            # that already holds its node and is building its runtime
+            # environment is pending in the lists below but NOT here, so
+            # scaling on those lists gave such a replica one new GPU node per
+            # turn for as long as the build ran.
+            candidates = [
+                item["required_resources"]
+                for item in reversed(demands)
+                if item and item.get("required_resources")
+            ]
+            if not candidates:
+                self.logger.debug(
+                    "Work is pending, but none of it is waiting for a node (for "
+                    "example a replica building its runtime environment on the "
+                    "node it already holds); not scaling up."
+                )
+                return
+        else:
+            candidates = []
+            for resource_type in ("actors", "tasks", "jobs"):
+                pending_items = pending_view.get(resource_type, [])
+                for item in reversed(pending_items):
+                    candidate = item.get("required_resources") if item else None
+                    if candidate:
+                        candidates.append(candidate)
         if not candidates:
             self.logger.info(
                 "No pending resources with explicit requirements found; "
@@ -1016,10 +1609,11 @@ class SlurmWorkers:
         # submitted most recently. Aiming it at the latest submission instead
         # let an unrelated request that happened to come after the churning one
         # inherit the brake, while the churning request went free.
-        chosen = None
+        chosen = []
         braked = {}
         for required_resources in candidates:
             requested = self._requested_resources(required_resources)
+            replica_memory = int(required_resources.get("memory", 0) or 0)
             shape = self._worker_shape(*requested)
             until = self.shape_backoff_until.get(shape, 0)
             if current_time < until:
@@ -1027,10 +1621,9 @@ class SlurmWorkers:
                 # holding off never understates how long the hold is.
                 braked[shape] = max(braked.get(shape, 0), until)
                 continue
-            chosen = requested
-            break
+            chosen.append((shape, replica_memory))
 
-        if chosen is None:
+        if not chosen:
             # Every pending shape is braked, so there is nothing to provision
             # this turn. Report the one with the longest remaining hold.
             shape, until = max(braked.items(), key=lambda kv: kv[1])
@@ -1061,24 +1654,217 @@ class SlurmWorkers:
             )
             return
 
-        num_gpus, num_cpus, mem_in_gb_per_cpu = chosen
+        # One job per pending request, in parallel. A request stays pending
+        # until the node submitted for it joins Ray, so the jobs already being
+        # started cover the first ``covering`` of them; only the rest are new.
+        # But a job of a size that SLURM also refused covers only requests of that
+        # size. Any other request would wait for as long as the refusals go on.
+        in_flight_shapes = Counter(
+            self.creation_shapes.get(task) for task in self.worker_creation_tasks
+        )
+        in_flight_shapes -= Counter(
+            self.submitted_shapes.get(job)
+            for jobs in (stuck or {}).values()
+            for job in jobs
+        )
+        cover = {
+            key[1]: in_flight_shapes[key[1]]
+            for key, refusal in self.refusals.items()
+            if key and not refusal["served"]
+        }
+        cover[None] = covering - sum(cover.values())  # for all other sizes
+        uncovered = []
+        for shape, _ in chosen:
+            size = shape if shape in cover else None
+            if cover[size] > 0:
+                cover[size] -= 1
+            else:
+                uncovered.append(shape)
+        if not uncovered:
+            return
+
+        # Which account takes which shape. A shape that SLURM refused waits without
+        # holding back the others.
+        accounts = dict.fromkeys(uncovered)
+        if self.slurm_accounts:
+            if stuck is None:
+                stuck = await self._jobs_past_overflow()
+            for shape in accounts:
+                accounts[shape] = self._choose_account(stuck, shape)
+        new = [
+            shape
+            for shape in uncovered
+            if (accounts[shape] or not self.slurm_accounts)
+            and not self._is_held(accounts[shape], shape)
+        ]
+        # Bounded by the free pending slots and by ``max_workers``, which
+        # counts every pending job, stuck ones too.
+        n_submit = min(
+            len(new),
+            self.max_pending_workers - covering,
+            self.max_workers - n_worker_jobs,
+        )
+        if n_submit <= 0:
+            return
+
+        # Ray decides which request a node takes, so a job can end up with another one
+        # than it was made for. Each job therefore offers what the largest needs that
+        # fits into it, also of those that have a job or wait after a refusal.
+        replica_sizes = [replica_memory for _, replica_memory in chosen]
 
         # Update last scale up time
         self.last_scale_up_time = current_time
-        self.logger.info(
-            f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to pending resources"
-        )
+        for slot, shape in enumerate(new[:n_submit], start=covering + 1):
+            num_gpus, num_cpus, mem_in_gb_per_cpu = shape
+            account = accounts[shape]
+            job_memory = num_cpus * mem_in_gb_per_cpu * 1024**3
+            replica_memory = max(
+                (size for size in replica_sizes if size <= job_memory), default=0
+            )
+            self.logger.info(
+                f"Scaling up with {num_gpus} GPU(s) and {num_cpus} CPU(s) due to "
+                f"pending resources ({slot} of at most "
+                f"{self.max_pending_workers} pending worker jobs"
+                + (f", account {account})" if account else ")")
+            )
+            task = asyncio.create_task(
+                self._add_worker(
+                    num_gpus=num_gpus,
+                    num_cpus=num_cpus,
+                    mem_in_gb_per_cpu=mem_in_gb_per_cpu,
+                    time_limit=time_limit,
+                    further_slurm_args=further_slurm_args,
+                    account=account,
+                    replica_memory=replica_memory,
+                ),
+                name="WorkerScaleUpTask",
+            )
+            self.worker_creation_tasks.add(task)
+            self.creation_shapes[task] = shape
 
-        self.worker_creation_task = asyncio.create_task(
-            self._add_worker(
-                num_gpus=num_gpus,
-                num_cpus=num_cpus,
-                mem_in_gb_per_cpu=mem_in_gb_per_cpu,
-                time_limit=time_limit,
-                further_slurm_args=further_slurm_args,
-            ),
-            name="WorkerScaleUpTask",
+    def _note_refusal(
+        self, account: Optional[str], shape: tuple, error: Exception
+    ) -> None:
+        """Wait longer after each refusal of the same resources on the same account.
+
+        Per shape too, because one request that no node can hold would otherwise delay
+        all others.
+        """
+        self._drop_old_refusals()
+        stderr = getattr(error, "stderr", None) or ""
+        # A silent SLURM is no fault of one account or shape: no other would help.
+        silent = any(text in stderr for text in SLURM_IS_SILENT)
+        key = None if silent else (account, shape)
+        now = time.time()
+        last = self.refusals.get(key)
+        if last and now < last["next_attempt"]:
+            return  # Submitted in the same turn as the job that was counted.
+        count = last["count"] + 1 if last else 1
+        wait = min(
+            REFUSAL_WAIT_SECONDS * 2 ** min(count - 1, 10), REFUSAL_WAIT_MAX_SECONDS
         )
+        self.refusals[key] = {
+            "count": count,
+            "served": False,
+            "time": now,
+            "reason": slurm_error_reason(stderr)
+            or "sbatch did not accept the job; the log of the worker says why",
+            "next_attempt": now + wait,
+            "num_gpus": shape[0],
+            "num_cpus": shape[1],
+        }
+        if not all(
+            self._is_held(name, shape) for name in self.slurm_accounts or [None]
+        ):
+            # Nothing was submitted, so the next account need not wait either.
+            self.last_scale_up_time = 0
+
+    def _note_accepted(self, account: Optional[str], shape: tuple) -> None:
+        """End the waits that an accepted job has proven wrong."""
+        self.refusals.pop(None, None)
+        self.refusals.pop((account, shape), None)
+        # Another account that refused this shape keeps its wait, but it is no longer
+        # the reason why no job comes.
+        for key, refusal in self.refusals.items():
+            if key[1] == shape:
+                refusal["served"] = True
+
+    def _drop_old_refusals(self) -> None:
+        """Forget a refusal when nothing asks for the same resources any more."""
+        now = time.time()
+        self.refusals = {
+            key: refusal
+            for key, refusal in self.refusals.items()
+            if now < refusal["next_attempt"] + REFUSAL_WAIT_MAX_SECONDS
+        }
+
+    def _is_held(self, account: Optional[str], shape: Optional[tuple]) -> bool:
+        """Whether a job of this shape has to wait on this account after a refusal."""
+        refusals = (self.refusals.get(None), self.refusals.get((account, shape)))
+        return any(r and time.time() < r["next_attempt"] for r in refusals)
+
+    def _last_refusal(self) -> Optional[Dict[str, Any]]:
+        """The newest refusal of resources that no account has accepted since."""
+        self._drop_old_refusals()
+        refusals = [r for r in self.refusals.values() if not r["served"]]
+        if not refusals:
+            return None
+        last = dict(max(refusals, key=lambda refusal: refusal["time"]))
+        last["next_attempt"] = max(last["next_attempt"], time.time())  # never past
+        return {key: last[key] for key in last if key not in ("count", "served")}
+
+    async def _jobs_past_overflow(self) -> Dict[str, List[str]]:
+        """This worker's queued jobs that have waited past
+        ``account_overflow_after``, by account, for every account but the last.
+
+        Those are the jobs new ones spill away from. The last account is left
+        out: there is nowhere further to spill to, so a long wait there must not
+        bring a duplicate on the same account. Only jobs this worker submitted
+        under an account count, so another user's queue never decides anything.
+        """
+        if len(self.slurm_accounts) < 2:
+            return {}
+        try:
+            queued = (await self.get_job_status())["queued"]
+        except Exception as e:
+            self.logger.warning(f"Could not read the queue to find stuck jobs: {e}")
+            queued = []
+        return {
+            account: [
+                job["job_id"]
+                for job in queued
+                if self.submitted_accounts.get(job["job_id"]) == account
+                and (job.get("pending_seconds") or 0) > self.account_overflow_after
+            ]
+            for account in self.slurm_accounts[:-1]
+        }
+
+    def _choose_account(
+        self, stuck: Dict[str, List[str]], shape: Optional[tuple] = None
+    ) -> Optional[str]:
+        """Pick the account for the next worker job from ``slurm_accounts``.
+
+        The first account, unless one of this worker's jobs has waited on it for
+        longer than ``account_overflow_after_seconds`` or SLURM refused the same
+        shape there; then the next, and so on, ending at the last. None if the
+        last one has to wait after a refusal as well.
+
+        Args:
+            stuck: The result of ``_jobs_past_overflow``
+            shape: What the job asks for, see ``_worker_shape``
+        """
+        for account in self.slurm_accounts[:-1]:
+            if self._is_held(account, shape):
+                continue
+            if not stuck.get(account):
+                return account
+            self.logger.info(
+                f"Job(s) {', '.join(stuck[account])} have waited on account "
+                f"'{account}' for over {self.account_overflow_after}s; trying the "
+                "next account"
+            )
+        last = self.slurm_accounts[-1]
+        return None if self._is_held(last, shape) else last
 
     async def _check_is_idle(self, node_resources: Dict) -> bool:
         """
@@ -1195,7 +1981,491 @@ class SlurmWorkers:
         )
         return is_busy
 
-    async def _find_gpu_idle_nodes(self, worker_nodes: Dict[str, dict]) -> Set[str]:
+    async def _read_serve_details(self) -> Optional[Dict[str, Any]]:
+        """The Serve controller's details, or None if they could not be read.
+
+        Anything but None has an ``applications`` key, empty if there are none.
+        """
+        handle = self.ray_cluster.proxy_actor_handle
+        if handle is None:
+            return None
+        try:
+            details = await asyncio.wait_for(
+                handle.get_serve_instance_details.remote(),
+                timeout=SERVE_COUNTER_PROBE_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            self.logger.warning(f"Could not read Serve replica placement: {e}")
+            return None
+
+        if not isinstance(details, dict) or "applications" not in details:
+            self.logger.warning(
+                "Serve replica placement came back without an 'applications' key, "
+                "so this turn cannot say what any node was serving"
+            )
+            return None
+        return details
+
+    async def _serve_replicas_by_node(
+        self,
+    ) -> Optional[Dict[str, Dict[str, Optional[str]]]]:
+        """
+        Map Ray node ID -> the Serve replicas the controller places on it, each
+        replica ID with the name of its actor.
+
+        The join is the documented one: the ``replica`` label on
+        ``SERVE_REQUEST_COUNTER_METRIC`` is byte-equal to
+        ``ReplicaDetails.replica_id``, and ``ReplicaDetails.node_id`` is the
+        scaler's own node key. No name parsing and no actor-ID arithmetic.
+
+        Returns:
+            The map, ``{}`` if Serve is running no replicas at all, or None if
+            the placement could not be read. None is NOT "no replicas": a node
+            whose replicas are unknown cannot be shown to have served nothing,
+            so callers must treat None as unmeasurable.
+            The actor name is ``""`` for a replica that is still starting, which
+            cannot have a request yet, and None if Serve did not report one.
+            Serve reports no node for a replica whose environment is still being
+            built, so that one is not in the map. Ray lists it as a pending actor,
+            and this whole check is skipped while anything is pending.
+
+        ``BioEngineProxyActor.get_serve_instance_details`` reports its own
+        failure as an empty dict, which is why the test here is for the
+        ``applications`` KEY and not for a truthy value: a controller that
+        answered with no applications has the key present and empty, and a
+        failed read has no key at all. Collapsing those two would release a
+        node on the strength of a read that never happened.
+        """
+        details = await self._read_serve_details()
+        if details is None:
+            return None
+
+        by_node: Dict[str, Dict[str, Optional[str]]] = {}
+        for application in (details["applications"] or {}).values():
+            deployments = (application or {}).get("deployments") or {}
+            for deployment in deployments.values():
+                for replica in (deployment or {}).get("replicas") or []:
+                    node_id = (replica or {}).get("node_id")
+                    replica_id = (replica or {}).get("replica_id")
+                    if not node_id or not replica_id:
+                        continue
+                    state = replica.get("state")
+                    starting = getattr(state, "value", state) == "STARTING"
+                    by_node.setdefault(node_id, {})[replica_id] = (
+                        "" if starting else replica.get("actor_name")
+                    )
+        return by_node
+
+    async def _sample_serve_requests(
+        self, job_id: str, replica_ids: Set[str]
+    ) -> Optional[float]:
+        """
+        Read the cumulative Serve request count of this node's own replicas.
+
+        Route (i): a short-lived task pinned to the node reads that node's own
+        metrics agent over loopback, so nothing is assumed about head->worker
+        reachability of the agent port. A node that cannot run the task, or
+        cannot answer it, is unmeasurable.
+
+        Args:
+            job_id: SLURM job ID of the worker node to read
+            replica_ids: Replica IDs Serve places on that node; only these are
+                counted, so a series belonging to some other node's replica
+                cannot be credited here
+
+        Returns:
+            The summed counter, or None if it could not be read.
+        """
+        try:
+            metrics_port = self._metrics_port_for_job(job_id)
+        except Exception as e:
+            self.logger.warning(
+                f"Could not resolve the metrics port for '{job_id}': {e}"
+            )
+            return None
+        if not metrics_port:
+            self.logger.warning(
+                f"No metrics port known for job '{job_id}', so its Serve request "
+                "counters cannot be read this turn"
+            )
+            return None
+
+        @ray.remote(num_cpus=0, resources={f"slurm_job_id:{job_id}": 0.01})
+        def read_serve_counter(port: int, metric: str) -> str:
+            import urllib.request
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/metrics", timeout=10
+            ) as response:
+                text = response.read().decode("utf-8", "replace")
+            # Return only the series asked for: the full endpoint is well over a
+            # thousand lines, and the rest of it is nothing to do with this.
+            return "\n".join(
+                line for line in text.splitlines() if line.startswith(metric)
+            )
+
+        obj_ref = read_serve_counter.remote(metrics_port, SERVE_REQUEST_COUNTER_METRIC)
+        try:
+            output = await asyncio.wait_for(
+                obj_ref, timeout=SERVE_COUNTER_PROBE_TIMEOUT_SECONDS
+            )
+        except Exception as e:
+            # Same reasoning as the GPU probe: a task left pending on a wedged
+            # node would hold its share of that node's slurm_job_id resource.
+            ray.cancel(obj_ref, force=True)
+            self.logger.warning(
+                f"Could not read Serve request counters of job '{job_id}': {e}"
+            )
+            return None
+
+        total = 0.0
+        for line in output.splitlines():
+            match = re.search(r'replica="([^"]*)"', line)
+            if not match or match.group(1) not in replica_ids:
+                continue
+            try:
+                total += float(line.rsplit("}", 1)[-1].strip())
+            except (IndexError, ValueError):
+                continue
+        return total
+
+    async def _serve_request_running(
+        self, node_id: str, replicas: Optional[Dict[str, Optional[str]]]
+    ) -> Optional[bool]:
+        """
+        Is a Serve replica on this node working on a request right now?
+
+        The request counter rises only when a request ends. A long call, or a
+        training that runs inside one, leaves it still for its whole length, and
+        in a phase that does not use the GPU nothing else says the node is busy.
+
+        Each replica actor is asked for its number of ongoing requests. Serve's
+        own router uses the same method, and it runs in a separate concurrency
+        group, so application code that blocks the replica does not block the
+        answer. It is not a public Ray API: if a Ray upgrade removes it, every
+        node reads as unmeasurable and is kept, with a warning on each turn.
+
+        A replica that is still starting (its constructor runs) is not asked. It
+        has no request yet, and it may not be able to answer. Its node is kept:
+        loading a model from disk leaves the GPU idle, and releasing the node then
+        would end the start and begin it again on another node. It does not count
+        as use, though. Every replica starts once, so counting it would clear the
+        churn brake for replicas that are never called.
+
+        Args:
+            node_id: Ray node ID, for the log
+            replicas: Replica ID -> actor name on that node, or None if the
+                placement could not be read
+
+        Returns:
+            True if any replica has a request, False if all of them answered and
+            none has, or None if that cannot be told or a replica is starting.
+        """
+        if replicas is None:
+            return None
+
+        async def ongoing(replica_id: str, actor_name: Optional[str]) -> Optional[int]:
+            if actor_name == "":
+                return None  # still starting: keep the node, but it is not in use
+            try:
+                actor = ray.get_actor(actor_name, namespace=SERVE_ACTOR_NAMESPACE)
+                return int(
+                    await asyncio.wait_for(
+                        actor.get_num_ongoing_requests.remote(),
+                        timeout=SERVE_COUNTER_PROBE_TIMEOUT_SECONDS,
+                    )
+                )
+            except Exception as e:
+                self.logger.warning(
+                    f"Could not read the ongoing requests of replica '{replica_id}' "
+                    f"on '{node_id}': {type(e).__name__}: {e}"
+                )
+                return None
+
+        counts = await asyncio.gather(
+            *(ongoing(replica_id, name) for replica_id, name in replicas.items())
+        )
+        if any(count for count in counts):
+            return True
+        return None if None in counts else False
+
+    def _metrics_port_for_job(self, job_id: str) -> Optional[int]:
+        """Metrics-agent port of the node running ``job_id``, from ``ray.nodes()``.
+
+        The port is per node and assigned by Ray, so it is read rather than
+        assumed. The node is identified by the same ``slurm_job_id`` custom
+        resource the probe tasks are pinned to, which is the only identifier
+        the scaler and Ray agree on here.
+        """
+        for node in ray.nodes():
+            if not node.get("Alive"):
+                continue
+            if f"slurm_job_id:{job_id}" not in (node.get("Resources") or {}):
+                continue
+            port = node.get("MetricsExportPort")
+            return int(port) if port else None
+        return None
+
+    async def _serve_traffic_rose(
+        self, node_id: str, job_id: str, replica_ids: Optional[Set[str]]
+    ) -> Optional[bool]:
+        """
+        Did this node's Serve replicas serve a request since the last turn?
+
+        Args:
+            node_id: Ray node ID, the key the previous reading is stored under
+            job_id: SLURM job ID of that node
+            replica_ids: Replicas Serve places there, or None if the placement
+                could not be read
+
+        Returns:
+            True if the cumulative count rose, False if it did not move, or
+            None if this turn cannot tell -- the placement or the counter could
+            not be read, there is no earlier reading to compare against, or the
+            count went DOWN, which means replicas were replaced and an
+            increment was lost with them.
+        """
+        if replica_ids is None:
+            return None
+        if not replica_ids:
+            # No Serve replica here, so no request can have been served on this
+            # node. That is a measurement, not a failure: it leaves the GPU
+            # sample to decide, exactly as before this signal existed.
+            self.serve_requests_seen.pop(node_id, None)
+            return False
+
+        total = await self._sample_serve_requests(job_id, replica_ids)
+        if total is None:
+            return None
+
+        previous = self.serve_requests_seen.get(node_id)
+        self.serve_requests_seen[node_id] = total
+        if previous is None:
+            # A cumulative counter says nothing about the past on its own: the
+            # first reading establishes the baseline the next one is compared
+            # against. Reporting False here would credit an unobserved interval
+            # as idle, which is the bug this signal exists to fix.
+            return None
+        if total < previous:
+            self.logger.debug(
+                f"Serve request counter of '{node_id}' fell from {previous} to "
+                f"{total}; replicas were replaced, so this turn is unmeasurable"
+            )
+            return None
+        return total > previous
+
+    async def _read_gpu_power(self, node_id: str, job_id: str) -> Optional[Dict]:
+        """Read the power sampler of one GPU job, starting it on first use.
+
+        Returns the sampler's snapshot, or None if it could not be read. A node
+        whose sampler cannot be read is unmeasurable, and callers must not treat
+        that as idle.
+        """
+        entry = self.gpu_power_samplers.get(node_id)
+        if entry is None or entry[0] != job_id:
+            sampler_cls = ray.remote(
+                num_cpus=0, resources={f"slurm_job_id:{job_id}": 0.01}
+            )(GpuPowerSampler)
+            handle = sampler_cls.remote(
+                GPU_POWER_SAMPLE_INTERVAL_SECONDS, self.gpu_power_ema_seconds
+            )
+            self.gpu_power_samplers[node_id] = (job_id, handle)
+        else:
+            handle = entry[1]
+
+        obj_ref = handle.read.remote()
+        try:
+            return await asyncio.wait_for(obj_ref, timeout=GPU_PROBE_TIMEOUT_SECONDS)
+        except Exception as e:
+            self.logger.warning(
+                f"Could not read the GPU power of job '{job_id}': {e}; "
+                "restarting its sampler next turn"
+            )
+            # Drop it so the next turn starts a fresh one, and kill this one so
+            # it does not keep holding its share of the job's resource.
+            self.gpu_power_samplers.pop(node_id, None)
+            try:
+                ray.kill(handle, no_restart=True)
+            except Exception:
+                pass
+            return None
+
+    async def _find_power_policy_nodes(
+        self,
+        worker_nodes: Dict[str, dict],
+        deadline_only: bool,
+        allowance: float = math.inf,
+        empty: Sequence[str] = (),
+    ) -> Set[str]:
+        """
+        Find GPU jobs to release before the site's power policy cancels them.
+
+        Used instead of ``_find_gpu_idle_nodes`` when ``gpu_min_power_watts`` is
+        set. The site judges each allocated GPU by an exponential moving average
+        of its power. A single reading per turn cannot reproduce that, so each
+        job has a ``GpuPowerSampler`` averaging every few seconds with the same
+        kind of average, and the job is judged by its weakest GPU.
+
+        A job is low when its average, projected forward over the time a
+        release takes (one monitoring turn plus the cancellation grace period),
+        falls below the floor. A low job is released:
+
+        - at once, if it is so close to the site's grace period that a slow
+          release would only just end it in time, because after that the site
+          may cancel it at any check;
+        - otherwise, only if it holds no replica, after it has been empty and
+          low for ``scale_down_threshold``: the ordinary idle release. This one
+          is skipped when ``deadline_only`` is set, which the caller does while
+          work is pending: a replica still building its runtime draws idle
+          power, and only the site's deadline is a reason to take its node
+          away mid-build. A node holding a replica is released by the deadline
+          rule alone, since releasing it earlier only moves the replica.
+
+        Neither GPU utilization nor request traffic keeps a low job: the site
+        counts neither, so a node held for them is cancelled by the site anyway.
+        An unmeasurable job is never released by this check.
+
+        Args:
+            worker_nodes: Current per-node resources, keyed by Ray node ID
+            deadline_only: Apply only the site-deadline rule
+
+        Returns:
+            Set of node_ids to release
+        """
+        now = time.time()
+        floor = self.gpu_min_power_watts
+        tau = self.gpu_power_ema_seconds
+        lead_time = self.scale_down_check_interval + self.grace_period
+        # How long before the site's grace period a low job must be decided on, so
+        # that the slowest release still ends it in time: a turn may just have
+        # missed the mark and the next one may run late, and ``_close_worker``
+        # waits up to ``grace_period`` for Ray to stop and again for the node to
+        # leave before it cancels the job.
+        deadline_lead = 2 * self.scale_down_check_interval + 2 * self.grace_period
+
+        # Job age as the site counts it: time since the job STARTED, not since
+        # its node joined Ray, which is later by the container's start-up.
+        elapsed_by_job = {}
+        try:
+            job_status = await self.get_job_status()
+            elapsed_by_job = {
+                job["job_id"]: job["elapsed_seconds"] for job in job_status["running"]
+            }
+        except Exception as e:
+            self.logger.warning(f"Could not read worker job ages: {e}")
+
+        nodes_to_release = set()
+        unused = {}
+
+        def release(node_id: str, facts: str, reason: str) -> None:
+            job_id = worker_nodes[node_id]["slurm_job_id"]
+            self.logger.info(
+                f"Worker '{node_id}' (job_id='{job_id}') releases its GPUs before the "
+                f"site's power policy would cancel it: {facts}, and {reason}"
+            )
+            nodes_to_release.add(node_id)
+            self._note_gpu_release(node_id, job_id, now)
+
+        for node_id, node_resources in worker_nodes.items():
+            if not node_resources["total_gpu"] or node_id in self.worker_deletion_tasks:
+                self.gpu_power_low_since.pop(node_id, None)
+                continue
+
+            job_id = node_resources["slurm_job_id"]
+            first_seen = self.gpu_node_first_seen.setdefault(node_id, now)
+            # A node holding a replica is released by the site's deadline only.
+            # The ordinary idle threshold is for EMPTY nodes, and counts from
+            # when the node became empty. Releasing an occupied low node at the
+            # threshold only restarts its replica on another node every few
+            # minutes, long before the site would act -- measured: a replica
+            # serving one call a minute was moved every ~10 min, and a replica
+            # placed on a node already low for the threshold lived 31-43 s.
+            used_gpu = node_resources.get("used_gpu", 0) or 0
+            occupied = used_gpu > 0
+            if occupied:
+                self.gpu_power_low_since.pop(node_id, None)
+            reading = await self._read_gpu_power(node_id, job_id)
+            sample_age = reading.get("sample_age") if reading else None
+            if (
+                not reading
+                or not reading.get("ema")
+                or sample_age is None
+                or sample_age > GPU_POWER_SAMPLE_STALE_SECONDS
+            ):
+                if reading is not None:
+                    self.logger.warning(
+                        f"GPU power of job '{job_id}' is unmeasurable "
+                        f"(sample age: {sample_age}, error: {reading.get('error')}); "
+                        "not releasing it on power"
+                    )
+                self.gpu_power_low_since.pop(node_id, None)
+                continue
+
+            ema_by_gpu = reading["ema"]
+            weakest = min(ema_by_gpu, key=ema_by_gpu.get)
+            ema = ema_by_gpu[weakest]
+            latest = reading["latest"].get(weakest, ema)
+            projected = project_power_ema(ema, latest, lead_time, tau)
+
+            if max(ema, latest) >= floor:
+                # Real work reached this node; evidence for the churn brake.
+                self.gpu_observed_busy.add(node_id)
+            if projected >= floor:
+                self.gpu_power_low_since.pop(node_id, None)
+                continue
+
+            low_since = self.gpu_power_low_since.setdefault(node_id, now)
+            age = elapsed_by_job.get(job_id)
+            if age is None:
+                age = now - first_seen
+                self.logger.warning(
+                    f"SLURM did not report the age of job '{job_id}'; counting "
+                    f"{age:.0f}s from when this worker first saw it, which is too "
+                    "young if the worker was restarted since"
+                )
+            near_deadline = age + deadline_lead >= self.gpu_power_grace_seconds
+            low_for = now - low_since
+
+            facts = (
+                f"GPU {weakest} average {ema:.1f}W (latest {latest:.1f}W, projected "
+                f"{projected:.1f}W in {lead_time:.0f}s) is below {floor:.1f}W"
+            )
+            if near_deadline:
+                release(
+                    node_id,
+                    facts,
+                    f"job age {age:.0f}s is within {deadline_lead:.0f}s of the site's "
+                    f"{self.gpu_power_grace_seconds:.0f}s grace period",
+                )
+            elif not deadline_only and low_for > self.scale_down_threshold:
+                reason = (
+                    f"it has held no GPU replica and been below the floor for "
+                    f"{low_for:.1f}s"
+                )
+                unused[node_id] = (facts, reason)
+
+        for node_id in _choose_unused(
+            unused, empty, nodes_to_release, allowance, worker_nodes
+        ):
+            release(node_id, *unused[node_id])
+
+        for state in (
+            self.gpu_power_samplers,
+            self.gpu_power_low_since,
+            self.gpu_node_first_seen,
+        ):
+            for node_id in set(state) - set(worker_nodes):
+                state.pop(node_id)
+        self.gpu_observed_busy &= set(worker_nodes)
+
+        return nodes_to_release
+
+    async def _find_gpu_idle_nodes(
+        self,
+        worker_nodes: Dict[str, dict],
+        allowance: float = math.inf,
+        empty: Sequence[str] = (),
+    ) -> Set[str]:
         """
         Find GPU worker nodes whose GPUs have gone unused for longer than the threshold.
 
@@ -1205,12 +2475,32 @@ class SlurmWorkers:
         draws idle power until the site reaps the allocation. Measuring the
         hardware instead is what closes that gap.
 
+        THREE signals decide "was this node used", because none of them can do
+        it alone. ``_sample_gpu_is_busy`` reads ``nvidia-smi`` once per turn, so
+        a call that starts and finishes between two turns is never observed --
+        the normal case for an interactive app, not an edge case.
+        ``_serve_traffic_rose`` reads Ray Serve's cumulative per-replica request
+        counter, which such a call still increments once it has ended.
+        ``_serve_request_running`` asks the replicas for a request in progress,
+        which the counter cannot show: a long call or a training in a phase that
+        does not use the GPU. The GPU sample is kept because a node can be
+        working without Serve traffic at all. The combining rule is in the loop
+        below.
+
+        What none of them sees is work an application starts in the background
+        and leaves running after its call has returned, while the GPU is idle.
+
         Args:
             worker_nodes: Current per-node resources, keyed by Ray node ID
 
         Returns:
             Set of node_ids whose GPUs have been idle past the scale down threshold
         """
+        if self.gpu_min_power_watts is not None:
+            return await self._find_power_policy_nodes(
+                worker_nodes, deadline_only=False, allowance=allowance, empty=empty
+            )
+
         current_time = time.time()
 
         # This probe is skipped while work is pending (see `check_scaling`), so a
@@ -1222,21 +2512,69 @@ class SlurmWorkers:
             self.gpu_idle_since.clear()
         self.last_gpu_sample_time = current_time
 
-        gpu_idle_nodes = set()
+        # One read for the whole turn: the placement is cluster-wide, and asking
+        # the controller once per node would multiply the same answer. None here
+        # makes every node unmeasurable this turn, which is the conservative
+        # direction -- it delays releases, it never causes one.
+        replicas_by_node = await self._serve_replicas_by_node()
+
+        unused = {}
         for node_id, node_resources in worker_nodes.items():
             if not node_resources["total_gpu"] or node_id in self.worker_deletion_tasks:
                 self.gpu_idle_since.pop(node_id, None)
                 continue
 
             job_id = node_resources["slurm_job_id"]
-            is_busy = await self._sample_gpu_is_busy(job_id)
-            if is_busy is True:
+            replicas = (
+                None if replicas_by_node is None else replicas_by_node.get(node_id, {})
+            )
+            # Concurrently, because the probes are independent and each has
+            # its own timeout. Serially they ADD, and the sum matters: this
+            # function clears every node's idle clock once a turn overruns twice
+            # the check interval (see the sampling_gap reset above), so stretching
+            # a turn does not merely delay the decision, it stops idle time
+            # accumulating at all. Serial probes would lower the number of
+            # wedged nodes needed to trigger that, which would be a regression in
+            # the very release path this signal is here to improve.
+            #
+            # They are NOT collapsed into "skip the Serve read when the GPU probe
+            # could not answer": an unmeasurable GPU with a counter that rose is
+            # BUSY by the table below -- traffic wins over a GPU reading nobody
+            # obtained -- so short-circuiting on the GPU probe would discard the
+            # one signal that can still decide.
+            signals = await asyncio.gather(
+                self._sample_gpu_is_busy(job_id),
+                self._serve_traffic_rose(
+                    node_id, job_id, None if replicas is None else set(replicas)
+                ),
+                self._serve_request_running(node_id, replicas),
+            )
+
+            # Three signals, and they answer different questions. The GPU sample
+            # is instantaneous, so it misses a call that began and ended between
+            # two turns. The Serve counter is cumulative, so it sees that call but
+            # not one that is still running. The replicas know about the running
+            # one. None subsumes the others, so any of them is enough for "busy",
+            # and "idle" takes all three:
+            #
+            #   | any signal says busy                    | busy               |
+            #   | no counter rise, no request, GPU idle   | IDLE, may release  |
+            #   | none busy, at least one could not tell, | kept, but not      |
+            #   |   or a replica is still starting        |   counted as used  |
+            #
+            # ``None`` from a probe means "could not tell", never "idle": a node
+            # that cannot be measured must not be released on the strength of a
+            # reading nobody obtained.
+            if any(signal is True for signal in signals):
                 # Real work reached this node, so the request it was provisioned
                 # for was worth satisfying. Only a genuine busy reading counts:
                 # an unmeasurable node reads ``None``, which is not evidence of
                 # work and must not clear the churn brake.
                 self.gpu_observed_busy.add(node_id)
-            if is_busy is not False:
+                self.gpu_idle_since.pop(node_id, None)
+                continue
+            if any(signal is None for signal in signals):
+                # None says busy, but one could not be read or a replica starts.
                 self.gpu_idle_since.pop(node_id, None)
                 continue
 
@@ -1244,15 +2582,21 @@ class SlurmWorkers:
                 node_id, current_time
             )
             if idle_time > self.scale_down_threshold:
-                self.logger.info(
-                    f"Worker '{node_id}' (job_id='{job_id}') has held its GPUs without "
-                    f"using them for {idle_time:.1f}s"
-                )
-                gpu_idle_nodes.add(node_id)
-                self._note_gpu_release(node_id, job_id, current_time)
+                unused[node_id] = idle_time
+
+        gpu_idle_nodes = _choose_unused(unused, empty, set(), allowance, worker_nodes)
+        for node_id in gpu_idle_nodes:
+            job_id = worker_nodes[node_id]["slurm_job_id"]
+            self.logger.info(
+                f"Worker '{node_id}' (job_id='{job_id}') has held its GPUs without "
+                f"using them for {unused[node_id]:.1f}s"
+            )
+            self._note_gpu_release(node_id, job_id, current_time)
 
         for node_id in set(self.gpu_idle_since) - set(worker_nodes):
             self.gpu_idle_since.pop(node_id)
+        for node_id in set(self.serve_requests_seen) - set(worker_nodes):
+            self.serve_requests_seen.pop(node_id)
         self.gpu_observed_busy &= set(worker_nodes)
 
         return gpu_idle_nodes
@@ -1279,13 +2623,12 @@ class SlurmWorkers:
         # still provision a GPU worker.
         if required_resources.get("VRAM_MB", 0) and num_gpus < 1:
             num_gpus = 1
-        memory = required_resources.get("memory", 0) / 1024**3  # Convert bytes to GB
-        mem_in_gb_per_cpu = math.ceil(
-            memory / num_cpus
-        )  # Calculate memory in GB per CPU
 
         if num_cpus < self.default_num_cpus:
             num_cpus = self.default_num_cpus
+        # SLURM is asked per CPU, so divide by the CPUs the job really gets.
+        memory = required_resources.get("memory", 0) / 1024**3
+        mem_in_gb_per_cpu = math.ceil(memory / int(num_cpus))
         if num_gpus < self.default_num_gpus:
             num_gpus = self.default_num_gpus
         if mem_in_gb_per_cpu < self.default_mem_in_gb_per_cpu:
@@ -1405,6 +2748,45 @@ class SlurmWorkers:
         self.shape_backoff_until.clear()
         self.shape_backoff_logged.clear()
 
+    async def _log_replicas_that_stop(
+        self, node_ids: Set[str], worker_nodes: Dict[str, dict]
+    ) -> None:
+        """
+        Name the Serve replicas that stop with the nodes about to be given back.
+
+        A node counts as unused when its GPU is, and a replica without a GPU may
+        still run there, for example because the head node had no room for it. Its
+        application is then without it until Serve has started it elsewhere.
+        """
+        details = await self._read_serve_details()
+        if details is None:
+            self.logger.warning(
+                "Could not read which replicas run on the "
+                f"{len(node_ids)} worker(s) about to be released"
+            )
+            return
+        stopping: Dict[str, List[str]] = {}
+        for app_name, application in (details["applications"] or {}).items():
+            deployments = (application or {}).get("deployments") or {}
+            for deployment_name, deployment in deployments.items():
+                config = (deployment or {}).get("deployment_config") or {}
+                options = config.get("ray_actor_options") or {}
+                kind = "GPU" if options.get("num_gpus") else "no GPU"
+                for replica in (deployment or {}).get("replicas") or []:
+                    if (replica or {}).get("node_id") in node_ids:
+                        stopping.setdefault(replica["node_id"], []).append(
+                            f"{app_name}/{deployment_name}/{replica.get('replica_id')} "
+                            f"({kind})"
+                        )
+        for node_id, replicas in stopping.items():
+            self.logger.warning(
+                f"Releasing worker '{node_id}' "
+                f"(job_id='{worker_nodes[node_id]['slurm_job_id']}') stops "
+                f"{len(replicas)} replica(s) running there: "
+                f"{', '.join(sorted(replicas))}. Ray Serve starts them again on "
+                "another node."
+            )
+
     async def _check_scale_down(self, probe_gpus: bool = True) -> None:
         """
         Attempt to scale down the cluster by removing idle workers.
@@ -1431,6 +2813,11 @@ class SlurmWorkers:
         if probe_gpus and n_worker_jobs == 0:
             self._reset_gpu_churn_state()
 
+        # How many workers may go without falling below the minimum. A job that the
+        # site is about to cancel goes even then, so that rule runs at the minimum too.
+        allowance = max(0, n_worker_jobs - self.min_workers)
+        site_ends_jobs = self.gpu_min_power_watts is not None and n_worker_jobs > 0
+
         # Check if we can scale down based on cooldown and worker limits
         can_scale_down = (
             # Ray cluster has status history available
@@ -1439,7 +2826,7 @@ class SlurmWorkers:
             and (current_time - self.last_scale_down_check)
             > self.scale_down_check_interval
             # Not at min worker limit
-            and n_worker_jobs > self.min_workers
+            and (allowance > 0 or site_ends_jobs)
         )
         if not can_scale_down:
             return
@@ -1482,18 +2869,17 @@ class SlurmWorkers:
         worker_nodes = self.ray_cluster.status["nodes"]
 
         # Collect the nodes that have been idle for at least the threshold
-        nodes_to_close = set()
+        empty = []
         if nodes_to_remove and max_idle_time > self.scale_down_threshold:
-            for idle_node_id in nodes_to_remove:
+            for idle_node_id in sorted(
+                nodes_to_remove - set(self.worker_deletion_tasks)
+            ):
                 # Double-check current worker status to ensure it's still idle
                 worker_resources = worker_nodes.get(idle_node_id)
                 if worker_resources and await self._check_is_idle(worker_resources):
-                    self.logger.info(
-                        f"Scaling down worker '{idle_node_id}' due to inactivity for at least {max_idle_time:.1f}s"
-                    )
-                    nodes_to_close.add(idle_node_id)
+                    empty.append(idle_node_id)
 
-            if not nodes_to_close:
+            if not empty:
                 self.logger.debug(
                     "No workers met the criteria for removal after final validation"
                 )
@@ -1502,14 +2888,40 @@ class SlurmWorkers:
                 f"No idle workers found to scale down. Max idle time: {max_idle_time:.1f}s (threshold: {self.scale_down_threshold}s)"
             )
 
-        # Reservations alone keep a node with a parked replica out of the set
-        # above forever, so ask the hardware as well.
-        if probe_gpus:
-            nodes_to_close |= await self._find_gpu_idle_nodes(worker_nodes)
+        # Reservations alone keep a node with a parked replica out of the set above
+        # forever, so ask the hardware as well.
+        #
+        # Under a site power policy the check runs even while work is pending:
+        # the site cancels a low-power job whatever else the cluster is waiting
+        # for, so the deadline rule cannot wait for the queue to clear.
+        nodes_to_close = set()
+        if self.gpu_min_power_watts is not None:
+            nodes_to_close = await self._find_power_policy_nodes(
+                worker_nodes,
+                deadline_only=not probe_gpus,
+                allowance=allowance,
+                empty=empty,
+            )
+        elif probe_gpus:
+            nodes_to_close = await self._find_gpu_idle_nodes(
+                worker_nodes, allowance=allowance, empty=empty
+            )
 
+        for node_id in empty:
+            if node_id in nodes_to_close or len(nodes_to_close) < allowance:
+                self.logger.info(
+                    f"Scaling down worker '{node_id}' due to inactivity for at least {max_idle_time:.1f}s"
+                )
+                nodes_to_close.add(node_id)
+
+        nodes_to_close = {
+            node_id
+            for node_id in nodes_to_close
+            if node_id not in self.worker_deletion_tasks
+        }
+        if nodes_to_close:
+            await self._log_replicas_that_stop(nodes_to_close, worker_nodes)
         for node_id in nodes_to_close:
-            if node_id in self.worker_deletion_tasks:
-                continue
             job_id = worker_nodes[node_id]["slurm_job_id"]
             self.worker_deletion_tasks[node_id] = asyncio.create_task(
                 self._close_worker(node_id=node_id, job_id=job_id),
@@ -1580,15 +2992,41 @@ class SlurmWorkers:
 
         - **queued** (pending in the SLURM queue, state ``PD``/``CF``):
           ``job_id``, ``state``, ``submit_time`` (epoch s, may be ``None``),
-          ``pending_seconds`` (int, may be ``None``), ``reason`` (str).
+          ``pending_seconds`` (int, may be ``None``), ``reason`` (str),
+          ``estimated_start_time`` (epoch s, SLURM's estimate, ``None`` when
+          SLURM has none) and ``estimated_start_in_seconds`` (int, may be
+          ``None``; 0 once the estimate has passed).
         - **running** (state ``R``): ``job_id``, ``state``, ``node``,
           ``start_time`` (epoch s, may be ``None``), ``time_limit_seconds``
           (int, may be ``None``), ``elapsed_seconds`` (int),
           ``remaining_seconds`` (int, may be ``None`` if no time limit).
 
+        - **other** (neither waiting nor running nor ended, such as ``SUSPENDED``):
+          ``job_id``, ``state``, ``reason``.
+
+        Two more fields tell "no jobs" from "nobody can say" and "none accepted":
+
+        - **error** (str or ``None``): why the queue could not be read. The lists are
+          empty then, which says nothing about the jobs.
+        - **last_refusal** (or ``None``): the last job that SLURM did not accept:
+          ``time`` (epoch s), ``reason``, ``next_attempt`` (epoch s, the earliest
+          one, never in the past), ``num_gpus``, ``num_cpus``. It ends when a job with the same resources
+          is accepted on any account, or 10 minutes after ``next_attempt`` if nothing
+          asked for them again.
+
         All durations are accurate to the second, but the UI should round to
         the minute when displaying — per-second updates would be churny.
         """
+
+        def result(queued=(), running=(), other=(), error=None):
+            return {
+                "queued": list(queued),
+                "running": list(running),
+                "other": list(other),
+                "error": error,
+                "last_refusal": self._last_refusal(),
+            }
+
         try:
             proc = await asyncio.create_subprocess_exec(
                 "squeue",
@@ -1597,6 +3035,8 @@ class SlurmWorkers:
                 "-n",
                 self.job_name,
                 "-h",
+                # By default squeue leaves out suspended and other rare states.
+                "--states=all",
                 "-o",
                 "%i|%T|%V|%S|%l|%M|%R|%N",
                 stdout=asyncio.subprocess.PIPE,
@@ -1606,14 +3046,18 @@ class SlurmWorkers:
             if proc.returncode != 0:
                 err = (stderr.decode() if stderr else "").strip()
                 self.logger.warning(f"squeue failed (exit {proc.returncode}): {err}")
-                return {"queued": [], "running": []}
+                return result(
+                    error=slurm_error_reason(err)
+                    or "squeue failed; the log of the worker says why"
+                )
         except FileNotFoundError:
             # squeue not available (e.g. running unit tests without SLURM)
-            return {"queued": [], "running": []}
+            return result(error="squeue is not installed on this machine")
 
         now = time.time()
         queued: List[Dict[str, Any]] = []
         running: List[Dict[str, Any]] = []
+        other: List[Dict[str, Any]] = []
         for line in stdout.decode().splitlines():
             line = line.strip()
             if not line:
@@ -1648,15 +3092,21 @@ class SlurmWorkers:
                 )
             elif state in ("PENDING", "CONFIGURING"):
                 # Only states that have not yet started the user payload.
-                # Terminal states (COMPLETING, COMPLETED, CANCELLED, FAILED,
-                # TIMEOUT, NODE_FAIL, ...) are intentionally dropped: the
-                # job's resources are being released and the dashboard
-                # shouldn't render it as "waiting" any more.
                 pending_secs: Optional[int]
                 if submit_t is not None:
                     pending_secs = max(0, int(now - submit_t))
                 else:
                     pending_secs = None
+                # For a pending job squeue's %S is SLURM's own estimate of when
+                # it will start (the backfill scheduler's answer, as with
+                # `squeue --start`), or N/A when it has none. Without it a
+                # caller cannot tell a job queued until tomorrow from a broken
+                # worker: both read as "0 GPUs, one job pending".
+                starts_in: Optional[int]
+                if start_t is not None:
+                    starts_in = max(0, int(start_t - now))
+                else:
+                    starts_in = None
                 queued.append(
                     {
                         "job_id": job_id,
@@ -1664,10 +3114,15 @@ class SlurmWorkers:
                         "submit_time": submit_t,
                         "pending_seconds": pending_secs,
                         "reason": reason,
+                        "estimated_start_time": start_t,
+                        "estimated_start_in_seconds": starts_in,
                     }
                 )
-            # else: terminal state — skip
-        return {"queued": queued, "running": running}
+            elif state not in ENDED_JOB_STATES:
+                other.append({"job_id": job_id, "state": state, "reason": reason})
+            # Ended states are intentionally dropped: the job's resources are being
+            # released and the dashboard shouldn't render it as "waiting" any more.
+        return result(queued, running, other)
 
     async def check_scaling(self) -> None:
         """
@@ -1705,8 +3160,9 @@ class SlurmWorkers:
         """
         try:
             # Stop current worker creation task if it exists
-            if self.worker_creation_task and not self.worker_creation_task.done():
-                self.worker_creation_task.cancel()
+            for task in list(self.worker_creation_tasks):
+                if not task.done():
+                    task.cancel()
 
             # Get all worker nodes
             worker_nodes = self.ray_cluster.status["nodes"]

@@ -60,7 +60,6 @@ import json
 import os
 import re
 import time
-import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -615,7 +614,8 @@ class Trainer:
     ):
         raise NotImplementedError
 
-    async def export(self, *, session_id, request) -> Dict[str, Any]:
+    async def export(self, *, session_id, request, export_id) -> Dict[str, Any]:
+        """Build the package under ``training.export_dir(session_id, export_id)``."""
         raise NotImplementedError
 
     # Operational probes.
@@ -641,6 +641,9 @@ class Trainer:
 
     def model_size(self, model_type: str) -> str:
         return self.spec.size
+
+
+_MICROSAM_TRAINERS = (MICROSAM.name, MICROSAM_INTERACTIVE.name)
 
 
 class BuiltinTrainer(Trainer):
@@ -693,6 +696,8 @@ class BuiltinTrainer(Trainer):
             val,
             params["val_fraction"],
             params["patch_shape"],
+            # SAM's encoder takes 1 or 3 channels; Cellpose takes them all.
+            one_or_three_channels=self.spec.name in _MICROSAM_TRAINERS,
         )
 
     async def train(self, *, session_id, model_type, params) -> Any:
@@ -712,9 +717,9 @@ class BuiltinTrainer(Trainer):
             generate_kwargs=generate_kwargs or {},
         )
 
-    async def export(self, *, session_id, request) -> Dict[str, Any]:
+    async def export(self, *, session_id, request, export_id) -> Dict[str, Any]:
         return await self.handle.export_bioimageio(
-            session_id=session_id, request=request
+            session_id=session_id, request=request, export_id=export_id
         )
 
     async def ping(self) -> Dict[str, Any]:
@@ -978,7 +983,7 @@ class RemoteTrainer(Trainer):
             generate_kwargs=generate_kwargs or {},
         )
 
-    async def export(self, *, session_id, request) -> Dict[str, Any]:
+    async def export(self, *, session_id, request, export_id) -> Dict[str, Any]:
         """Ask the trainer for a package and land it locally, so the app stages
         and pushes it exactly as it does a built-in's."""
         import training
@@ -1007,9 +1012,10 @@ class RemoteTrainer(Trainer):
                 f"trainer {self.name!r} returned no package (expected "
                 "'zip_bytes' or 'download_url')"
             )
-        out = training.session_dir(session_id) / "remote_export" / uuid.uuid4().hex
+        out = training.export_dir(session_id, export_id)
+        out.mkdir(parents=True)  # raises if it exists: never share a folder
         pkg = out / "package"
-        pkg.mkdir(parents=True, exist_ok=True)
+        pkg.mkdir()
         zpath = out / f"{_safe_name(request.get('name') or self.name)}.zip"
         zpath.write_bytes(content)
         with zipfile.ZipFile(io.BytesIO(content)) as zf:

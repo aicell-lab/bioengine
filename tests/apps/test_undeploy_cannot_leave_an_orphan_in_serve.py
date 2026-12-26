@@ -161,6 +161,7 @@ class _BuiltApp:
     replica_secret_env_vars = {}
     proxy_memory_in_gb = 1
     scaling = {}
+    proxy_placement = {}
 
 
 def _real_builder_or_missing(name: str):
@@ -423,6 +424,7 @@ class _ManagerStub:
     # The real helpers, bound onto the stub, so the arms exercise the shipped
     # implementations rather than a reimplementation of them that could agree
     # with a wrong one.
+    app_claims = None
     _serve_application_names = _real_or_missing("_serve_application_names")
     _serve_application_exists = _real_or_missing("_serve_application_exists")
     _delete_and_confirm_absent = _real_or_missing("_delete_and_confirm_absent")
@@ -731,6 +733,10 @@ class _SweepManager(_ManagerStub):
     # carrying `stop_left_behind`, so the real one finds no candidate and returns without
     # asking Serve anything. A stub would also hide it being renamed out from under this tick.
     _reconcile_stops_left_behind = _real_or_missing("_reconcile_stops_left_behind")
+    # The tick also re-checks each running app's Hypha registration, ahead of the same
+    # early return. The SHIPPED method again: these arms track nothing that is deployed,
+    # so it finds no app to ask about and returns without touching Hypha.
+    _check_proxy_registrations = _real_or_missing("_check_proxy_registrations")
 
     def __init__(self, cluster, logger, tracked):
         super().__init__(cluster, logger)

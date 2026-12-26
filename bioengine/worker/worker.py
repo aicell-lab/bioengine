@@ -25,7 +25,7 @@ from bioengine.heartbeat import (
     heartbeat_stale_after_seconds,
     write_heartbeat,
 )
-from bioengine.cluster.ray_cluster import RayCluster
+from bioengine.cluster.ray_cluster import LocalRayLostError, RayCluster
 from bioengine.utils import (
     RECONNECT_BUDGET_S,
     STARTUP_CONNECT_BUDGET_S,
@@ -65,6 +65,20 @@ _REGISTRATION_FLAP_THRESHOLD = 5
 # close can stall the monitoring loop on exactly the socket that prompted the
 # rebuild.
 _DISCONNECT_TIMEOUT_S = 5.0
+
+# How long the Ray that a worker started itself (single machine or SLURM) may be gone
+# before the worker exits. "Gone" is proven by the missing process, not by a slow answer, and Ray
+# does not start that process again; the time only leaves room for a stop in progress.
+_LOCAL_RAY_LOST_EXIT_S = 180.0
+
+# Limit for the cleanup before that exit. The process ends in any case.
+_LOST_RAY_CLEANUP_TIMEOUT_S = 30.0
+
+# Backstop for one step of the monitoring loop of a single-machine worker, which has no
+# liveness probe that would notice a stuck loop. Every wait inside a step has its own,
+# much shorter limit; deploys run in tasks of their own. The longest regular step deletes
+# applications one after the other, at up to 60 s each.
+_MONITORING_STEP_TIMEOUT_S = 600.0
 
 # What a failed registration probe is allowed to claim about WHY it failed.
 # Three states and no plausible default: the first line an operator reads after
@@ -414,8 +428,11 @@ def probe_failure_message(service_id: str, error: BaseException) -> str:
 
 # What ``get_status`` tells a caller who is not a worker admin.
 #
-# The worker service is registered public and this is its health surface, so it
-# has to keep answering without a token. The deployed Kubernetes *startup*
+# The worker service is registered public by default and this is its health
+# surface, so it has to keep answering without a token. (Under
+# ``--service-visibility protected`` Hypha refuses a tokenless call before it
+# reaches this method, so a worker launched that way needs a probe that does not
+# curl ``get_status`` without a token.) The deployed Kubernetes *startup*
 # probe curls it and greps ``is_ready``: gating the method fails every worker's
 # startup for 18 x 30 s and then crash-loops it permanently. Only the startup
 # probe — the deployed liveness probe reads the monitoring loop's heartbeat file
@@ -583,6 +600,7 @@ class BioEngineWorker:
         mode: Literal["single-machine", "slurm", "external-cluster"],
         admin_users: Optional[List[str]] = None,
         enable_access_requests: bool = False,
+        service_visibility: Literal["public", "protected"] = "public",
         workspace_dir: Union[str, Path] = f"{os.environ['HOME']}/.bioengine",
         ray_workspace_dir: Optional[Union[str, Path]] = None,
         startup_applications: Optional[List[dict]] = None,
@@ -640,6 +658,13 @@ class BioEngineWorker:
                         non-admin can ask to become an admin of this worker. Off by
                         default — turning it on puts a method on the public worker
                         service that an unauthenticated caller can invoke.
+            service_visibility: Hypha visibility of the worker service, "public"
+                        (default; listed to and readable by every client, anonymous
+                        included) or "protected" (only members of the worker's
+                        workspace can see or call it). "protected" limits every
+                        method, admin ones included: an admin_users entry who is
+                        not a workspace member cannot reach the worker, and a
+                        tokenless get_status (a curl startup probe) is refused.
             workspace_dir: Directory path for temporary files, Ray data storage, and worker state.
                       Must be accessible and have sufficient space for Ray operations.
             ray_workspace_dir: Directory path for Ray cluster workspace when connecting to an external
@@ -733,6 +758,12 @@ class BioEngineWorker:
         self._load_persisted_admin_users()
 
         self.enable_access_requests = enable_access_requests
+        if service_visibility not in ("public", "protected"):
+            raise ValueError(
+                f"service_visibility must be 'public' or 'protected', "
+                f"got {service_visibility!r}"
+            )
+        self.service_visibility = service_visibility
         self._access_requests_file = self.workspace_dir / "access_requests.json"
         self._access_requests = self._load_access_requests()
 
@@ -773,6 +804,7 @@ class BioEngineWorker:
         # the Kubernetes liveness probe reads that file, so under Apptainer on
         # SLURM and in a plain ``docker run`` a frozen loop restarts no worker.
         self._monitor_consecutive_errors = 0
+        self._local_ray_loss_logged = False
         self._monitor_degraded_threshold = 5
 
         # A loop hung mid-pass raises nothing, so it never reaches that counter
@@ -1521,7 +1553,7 @@ class BioEngineWorker:
             "list_apps": self.apps_manager.list_apps,  # Requires admin permissions
             "get_app_manifest": self.apps_manager.get_app_manifest,  # Requires admin permissions
             "delete_app": self.apps_manager.delete_app,  # Requires admin permissions
-            "delete_app_version": self.apps_manager.delete_app_version,  # Requires admin permissions; only 'dev' pre-releases
+            "delete_app_version": self.apps_manager.delete_app_version,  # Requires admin permissions; refuses every version for now
             "deploy_app": self.apps_manager.deploy_app,  # Requires admin permissions
             "stop_app": self.apps_manager.stop_app,  # Requires admin permissions
             "stop_all_apps": self.apps_manager.stop_all_apps,  # Requires admin permissions
@@ -1549,7 +1581,7 @@ class BioEngineWorker:
                 "type": "bioengine-worker",
                 "description": description,
                 "config": {
-                    "visibility": "public",
+                    "visibility": self.service_visibility,
                     "require_context": True,
                 },
                 **worker_services,
@@ -1817,6 +1849,8 @@ class BioEngineWorker:
                     "External-cluster mode: leaving deployed apps in place on the "
                     "shared Ray cluster so the next worker can recover them."
                 )
+                if self.apps_manager.app_claims:
+                    await self.apps_manager.app_claims.leave()
             else:
                 try:
                     admin_context = getattr(self, "_admin_context", None)
@@ -1896,6 +1930,76 @@ class BioEngineWorker:
             return False
         return time.time() - last_cluster_update > self._monitor_stale_after_seconds
 
+    async def _check_local_ray(self) -> None:
+        """Notice that the Ray this worker started itself is gone for good.
+
+        Raises:
+            LocalRayLostError: Once it has been gone for ``_LOCAL_RAY_LOST_EXIT_S``.
+        """
+        if getattr(self.ray_cluster, "mode", None) not in ("single-machine", "slurm"):
+            return
+        lost_for = self.ray_cluster.local_ray_lost_seconds()
+        if lost_for is None:
+            self._local_ray_loss_logged = False
+            return
+
+        if not self._local_ray_loss_logged:
+            self._local_ray_loss_logged = True
+            # A SLURM job may go on for a while, but nobody can reach its app any more.
+            self.logger.error(
+                "The Ray cluster of this worker is gone: its raylet or its GCS server "
+                "no longer runs, and Ray starts neither again. The apps cannot be "
+                "reached and no app can be deployed. The worker exits with an error in "
+                f"{_LOCAL_RAY_LOST_EXIT_S:.0f}s, so that it can be started again."
+            )
+        if lost_for >= _LOCAL_RAY_LOST_EXIT_S:
+            raise LocalRayLostError(
+                f"The Ray cluster of this worker has been gone for {lost_for:.0f}s."
+            )
+
+    async def _describe_jobs_left_behind(self) -> str:
+        """Name the SLURM jobs that this worker leaves when it exits. Empty elsewhere."""
+        if self.ray_cluster.mode != "slurm":
+            return ""
+        try:
+            status = await asyncio.wait_for(
+                self.ray_cluster.slurm_workers.get_job_status(),
+                timeout=_LOST_RAY_CLEANUP_TIMEOUT_S,
+            )
+            jobs = [j["job_id"] for j in status["running"] + status["queued"]]
+        except Exception as e:
+            return f" Its SLURM jobs could not be listed: {e!r}."
+        if not jobs:
+            return " No SLURM jobs of this worker could be listed."
+        return f" It leaves these SLURM jobs: {', '.join(jobs)}."
+
+    async def _exit_after_lost_ray(self, lost: Exception) -> None:
+        """End the process with an error, so that it can be started again.
+
+        On a single machine the container's restart policy does that. On SLURM the end of
+        this job lets a queued successor start, and the launcher script cancels the
+        worker's other jobs.
+
+        The normal shutdown calls into Ray and would wait for an answer that never comes.
+        """
+        self.logger.error(f"{lost} Cleaning up before the exit.")
+        jobs = await self._describe_jobs_left_behind()
+
+        async def clean_up():
+            if self.server:
+                await asyncio.wait_for(
+                    self.server.disconnect(), timeout=_DISCONNECT_TIMEOUT_S
+                )
+
+        for step in (clean_up, self.ray_cluster.discard_lost_local_ray):
+            try:
+                await asyncio.wait_for(step(), timeout=_LOST_RAY_CLEANUP_TIMEOUT_S)
+            except Exception as e:
+                self.logger.error(f"Cleanup before the exit failed: {e!r}")
+        self.logger.error(f"{lost}{jobs} Exiting with code 1.")
+        logging.shutdown()
+        os._exit(1)
+
     async def _create_monitoring_task(
         self,
         backoff_initial_seconds: float = 2.0,
@@ -1908,8 +2012,9 @@ class BioEngineWorker:
         any monitoring step (Hypha reconnect, Ray client, Serve status, apps
         manager, …) are treated as transient: the loop logs, sleeps with
         exponential backoff capped at ``backoff_max_seconds``, then retries.
-        It never self-terminates the worker — only an explicit ``stop()`` /
-        OS signal does. Hypha's own websocket reconnect logic recovers
+        Only an explicit ``stop()`` or an OS signal ends the worker, with one
+        exception: a worker whose own Ray is gone exits, see
+        ``_check_local_ray``. Hypha's own websocket reconnect logic recovers
         transparently once the server returns, so a multi-hour outage no
         longer brings every BioEngine worker down with it.
 
@@ -1974,10 +2079,26 @@ class BioEngineWorker:
                     # Failures are re-raised at tick end so backoff still runs.
                     step_errors: List[tuple] = []
 
+                    step_timeout = (
+                        _MONITORING_STEP_TIMEOUT_S
+                        if getattr(self.ray_cluster, "mode", None) == "single-machine"
+                        else None
+                    )
+
                     async def _step(name, coro):
                         try:
-                            await coro
-                        except asyncio.CancelledError:
+                            # Not ``wait_for``: on Python 3.11 it drops a cancel that
+                            # arrives as the step ends, and ``stop()`` cancels once.
+                            try:
+                                async with asyncio.timeout(step_timeout) as limit:
+                                    await coro
+                            except TimeoutError as exc:
+                                if not limit.expired():
+                                    raise
+                                raise TimeoutError(
+                                    f"did not finish within {step_timeout:.0f}s"
+                                ) from exc
+                        except (asyncio.CancelledError, LocalRayLostError):
                             raise
                         except Exception as step_exc:
                             step_errors.append((name, step_exc))
@@ -1996,6 +2117,7 @@ class BioEngineWorker:
                     await _step("token_expiry", self._check_token_expiry())
 
                     # ===== 2. Ray cluster monitoring =====
+                    await _step("local_ray", self._check_local_ray())
                     await _step(
                         "ray_check_connection", self.ray_cluster.check_connection()
                     )
@@ -2041,6 +2163,8 @@ class BioEngineWorker:
                 except asyncio.CancelledError:
                     # Propagate so the outer handler performs clean shutdown.
                     raise
+                except LocalRayLostError as lost:
+                    await self._exit_after_lost_ray(lost)
                 except Exception as e:
                     self._monitor_consecutive_errors += 1
                     # Exponential backoff capped at backoff_max_seconds.
@@ -2067,7 +2191,7 @@ class BioEngineWorker:
                             f"Monitoring degraded for "
                             f"{self._monitor_consecutive_errors} consecutive ticks — "
                             f"get_status now reports the worker not-ready. The loop "
-                            f"keeps retrying; nothing restarts it automatically."
+                            f"keeps retrying."
                         )
                     await asyncio.sleep(backoff)
 

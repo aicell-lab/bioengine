@@ -13,7 +13,7 @@
 # BIOENGINE_IMAGE: the published image to use as the base. Pin to a specific
 #   tag for reproducible builds; `latest` is fine for ad-hoc work.
 # RAY_VERSION:     the exact Ray release to swap in. Must satisfy the
-#   range BioEngine supports (>=2.33.0, <3.0.0) — see pyproject.toml.
+#   range BioEngine supports (>=2.53.0, <3.0.0) — see pyproject.toml.
 
 ARG BIOENGINE_IMAGE=ghcr.io/aicell-lab/bioengine-worker:latest
 FROM ${BIOENGINE_IMAGE}
