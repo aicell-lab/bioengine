@@ -279,20 +279,25 @@ def test_an_explicit_token_is_injected_unchanged(monkeypatch, state) -> None:
     assert replica_env["HYPHA_TOKEN"] == "explicit-placeholder"
 
 
+@pytest.mark.parametrize("state", STATES)
+def test_same_gives_the_app_the_token_of_the_command(monkeypatch, state) -> None:
+    recorder = _invoke(monkeypatch, state, ["--hypha-token", "same"])
+
+    replica_env = _replica_env(recorder["env_vars"], monkeypatch)
+    assert replica_env["HYPHA_TOKEN"] == AUTH_TOKEN
+
+
 @pytest.mark.parametrize(
-    "state, expected",
-    [("fresh", AUTH_TOKEN), ("running", AUTH_TOKEN), ("adopted", AUTH_TOKEN)],
+    "state, expected", [("fresh", None), ("running", STORED_TOKEN), ("adopted", None)]
 )
-def test_omitting_the_flag_still_defaults_to_the_auth_token(
+def test_omitting_the_flag_never_gives_the_token_of_the_command(
     monkeypatch, state, expected
 ) -> None:
-    # Omission is unchanged: the CLI substitutes --token, so deploy_app never
-    # reaches the inherit for this route.
     recorder = _invoke(monkeypatch, state, [])
 
-    assert recorder["rpc_kwargs"]["hypha_token"] == expected
+    assert "hypha_token" not in recorder["rpc_kwargs"]
     replica_env = _replica_env(recorder["env_vars"], monkeypatch)
-    assert replica_env["HYPHA_TOKEN"] == expected
+    assert replica_env.get("HYPHA_TOKEN") == expected
 
 
 def test_an_omitted_token_over_rpc_still_inherits_on_a_running_app() -> None:
@@ -424,34 +429,11 @@ def _help(command: str) -> str:
 
 
 @pytest.mark.parametrize("command", ["run", "deploy"])
-def test_the_help_describes_the_empty_token_truthfully(command) -> None:
+def test_the_help_says_what_each_choice_does(command) -> None:
     text = _help(command)
 
-    assert "--hypha-token '' to deploy without one" in text
-    assert "no token is injected" in text
-    assert "clears the token it currently holds" in text
-    # The sentence this replaces was true on a fresh app and false on a redeploy.
-    assert "explicitly deploy without a token" not in text
-
-
-@pytest.mark.parametrize("command", ["run", "deploy"])
-def test_the_help_carries_both_halves_of_the_env_note(command) -> None:
-    # A wording check, and only that: it pins that the screen says both halves,
-    # not that either is true. The --env half is unverified here; the
-    # --hypha-token half is verified by the --env test above it.
-    text = _help(command)
-
+    assert "Default: no token for a new app" in text
+    assert "an app that is updated keeps the one it has" in text
+    assert "Pass 'same' to give the app the token of this command" in text
+    assert "or '' to also clear the token of an app that is updated" in text
     assert "--env HYPHA_TOKEN=... is overwritten by --hypha-token" in text
-    # Without this second sentence "deploy without a token" and the --env note
-    # read as disagreeing about the same deployment on the same screen.
-    assert "A plain --env HYPHA_TOKEN=... does reach the deployment" in text
-
-
-def test_both_commands_document_the_flag_identically() -> None:
-    # One claim, two screens. They drifted apart before; the defect was in both
-    # only because the sentence was copied.
-    marker = "Pass --hypha-token ''"
-    run_help, deploy_help = _help("run"), _help("deploy")
-    assert run_help[run_help.index(marker) :].startswith(
-        deploy_help[deploy_help.index(marker) : deploy_help.index(marker) + 120]
-    )

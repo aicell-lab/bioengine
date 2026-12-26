@@ -139,6 +139,10 @@ def split_secret_env_vars(
     replica whose fetch comes back short can say which key it was missing
     rather than letting the user's ``__init__`` run without it.
 
+    The token for the source of the app goes to the proxy actor too. A replica needs it
+    before ``__init__``, so ``bioengine._app.replica_init`` fetches it, only for the
+    download, if ``BIOENGINE_ARTIFACT_TOKEN_STORED`` is set.
+
     One function because this is the single invariant the fix rests on: every
     dict reaching a ``runtime_env`` comes out of here.
     """
@@ -146,6 +150,7 @@ def split_secret_env_vars(
         key: value
         for key, value in env_vars.items()
         if not key.startswith(_SECRET_ENV_VAR_PREFIX)
+        and key != _ARTIFACT_DOWNLOAD_TOKEN_KEY
     }
     secret_env_vars = {
         key[len(_SECRET_ENV_VAR_PREFIX) :]: value
@@ -154,6 +159,11 @@ def split_secret_env_vars(
     }
     if secret_env_vars:
         replica_env_vars["BIOENGINE_SECRET_KEYS"] = ",".join(sorted(secret_env_vars))
+    if env_vars.get(_ARTIFACT_DOWNLOAD_TOKEN_KEY):
+        secret_env_vars[_ARTIFACT_DOWNLOAD_TOKEN_KEY] = env_vars[
+            _ARTIFACT_DOWNLOAD_TOKEN_KEY
+        ]
+        replica_env_vars["BIOENGINE_ARTIFACT_TOKEN_STORED"] = "1"
     return replica_env_vars, secret_env_vars
 
 
@@ -297,8 +307,8 @@ class AppBuilder:
 
         The replica setup hook (``bioengine._app.replica_init``) reads
         ``BIOENGINE_APP_DIR`` + ``BIOENGINE_ARTIFACT_FILES_URL`` +
-        ``BIOENGINE_ARTIFACT_VERSION`` + ``BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN``
-        from this dict to materialise the user source.
+        ``BIOENGINE_ARTIFACT_VERSION`` from this dict to materialise the user source. The
+        token for it is here for :func:`split_secret_env_vars`, which takes it out.
 
         ``HOME`` and ``TMPDIR`` are set here *as well as* by the setup hook,
         which computes the same paths under ``BIOENGINE_APP_DIR`` so they
@@ -431,14 +441,14 @@ class AppBuilder:
         to the ray-client gRPC bridge. Hypha downloads sidestep that.
 
         ``BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN`` is deliberately **excluded** from
-        this dict. Of the ``runtime_env``\\ s the token used to ride in, this is
-        the one no consumer depends on. Both tasks composed from this dict receive their
+        this dict, and no consumer depends on it. Both tasks composed from this dict receive their
         env mapping as a plain task **argument** and apply it onto their own
         ``os.environ`` *before* calling ``_ensure_source``:
         ``introspect_app_in_ray_task`` gets ``task_env_vars`` (derived in
         :meth:`_introspect_via_ray_task` from the full ``env_vars``, not from
-        here) and ``build_and_run_application`` gets
-        ``BuiltApp.replica_env_vars``. A task argument travels through the
+        here), and ``build_and_run_application`` gets
+        ``BuiltApp.replica_env_vars``, which say that the token is in the proxy
+        actor. A task argument travels through the
         object store; only ``runtime_env`` is materialised by Ray's
         ``runtime_env_agent``, which writes what it materialises into a
         plaintext per-node log. So dropping the key here removes a 30-day
@@ -450,11 +460,8 @@ class AppBuilder:
         asserts that ordering alongside the exclusion, so a refactor that drops
         an apply loop fails there rather than silently breaking source sync.
 
-        The per-replica deployments are a different surface and still carry the
-        token (via ``BuiltApp.replica_env_vars`` at bind time) — a Serve replica
-        has no argument channel, its setup hook reads ``os.environ``. Removing
-        it there needs a credential-free way to materialise the source and is
-        not part of this change.
+        A Serve replica has no argument channel. It fetches the token from the
+        proxy actor, see :func:`split_secret_env_vars`.
 
         ``pip`` is the BioEngine baseline only — every module containing
         ``@bioengine.app`` (and anything they transitively import at top

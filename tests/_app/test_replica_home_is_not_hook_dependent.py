@@ -203,7 +203,7 @@ def test_HOME_is_already_set_when_the_source_sync_is_CALLED(
     app_dir = hook_env
     seen = {}
 
-    def spy(app_dir_arg, version, logger):
+    def spy(app_dir_arg, version, logger, **_):
         seen["HOME"] = os.environ.get("HOME")
         seen["TMPDIR"] = os.environ.get("TMPDIR")
         src = Path(app_dir_arg) / "source"
@@ -226,7 +226,7 @@ def test_HOME_survives_a_source_sync_that_RAISES(monkeypatch, hook_env) -> None:
     """
     app_dir = hook_env
 
-    def boom(app_dir_arg, version, logger):
+    def boom(app_dir_arg, version, logger, **_):
         raise RuntimeError("artifact files endpoint returned 503")
 
     monkeypatch.setattr(replica_init, "_ensure_source", boom)

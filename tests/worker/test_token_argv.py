@@ -220,3 +220,20 @@ def test_token_file_alone_warns_about_nothing(tmp_path, capsys):
     _resolve({"token_file": str(path)})
 
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "mode, warns",
+    [("single-machine", True), ("slurm", True), ("external-cluster", False)],
+)
+def test_a_token_file_beside_the_apps_is_warned_about(tmp_path, capsys, mode, warns):
+    file = tmp_path / "token"
+    file.write_text(FILE_TOKEN)
+    configs = {
+        "Core Options": {"mode": mode},
+        "Hypha Options": {"token_file": str(file)},
+    }
+    assert resolve_token(configs)["Hypha Options"]["token"] == FILE_TOKEN
+    err = capsys.readouterr().err
+    assert ("SECURITY WARNING" in err and "--token-file" in err) == warns
+    assert FILE_TOKEN not in err
