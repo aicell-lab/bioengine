@@ -1114,7 +1114,7 @@ class CellposeRuntime:
         )
 
     async def export_bioimageio(
-        self, session_id: str, request: Dict[str, Any]
+        self, session_id: str, request: Dict[str, Any], export_id: str
     ) -> Dict[str, Any]:
         """Build a draft cpsam BioImage.IO package (pytorch_state_dict + bundled
         CellposeSAMWrapper, self-tested with bioimageio.core.test_model) from a
@@ -1124,8 +1124,8 @@ class CellposeRuntime:
 
         import training
 
-        export_dir = training.session_dir(session_id) / "export"
-        export_dir.mkdir(parents=True, exist_ok=True)
+        export_dir = training.export_dir(session_id, export_id)
+        export_dir.mkdir(parents=True)  # raises if it exists: never share a folder
         (export_dir / "request.json").write_text(json.dumps(request))
 
         proc = await asyncio.to_thread(
