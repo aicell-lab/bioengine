@@ -351,15 +351,16 @@ dependencies: [python=3.11, {pip: ["--no-binary=x", "x==1"]}]
 """
 
 
-def _conda_on_a_fast_clock(tmp_path, monkeypatch):
+def _conda_on_a_fast_clock(tmp_path, monkeypatch, name="mamba"):
     """A stand-in conda whose files are dated five minutes ahead, and a pip step
     that refuses, as meson does, when the environment's python is. It keeps the
     files it was given."""
-    conda = tmp_path / "conda"
+    conda = tmp_path / name
     conda.write_text(
         "#!/bin/sh\n"
         f'echo "$*" >> {tmp_path}/calls\n'
-        "for last; do :; done; file=${last#--file=}\n"
+        f'echo "$TMPDIR" >> {tmp_path}/folders\n'
+        "for last; do case $last in --file=*|/*) file=${last#--file=};; esac; done\n"
         f'cat "$file" > {tmp_path}/$1.given\n'
         'python="$CONDA_ENVS_PATH/e/bin/python"\n'
         'if [ "$2" = create ]; then\n'
@@ -399,6 +400,28 @@ def test_a_package_that_checks_the_clock_is_built(
     assert second.startswith("run -n e python -m pip install")
     assert (tmp_path / "run.given").read_text().split("\n") == ["--no-binary=x", "x==1"]
     assert asyncio.run(inst._mamba_env_exists("e", inst._mamba_env_vars()))
+
+
+@pytest.mark.parametrize("name, upgrades", [("mamba", False), ("conda", True)])
+@pytest.mark.parametrize("free_gb", [60, 1])
+def test_the_pip_step_is_the_programs_own(
+    disks, monkeypatch, tmp_path, name, upgrades, free_gb
+):
+    """The options the program would use itself, on the disk of the whole build,
+    after the clock of the folder that holds the environments was read."""
+    _free(monkeypatch, free_gb)
+    local, shared = disks
+    inst, calls = _conda_on_a_fast_clock(tmp_path, monkeypatch, name)
+    asked = []
+    monkeypatch.setattr(entry, "clock_ahead", lambda f: asked.append(f) or 279.0)
+    env = inst._mamba_env_vars()
+    asyncio.run(inst._mamba_env_create("e", _SPEC, env, wf="onnx"))
+    assert ("-U" in calls()[1].split()) is upgrades
+    assert asked == [Path(env["CONDA_ENVS_PATH"]).parent]
+    first, second = (tmp_path / "folders").read_text().splitlines()
+    assert first == second
+    assert (Path(first).parent == local) is (free_gb == 60)
+    assert not [p for d in disks for p in d.rglob("e.*")], "a file was left behind"
 
 
 def test_a_failing_pip_step_is_a_failed_build(disks, monkeypatch, tmp_path):

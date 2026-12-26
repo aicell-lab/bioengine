@@ -2603,6 +2603,7 @@ class EntryDeployment:
             # In a thread: removing what a build left behind can take seconds.
             build = local_build_env(env_vars)
             build_env = await asyncio.to_thread(build.__enter__)
+            parts: List[Path] = []
             try:
                 if not pip_lines:
                     returncode, stderr = await self._run_build(
@@ -2612,8 +2613,9 @@ class EntryDeployment:
                     # The file server's clock runs ahead, so the python that conda
                     # has just installed is dated in the future, and a package that
                     # pip compiles with meson refuses to build. So: conda's part,
-                    # then the dates, then pip's part, which conda would have run
-                    # itself in the same way.
+                    # then the dates, then pip's part, with the options that the
+                    # program would have used itself. Only conda upgrades (-U);
+                    # with mamba that would replace what its own part installed.
                     logger.info(
                         f"🕒 Files here are dated {ahead:.0f} s ahead; building "
                         f"{env_name} in two steps."
@@ -2621,6 +2623,7 @@ class EntryDeployment:
                     folder = Path(build_env.get("TMPDIR") or tempfile.gettempdir())
                     conda_part = folder / f"{env_name[:12]}.yaml"
                     pip_part = folder / f"{env_name[:12]}.txt"
+                    parts = [conda_part, pip_part]
                     await asyncio.to_thread(conda_part.write_bytes, first)
                     await asyncio.to_thread(pip_part.write_text, "\n".join(pip_lines))
                     returncode, stderr = await self._run_build(
@@ -2630,10 +2633,14 @@ class EntryDeployment:
                         await asyncio.to_thread(date_back, env_dir)
                         returncode, stderr = await self._run_build(
                             [conda_bin, "run", "-n", env_name, "python", "-m", "pip"]
-                            + ["install", "-U", "--no-input", "-r", str(pip_part)],
+                            + ["install", "--no-input", "-r", str(pip_part)]
+                            + (["-U"] if Path(conda_bin).name == "conda" else []),
                             build_env,
                         )
             finally:
+                for part in parts:  # on the shared disk when the local one is short
+                    with contextlib.suppress(OSError):
+                        part.unlink()
                 await asyncio.to_thread(build.__exit__, None, None, None)
             if returncode != 0:
                 text = (stderr or b"").decode(errors="replace")
