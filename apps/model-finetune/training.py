@@ -354,10 +354,10 @@ MODEL_TRAIN_VRAM_MB = {
     "cpsam": 14000,
     "cpdino": 14000,
     "cpdino-vitb": 10000,
-    # The smallest patch trains in far less; PlantSeg's recommended one needs more.
-    "plantseg-confocal-3d": 6000,
-    "plantseg-lightsheet-3d": 6000,
-    "plantseg-scratch-3d": 6000,
+    # With the smallest patch. start_training asks for what the patch of the call needs.
+    "plantseg-confocal-3d": 1500,
+    "plantseg-lightsheet-3d": 1500,
+    "plantseg-scratch-3d": 1500,
 }
 
 _MAX_VRAM_MB = max(MODEL_TRAIN_VRAM_MB.values())
@@ -3496,6 +3496,25 @@ def materialize_volumes(
             files.append(str(path))
         return files
 
+    counts = {"train": [0, 0], "val": [0, 0]}
+    for split, pairs in (("train", train), ("val", val)):
+        for i, (raw, lab) in enumerate(pairs):
+            used, total = plantseg3d.count_patches(lab, patch)
+            if not used:
+                raise plantseg3d.NotAVolume(
+                    f"{'training' if split == 'train' else 'validation'} volume {i} of "
+                    f"shape {raw.shape} has too few labels: {(lab != 0).mean():.1%} of "
+                    f"its voxels, and no patch of {tuple(patch)} with more than "
+                    f"{plantseg3d.MIN_LABELLED:.0%}. PlantSeg does not train on such "
+                    "patches. Crop the volume to its labelled part, or pass a smaller "
+                    "patch_shape_3d"
+                )
+            counts[split][0] += used
+            counts[split][1] += total
+    repeated = any(
+        a.shape == b.shape and np.array_equal(a, b) for a, _ in train for b, _ in val
+    )
+
     train_files, val_files = dump("train", train), dump("val", val)
     return {
         "train_images": train_files,
@@ -3504,6 +3523,9 @@ def materialize_volumes(
         "val_labels": val_files,
         "patch_shape": list(patch),
         "no_validation_data": not val_files,
+        "validation_repeats_training": repeated,
+        "n_train_patches_left_out": counts["train"][1] - counts["train"][0],
+        "n_val_patches_left_out": counts["val"][1] - counts["val"][0],
         "n_train_cells": sum(int((np.unique(lab) != 0).sum()) for _, lab in train),
         "n_train_voxels": sum(int(raw.size) for raw, _ in train),
     }

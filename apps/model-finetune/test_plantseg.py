@@ -169,6 +169,61 @@ async def test_the_trainer_prepares_VOLUMES(run):
     assert data["train_images"][0].endswith(".npz") and len(data["patch_shape"]) == 3
 
 
+def sparse(shape=(24, 128, 128), side=20):
+    """One small group of cells in a large empty field."""
+    raw, label = cells(shape)
+    label[:, side:], label[:, :, side:] = 0, 0
+    return raw, label
+
+
+@pytest.mark.parametrize("where", ["only", "one of two", "check"])
+def test_a_volume_with_TOO_FEW_LABELS_is_named_before_a_GPU_is_taken(run, where):
+    good, bad = cells((24, 128, 128)), sparse()
+    train, val, name = {
+        "only": ([bad], None, "training volume 0"),
+        "one of two": ([good, bad], [good], "training volume 1"),
+        "check": ([good], [bad], "validation volume 0"),
+    }[where]
+    with pytest.raises(plantseg3d.NotAVolume, match=f"{name} .*too few labels.*%"):
+        training.materialize_volumes(SID, train, val, 0.0, [24, 64, 64])
+
+
+def test_the_run_SAYS_which_patches_it_leaves_out_and_when_it_checks_itself(run):
+    raw, label = cells((24, 128, 128))
+    label[:, 64:] = 0
+    other = cells((24, 128, 128), seed=5)
+    data = training.materialize_volumes(
+        SID, [(raw, label)], [(raw, label)], 0, [24, 64, 64]
+    )
+    assert data["n_train_patches_left_out"] == 3, "the lower row of three by three"
+    assert data["validation_repeats_training"]
+    data = training.materialize_volumes(SID, [(raw, label)], [other], 0, [24, 64, 64])
+    assert data["n_val_patches_left_out"] == 0
+    assert not data["validation_repeats_training"]
+
+
+# ── GPU memory ───────────────────────────────────────────────────────────────
+
+
+def test_the_memory_asked_for_is_that_of_the_PATCH():
+    need = plantseg3d.training_memory_mb
+    assert need(None) == need(plantseg3d.PATCH) == 7672 + 600
+    assert need((64, 128, 128)) == 3988 + 600
+    assert need((32, 64, 64)) < need((32, 96, 96)) < need((48, 96, 96))
+    assert need(plantseg3d.PATCH, batch_size=2) > 2 * 7672
+    # Largest measured patch for common cards, by what they report.
+    fits = {mb: plantseg3d.largest_patch(mb) for mb in (1000, 4096, 8151, 12282, 24564)}
+    assert fits == {
+        1000: None,
+        4096: (48, 96, 96),
+        8151: (64, 128, 128),
+        12282: (80, 160, 160),
+        24564: (80, 160, 160),
+    }
+    for m in trainers.PLANTSEG.model_types:
+        assert training.min_training_vram_mb(m) >= need((32, 64, 64))
+
+
 # ── the published weights ────────────────────────────────────────────────────
 
 
@@ -240,6 +295,44 @@ def write(folder, name, seed):
     raw, label = cells(seed=seed)
     np.savez(folder / name, raw=raw, label=label)
     return folder / name
+
+
+@needs_plantseg
+@pytest.mark.parametrize("patch", [(16, 64, 64), (24, 72, 64), (32, 64, 96)])
+def test_the_COUNT_of_patches_is_that_of_PlantSegs_reader(tmp_path, patch):
+    rng = np.random.default_rng(0)
+    for i in range(6):
+        shape = tuple(int(p + rng.integers(0, 70)) for p in patch)
+        raw, label = cells(shape, seed=i)
+        cut = [int(rng.integers(8, n + 1)) for n in shape]
+        label[cut[0] :], label[:, cut[1] :], label[:, :, cut[2] :] = 0, 0, 0
+        used, total = plantseg3d.count_patches(label, patch)
+        assert 0 <= used <= total
+        if used:
+            np.savez(tmp_path / f"{i}.npz", raw=raw, label=label)
+            (data,) = plantseg3d._patches([tmp_path / f"{i}.npz"], patch, False)
+            assert len(data) == used, (shape, cut)
+
+
+@needs_plantseg
+def test_the_boundary_map_is_what_the_NETWORK_says(tmp_path):
+    """One patch, so there is nothing to put together."""
+    import torch
+
+    raw, _ = cells()
+    torch.manual_seed(0)
+    net = plantseg3d.build_network()
+    found = plantseg3d.predict_boundaries(net.eval(), raw)
+    x = torch.from_numpy((raw - raw.mean()) / raw.std())[None, None].float()
+    with torch.no_grad():
+        expected = net.eval()(x)[0, 0].numpy()
+    assert found.shape == raw.shape and expected.std() > 1e-3
+    assert np.allclose(found, expected, atol=1e-4)
+    # More than one patch: every voxel is filled, and close to the whole at once.
+    parts = plantseg3d.predict_boundaries(
+        net, cells((24, 96, 96))[0], patch=(24, 64, 64)
+    )
+    assert parts.shape == (24, 96, 96) and 0 < parts.min() and parts.max() < 1
 
 
 @needs_plantseg
@@ -470,3 +563,95 @@ def test_the_WORKER_SCRIPT_writes_a_finished_run(run, monkeypatch):
     assert st["training_seconds"] > 0 and "peak_gpu_memory_mb" in st
     assert training.checkpoint_path(SID).exists()
     plantseg3d.build_network(training.checkpoint_path(SID))
+
+
+# ── the runtime ──────────────────────────────────────────────────────────────
+
+needs_runtime = needs("bioengine", "torch")
+
+
+@pytest.fixture
+def runtime(run, monkeypatch):
+    import runtime_plantseg
+
+    cls = runtime_plantseg.PlantSegRuntime
+    cls = getattr(cls, "func_or_class", cls)
+    rt = cls.__new__(cls)
+    cls.__init__(rt)
+    loaded = []
+
+    class Net:
+        def __init__(self, weights):
+            loaded.append(weights)
+            self.weights = weights
+
+        def eval(self):
+            return self
+
+    monkeypatch.setattr(plantseg3d, "build_network", Net)
+    monkeypatch.setattr(plantseg3d, "published_weights", lambda m: f"published {m}")
+    monkeypatch.setattr(
+        plantseg3d,
+        "predict_boundaries",
+        lambda net, volume, device: np.full(volume.shape, len(net.weights)),
+    )
+    asked = []
+    monkeypatch.setattr(
+        plantseg3d, "segment", lambda p, **k: asked.append(k) or p.astype("uint32")
+    )
+    return rt, loaded, asked
+
+
+@needs_runtime
+async def test_a_SESSION_is_served_with_ITS_OWN_network(runtime):
+    rt, loaded, asked = runtime
+    model, volume = "plantseg-confocal-3d", cells()[0]
+    (out,) = await rt.auto_segment([volume], model, checkpoint="/run/net")
+    assert loaded == ["/run/net"]
+    assert out["output"]["_rshape"] == list(volume.shape)
+    assert np.frombuffer(out["output"]["_rvalue"], "int32")[0] == len("/run/net")
+    await rt.auto_segment([volume], model, checkpoint="/run/net")
+    assert loaded == ["/run/net"], "kept, not loaded again"
+    await rt.auto_segment([volume], model)
+    await rt.auto_segment([volume], model, checkpoint="/run/other")
+    assert loaded[1:] == [f"published {model}", "/run/other"]
+    options = {"postprocessing": {"method": "multicut", "beta": 0.7}, "min_size": 9}
+    await rt.auto_segment([volume], model, options)
+    assert asked[-1] == {"method": "multicut", "beta": 0.7, "min_size": 9}
+
+
+@needs_runtime
+async def test_an_UNTRAINED_random_network_is_not_served(runtime, monkeypatch):
+    rt, loaded, _ = runtime
+    monkeypatch.setattr(plantseg3d, "published_weights", lambda m: None)
+    with pytest.raises(ValueError, match="random weights"):
+        await rt.auto_segment([cells()[0]], "plantseg-scratch-3d")
+    assert loaded == []
+
+
+@needs_runtime
+@pytest.mark.parametrize(
+    "child,stopped,status,who",
+    [
+        ("COMPLETED", False, "COMPLETED", "child"),
+        ("FAILED", False, "FAILED", "child"),
+        (None, False, "FAILED", "supervisor"),  # died without a word
+        (None, True, "STOPPED", "user_stop"),
+    ],
+)
+async def test_how_a_training_ENDED_is_always_recorded(
+    runtime, monkeypatch, child, stopped, status, who
+):
+    rt, _, _ = runtime
+
+    def subprocess(sid):
+        if child:
+            training.write_status(sid, status=child, terminated_by="child")
+        return (0 if child == "COMPLETED" else 9), "the last lines", stopped
+
+    monkeypatch.setattr(rt, "_run_train_subprocess", subprocess)
+    await rt.train(SID, "plantseg-confocal-3d", {"n_epochs": 1})
+    st = training.read_status(SID)
+    assert (st["status"], st["terminated_by"]) == (status, who)
+    if who == "supervisor":
+        assert "rc=9" in st["message"] and "the last lines" in st["message"]

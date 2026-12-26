@@ -1565,7 +1565,11 @@ class EntryApp:
         )
 
     async def _load_image_from_source(
-        self, source: str, raw: bool = False, is_label: bool = False
+        self,
+        source: str,
+        raw: bool = False,
+        is_label: bool = False,
+        volume: bool = False,
     ) -> Any:
         """The decoded array at *source*; with ``raw``, its bytes (any suffix),
         with the same staged-source error handling.
@@ -1573,7 +1577,10 @@ class EntryApp:
         ``is_label`` keeps a multi-page TIFF at its FIRST page. The pages of an
         image are its channels, but the pages of a label file are separate masks
         (cells, nuclei): stacked, three of them pass for an RGB-coloured instance
-        map and train on the wrong objects without an error."""
+        map and train on the wrong objects without an error.
+
+        ``volume``: the call said that its data is 3D, so the pages of a TIFF are the
+        planes of one volume, in an image and in a label file."""
         ext = Path(source.split("?")[0]).suffix.lower()
         if not raw and ext not in SUPPORTED_FILE_TYPES.__args__:
             raise ValueError(
@@ -1620,6 +1627,10 @@ class EntryApp:
         buffer = BytesIO(resp.content)
         if ext == ".npy":
             return await asyncio.to_thread(np.load, buffer)
+        if volume and ext in (".tif", ".tiff"):
+            import tifffile
+
+            return await asyncio.to_thread(tifffile.imread, buffer)
         if ext in (".tif", ".tiff") and not is_label:
             arr = await asyncio.to_thread(_read_channelled_tiff, resp.content)
             if arr is not None:
@@ -1628,7 +1639,9 @@ class EntryApp:
 
         return await asyncio.to_thread(iio.imread, buffer)
 
-    async def _resolve_image(self, source: Union[np.ndarray, str]) -> np.ndarray:
+    async def _resolve_image(
+        self, source: Union[np.ndarray, str], volume: bool = False
+    ) -> np.ndarray:
         # A region reference is read BEFORE the string path, and only its own
         # shape routes it here: `is_region_source` requires a mapping carrying
         # kind="ngff" and a store_root, so every existing caller — array, URL or
@@ -1648,7 +1661,7 @@ class EntryApp:
                 ngff_region.read_region, source, dict(source)
             )
         if isinstance(source, str):
-            return await self._load_image_from_source(source)
+            return await self._load_image_from_source(source, volume=volume)
         if isinstance(source, np.ndarray):
             return source
         # A MAPPING THAT REACHED HERE IS NOT AN IMAGE, and `np.asarray` does not
@@ -1674,7 +1687,7 @@ class EntryApp:
         return np.asarray(source)
 
     async def _resolve_label_array(
-        self, source: Union[np.ndarray, str], ref_shape: tuple
+        self, source: Union[np.ndarray, str], ref_shape: tuple, volume: bool = False
     ) -> np.ndarray:
         import training
 
@@ -1743,7 +1756,7 @@ class EntryApp:
             return training.decode_staged_label(
                 await self._load_image_from_source(source, raw=True)
             )
-        return await self._load_image_from_source(source, is_label=True)
+        return await self._load_image_from_source(source, is_label=True, volume=volume)
 
     async def _save_staged_label_to_temp(self, label: np.ndarray) -> str:
         """Stage a prepared label. One that carries an ignore mask goes up as
@@ -2004,6 +2017,9 @@ class EntryApp:
                     "model_id requires input_arrays (images), not embeddings."
                 )
             pkg = await self._fetch_model_package(model_id, model_token)
+            trainers.check_image_dimensions(
+                _spec_for(self, pkg["model_type"]), image_dimensions
+            )
             await self._check_runtime_available(pkg["model_type"])
             images = [await self._resolve_image(src) for src in input_arrays]
             return await self._runtime_for(pkg["model_type"]).evaluate(
@@ -2069,7 +2085,10 @@ class EntryApp:
         )
         trainers.check_image_dimensions(_spec_for(self, served_type), image_dimensions)
         await self._check_runtime_available(served_type)
-        images = [await self._resolve_image(src) for src in input_arrays]
+        images = [
+            await self._resolve_image(src, image_dimensions == "3D")
+            for src in input_arrays
+        ]
         return await self._runtime_for(served_type).evaluate(
             images=images,
             model_type=served_type,
@@ -2217,12 +2236,14 @@ class EntryApp:
         if len(train_images) != len(train_labels):
             raise ValueError("train_images and train_labels must have equal length.")
 
+        volume = params.get("image_dimensions") == "3D"
+
         async def pairs(images, labels):
             out = []
             for img_src, lbl_src in zip(images, labels):
-                img = await self._resolve_image(img_src)
+                img = await self._resolve_image(img_src, volume)
                 lbl = await self._resolve_label_array(
-                    lbl_src, np.asarray(img).shape[:2]
+                    lbl_src, np.asarray(img).shape[:2], volume
                 )
                 out.append((img, lbl))
             return out
@@ -3797,6 +3818,25 @@ class EntryApp:
         gpu = await self._runtime_gpu_memory(model_type)
         trainer = registry.for_model_type(model_type)
         required = trainer.min_training_vram_mb(model_type)
+        if trainer_spec.volumetric and gpu.get("available"):
+            import plantseg3d
+
+            total = gpu.get("total_mb") or 0
+            needs = plantseg3d.training_memory_mb(patch_shape_3d, batch_size)
+            if needs > total:
+                patch = tuple(patch_shape_3d or plantseg3d.PATCH)
+                fits = plantseg3d.largest_patch(total)
+                raise trainers.TrainingRequestRefused(
+                    f"Training with patches of {patch} and batch_size {batch_size} "
+                    f"needs ~{needs} MB of GPU memory, but this runtime's GPU "
+                    f"({gpu.get('device_name') or 'unknown'}) has only {total} MB. "
+                    + (
+                        f"Pass patch_shape_3d={list(fits)} with batch_size 1, which fits."
+                        if fits
+                        else "No patch size fits this GPU."
+                    ),
+                    code=trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY,
+                )
         if gpu.get("available") and (gpu.get("total_mb") or 0) < required:
             fits = [
                 m

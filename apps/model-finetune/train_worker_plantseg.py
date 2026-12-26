@@ -88,6 +88,16 @@ def main(session_id: str) -> None:
             n_epochs_completed=len(epochs),
             n_epochs_completed_basis="measured",
             training_seconds=round(seconds, 1),
+            **{
+                k: p[k]
+                for k in (
+                    "patch_shape",
+                    "n_train_patches_left_out",
+                    "n_val_patches_left_out",
+                    "validation_repeats_training",
+                )
+                if k in p
+            },
             peak_gpu_memory_mb=(
                 round(torch.cuda.max_memory_reserved() / 2**20)
                 if device == "cuda"

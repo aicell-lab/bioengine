@@ -1558,3 +1558,103 @@ def test_an_EXTERNAL_trainers_run_has_only_the_reference_it_gave(monkeypatch, tm
     training.write_status(sid, checkpoint_ref="toy-ckpt:1")
     assert training.get_status(sid)["checkpoint_available"]
     assert inst._session_checkpoint(sid) == "toy-ckpt:1"
+
+
+# ── 3D data at the entry ─────────────────────────────────────────────────────
+
+
+def _volume_app(monkeypatch):
+    cls, inst, _ = _toy_app(monkeypatch, allow=None)
+    inst._enabled_backends = {"microsam", "cellpose", "plantseg"}
+    return cls, inst
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["plain", "imagej", "ome"])
+async def test_a_TIFF_STACK_is_a_volume_only_where_the_call_says_3D(monkeypatch, kind):
+    import tifffile
+
+    _, inst = _volume_app(monkeypatch)
+    stack = np.arange(20 * 32 * 24, dtype="uint16").reshape(20, 32, 24)
+    buf = io.BytesIO()
+    options = {
+        "plain": {},
+        "imagej": {"imagej": True, "metadata": {"axes": "ZYX"}},
+        "ome": {"ome": True, "metadata": {"axes": "ZYX"}},
+    }[kind]
+    tifffile.imwrite(buf, stack, **options)
+
+    class Answer:
+        status_code, content = 200, buf.getvalue()
+
+        def raise_for_status(self):
+            pass
+
+    async def get(method, url, **kwargs):
+        return Answer()
+
+    inst._http_retry = get
+    url = "https://example.org/stack.tif"
+    image = await inst._resolve_image(url, True)
+    label = await inst._resolve_label_array(url, (32, 24), True)
+    assert np.array_equal(image, stack) and np.array_equal(label, stack)
+    # As before for everybody else: a label file is its first page.
+    assert (await inst._resolve_label_array(url, (32, 24))).shape == (32, 24)
+
+
+@pytest.mark.asyncio
+async def test_a_PACKAGED_2D_model_does_not_take_a_volume(monkeypatch):
+    cls, inst = _volume_app(monkeypatch)
+
+    async def package(model_id, token):
+        return {"model_type": "cpsam", "weights_path": "/w"}
+
+    inst._fetch_model_package = package
+    with pytest.raises(trainers.TrainingRequestRefused) as e:
+        await cls.infer(
+            inst,
+            input_arrays=[np.zeros((16, 64, 64))],
+            embeddings=None,
+            model_type="cpsam",
+            min_size=None,
+            session_id=None,
+            model_id="bioimage-io/x",
+            model_token=None,
+            postprocessing=None,
+            image_dimensions="3D",
+        )
+    code = trainers.refusal_code_of(str(e.value))
+    assert code == trainers.RefusalCode.IMAGE_DIMENSIONS_MISMATCH
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "total,patch,advice",
+    [(8151, None, "[64, 128, 128]"), (4096, [64, 128, 128], "[48, 96, 96]")],
+)
+async def test_a_card_too_small_for_the_PATCH_is_refused_with_one_that_fits(
+    monkeypatch, total, patch, advice
+):
+    cls, inst = _volume_app(monkeypatch)
+
+    async def fine(*args, **kwargs):
+        return None
+
+    async def gpu(model_type):
+        return {"available": True, "total_mb": total, "device_name": "a card"}
+
+    inst._check_runtime_available = inst._require_runtime_store_writable = fine
+    inst._runtime_gpu_memory = gpu
+    with pytest.raises(trainers.TrainingRequestRefused) as e:
+        await cls.start_training(
+            inst,
+            train_images=[np.zeros((16, 64, 64))],
+            train_labels=[np.zeros((16, 64, 64))],
+            model_type="plantseg-scratch-3d",
+            image_dimensions="3D",
+            patch_shape_3d=patch,
+            **START_KWARGS,
+        )
+    assert advice in str(e.value)
+    code = trainers.refusal_code_of(str(e.value))
+    assert code == trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY

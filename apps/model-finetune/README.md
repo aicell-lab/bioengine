@@ -98,11 +98,22 @@ out = await svc.infer(input_arrays=[volume3], session_id=run["session_id"],
 - **Whole volumes are held out** for the check (`val_images`, or `val_fraction` of at
   least two volumes). With a single volume there is no check: the run keeps its last
   weights and `no_validation_data` is true.
-- An epoch is one pass over the patches, or `n_samples` patches if given. The best epoch
+- **PlantSeg trains only on patches of which more than 10 % is labelled** (not 0). The run
+  records how many it left out (`n_train_patches_left_out`, `n_val_patches_left_out`). A
+  volume without a single such patch is refused before a GPU is taken: crop it to its
+  labelled part, or pass a smaller `patch_shape_3d`.
+- An epoch is one pass over the patches that are used, or `n_samples` patches if given. The best epoch
   on the check volumes is kept. If no epoch beats the starting weights, the run keeps
   those and says so (`best_epoch` 0).
 - `patch_shape_3d` (default 80 × 160 × 160 voxels, at least 8 × 64 × 64) is the main
-  GPU-memory knob. The run records `peak_gpu_memory_mb` and `training_seconds`.
+  GPU-memory knob: about 8.3 GB with the default, 4.6 GB with 64 × 128 × 128 and 2.3 GB
+  with 48 × 96 × 96, at `batch_size` 1. A call that needs more than the card has is
+  refused and names a patch that fits. The run records `peak_gpu_memory_mb` and
+  `training_seconds`.
+- Volumes can be `.npy` files, arrays, or TIFF stacks (one page per plane), images and
+  labels alike.
+- `validation_repeats_training` is true on a run that was checked on one of its own
+  training volumes. Its loss then says nothing about new volumes.
 - Volumes are used at the voxel size they come in. The published networks were trained at
   0.235 × 0.15 × 0.15 µm (confocal) and 0.25 × 0.1625 × 0.1625 µm (light sheet).
 - `export_model` does not support these runs yet.

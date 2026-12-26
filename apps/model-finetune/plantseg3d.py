@@ -155,6 +155,60 @@ def published_weights(model_type: str, folder: Optional[Path] = None) -> Optiona
     )
 
 
+#: PlantSeg trains on patches of which more than this share is labelled (not 0).
+MIN_LABELLED = 0.1
+
+
+def _starts(side: int, patch: int) -> range:
+    """Where PlantSeg's reader puts patches along one side: every half patch, and one
+    at the end."""
+    starts = list(range(0, side - patch + 1, patch // 2))
+    if starts[-1] + patch < side:
+        starts.append(side - patch)
+    return starts
+
+
+def count_patches(label: np.ndarray, patch: Sequence[int]) -> Tuple[int, int]:
+    """``(used, all)`` patches of a volume: PlantSeg leaves out a patch with too little
+    in it."""
+    known = (label != 0).astype("int64").cumsum(0).cumsum(1).cumsum(2)
+    known = np.pad(known, ((1, 0),) * 3)
+    z, y, x = (np.asarray(_starts(s, p)) for s, p in zip(label.shape, patch))
+    total = 0
+    for dz, sz in ((patch[0], 1), (0, -1)):
+        for dy, sy in ((patch[1], 1), (0, -1)):
+            for dx, sx in ((patch[2], 1), (0, -1)):
+                total = total + sz * sy * sx * known[np.ix_(z + dz, y + dy, x + dx)]
+    return int((total / np.prod(patch) > MIN_LABELLED).sum()), int(total.size)
+
+
+#: Peak GPU memory of a training step at batch 1, in MB, by patch. Measured.
+_MEMORY_MB = {
+    (32, 64, 64): 656,
+    (48, 96, 96): 1726,
+    (64, 128, 128): 3988,
+    (80, 160, 160): 7672,
+}
+
+
+def training_memory_mb(patch: Optional[Sequence[int]], batch_size: int = 1) -> int:
+    """GPU memory a card needs to train with *patch*, 600 MB for the driver included.
+    Between the measured patches it goes with their number of voxels."""
+    voxels = float(np.prod(patch or PATCH)) * batch_size
+    known = sorted((float(np.prod(p)), mb) for p, mb in _MEMORY_MB.items())
+    if voxels > known[-1][0]:
+        need = known[-1][1] * voxels / known[-1][0]
+    else:
+        need = float(np.interp(voxels, *zip(*known)))
+    return int(math.ceil(need)) + 600
+
+
+def largest_patch(total_mb: int) -> Optional[Shape]:
+    """The largest measured patch a card of *total_mb* can train with."""
+    fits = [p for p in _MEMORY_MB if training_memory_mb(p) <= total_mb]
+    return max(fits, key=lambda p: np.prod(p)) if fits else None
+
+
 def _plantseg() -> types.SimpleNamespace:
     """PlantSeg's modules, without the packages that import its desktop viewer."""
     import plantseg
@@ -376,13 +430,24 @@ def _patches(
     files: Sequence[Any], patch: Shape, augment: bool, seed: int = 0
 ) -> List[Any]:
     ps = _plantseg()
-    return [
-        # Each volume its own sequence of changes.
-        ps.HDF5Dataset(
-            _hdf5(f), _varied(1000 * seed + i) if augment else _Unchanged(), patch
-        )
-        for i, f in enumerate(files)
-    ]
+    reader = ps.HDF5Dataset.__init__.__globals__
+    rule = reader["FilterSliceBuilder"]
+
+    def exact(*args, **kwargs):
+        # PlantSeg lets one in a hundred of the left-out patches through, by chance.
+        return rule(*args, threshold=MIN_LABELLED, slack_acceptance=0.0, **kwargs)
+
+    reader["FilterSliceBuilder"] = exact
+    try:
+        return [
+            # Each volume its own sequence of changes.
+            ps.HDF5Dataset(
+                _hdf5(f), _varied(1000 * seed + i) if augment else _Unchanged(), patch
+            )
+            for i, f in enumerate(files)
+        ]
+    finally:
+        reader["FilterSliceBuilder"] = rule
 
 
 def train(
