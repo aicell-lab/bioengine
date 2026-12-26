@@ -56,6 +56,8 @@ class _Builder:
             "_python_cap_note",
         ):
             setattr(self, name, _method_of(_ENTRY_CLS, name, self))
+        self._split_pip = _ENTRY_CLS._split_pip
+        self._run_build = _ENTRY_CLS._run_build
         self._env_build_lock = asyncio.Lock()
         self.exists = True
 

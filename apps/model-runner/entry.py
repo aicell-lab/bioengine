@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import signal
 import time
@@ -52,6 +53,8 @@ from runtime import (
     RuntimeDeployment,
     model_declares_own_environment,
     cap_open_python,
+    clock_ahead,
+    date_back,
     local_build_env,
     pin_bioimageio_conda_env,
     rdf_declares_own_environment,
@@ -2505,6 +2508,45 @@ class EntryDeployment:
             f"plain HTTPS instead, which needs no git transport{suggestion}"
         )
 
+    @staticmethod
+    def _split_pip(yaml_bytes: bytes) -> Tuple[bytes, List[str]]:
+        """An environment file without its pip section, and that section's lines."""
+        spec = yaml.safe_load(yaml_bytes) or {}
+        pip_lines: List[str] = []
+        rest = []
+        for dep in spec.get("dependencies") or []:
+            if isinstance(dep, dict) and "pip" in dep:
+                pip_lines += [str(line) for line in dep["pip"] or []]
+            else:
+                rest.append(dep)
+        # conda adds pip itself for a pip section; that section is gone now.
+        names = [re.split(r"[\s=<>!~\[]", str(d).split("::")[-1])[0] for d in rest]
+        if pip_lines and "pip" not in names:
+            rest.append("pip")
+        return yaml.safe_dump({**spec, "dependencies": rest}).encode(), pip_lines
+
+    @staticmethod
+    async def _run_build(cmd: List[str], env: Dict[str, str]) -> Tuple[int, bytes]:
+        """Run one step of a build: its exit code and stderr."""
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            _, stderr = await proc.communicate()
+        except asyncio.CancelledError:
+            # Stop the build and everything it started before its folder is
+            # removed. The mark of an unfinished build stays, so the next test
+            # discards the half-built environment.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+            raise
+        return proc.returncode, stderr or b""
+
     async def _mamba_env_create(
         self,
         env_name: str,
@@ -2555,35 +2597,45 @@ class EntryDeployment:
                 shutil.rmtree(env_dir, ignore_errors=True)
 
             logger.info(f"🐍 {conda_bin} env create ({wf!r}) → {env_name}")
+            create = [conda_bin, "env", "create", "--yes", f"--name={env_name}"]
+            ahead = await asyncio.to_thread(clock_ahead, building.parent)
+            first, pip_lines = self._split_pip(yaml_bytes) if ahead > 1 else (b"", [])
             # In a thread: removing what a build left behind can take seconds.
             build = local_build_env(env_vars)
             build_env = await asyncio.to_thread(build.__enter__)
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    conda_bin,
-                    "env",
-                    "create",
-                    "--yes",
-                    f"--file={tmp_path}",
-                    f"--name={env_name}",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=build_env,
-                    start_new_session=True,
-                )
-                try:
-                    _, stderr = await proc.communicate()
-                except asyncio.CancelledError:
-                    # Stop the build and everything it started before its folder
-                    # is removed. The mark of an unfinished build stays, so the
-                    # next test discards the half-built environment.
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    await proc.wait()
-                    raise
+                if not pip_lines:
+                    returncode, stderr = await self._run_build(
+                        [*create, f"--file={tmp_path}"], build_env
+                    )
+                else:
+                    # The file server's clock runs ahead, so the python that conda
+                    # has just installed is dated in the future, and a package that
+                    # pip compiles with meson refuses to build. So: conda's part,
+                    # then the dates, then pip's part, which conda would have run
+                    # itself in the same way.
+                    logger.info(
+                        f"🕒 Files here are dated {ahead:.0f} s ahead; building "
+                        f"{env_name} in two steps."
+                    )
+                    folder = Path(build_env.get("TMPDIR") or tempfile.gettempdir())
+                    conda_part = folder / f"{env_name[:12]}.yaml"
+                    pip_part = folder / f"{env_name[:12]}.txt"
+                    await asyncio.to_thread(conda_part.write_bytes, first)
+                    await asyncio.to_thread(pip_part.write_text, "\n".join(pip_lines))
+                    returncode, stderr = await self._run_build(
+                        [*create, f"--file={conda_part}"], build_env
+                    )
+                    if returncode == 0:
+                        await asyncio.to_thread(date_back, env_dir)
+                        returncode, stderr = await self._run_build(
+                            [conda_bin, "run", "-n", env_name, "python", "-m", "pip"]
+                            + ["install", "-U", "--no-input", "-r", str(pip_part)],
+                            build_env,
+                        )
             finally:
                 await asyncio.to_thread(build.__exit__, None, None, None)
-            if proc.returncode != 0:
+            if returncode != 0:
                 text = (stderr or b"").decode(errors="replace")
                 # Match on the FULL stderr, not the tail below: a noisy build
                 # pushes the git line out of the last kilobyte.

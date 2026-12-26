@@ -341,3 +341,105 @@ def test_the_model_test_runs_its_conda_commands_that_way(disks, monkeypatch, tmp
     assert inst._test(str(rdf), custom_environment=True) == {"status": "passed"}
     assert [Path(folder).parent == local for _, folder, _ in seen] == [True, False]
     assert seen[1][1] == str(shared)
+
+
+# --- a file server whose clock runs ahead ------------------------------------
+
+_SPEC = b"""name: null
+channels: [conda-forge]
+dependencies: [python=3.11, {pip: ["--no-binary=x", "x==1"]}]
+"""
+
+
+def _conda_on_a_fast_clock(tmp_path, monkeypatch):
+    """A stand-in conda whose files are dated five minutes ahead, and a pip step
+    that refuses, as meson does, when the environment's python is. It keeps the
+    files it was given."""
+    conda = tmp_path / "conda"
+    conda.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> {tmp_path}/calls\n'
+        "for last; do :; done; file=${last#--file=}\n"
+        f'cat "$file" > {tmp_path}/$1.given\n'
+        'python="$CONDA_ENVS_PATH/e/bin/python"\n'
+        'if [ "$2" = create ]; then\n'
+        '  mkdir -p "${python%/*}" && touch -d "+5 minutes" "$python"\n'
+        '  grep -q "x==1" "$file" || exit 0\n'  # conda runs pip itself
+        "fi\n"
+        'if [ -n "$(find "$python" -newermt now)" ]; then\n'
+        '  echo "ERROR: Clock skew detected" >&2; exit 1\n'
+        "fi\n"
+    )
+    conda.chmod(0o755)
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: str(conda))
+    inst = object.__new__(_ENTRY)
+    return inst, lambda: (tmp_path / "calls").read_text().splitlines()
+
+
+@pytest.mark.parametrize("ahead, builds", [(0.0, False), (279.0, True)])
+def test_a_package_that_checks_the_clock_is_built(
+    disks, monkeypatch, tmp_path, ahead, builds
+):
+    """The first case is the control: in one step, the stand-in refuses."""
+    _free(monkeypatch, 60)
+    inst, calls = _conda_on_a_fast_clock(tmp_path, monkeypatch)
+    monkeypatch.setattr(entry, "clock_ahead", lambda folder: ahead)
+    build = inst._mamba_env_create("e", _SPEC, inst._mamba_env_vars(), wf="onnx")
+    if not builds:
+        with pytest.raises(entry.EnvBuildError, match="Clock skew"):
+            asyncio.run(build)
+        assert len(calls()) == 1, "where the clock is right, conda does it all"
+        return
+    asyncio.run(build)
+    first, second = calls()
+    assert (
+        first.startswith("env create")
+        and "x==1" not in (tmp_path / "env.given").read_text()
+    )
+    assert second.startswith("run -n e python -m pip install")
+    assert (tmp_path / "run.given").read_text().split("\n") == ["--no-binary=x", "x==1"]
+    assert asyncio.run(inst._mamba_env_exists("e", inst._mamba_env_vars()))
+
+
+def test_a_failing_pip_step_is_a_failed_build(disks, monkeypatch, tmp_path):
+    _free(monkeypatch, 60)
+    inst, _ = _conda_on_a_fast_clock(tmp_path, monkeypatch)
+    monkeypatch.setattr(entry, "clock_ahead", lambda folder: 279.0)
+    monkeypatch.setattr(entry, "date_back", lambda folder: 0)
+    env = inst._mamba_env_vars()
+    with pytest.raises(entry.EnvBuildError, match="Clock skew"):
+        asyncio.run(inst._mamba_env_create("e", _SPEC, env, wf="onnx"))
+    assert not asyncio.run(inst._mamba_env_exists("e", env))
+
+
+@pytest.mark.parametrize(
+    "conda, expected",
+    [
+        ('"python=3.11"', ["python=3.11", "pip"]),
+        ('"python", "pip>=24"', ["python", "pip>=24"]),
+        ('"python", "conda-forge::pip"', ["python", "conda-forge::pip"]),
+        ('"python", "pip-tools"', ["python", "pip-tools", "pip"]),
+    ],
+)
+def test_the_conda_part_always_has_pip(conda, expected):
+    import yaml
+
+    first, pip = _ENTRY._split_pip(f"dependencies: [{conda}, {{pip: [a]}}]".encode())
+    assert yaml.safe_load(first)["dependencies"] == expected and pip == ["a"]
+
+
+def test_only_dates_in_the_future_are_changed(tmp_path):
+    now = time.time()
+    for name, offset in (("sub/new", 300), ("old", -5000)):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("")
+        os.utime(path, (now + offset,) * 2)
+    (tmp_path / "link").symlink_to("/etc/hostname")
+    os.utime(tmp_path / "link", (now + 300,) * 2, follow_symlinks=False)
+    target = os.stat("/etc/hostname").st_mtime
+    assert runtime.date_back(tmp_path) == 2
+    assert os.stat(tmp_path / "sub" / "new").st_mtime < time.time()
+    assert abs(os.stat(tmp_path / "old").st_mtime - (now - 5000)) < 1
+    assert os.stat("/etc/hostname").st_mtime == target
+    assert abs(runtime.clock_ahead(tmp_path)) < 1

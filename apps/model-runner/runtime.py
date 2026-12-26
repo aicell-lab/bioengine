@@ -18,6 +18,7 @@ inside method bodies (or, for prediction, inside the child process).
 """
 
 import asyncio
+import concurrent.futures
 import contextlib
 import json
 import logging
@@ -712,6 +713,31 @@ def local_build_env(env: Dict[str, str]) -> Iterator[Dict[str, str]]:
         yield {**env, "TMPDIR": folder, "TMP": folder, "TEMP": folder}
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def clock_ahead(folder: Path) -> float:
+    """By how many seconds files written to ``folder`` are dated in the future."""
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".clock-") as probe:
+        return os.stat(probe.name).st_mtime - time.time()
+
+
+def date_back(folder: Path) -> int:
+    """Give every file under ``folder`` that is dated in the future a date just
+    past. Says how many there were. Links themselves, never their targets."""
+    past = time.time() - 1
+
+    def one(path: str) -> int:
+        try:
+            if os.lstat(path).st_mtime <= past:
+                return 0
+            os.utime(path, (past, past), follow_symlinks=False)
+            return 1
+        except OSError:
+            return 0
+
+    paths = (os.path.join(d, name) for d, _, names in os.walk(folder) for name in names)
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:  # a network disk
+        return sum(pool.map(one, paths))
 
 
 def _run_conda(args: List[str], env: Dict[str, str]) -> "subprocess.CompletedProcess":
