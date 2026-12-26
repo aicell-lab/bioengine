@@ -494,12 +494,47 @@ def test_a_MISSING_local_file_is_no_fault_of_the_store(tmp_path):
         _runtime()[1]._send_weights(LINK, tmp_path / "gone.pt")
 
 
-def test_the_HTTP_client_does_not_log_its_links():
-    """It writes every request at the level INFO."""
-    import entry  # noqa: F401
+@pytest.mark.asyncio
+async def test_a_REPLICA_does_not_log_the_links_of_its_requests(monkeypatch):
+    """httpx writes every request at the level INFO. Driven through the method that a
+    replica runs when it starts, with the levels as they are in a new process."""
+    import entry
 
-    for name in ("httpx", "httpcore.connection"):
-        assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING
+    async def stop(*a, **k):
+        raise _Stop()
+
+    monkeypatch.setattr(entry, "connect_to_server", stop)
+    loggers = [logging.getLogger(n) for n in ("httpx", "httpcore")]
+    before = [one.level for one in loggers]
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "level", logging.INFO)
+    lines = []
+    handler = logging.Handler()
+    handler.emit = lambda record: lines.append(record.getMessage())
+    root.addHandler(handler)
+
+    async def request():
+        transport = httpx.MockTransport(lambda r: httpx.Response(200))
+        async with httpx.AsyncClient(transport=transport) as client:
+            await client.get(LINK)
+
+    try:
+        for one in loggers:
+            one.setLevel(logging.NOTSET)
+        await request()
+        assert MARKER in "".join(lines), "without the setting the link is logged"
+        lines.clear()
+        cls = entry.EntryApp.func_or_class
+        inst = object.__new__(cls)
+        inst._hypha_token = "t"
+        with pytest.raises(_Stop):
+            await cls._connect(inst)
+        await request()
+        assert MARKER not in "".join(lines)
+    finally:
+        root.removeHandler(handler)
+        for one, level in zip(loggers, before):
+            one.setLevel(level)
 
 
 @pytest.mark.parametrize("name", NAMES)

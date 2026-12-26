@@ -118,10 +118,6 @@ if "cellpose" in _ENABLED_BACKENDS:
     from runtime_cellpose import CellposeRuntime
 
 logger = bioengine.logger
-# httpx logs every request with its whole link, and a signed link is the access to the
-# file. Hypha's client decides the level of the root logger, so it is set here.
-for _name in ("httpx", "httpcore"):
-    logging.getLogger(_name).setLevel(logging.WARNING)
 
 SERVER_URL = "https://hypha.aicell.io"
 # Ceiling on the liveness call in `_health`. Must stay well under the
@@ -951,6 +947,11 @@ class EntryApp:
 
     @bioengine.async_init
     async def _connect(self) -> None:
+        # httpx logs every request with its whole link, and a signed link is the access
+        # to the file. Set here and not in the body of the module: the worker ships the
+        # app by value, so that body does not run in a replica.
+        for name in ("httpx", "httpcore"):
+            logging.getLogger(name).setLevel(logging.WARNING)
         self._hypha = await connect_to_server(
             {"server_url": SERVER_URL, "token": self._hypha_token}
         )
