@@ -489,6 +489,8 @@ def _install_secret_env_vars(instance: Any, logger: logging.Logger) -> None:
             f"'{application_id}' to store them again."
         )
 
+    # ``replica_init`` fetches this one itself, for the download only.
+    secret_env_vars.pop("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN", None)
     os.environ.update(secret_env_vars)
     # Names only, never values: replica logs are readable through
     # get_app_status.
