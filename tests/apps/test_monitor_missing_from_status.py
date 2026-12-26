@@ -183,16 +183,19 @@ async def test_a_transitional_state_never_redeploys() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_explicit_unhealthy_verdict_still_fires_at_once(caplog) -> None:
-    # The tolerance applies to absence only. An explicit verdict is a fact, and
-    # delaying recovery on it would be a regression.
+async def test_an_unhealthy_verdict_is_not_treated_as_absence(caplog) -> None:
+    # UNHEALTHY has its own rule: Ray Serve gets to repair the application first
+    # (test_unhealthy_is_left_to_serve_first.py). It must not run through the
+    # absence tolerance, neither its counter nor its log line.
     manager = _make_manager()
 
     with caplog.at_level(logging.WARNING, logger="test.monitor"):
-        await _tick(manager, "UNHEALTHY")
+        for _ in range(_MISSING_FROM_STATUS_TOLERANCE + 1):
+            await _tick(manager, "UNHEALTHY")
 
-    manager._deploy_application.assert_awaited_once()
-    assert "Ray Serve reports status UNHEALTHY" in _warnings(caplog)[0]
+    manager._deploy_application.assert_not_awaited()
+    assert manager._missing_from_status == {}
+    assert not any("absent from" in line for line in _warnings(caplog))
 
 
 @pytest.mark.asyncio

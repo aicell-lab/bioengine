@@ -300,7 +300,8 @@ def test_the_dashboard_view_is_scoped_to_the_asking_worker(two_workers):
     b_status = asyncio.run(b.get_job_status())
 
     def ids(status):
-        return {entry["job_id"] for bucket in status.values() for entry in bucket}
+        lists = (status[key] for key in ("queued", "running", "other"))
+        return {entry["job_id"] for bucket in lists for entry in bucket}
 
     assert ids(a_status) == {"1001", "1002"}, f"worker A saw {sorted(ids(a_status))}"
     assert ids(b_status) == {"2001"}, f"worker B saw {sorted(ids(b_status))}"
@@ -342,7 +343,8 @@ def test_the_dashboard_view_does_not_adopt_a_job_of_the_old_shared_name(
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
     status = asyncio.run(worker.get_job_status())
-    seen = {entry["job_id"] for bucket in status.values() for entry in bucket}
+    lists = (status[key] for key in ("queued", "running", "other"))
+    seen = {entry["job_id"] for bucket in lists for entry in bucket}
 
     assert "9001" not in seen, (
         "the dashboard view adopted job 9001, which is named by the old shared "

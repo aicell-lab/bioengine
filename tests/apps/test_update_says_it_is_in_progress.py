@@ -118,6 +118,7 @@ class _Harness:
         m.artifact_manager = MagicMock()
         m.artifact_manager.read = AsyncMock(return_value={"versions": VERSIONS})
         m.ray_cluster = MagicMock()
+        m.ray_cluster._last_slurm_jobs = None
         m.ray_cluster.check_connection = AsyncMock()
 
         # A gate that pauses in the ACTUAL delete-to-redeploy window. The "resources" gate used

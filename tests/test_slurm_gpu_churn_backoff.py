@@ -17,6 +17,7 @@ time, Ray's accounting lag, or node startup — all of which make the real loop
 """
 
 import inspect
+import asyncio
 import logging
 import time
 from types import SimpleNamespace
@@ -62,6 +63,37 @@ SHIPPED_BRAKE_DEFAULT = (
 )
 
 
+class _ServeSignalStub:
+    """The Serve-counter signal for a replica that is deployed and never called.
+
+    A parked replica is exactly that: its placement is readable, and its
+    cumulative request counter never moves. So these simulations now assert
+    "no traffic AND no GPU power", which is strictly more than the GPU power
+    alone they asserted before. Set ``serve_requests_total`` to model a call.
+    The counter signal's own behaviour lives in
+    test_slurm_serve_request_busy_signal.py.
+    """
+
+    serve_requests_total = 0.0
+
+    _is_held = SlurmWorkers._is_held
+
+    async def _serve_replicas_by_node(self):
+        node = getattr(self, "live_node", None)
+        return {node: {"r1": "actor-r1"}} if node else {}
+
+    async def _sample_serve_requests(self, job_id, replica_ids):
+        return self.serve_requests_total
+
+    async def _serve_request_running(self, node_id, replicas):
+        return False
+
+    async def _serve_traffic_rose(self, node_id, job_id, replica_ids):
+        return await SlurmWorkers._serve_traffic_rose(
+            self, node_id, job_id, replica_ids
+        )
+
+
 class _Clock:
     """Stands in for the module's ``time`` so an hour costs no wall-clock."""
 
@@ -101,7 +133,7 @@ class _RayClusterView:
         }
 
 
-class _Loop:
+class _Loop(_ServeSignalStub):
     """A ``SlurmWorkers`` stand-in wired to one simulated parked replica.
 
     Only the attributes the two decision functions actually read are provided,
@@ -124,9 +156,16 @@ class _Loop:
         self.enable_gpu_churn_brake = enable_gpu_churn_brake
         self.logger = logger
         self.clock = clock
+        # The site power policy is opt-in and off in what production ships;
+        # its own behaviour is covered in test_slurm_power_policy.py.
+        self.gpu_min_power_watts = None
 
         # --- scale-up state -------------------------------------------------
-        self.worker_creation_task = None
+        self.worker_creation_tasks = set()
+        self.max_pending_workers = 4  # what production ships
+        self.slurm_accounts = []
+        self.refusals = {}
+        self.creation_shapes = {}
         self.last_scale_up_time = 0
         self.scale_up_cooldown = 60
         self.max_workers = max_workers
@@ -145,6 +184,7 @@ class _Loop:
 
         # --- GPU-churn brake state (the subject of this file) ---------------
         self.gpu_observed_busy = set()
+        self.serve_requests_seen = {}
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
         self.shape_backoff_until = {}
@@ -228,9 +268,9 @@ async def _turn(loop, monkeypatch):
 
         loop._add_worker = fake_add_worker
         await SlurmWorkers._check_scale_up(loop)
-        if loop.worker_creation_task is not None:
-            await loop.worker_creation_task
-            loop.worker_creation_task = None
+        for task in list(loop.worker_creation_tasks):
+            await task
+        loop.worker_creation_tasks.clear()
         if submitted:
             loop._submit(submitted["kwargs"])
     else:
@@ -379,7 +419,7 @@ async def test_a_used_app_gets_its_gpu_back_after_a_genuine_idle_release(
 # --------------------------------------------------------------------------- #
 
 
-class _Brake:
+class _Brake(_ServeSignalStub):
     """The minimum surface ``_note_gpu_release`` touches."""
 
     def __init__(
@@ -389,6 +429,7 @@ class _Brake:
         self.enable_gpu_churn_brake = enable_gpu_churn_brake
         self.scale_down_threshold = threshold
         self.gpu_observed_busy = set()
+        self.serve_requests_seen = {}
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
         self.shape_backoff_until = {}
@@ -549,6 +590,7 @@ async def test_the_reset_runs_before_the_scale_down_cooldown_can_skip_it():
     class _Quiet:
         def __init__(self):
             self.logger = logger
+            self.gpu_min_power_watts = None
             self.min_workers = 0
             self.scale_down_check_interval = CHECK_INTERVAL
             self.last_scale_down_check = time.time()  # cooldown NOT elapsed
@@ -611,7 +653,7 @@ class _ShapedView:
         }
 
 
-class _Shaped:
+class _Shaped(_ServeSignalStub):
     """A scale-up stand-in whose pending request has a configurable shape."""
 
     def __init__(self, clock, required, enable_gpu_churn_brake=SHIPPED_BRAKE_DEFAULT):
@@ -621,7 +663,11 @@ class _Shaped:
         self.required = required
         self.submitted = []
 
-        self.worker_creation_task = None
+        self.worker_creation_tasks = set()
+        self.max_pending_workers = 4  # what production ships
+        self.slurm_accounts = []
+        self.refusals = {}
+        self.creation_shapes = {}
         self.last_scale_up_time = 0
         self.scale_up_cooldown = 0
         self.max_workers = 4
@@ -632,6 +678,7 @@ class _Shaped:
         self.further_slurm_args = ""
 
         self.gpu_observed_busy = set()
+        self.serve_requests_seen = {}
         self.submitted_shapes = {}
         self.shape_unused_releases = {}
         self.shape_backoff_until = {}
@@ -686,9 +733,9 @@ async def _ask(worker):
     # is far below every brake window in this file.
     worker.clock.advance(1)
     await SlurmWorkers._check_scale_up(worker)
-    if worker.worker_creation_task is not None:
-        await worker.worker_creation_task
-        worker.worker_creation_task = None
+    for task in list(worker.worker_creation_tasks):
+        await task
+    worker.worker_creation_tasks.clear()
     return worker.last_job
 
 
@@ -813,9 +860,12 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
             self.default_time_limit = "01:00:00"
             self.further_slurm_args = ""
             self.submitted_shapes = {}
-            self.worker_creation_task = None
+            self.worker_creation_tasks = set()
+            self.submitted_accounts = {}
+            self._note_accepted = lambda account, shape: None
 
         _worker_shape = staticmethod(SlurmWorkers._worker_shape)
+        _cancel_given_up_job = SlurmWorkers._cancel_given_up_job
 
         def _create_sbatch_script(self, **kwargs):
             return "/tmp/does-not-matter.sh"
@@ -823,10 +873,10 @@ async def test_add_worker_records_the_shape_against_the_job_id(monkeypatch):
         async def _submit_job(self, script, delete_script=True):
             return "7654321"
 
-        async def _get_job_ids(self):
+        async def _get_jobs(self):
             # Stop the join wait immediately: this case is about the record
             # written before the wait, not about the wait.
-            return []
+            return {}
 
         async def _cancel_jobs(self, job_ids):
             self.cancelled = list(job_ids)
@@ -997,7 +1047,9 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
             self.default_mem_in_gb_per_cpu = 1
             self.default_time_limit = "01:00:00"
             self.further_slurm_args = ""
-            self.worker_creation_task = None
+            self.worker_creation_tasks = set()
+            self.submitted_accounts = {}
+            self._note_accepted = lambda account, shape: None
             # Two stale pairings and one that SLURM still lists.
             self.submitted_shapes = {
                 "dead-1": GPU_SHAPE,
@@ -1013,11 +1065,12 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
         async def _submit_job(self, script, delete_script=True):
             return "7654321"
 
-        async def _get_job_ids(self):
+        async def _get_jobs(self):
             # The submitted job and one still queued; the two dead ones are
             # gone from SLURM. Returning the submitted job keeps the loop past
             # its "no longer running" check and into the prune.
-            return ["7654321", "still-queued"]
+            job = {"state": "PENDING", "runtime": "0:00"}
+            return {"7654321": job, "still-queued": job}
 
         async def _cancel_jobs(self, job_ids):
             self.cancelled = list(job_ids)
@@ -1026,7 +1079,8 @@ async def test_add_worker_prunes_pairings_for_jobs_slurm_no_longer_lists():
             async def _get_cluster_state_bounded(self):
                 # No node carries the job, so the loop goes round again -- the
                 # prune has already run by then, which is what is asserted.
-                raise RuntimeError("stop the join wait here")
+                # Cancelled, because the wait goes on after a read that failed.
+                raise asyncio.CancelledError("stop the join wait here")
 
         ray_cluster = _NoNodes()
 

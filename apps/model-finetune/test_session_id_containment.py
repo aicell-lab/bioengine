@@ -271,6 +271,9 @@ def _sessions_root_calls(module_file: str) -> dict:
 #: unvalidated call inside an allowed function, and a bare total tolerates any
 #: three calls anywhere.
 SESSIONS_ROOT_CALLS = {
+    # names one fixed file BESIDE the root, the copy of the shared history. It takes
+    # no argument, so nothing a caller sends can reach the path.
+    "run_record_cache_path": 1,
     # builds every session path, and validates the id before it does
     "session_dir": 1,
     # iterates the root to list what is there. CHANGED DELIBERATELY: this used
@@ -318,6 +321,7 @@ _ALLOWED_BODIES = {
     "session_dir": "    root = sessions_root()\n",
     "run_names_on_disk": "    root = sessions_root()\n",
     "assert_sessions_root_writable": "    root = sessions_root()\n",
+    "run_record_cache_path": "    root = sessions_root()\n",
 }
 
 
@@ -413,6 +417,7 @@ def test_a_DOCSTRING_mentioning_the_function_is_not_a_call_site(tmp_path, monkey
         "def assert_sessions_root_writable():\n"
         '    """Mentions sessions_root() in its own docstring too."""\n'
         "    root = sessions_root()\n"
+        "def run_record_cache_path():\n    root = sessions_root()\n"
     )
     monkeypatch.setattr(training, "__file__", str(fake))
     test_no_path_helper_bypasses_the_chokepoint()

@@ -702,14 +702,13 @@ def colliding_contribution_provenance() -> Dict[str, Any]:
 # inside a .pt are bare positional integers and position is not stable across
 # writers).
 #
-# ⚠ THIS IS THE SINGLE DECLARATION AND cellpose_model.py REGISTERS BY ITERATING IT
-# (The rule: classify from the model definition, not from a second
-# hardcoded list of names). It lives here, in the torch-free module, because
-# pool.py's import must stay stdlib-only — test_pool.py's contract — so the
-# dependency runs model -> pool and never the other way. Adding a non-learned
-# Parameter therefore means adding it HERE, which is what makes it excluded from
-# the soup in the same edit that registers it; test_soup_math.py asserts the two
-# agree, so the pair cannot drift.
+# ⚠ THE SAME NAMES STAND IN cellpose_model.py, WHICH REGISTERS THEM, AND BOTH LISTS
+# MUST CHANGE TOGETHER. That file is copied into every exported package, where this
+# module does not exist, so it cannot import the set from here; and this module
+# stays stdlib-only (test_pool.py's contract), so it cannot import the model either.
+# Adding a non-learned Parameter means adding its name in both places.
+# test_soup_math.py fails when they differ: a name missing here would be averaged
+# into the soup.
 NON_WEIGHT_PARAMS = frozenset({"diam_labels", "diam_mean"})
 
 

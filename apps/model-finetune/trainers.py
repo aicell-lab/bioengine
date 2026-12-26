@@ -60,7 +60,6 @@ import json
 import os
 import re
 import time
-import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,12 +90,20 @@ FEATURE_POOL_CONTRIBUTION = "pool_contribution"  # contribute / aggregate
 # Masks with no prompt: infer / evaluate on images or embeddings. A trainer
 # that fine-tunes only the interactive prompt head has no decoder to do it.
 FEATURE_AUTOMATIC_SEGMENTATION = "automatic_segmentation"
+# Training that leaves unannotated pixels out of the loss. WHICH trainers offer
+# it is answered by `training.TRAINER_FEATURES` rather than by a spec's
+# `features`, because it is a property of the trainer's loss and is decided
+# inside `training.py`; the name lives HERE so that `refusal_feature_of` can
+# resolve it, which is what makes an ignore-mask refusal readable by the same
+# parser as every other refusal.
+FEATURE_IGNORE_MASK = "ignore_mask"
 FEATURES: Tuple[str, ...] = (
     FEATURE_EMBEDDING,
     FEATURE_ONNX_DECODER,
     FEATURE_BASE_CHECKPOINT_PREFLIGHT,
     FEATURE_POOL_CONTRIBUTION,
     FEATURE_AUTOMATIC_SEGMENTATION,
+    FEATURE_IGNORE_MASK,
 )
 
 
@@ -139,6 +146,15 @@ class RefusalCode:
     # A GeoJSON label whose only features are regions (properties.kind ==
     # "region"): regions are not drawn, so there is no object to train on.
     ANNOTATION_ONLY_REGIONS = "annotation_only_regions"
+    # A run carrying an ignore mask (pixels nobody annotated, which must stay
+    # out of the loss) that could not be honoured. Raised as
+    # `training.IgnoreMaskRefused`, which is NOT a `TrainerRefusal` subclass --
+    # it predates this enumeration -- but writes the same `[refusal:<code>]
+    # [feature:ignore_mask]` prefix, so one parser reads both.
+    IGNORE_MASK_MISSING = "ignore_mask_missing"
+    IGNORE_MASK_SHAPE_MISMATCH = "ignore_mask_shape_mismatch"
+    IGNORE_MASK_DTYPE_INVALID = "ignore_mask_dtype_invalid"
+    IGNORE_MASK_NOT_APPLIED = "ignore_mask_not_applied"
 
 
 REFUSAL_CODES: FrozenSet[str] = frozenset(
@@ -598,7 +614,8 @@ class Trainer:
     ):
         raise NotImplementedError
 
-    async def export(self, *, session_id, request) -> Dict[str, Any]:
+    async def export(self, *, session_id, request, export_id) -> Dict[str, Any]:
+        """Build the package under ``training.export_dir(session_id, export_id)``."""
         raise NotImplementedError
 
     # Operational probes.
@@ -624,6 +641,9 @@ class Trainer:
 
     def model_size(self, model_type: str) -> str:
         return self.spec.size
+
+
+_MICROSAM_TRAINERS = (MICROSAM.name, MICROSAM_INTERACTIVE.name)
 
 
 class BuiltinTrainer(Trainer):
@@ -676,6 +696,8 @@ class BuiltinTrainer(Trainer):
             val,
             params["val_fraction"],
             params["patch_shape"],
+            # SAM's encoder takes 1 or 3 channels; Cellpose takes them all.
+            one_or_three_channels=self.spec.name in _MICROSAM_TRAINERS,
         )
 
     async def train(self, *, session_id, model_type, params) -> Any:
@@ -695,9 +717,9 @@ class BuiltinTrainer(Trainer):
             generate_kwargs=generate_kwargs or {},
         )
 
-    async def export(self, *, session_id, request) -> Dict[str, Any]:
+    async def export(self, *, session_id, request, export_id) -> Dict[str, Any]:
         return await self.handle.export_bioimageio(
-            session_id=session_id, request=request
+            session_id=session_id, request=request, export_id=export_id
         )
 
     async def ping(self) -> Dict[str, Any]:
@@ -961,7 +983,7 @@ class RemoteTrainer(Trainer):
             generate_kwargs=generate_kwargs or {},
         )
 
-    async def export(self, *, session_id, request) -> Dict[str, Any]:
+    async def export(self, *, session_id, request, export_id) -> Dict[str, Any]:
         """Ask the trainer for a package and land it locally, so the app stages
         and pushes it exactly as it does a built-in's."""
         import training
@@ -990,9 +1012,10 @@ class RemoteTrainer(Trainer):
                 f"trainer {self.name!r} returned no package (expected "
                 "'zip_bytes' or 'download_url')"
             )
-        out = training.session_dir(session_id) / "remote_export" / uuid.uuid4().hex
+        out = training.export_dir(session_id, export_id)
+        out.mkdir(parents=True)  # raises if it exists: never share a folder
         pkg = out / "package"
-        pkg.mkdir(parents=True, exist_ok=True)
+        pkg.mkdir()
         zpath = out / f"{_safe_name(request.get('name') or self.name)}.zip"
         zpath.write_bytes(content)
         with zipfile.ZipFile(io.BytesIO(content)) as zf:
