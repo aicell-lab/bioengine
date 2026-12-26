@@ -13,7 +13,9 @@ Volumes are ``(Z, Y, X)``. Heavy imports stay inside the functions, so the modul
 read by a process that has none of them.
 """
 
+import hashlib
 import math
+import os
 import sys
 import types
 from pathlib import Path
@@ -53,6 +55,8 @@ PATCH: Shape = (80, 160, 160)
 HALO: Shape = (8, 16, 16)
 #: Three poolings: every side of a patch has to be a multiple of this.
 PATCH_MULTIPLE = 8
+#: PlantSeg's reader refuses a patch below this.
+MIN_PATCH: Shape = (8, 64, 64)
 F_MAPS = (32, 64, 128, 256)
 CLUSTERING = ("gasp", "multicut", "mutex_ws")
 
@@ -71,10 +75,10 @@ def as_volume(array: Any, what: str = "volume") -> np.ndarray:
         raise NotAVolume(
             f"{what} has shape {a.shape}; expected one channel with axes (Z, Y, X)"
         )
-    if min(a.shape) < PATCH_MULTIPLE:
+    if any(side < least for side, least in zip(a.shape, MIN_PATCH)):
         raise NotAVolume(
-            f"{what} has shape {a.shape}; every side needs at least "
-            f"{PATCH_MULTIPLE} voxels. A 2D image or a colour image is not a volume"
+            f"{what} has shape {a.shape}; it needs at least {MIN_PATCH} voxels (Z, Y, "
+            "X). A 2D image or a colour image is not a volume"
         )
     return a
 
@@ -83,12 +87,52 @@ def fit_patch(shape: Sequence[int], patch: Sequence[int] = PATCH) -> Shape:
     """The largest patch, up to *patch*, that fits in *shape* and the network's
     poolings."""
     out = []
-    for side, wanted in zip(shape, patch):
+    for side, wanted, least in zip(shape, patch, MIN_PATCH):
         n = min(int(side), int(wanted)) // PATCH_MULTIPLE * PATCH_MULTIPLE
-        if n < PATCH_MULTIPLE:
-            raise NotAVolume(f"a volume of shape {tuple(shape)} is too small to use")
+        if n < least:
+            raise NotAVolume(
+                f"a patch of {tuple(patch)} in a volume of shape {tuple(shape)} is "
+                f"smaller than {MIN_PATCH}, the least PlantSeg accepts"
+            )
         out.append(n)
     return tuple(out)
+
+
+def published_weights(model_type: str, folder: Optional[Path] = None) -> Optional[str]:
+    """The file with PlantSeg's published weights for *model_type*, downloaded once and
+    checked against the pinned sha256. None for the network with random weights."""
+    import httpx
+
+    spec = MODELS[model_type]
+    if spec["url"] is None:
+        return None
+    folder = folder or Path.home() / ".bioengine" / "plantseg_weights"
+    path = folder / f"{model_type}.pytorch"
+
+    def digest() -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    if path.is_file() and digest() == spec["sha256"]:
+        return str(path)
+    folder.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
+    try:
+        with httpx.stream(
+            "GET", spec["url"], follow_redirects=True, timeout=120.0
+        ) as response:
+            response.raise_for_status()
+            with open(partial, "wb") as f:
+                for chunk in response.iter_bytes(1 << 20):
+                    f.write(chunk)
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+    if digest() != spec["sha256"]:
+        path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"the published weights of {model_type} do not have the expected checksum"
+        )
+    return str(path)
 
 
 def _plantseg() -> types.SimpleNamespace:
@@ -271,10 +315,30 @@ class _Unchanged:
         return a.Compose([a.StandardLabelToBoundary(), a.ToTensor(expand_dims=False)])
 
 
+def _hdf5(path: Any) -> str:
+    """*path* as the HDF5 file PlantSeg's reader needs; an ``.npz`` is converted once,
+    beside itself."""
+    path = Path(path)
+    if path.suffix != ".npz":
+        return str(path)
+    import h5py
+
+    out = path.with_suffix(".h5")
+    if not out.exists():
+        partial = path.with_suffix(".h5.partial")
+        with np.load(path) as data, h5py.File(partial, "w") as f:
+            f.create_dataset("raw", data=data["raw"])
+            f.create_dataset("label", data=data["label"])
+        partial.replace(out)
+    return str(out)
+
+
 def _patches(files: Sequence[Any], patch: Shape, augment: bool) -> List[Any]:
     ps = _plantseg()
     return [
-        ps.HDF5Dataset(str(f), ps.augs.Augmenter() if augment else _Unchanged(), patch)
+        ps.HDF5Dataset(
+            _hdf5(f), ps.augs.Augmenter() if augment else _Unchanged(), patch
+        )
         for f in files
     ]
 
@@ -284,27 +348,29 @@ def train(
     train_files: Sequence[Any],
     val_files: Sequence[Any],
     checkpoint: Path,
-    n_iterations: int,
+    n_epochs: int,
+    iterations_per_epoch: Optional[int] = None,
     learning_rate: float = 1e-4,
     patch: Sequence[int] = PATCH,
     batch_size: int = 1,
     device: str = "cuda",
     seed: int = 0,
-    check_every: int = 100,
-    on_check: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_epoch: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
-    """Train *net* on HDF5 files with ``raw`` and ``label``, PlantSeg's recipe: Dice
+    """Train *net* on HDF5 or ``.npz`` files with ``raw`` and ``label``, PlantSeg's recipe: Dice
     loss on the boundaries of the labels, Adam, its augmentation.
 
-    *checkpoint* gets the weights with the lowest loss on *val_files*; without those,
-    the last ones. The weights at the start count as well: a run that only makes the
-    network worse says so with ``best_iteration`` 0.
+    An epoch is one pass over the patches unless *iterations_per_epoch* says
+    otherwise. After each one the network is checked on *val_files*, always on the same
+    patches. *checkpoint* gets the weights with the lowest loss there; without
+    *val_files*, the last ones. The weights at the start count as well: a run that only
+    makes the network worse says so with ``best_epoch`` 0.
     """
     import torch
     from torch.utils.data import ConcatDataset, DataLoader
 
-    if n_iterations < 1:
-        raise ValueError("n_iterations must be at least 1")
+    if n_epochs < 1:
+        raise ValueError("n_epochs must be at least 1")
     ps = _plantseg()
     torch.manual_seed(seed)
     ps.augs.GLOBAL_RANDOM_STATE = np.random.RandomState(seed)
@@ -317,19 +383,22 @@ def train(
         if val_files
         else None
     )
+    steps = iterations_per_epoch or len(loader)
     net = net.to(device)
     loss_of = ps.DiceLoss()
     optimizer = torch.optim.Adam(net.parameters(), lr=learning_rate, weight_decay=1e-5)
 
     def save() -> None:
-        partial = checkpoint.with_suffix(".partial")
+        partial = checkpoint.with_name(checkpoint.name + ".partial")
         torch.save({k: v.cpu() for k, v in net.state_dict().items()}, partial)
         partial.replace(checkpoint)
 
     def check() -> Optional[float]:
         if checks is None:
             return None
-        # In training mode the network returns logits, which the loss expects.
+        # In training mode, on purpose: the loss applies the sigmoid itself. In
+        # evaluation mode the network has applied it already, and the loss of a
+        # network that improves can then rise. Nothing else depends on the mode.
         with torch.no_grad():
             losses = [
                 float(loss_of(net(raw.to(device)), target.to(device)))
@@ -337,44 +406,45 @@ def train(
             ]
         return float(np.mean(losses))
 
+    def batches():
+        while True:
+            yield from loader
+
     checkpoint.parent.mkdir(parents=True, exist_ok=True)
     net.train()
-    best, best_iteration = check(), 0
-    history: List[Dict[str, Any]] = [
-        {"iteration": 0, "train_loss": None, "val_loss": best}
-    ]
+    start = best = check()
+    best_epoch = 0
     save()
-    done, since = 0, []
-    while done < n_iterations:
-        for raw, target in loader:
+    history: List[Dict[str, Any]] = []
+    source = batches()
+    for epoch in range(1, n_epochs + 1):
+        losses = []
+        for _ in range(steps):
+            raw, target = next(source)
             loss = loss_of(net(raw.to(device)), target.to(device))
-            if not math.isfinite(float(loss)):
-                raise RuntimeError(f"the loss is {float(loss)} at iteration {done + 1}")
+            losses.append(float(loss))
+            if not math.isfinite(losses[-1]):
+                raise RuntimeError(
+                    f"the training loss is {losses[-1]} in epoch {epoch}"
+                )
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
-            done += 1
-            since.append(float(loss))
-            if done % check_every == 0 or done == n_iterations:
-                val = check()
-                history.append(
-                    {
-                        "iteration": done,
-                        "train_loss": float(np.mean(since)),
-                        "val_loss": val,
-                    }
-                )
-                since = []
-                if val is None or val < best:
-                    best, best_iteration = val, done
-                    save()
-                if on_check is not None:
-                    on_check(history[-1])
-            if done == n_iterations:
-                break
+        val = check()
+        history.append(
+            {"epoch": epoch, "train_loss": float(np.mean(losses)), "val_loss": val}
+        )
+        if val is None or val < best:
+            best, best_epoch = val, epoch
+            save()
+        if on_epoch is not None:
+            on_epoch(history[-1])
     return {
         "history": history,
-        "best_iteration": best_iteration,
+        "start_val_loss": start,
+        "best_epoch": best_epoch,
         "best_val_loss": best,
         "n_patches": len(data),
+        "n_check_patches": len(checks.dataset) if checks else 0,
+        "iterations_per_epoch": steps,
     }

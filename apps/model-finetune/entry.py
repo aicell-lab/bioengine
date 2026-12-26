@@ -41,7 +41,8 @@ from pydantic import Field
 
 def _parse_backends(raw: Optional[str]) -> set:
     """Built-in trainers this worker composes, from ``MODEL_FINETUNE_BACKENDS``
-    (comma list over ``trainers.BUILTIN_NAMES``); unset or empty → all of them. A disabled backend's
+    (comma list over ``trainers.BUILTIN_RUNTIMES``); unset or empty → all but the
+    opt-in ones (``TrainerSpec.opt_in``). A disabled backend's
     runtime class is left ``None`` so its ``EntryApp.__init__`` annotation resolves
     to ``None`` at introspection — the composition graph drops it, so it reserves
     no GPU and never builds its pip env."""
@@ -49,7 +50,7 @@ def _parse_backends(raw: Optional[str]) -> set:
     # runtime, so enabling "microsam" composes both and there is no third GPU.
     builtins = set(trainers.BUILTIN_RUNTIMES)
     if not raw or not raw.strip():
-        return builtins
+        return set(trainers.DEFAULT_RUNTIMES)
     picked = {b.strip().lower() for b in raw.split(",") if b.strip()}
     unknown = picked - builtins
     if unknown:
@@ -110,10 +111,13 @@ _SLOT_BUSY_NOTE = f" [{_SLOT_BUSY_MESSAGE}; that may or may not be related]"
 
 RuntimeApp = None
 CellposeRuntime = None
+PlantSegRuntime = None
 if "microsam" in _ENABLED_BACKENDS:
     from runtime import RuntimeApp
 if "cellpose" in _ENABLED_BACKENDS:
     from runtime_cellpose import CellposeRuntime
+if "plantseg" in _ENABLED_BACKENDS:
+    from runtime_plantseg import PlantSegRuntime
 
 logger = bioengine.logger
 
@@ -319,7 +323,11 @@ TRAINING_PARAM_BACKENDS = trainers.training_param_trainers(trainers.BUILTINS)
 # runtime handle. This is composition wiring -- BioEngine composes one named,
 # concretely-annotated parameter per sub-deployment -- not dispatch: nothing but
 # `_trainer_registry` reads these attributes.
-_BUILTIN_HANDLE_ATTR = {"microsam": "runtime", "cellpose": "cellpose_runtime"}
+_BUILTIN_HANDLE_ATTR = {
+    "microsam": "runtime",
+    "cellpose": "cellpose_runtime",
+    "plantseg": "plantseg_runtime",
+}
 
 
 class _CodedTrainingDisabled(trainers.TrainerRefusal, training_switch.TrainingDisabled):
@@ -836,6 +844,7 @@ class EntryApp:
         self,
         runtime: RuntimeApp = None,
         cellpose_runtime: CellposeRuntime = None,
+        plantseg_runtime: PlantSegRuntime = None,
         declared_gpu_memory_mb: Optional[int] = None,
         declared_gpu_device: Optional[str] = None,
         training_enabled: Optional[bool] = None,
@@ -854,6 +863,7 @@ class EntryApp:
         self._enabled_backends = set(_ENABLED_BACKENDS)
         self.runtime = runtime
         self.cellpose_runtime = cellpose_runtime
+        self.plantseg_runtime = plantseg_runtime
         # Deploy-time declared GPU VRAM (via deploy_app application_kwargs). When
         # set, get_training_capabilities answers entirely CPU-side from it and
         # never composes to a GPU runtime — required under SLURM autoscale, where
@@ -1958,13 +1968,19 @@ class EntryApp:
             description="Hypha token with read access to model_id — needed for a "
             "draft/staged model in your workspace; omit for published models.",
         ),
+        image_dimensions: Literal["2D", "3D"] = Field(
+            "2D",
+            description="'3D' is required for the plantseg models: each input is a "
+            "volume (Z, Y, X) with one channel, and so is its label output.",
+        ),
         postprocessing: Optional[Dict[str, Any]] = Field(
             None,
             description="Cellpose-SAM mask-generation tuning (cpsam / cpdino only): a "
             "dict of flow_threshold (default 0.4), cellprob_threshold (default 0.0) and "
             "niter. Omit a key to keep its default. Lower cellprob_threshold to pick up "
             "faint cells; raise flow_threshold to admit noisier masks. Ignored by the "
-            "micro-sam (vit_*) path.",
+            "micro-sam (vit_*) path. plantseg takes method ('gasp', 'multicut' or "
+            "'mutex_ws'), beta (default 0.5; higher splits more) and threshold.",
         ),
     ) -> List[Dict[str, Any]]:
         """Automatic instance segmentation (μSAM AIS, or Cellpose when
@@ -2051,6 +2067,7 @@ class EntryApp:
             "infer",
             served_type,
         )
+        trainers.check_image_dimensions(_spec_for(self, served_type), image_dimensions)
         await self._check_runtime_available(served_type)
         images = [await self._resolve_image(src) for src in input_arrays]
         return await self._runtime_for(served_type).evaluate(
@@ -3517,6 +3534,20 @@ class EntryApp:
             "register further trainers; get_training_capabilities lists every "
             "model type and whether its trainer is allow-listed to train here.",
         ),
+        image_dimensions: Literal["2D", "3D"] = Field(
+            "2D",
+            description="What each image is. '3D' is required for the plantseg models: "
+            "volumes with axes (Z, Y, X), one channel, and labels of the same shape. "
+            "Never guessed, because a colour image has three axes too.",
+        ),
+        patch_shape_3d: Optional[List[int]] = Field(
+            None,
+            min_length=3,
+            max_length=3,
+            description="plantseg only: training patch (Z, Y, X) in voxels, the main "
+            "GPU-memory knob. Default 80x160x160, cut to the smallest volume and to "
+            "multiples of 8.",
+        ),
         n_epochs: int = Field(5, ge=1, description="Number of training epochs."),
         n_objects_per_batch: int = Field(
             8,
@@ -3643,6 +3674,7 @@ class EntryApp:
         registry = _trainer_registry(self)
         trainer_spec = registry.for_model_type(model_type).spec
         registry.require_allowed(trainer_spec.name)
+        trainers.check_image_dimensions(trainer_spec, image_dimensions)
 
         if (
             sum(
@@ -3825,6 +3857,8 @@ class EntryApp:
             pool_provenance=pool_provenance,
             train_tile_size=train_tile_size,
             patch_shape=(patch_size, patch_size),
+            image_dimensions=image_dimensions,
+            patch_shape_3d=patch_shape_3d,
             num_workers=0,
             metrics=selected_metrics,
         )

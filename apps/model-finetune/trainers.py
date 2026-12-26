@@ -151,6 +151,9 @@ class RefusalCode:
     # `training.IgnoreMaskRefused`, which is NOT a `TrainerRefusal` subclass --
     # it predates this enumeration -- but writes the same `[refusal:<code>]
     # [feature:ignore_mask]` prefix, so one parser reads both.
+    # The data was not declared as the trainer needs it: 3D for a 2D trainer, or a
+    # volumetric trainer without the word that the data is 3D.
+    IMAGE_DIMENSIONS_MISMATCH = "image_dimensions_mismatch"
     IGNORE_MASK_MISSING = "ignore_mask_missing"
     IGNORE_MASK_SHAPE_MISMATCH = "ignore_mask_shape_mismatch"
     IGNORE_MASK_DTYPE_INVALID = "ignore_mask_dtype_invalid"
@@ -286,6 +289,12 @@ class TrainerSpec:
     runtime: Optional[str] = None
     #: Public model type -> the name the runtime knows it by.
     runtime_model_types: Mapping[str, str] = field(default_factory=dict)
+    #: Trains and segments 3D volumes, (Z, Y, X). Every other trainer takes 2D images,
+    #: whose third axis is a channel, so a call has to SAY that its data is 3D.
+    volumetric: bool = False
+    #: A built-in composed only where ``MODEL_FINETUNE_BACKENDS`` names it: a new one
+    #: must not book a GPU on every worker that leaves the setting empty.
+    opt_in: bool = False
     #: Written into a run's training params over the caller's, so the
     #: training subprocess can tell this trainer's runs apart.
     training_overrides: Mapping[str, Any] = field(default_factory=dict)
@@ -391,18 +400,76 @@ MICROSAM_INTERACTIVE = TrainerSpec(
     training_overrides={"with_segmentation_decoder": False},
 )
 
+#: PlantSeg's 3D U-Net and its clustering, on a runtime of its own. The last model type
+#: is the same network with random weights.
+PLANTSEG = TrainerSpec(
+    name="plantseg",
+    model_types=(
+        "plantseg-confocal-3d",
+        "plantseg-lightsheet-3d",
+        "plantseg-scratch-3d",
+    ),
+    builtin=True,
+    features=frozenset({FEATURE_AUTOMATIC_SEGMENTATION}),
+    training_params=_COMMON_PARAMS + ("patch_shape_3d",),
+    checkpoint_relpath="models/plantseg.pytorch",
+    serve_session_model_type=True,
+    local_gpu=True,
+    volumetric=True,
+    opt_in=True,
+)
+
 #: The built-ins, in the order the app has always listed them.
-BUILTINS: Tuple[TrainerSpec, ...] = (MICROSAM, CELLPOSE, MICROSAM_INTERACTIVE)
+BUILTINS: Tuple[TrainerSpec, ...] = (
+    MICROSAM,
+    CELLPOSE,
+    MICROSAM_INTERACTIVE,
+    PLANTSEG,
+)
 BUILTIN_NAMES: Tuple[str, ...] = tuple(s.name for s in BUILTINS)
 #: The composed runtimes behind the built-ins -- what MODEL_FINETUNE_BACKENDS
 #: names and what costs a GPU each.
 BUILTIN_RUNTIMES: Tuple[str, ...] = tuple(
     dict.fromkeys(s.runtime_name for s in BUILTINS)
 )
+#: What a worker composes when ``MODEL_FINETUNE_BACKENDS`` is not set.
+DEFAULT_RUNTIMES: Tuple[str, ...] = tuple(
+    dict.fromkeys(s.runtime_name for s in BUILTINS if not s.opt_in)
+)
 BUILTIN_MODEL_TYPES: Tuple[str, ...] = tuple(m for s in BUILTINS for m in s.model_types)
 #: The trainer a record with no ``backend`` field used (every record predating
 #: that field), and the one a call with no model type routes to.
 DEFAULT_TRAINER = MICROSAM.name
+
+
+def check_image_dimensions(spec: TrainerSpec, image_dimensions: str) -> None:
+    """Refuse data whose declared dimensions are not what *spec* takes.
+
+    Nothing is guessed from an array: (3, Y, X) is a colour image for one trainer and
+    three planes for another.
+    """
+    if image_dimensions not in ("2D", "3D"):
+        raise TrainingRequestRefused(
+            f"image_dimensions must be '2D' or '3D', got {image_dimensions!r}.",
+            code=RefusalCode.IMAGE_DIMENSIONS_MISMATCH,
+        )
+    needed = "3D" if spec.volumetric else "2D"
+    if image_dimensions == needed:
+        return
+    if spec.volumetric:
+        why = (
+            f"the {spec.name} trainer takes 3D volumes with axes (Z, Y, X). If your "
+            "arrays are that, pass image_dimensions='3D'."
+        )
+    else:
+        volumetric = ", ".join(
+            m for s in BUILTINS if s.volumetric for m in s.model_types
+        )
+        why = (
+            f"the {spec.name} trainer takes 2D images. For 3D volumes use one of: "
+            f"{volumetric}."
+        )
+    raise TrainingRequestRefused(why, code=RefusalCode.IMAGE_DIMENSIONS_MISMATCH)
 
 
 def builtin_spec(name: str) -> Optional[TrainerSpec]:
@@ -689,6 +756,15 @@ class BuiltinTrainer(Trainer):
         # built-ins train from the same on-disk pair layout.
         import training
 
+        if self.spec.volumetric:
+            return await asyncio.to_thread(
+                training.materialize_volumes,
+                session_id,
+                train,
+                val,
+                params["val_fraction"],
+                params.get("patch_shape_3d"),
+            )
         return await asyncio.to_thread(
             training.materialize_pairs,
             session_id,
