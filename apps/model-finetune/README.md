@@ -209,7 +209,7 @@ launch instead of OOMing mid-train.
   cellpose, or both). `start_training` **hard-rejects** a model whose backend GPU
   can't fit it (a clear `ValueError` up front, instead of a mid-training CUDA
   OOM). See *Hardware requirements* below.
-- **`start_training(train_images, train_labels, val_images=None, val_labels=None, model_type="vit_l_lm", n_epochs=5, n_objects_per_batch=8, patch_size=512, diam_mean=30.0, batch_size=1, learning_rate=1e-5, val_fraction=0.2, n_samples=None, resume_session_id=None, init_checkpoint=None, metrics=None, label="")`**
+- **`start_training(train_images, train_labels, val_images=None, val_labels=None, model_type="vit_l_lm", n_epochs=None, n_objects_per_batch=8, patch_size=512, diam_mean=30.0, batch_size=1, learning_rate=1e-5, val_fraction=0.2, n_samples=None, resume_session_id=None, init_checkpoint=None, metrics=None, label="")`**
   Starts a background fine-tuning session and returns immediately with the
   status (incl. `session_id`). `train_images` are arrays / URLs / `get_upload_url`
   paths; `train_labels` are dense instance masks (`.tif`/`.png`/`.npy`) or a
@@ -232,6 +232,12 @@ launch instead of OOMing mid-train.
   `n_objects_per_batch`/`patch_size` are micro-sam knobs; `diam_mean` (mean object
   diameter, px) is the cellpose knob (cpsam and cpdino alike). Only one session
   trains at a time across both backends (`QUEUED` while another holds the slot).
+  **Length.** Leave `n_epochs` out and the app decides: 5 epochs, but at least 500 training
+  steps, however few the images are (Cellpose: 50 of its epochs of 10 images, drawn again
+  and again; micro-sam: more crops in each of the 5 epochs). A number you give is used as
+  it is. The status names the steps (`n_steps`) and says in `length_warning` when they are
+  few, or when there is only one training image. More steps do not help on every kind of
+  image: compare the result with the untouched model.
   micro-sam trains on crops of `patch_size`, or of the smallest TRAINING image if that is
   smaller; a smaller validation image is padded. Every crop holds an object of at least 25
   connected pixels with some background: where chance finds none, it is cut around an

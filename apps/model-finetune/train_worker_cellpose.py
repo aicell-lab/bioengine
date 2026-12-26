@@ -16,6 +16,7 @@ fine-tuned net to ``<session_dir>/models/model`` — the cellpose checkpoint lay
 """
 
 import logging
+import math
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ import traceback
 
 import epoch_progress
 import training
+import training_length
 
 
 def _measure_diameters(label_files):
@@ -423,8 +425,12 @@ def main(session_id: str) -> None:
     # k * cp_nimg_per_epoch images and the boundary no longer rests on the
     # unfiltered count; the tracker then counts requested epochs directly.
     n_train = len(p.get("train_images") or [])
-    k, cp_nimg_per_epoch = cellpose_schedule(p["n_epochs"], n_train)
+    batch_size = p.get("batch_size") or 1
+    k, cp_nimg_per_epoch = training_length.cellpose_plan(
+        n_train, batch_size, p.get("min_steps")
+    ) or cellpose_schedule(p["n_epochs"], n_train)
     cp_n_epochs = p["n_epochs"] * k
+    n_steps = cp_n_epochs * math.ceil((cp_nimg_per_epoch or n_train) / batch_size)
     print(
         f"cellpose schedule: requested n_epochs={p['n_epochs']}, n_train={n_train}"
         f" -> {cp_n_epochs} cellpose epochs of nimg_per_epoch={cp_nimg_per_epoch}"
@@ -457,6 +463,8 @@ def main(session_id: str) -> None:
         # log (whose epoch numbers are cellpose epochs) can map it back.
         cellpose_n_epochs=cp_n_epochs,
         cellpose_nimg_per_epoch=cp_nimg_per_epoch,
+        n_steps=n_steps,
+        length_warning=training_length.warning(n_steps, n_train),
     )
     stop = threading.Event()
     heartbeat = threading.Thread(

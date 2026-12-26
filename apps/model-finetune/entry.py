@@ -33,6 +33,7 @@ import ngff_region
 import numpy as np
 import pool_authority
 import trainers
+import training_length
 import training_switch
 import yaml
 from hypha_rpc import connect_to_server
@@ -3517,7 +3518,15 @@ class EntryApp:
             "register further trainers; get_training_capabilities lists every "
             "model type and whether its trainer is allow-listed to train here.",
         ),
-        n_epochs: int = Field(5, ge=1, description="Number of training epochs."),
+        n_epochs: Optional[int] = Field(
+            None,
+            ge=1,
+            description="Number of training epochs, one pass over the training images "
+            f"each. Leave it out and the app decides: {training_length.DEFAULT_EPOCHS} "
+            f"epochs, but at least {training_length.MIN_STEPS} training steps, however "
+            "few the images are. The status names the steps (n_steps) and says so "
+            "when they are few (length_warning).",
+        ),
         n_objects_per_batch: int = Field(
             8,
             ge=1,
@@ -3782,6 +3791,9 @@ class EntryApp:
             )
 
         backend = trainer_spec.name
+        n_training = training_length.training_images(
+            len(train_images), len(val_images or []), val_fraction
+        )
         session_id = training.new_session_id()
         training.write_status(
             session_id,
@@ -3809,11 +3821,16 @@ class EntryApp:
             resume_session_id=resume_session_id,
             init_checkpoint=init_checkpoint,
             pool_provenance=pool_provenance,
+            **self._length_at_the_start(
+                backend, n_epochs, n_samples, batch_size, n_training
+            ),
         )
         params = dict(
             # Which trainer's stages run this; `_prepare_training_data` routes on it.
             model_type=model_type,
-            n_epochs=n_epochs,
+            n_epochs=n_epochs or training_length.DEFAULT_EPOCHS,
+            # Only where the caller said nothing about the length.
+            min_steps=(None if n_epochs or n_samples else training_length.MIN_STEPS),
             n_objects_per_batch=n_objects_per_batch,
             batch_size=batch_size,
             learning_rate=learning_rate,
@@ -3841,6 +3858,30 @@ class EntryApp:
         )
         self._training_tasks[session_id] = task
         return training.get_status(session_id)
+
+    @staticmethod
+    def _length_at_the_start(
+        backend: str,
+        n_epochs: Optional[int],
+        n_samples: Optional[int],
+        batch_size: int,
+        n_training: int,
+    ) -> Dict[str, Any]:
+        """The steps of a run as far as they are known before its images are read, for
+        the reply of start_training. The trainer writes the exact number later."""
+        import math
+
+        steps, epochs = None, n_epochs or training_length.DEFAULT_EPOCHS
+        if backend == "cellpose":
+            steps = epochs * math.ceil(n_training / batch_size)
+            if not n_epochs and not n_samples:
+                steps = max(steps, training_length.MIN_STEPS)
+        elif n_samples:
+            steps = epochs * math.ceil(n_samples / batch_size)
+        out = {"length_warning": training_length.warning(steps, n_training)}
+        if steps is not None:
+            out["n_steps"] = steps
+        return out
 
     @bioengine.method
     async def preflight_training_dataset(

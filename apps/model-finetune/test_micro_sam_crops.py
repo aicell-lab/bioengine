@@ -395,10 +395,12 @@ class _Trained:
         monkeypatch.setitem(sys.modules, "micro_sam", parent)
         monkeypatch.setitem(sys.modules, "micro_sam.training", fake)
 
-    def run(self, train, val):
+    def run(self, train, val, **more):
         prepared = training.materialize_pairs(self.sid, train, val, 0.2, (64, 64))
         params = dict(model_type="vit_b_lm", n_epochs=2, batch_size=1, learning_rate=1)
-        training.write_training_params(self.sid, {**params, "n_samples": 2, **prepared})
+        training.write_training_params(
+            self.sid, {**params, "n_samples": 2, **more, **prepared}
+        )
         try:
             train_worker.main(self.sid)
         except Exception:
@@ -495,6 +497,27 @@ def test_a_run_trains_and_validates_on_images_with_RARE_objects(monkeypatch, tmp
     assert status["status"] == "COMPLETED", status["message"]
     for split in ("train", "val"):
         assert got[split] and all((y > 0).any() for _, y in got[split])
+
+
+@pytest.mark.parametrize("least,crops", [(40, 20), (None, 2)])
+def test_a_run_makes_the_least_number_of_STEPS_in_as_many_epochs(
+    monkeypatch, tmp_path, least, crops
+):
+    """More crops an epoch and not more epochs: each epoch ends with a validation."""
+    got = {}
+
+    def train(name, train_loader, n_epochs, **k):
+        got.update(crops=len(train_loader), epochs=n_epochs)
+        _best(name)
+
+    y = _one()
+    pair = (_raw(y), y)
+    app = _Trained(monkeypatch, tmp_path, train)
+    status = app.run([pair, pair], [pair], n_samples=None, min_steps=least)
+    assert status["status"] == "COMPLETED", status["message"]
+    assert got == {"crops": crops, "epochs": 2}
+    assert status["n_steps"] == 2 * crops
+    assert f"only {2 * crops} training steps" in status["length_warning"]
 
 
 def test_a_run_without_ANY_usable_object_ends_before_the_training(

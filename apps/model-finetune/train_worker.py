@@ -12,6 +12,7 @@ writes the terminal status. Runs in the runtime's pip env (micro-sam / torch-em 
 import contextlib
 import copyreg
 import inspect
+import math
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ import traceback
 from functools import partial
 
 import training
+import training_length
 
 # Objects smaller than this many pixels are dropped from a crop's labels by
 # default_sam_loader's label transform, and they must also be ignored by the
@@ -441,14 +443,27 @@ def main(session_id: str) -> None:
             # targets without it (check_loaders_like_train_sam).
             extra["verify_n_labels_in_loader"] = None
             training.write_status_best_effort(session_id, ignore_mask=True)
-        train_loader = default_sam_loader(
-            raw_paths=train_images,
-            label_paths=train_labels,
-            is_train=True,
-            shuffle=True,
-            n_samples=p.get("n_samples"),
-            **common,
+
+        def training_loader(n_samples):
+            return default_sam_loader(
+                raw_paths=train_images,
+                label_paths=train_labels,
+                is_train=True,
+                shuffle=True,
+                n_samples=n_samples,
+                **common,
+            )
+
+        train_loader = training_loader(p.get("n_samples"))
+        more = training_length.samples_for(
+            len(train_loader.dataset),
+            p["n_epochs"],
+            p["batch_size"],
+            p.get("min_steps"),
         )
+        if more:
+            train_loader = training_loader(more)
+        n_steps = p["n_epochs"] * math.ceil(len(train_loader.dataset) / p["batch_size"])
         val_loader = default_sam_loader(
             raw_paths=val_images,
             label_paths=val_labels,
@@ -461,6 +476,8 @@ def main(session_id: str) -> None:
         training.write_status_best_effort(
             session_id,
             n_val_crops=len(val_loader.dataset),
+            n_steps=n_steps,
+            length_warning=training_length.warning(n_steps, len(train_images)),
             n_train_images_without_objects=n_train_out,
             n_val_images_without_objects=n_val_out,
         )
