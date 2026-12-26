@@ -13,6 +13,7 @@ ndarrays.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -4918,7 +4919,6 @@ class EntryApp:
         self._session_checkpoint(session_id)  # raises if no trained checkpoint
         served = _probe_model_type(self, training.session_backend(session_id))
         await self._check_runtime_available(served)
-        export_id = uuid.uuid4().hex
         # WHO asked, recorded from the injected context at creation time. The
         # export id is a handle to this run's weights, so the handle has to be
         # bound to an identity -- `export_model` being owner-or-admin says
@@ -4934,6 +4934,27 @@ class EntryApp:
             "license": license,
             "provenance": provenance,
         }
+        # THE SAME REQUEST WHILE IT IS STILL BEING BUILT gets the build that runs: a
+        # page that is reloaded asks again. No await between this look and the task
+        # below, so two calls cannot both find nothing. A caller without a recorded
+        # identity shares nothing.
+        request_key = None
+        if creator.get("owner"):
+            request_key = hashlib.sha256(
+                json.dumps(
+                    [creator["owner"], session_id, request],
+                    sort_keys=True,
+                    default=str,
+                ).encode()
+            ).hexdigest()
+            for running, task in self._export_tasks.items():
+                rec = {} if task.done() else training.read_export(running)
+                if rec.get("_request_key") == request_key and rec.get("status") in (
+                    "PENDING",
+                    "BUILDING",
+                ):
+                    return {"export_id": running, "status": rec["status"]}
+        export_id = uuid.uuid4().hex
         training.write_export(
             export_id,
             status="PENDING",
@@ -4944,6 +4965,7 @@ class EntryApp:
             error=None,
             _owner=creator.get("owner"),
             _owner_anonymous=creator.get("owner_anonymous"),
+            _request_key=request_key,
         )
         self._export_tasks[export_id] = asyncio.create_task(
             self._run_export(export_id, session_id, request)
@@ -4982,7 +5004,7 @@ class EntryApp:
             # Stage 4 of the trainer interface, on the trainer the session used.
             served = _probe_model_type(self, training.session_backend(session_id))
             res = await self._runtime_for(served).export(
-                session_id=session_id, request=request
+                session_id=session_id, request=request, export_id=export_id
             )
             training.write_export(
                 export_id,
@@ -4996,6 +5018,10 @@ class EntryApp:
             resp = await self._put_file(upload_url, zip_path, timeout=600.0)
             resp.raise_for_status()
             download_url = await self._get_download_url(file_path)
+            # Staged for download, and a push reads the unpacked files: the zip is
+            # a second copy of over 1 GB.
+            if training.export_dir(session_id, export_id) in zip_path.parents:
+                zip_path.unlink(missing_ok=True)
             training.write_export(
                 export_id,
                 status="READY",
@@ -5011,8 +5037,15 @@ class EntryApp:
             training.write_export(
                 export_id, status="FAILED", progress=1.0, message="failed", error=str(e)
             )
+            await asyncio.to_thread(training.discard_export_dir, session_id, export_id)
         finally:
             export_hb.cancel()
+        try:
+            removed = await asyncio.to_thread(training.remove_old_export_dirs)
+            if removed:
+                logger.info(f"removed the files of {len(removed)} old export(s)")
+        except Exception as e:  # the export itself has ended by now
+            logger.warning(f"old export files were not removed: {e}")
 
     @bioengine.method(context=True)
     async def get_export_status(
@@ -5071,36 +5104,43 @@ class EntryApp:
                 f"Export '{export_id}' is not READY (status={rec.get('status')})."
             )
         pkg_dir = Path(rec["_package_dir"])
-        # EVERY name is bounded BEFORE the first byte moves, not as each file
-        # comes up. `files` keys come from the caller: before this bound
-        # existed, a key was joined to the package directory unchecked and a
-        # caller holding any READY export of their own could push
-        # "../../<another run>/best.pt" -- another run's checkpoint -- to a URL
-        # of their choosing. `package_member_path` requires the name to be one
-        # this export ANNOUNCED and to resolve inside the package.
-        #
-        # Validating the whole mapping first is the review's point and it is
-        # right: checking inside the loop meant a push whose last key was bad
-        # had already streamed the earlier files. Nothing leaked -- they were
-        # the caller's own announced files -- but a refused push that half
-        # happened is a worse thing to explain than one that did nothing.
-        resolved = []
-        for rel in files:
-            fpath = training.package_member_path(
-                pkg_dir, rel, announced=rec.get("files")
-            )
-            if not fpath.is_file():
-                raise FileNotFoundError(
-                    f"Package file '{rel}' not found for export '{export_id}'."
+        async with training.pushing_export(pkg_dir) as there:
+            if not there:
+                raise RuntimeError(
+                    f"The package of export '{export_id}' is gone: old packages are "
+                    "removed to free disk space. Call export_model again and push the "
+                    "new export."
                 )
-            resolved.append((rel, files[rel], fpath))
+            # EVERY name is bounded BEFORE the first byte moves, not as each file
+            # comes up. `files` keys come from the caller: before this bound
+            # existed, a key was joined to the package directory unchecked and a
+            # caller holding any READY export of their own could push
+            # "../../<another run>/best.pt" -- another run's checkpoint -- to a URL
+            # of their choosing. `package_member_path` requires the name to be one
+            # this export ANNOUNCED and to resolve inside the package.
+            #
+            # Validating the whole mapping first is the review's point and it is
+            # right: checking inside the loop meant a push whose last key was bad
+            # had already streamed the earlier files. Nothing leaked -- they were
+            # the caller's own announced files -- but a refused push that half
+            # happened is a worse thing to explain than one that did nothing.
+            resolved = []
+            for rel in files:
+                fpath = training.package_member_path(
+                    pkg_dir, rel, announced=rec.get("files")
+                )
+                if not fpath.is_file():
+                    raise FileNotFoundError(
+                        f"Package file '{rel}' not found for export '{export_id}'."
+                    )
+                resolved.append((rel, files[rel], fpath))
 
-        pushed = []
-        for rel, url, fpath in resolved:
-            resp = await self._put_file(url, fpath, timeout=600.0)
-            resp.raise_for_status()
-            pushed.append(rel)
-        return {"pushed": pushed, "n_files": len(pushed)}
+            pushed = []
+            for rel, url, fpath in resolved:
+                resp = await self._put_file(url, fpath, timeout=600.0)
+                resp.raise_for_status()
+                pushed.append(rel)
+            return {"pushed": pushed, "n_files": len(pushed)}
 
     # === community model-soup pool (async, at-your-own-pace) ===
     #
