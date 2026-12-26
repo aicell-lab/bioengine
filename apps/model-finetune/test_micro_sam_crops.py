@@ -269,8 +269,29 @@ def test_a_crop_in_the_middle_of_a_LARGE_object_is_drawn_again():
     for _ in range(20):
         crop = train_worker.crop_around_an_object(y, (64, 64), sampler)
         assert sampler(None, y[crop])
-    with pytest.raises(RuntimeError, match="together with some background"):
+    with pytest.raises(RuntimeError, match="with some background"):
         train_worker.crop_around_an_object(np.ones_like(y), (64, 64), sampler)
+
+
+@pytest.mark.parametrize("patch", [64, 100, 256])
+@pytest.mark.parametrize("corner", [1, 10, 25])
+def test_an_object_that_covers_ALMOST_the_whole_image_still_gives_crops(patch, corner):
+    """Nearly every crop lies inside it. What background there is must be found."""
+    y = np.ones((1000, 1000), "uint16")
+    y[:corner, -corner:] = 0
+    sampler = train_worker.make_sampler()
+    for _ in range(5):
+        crop = train_worker.crop_around_an_object(y, (patch, patch), sampler)
+        assert _seen(_transformed(y[crop])) == 1
+
+
+def test_two_objects_that_leave_NO_background_give_crops_at_their_border():
+    y = np.ones((1000, 1000), "uint16")
+    y[:30, :30] = 2
+    sampler = train_worker.make_sampler()
+    for _ in range(5):
+        crop = train_worker.crop_around_an_object(y, (64, 64), sampler)
+        assert set(np.unique(y[crop])) == {1, 2}
 
 
 def test_an_image_without_a_usable_object_is_LEFT_OUT_and_none_at_all_is_refused(
@@ -317,7 +338,7 @@ def test_a_small_VALIDATION_image_does_not_shrink_the_training_patch(
 
 
 @pytest.mark.parametrize("colour", [False, True])
-def test_a_CHECKPOINT_holds_nothing_of_this_app(tmp_path, colour):
+def test_a_CHECKPOINT_holds_nothing_of_this_worker(tmp_path, colour):
     """torch_em stores the loaders in every checkpoint. The place that reads it does not
     have this worker, and the worker itself runs as ``__main__``."""
     y = _one()
@@ -425,6 +446,42 @@ def test_a_run_says_how_many_images_it_LEFT_OUT(monkeypatch, tmp_path):
     assert status["n_val_crops"] == seen["val"] and seen["train"] == 2
 
 
+def test_an_image_that_is_LEFT_OUT_does_not_shrink_the_patch(monkeypatch, tmp_path):
+    got = {}
+
+    def train(name, train_loader, val_loader, **k):
+        got.update(train=list(train_loader), val=list(val_loader))
+        _best(name)
+
+    good, small = _one(), _blank(40)
+    small[2:6, 2:7] = 1  # 20 pixels
+    pairs = [(_raw(good), good), (_raw(small), small)]
+    app = _Trained(monkeypatch, tmp_path, train)
+    status = app.run(pairs, pairs[:1])
+    assert status["status"] == "COMPLETED", status["message"]
+    assert status["n_train_images_without_objects"] == 1
+    assert {x.shape[-2:] for x, _ in got["train"] + got["val"]} == {(64, 64)}
+    assert training.read_training_params(app.sid)["patch_shape"] == [64, 64]
+
+
+def test_a_small_image_that_IS_trained_on_still_decides_the_patch(
+    monkeypatch, tmp_path
+):
+    def train(name, train_loader, **k):
+        assert {x.shape[-2:] for x, _ in train_loader} == {(40, 40)}
+        _best(name)
+
+    good, small = _one(), _blank(40)
+    small[5:20, 5:20] = 1
+    pairs = [
+        (_raw(good), good),
+        (_raw(small), small),
+        (_raw(_cut_in_two()), _cut_in_two()),
+    ]
+    status = _Trained(monkeypatch, tmp_path, train).run(pairs, pairs[:1])
+    assert status["status"] == "COMPLETED", status["message"]
+
+
 def test_a_run_trains_and_validates_on_images_with_RARE_objects(monkeypatch, tmp_path):
     got = {}
 
@@ -460,3 +517,16 @@ def test_the_RULE_used_without_micro_SAM_is_the_one_of_micro_SAM():
             except RuntimeError as e:
                 answers.append(str(e))
         assert answers[0] == answers[1]
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_HALF_a_checkpoint_is_set_aside(monkeypatch, tmp_path, whole):
+    monkeypatch.setattr(training, "sessions_root", lambda: tmp_path)
+    sid = "2026-12-26-170000-0000000d"
+    training.write_status(sid, status="STOPPED")
+    training.set_aside_half_a_checkpoint(sid)  # nothing there yet: nothing happens
+    _best(sid, whole=whole)
+    training.set_aside_half_a_checkpoint(sid)
+    assert training.get_status(sid)["checkpoint_available"] == whole
+    kept = list(training.checkpoint_path(sid).parent.glob("*.incomplete"))
+    assert bool(kept) != whole

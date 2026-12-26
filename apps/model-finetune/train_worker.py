@@ -16,7 +16,6 @@ import sys
 import threading
 import time
 import traceback
-import zipfile
 from functools import partial
 
 import training
@@ -100,8 +99,24 @@ def crop_around_an_object(labels, patch_shape, sampler):
     if isinstance(sampler, training.IgnoreAwareSampler):
         objects = training._split_sentinel(labels)[0]
     usable, pieces = usable_pieces(objects)
-    for _ in range(200 if len(usable) else 0):
-        spots = np.argwhere(pieces == np.random.choice(usable))
+    if not len(usable):
+        raise RuntimeError("an image without an object was not left out")
+    border = np.zeros(pieces.shape, bool)
+    for axis in range(pieces.ndim):
+        differs = np.diff(pieces.astype("int64"), axis=axis) != 0
+        first, second = [slice(None)] * pieces.ndim, [slice(None)] * pieces.ndim
+        first[axis], second[axis] = slice(None, -1), slice(1, None)
+        border[tuple(first)] |= differs
+        border[tuple(second)] |= differs
+    for attempt in range(220):
+        spots = pieces == np.random.choice(usable)
+        if attempt >= 20:
+            # The object is much larger than a crop. At its border there is background,
+            # or another object, however little of it the image holds.
+            spots &= border
+        spots = np.argwhere(spots)
+        if not len(spots):
+            continue
         crop = []
         for at, size, side in zip(
             spots[np.random.randint(len(spots))], patch_shape, labels.shape
@@ -111,8 +126,8 @@ def crop_around_an_object(labels, patch_shape, sampler):
         if sampler(None, labels[tuple(crop)]):
             return tuple(crop)
     raise RuntimeError(
-        "no crop of an image holds an object together with some background. Label more "
-        "of the image, or use a larger one"
+        "no crop of an image was found that holds an object with some background. Label "
+        "more of the image, or use a larger one"
     )
 
 
@@ -349,6 +364,7 @@ def _heartbeat(session_id: str, stop: threading.Event, interval: float = 60.0) -
 
 
 def main(session_id: str) -> None:
+    import tifffile
     import torch
     from micro_sam.training import default_sam_loader, train_sam
 
@@ -394,6 +410,14 @@ def main(session_id: str) -> None:
         )
         if masks["train"] is None:
             masks = None
+        if n_train_out and p.get("patch_shape_asked"):
+            # An image that is not trained on does not decide how large the crops are.
+            patch = training.patch_that_fits(
+                p["patch_shape_asked"],
+                [tifffile.TiffFile(path).pages[0].shape for path in train_labels],
+            )
+            common["patch_shape"] = patch
+            training.write_training_params(session_id, {**p, "patch_shape": patch})
         extra = {}
         if masks is not None:
             import micro_sam.training.training as mst
@@ -491,11 +515,8 @@ def main(session_id: str) -> None:
     except Exception as e:
         stop.set()
         message = str(e)[:600]
-        best = training.checkpoint_path(session_id)
-        if best.exists() and not zipfile.is_zipfile(best):
-            # The failure was in writing it: half a file is no model.
-            best.replace(best.with_name(best.name + ".incomplete"))
-        if best.exists():
+        training.set_aside_half_a_checkpoint(session_id)
+        if training.checkpoint_path(session_id).exists():
             message += (
                 " -- The best model that this run had before is saved and can be used."
             )

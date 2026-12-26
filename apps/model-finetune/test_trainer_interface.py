@@ -1589,3 +1589,39 @@ def test_Cellpose_does_not_RESUME_from_the_standard_model(cellpose, monkeypatch)
         worker.main(sid)
     st = training.read_status(sid)
     assert st["status"] == "FAILED" and "not on the disk" in st["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("whole", [True, False])
+@pytest.mark.parametrize("stopped", [True, False])
+async def test_a_KILLED_micro_SAM_training_offers_no_half_model(stopped, whole):
+    """The child is gone, so the runtime has to look at what it left."""
+    import asyncio
+    import zipfile
+
+    import runtime
+
+    cls = getattr(runtime.RuntimeApp, "func_or_class", runtime.RuntimeApp)
+    rt = cls.__new__(cls)
+    sid = training.new_session_id()
+    training.write_status(sid, status="TRAINING")
+
+    async def store(max_age_s):
+        return {}
+
+    def killed(session_id):
+        path = training.checkpoint_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as f:
+            f.writestr("model", b"w" * 500)
+        if not whole:
+            path.write_bytes(path.read_bytes()[:200])
+        return -9, "killed", stopped
+
+    rt.store_status, rt._gpu_lock = store, asyncio.Lock()
+    rt._release_model, rt._device = lambda: None, lambda: "cuda"
+    rt._run_train_subprocess = killed
+    await rt.train(sid, "vit_b_lm", {})
+    status = training.get_status(sid)
+    assert status["status"] == ("STOPPED" if stopped else "FAILED")
+    assert status["checkpoint_available"] == whole

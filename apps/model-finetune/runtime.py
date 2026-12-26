@@ -1361,6 +1361,8 @@ class RuntimeApp:
                 self._run_train_subprocess, session_id
             )
 
+        # A child that was killed could not do this itself.
+        await asyncio.to_thread(training.set_aside_half_a_checkpoint, session_id)
         if stopped:
             training.write_status(
                 session_id,

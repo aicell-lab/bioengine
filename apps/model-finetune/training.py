@@ -22,6 +22,7 @@ import tempfile
 import time
 import traceback
 import uuid
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -3290,6 +3291,19 @@ def coerce_label_array(label: np.ndarray) -> np.ndarray:
     )
 
 
+def patch_that_fits(asked: Tuple[int, int], sizes: List[Tuple[int, int]]) -> tuple:
+    """The training patch: the one asked for, or as much of it as every image holds."""
+    return tuple(min(p, *sides) for p, sides in zip(asked, zip(*sizes)))
+
+
+def set_aside_half_a_checkpoint(session_id: str) -> None:
+    """A run that ended while its best model was being written left half a file under
+    that name, and whoever asks for the model would get it."""
+    path = checkpoint_path(session_id)
+    if path.exists() and not zipfile.is_zipfile(path):
+        path.replace(path.with_name(path.name + ".incomplete"))
+
+
 def materialize_pairs(
     session_id: str,
     train: List[Tuple[np.ndarray, np.ndarray]],
@@ -3395,7 +3409,7 @@ def materialize_pairs(
     train_imgs, train_lbls, train_igns = dump("train", train)
     # The size of the image AS WRITTEN: read off the raw array, a channel-first
     # (C, H, W) image clamped the patch to C pixels.
-    ph = tuple(min(p, *sides) for p, sides in zip(patch_shape, zip(*image_sizes)))
+    ph = patch_that_fits(patch_shape, image_sizes)
     val_imgs, val_lbls, val_igns = dump("val", val)
     manifest = ignore_manifest_path(session_id)
     if with_ignore:
@@ -3409,6 +3423,7 @@ def materialize_pairs(
         "val_images": val_imgs,
         "val_labels": val_lbls,
         "patch_shape": ph,
+        "patch_shape_asked": tuple(patch_shape),
         "n_train": len(train_imgs),
         "n_val": len(val_imgs),
         "val_reused_train": val_reused_train,
