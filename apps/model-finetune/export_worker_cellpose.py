@@ -12,8 +12,8 @@ CPDINO backbone from the session's ``model_type``.
 Two deliberate departures from ``apps/cellpose-finetuning``'s exporter:
   * ``output_sample.npy`` is a **real forward pass** of the wrapper (CPU,
     float32), not the ground-truth annotation — so the package self-validates.
-  * we run ``bioimageio.core.test_model`` on the built package and **fail the
-    export** unless it passes. The RDF kwargs therefore bake ``gpu=False,
+  * we run ``bioimageio.core.test_model`` on the built package, in a process that
+    cannot import this app, and **fail the export** unless it passes. The RDF kwargs therefore bake ``gpu=False,
     use_bfloat16=False`` for a deterministic CPU reproduction (integer masks →
     exact match). GPU serving of the checkpoint bypasses this RDF entirely
     (``CellposeRuntime`` loads the weights via ``CellposeModel`` directly).
@@ -23,8 +23,11 @@ artifact the caller owns.
 """
 
 import json
+import os
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -74,6 +77,118 @@ def _center_crop(chw: np.ndarray, size: int = 256) -> np.ndarray:
     return chw[:, top : top + ch, left : left + cw]
 
 
+# How many forward passes the sample search may spend before giving up. Each is
+# a CPU cellpose pass over one crop (seconds to tens of seconds), so this bounds
+# the extra build time a hard session can cost.
+SAMPLE_MAX_TRIES = 6
+# How many training images the search reads labels from. Labels are read only to
+# place crops; the search stops at the first crop whose mask is non-empty.
+SAMPLE_MAX_IMAGES = 20
+
+
+def _object_windows(label_hw: np.ndarray, size: int = 256, per_image: int = 2):
+    """Crop windows ``(top, left, h, w)`` centred on annotated objects.
+
+    Only objects whose bounding box fits inside a ``size`` crop are used, so the
+    crop holds at least one whole cell and a correct model has something to
+    find in it. Windows are clamped to the image and ordered by the object's
+    distance from the image centre, which keeps the choice deterministic.
+    """
+    lab = np.asarray(label_hw)
+    if lab.ndim != 2:
+        lab = np.squeeze(lab)
+    if lab.ndim != 2:
+        return []
+    h, w = lab.shape
+    ch, cw = min(size, h), min(size, w)
+    ids = [int(i) for i in np.unique(lab) if i != 0]
+    found = []
+    for i in ids:
+        ys, xs = np.nonzero(lab == i)
+        if ys.size == 0:
+            continue
+        if ys.max() - ys.min() + 1 > ch or xs.max() - xs.min() + 1 > cw:
+            continue
+        cy, cx = (ys.min() + ys.max()) / 2.0, (xs.min() + xs.max()) / 2.0
+        top = int(min(max(round(cy - ch / 2.0), 0), h - ch))
+        left = int(min(max(round(cx - cw / 2.0), 0), w - cw))
+        found.append(((cy - h / 2.0) ** 2 + (cx - w / 2.0) ** 2, top, left))
+    found.sort()
+    windows = []
+    for _, top, left in found:
+        win = (top, left, ch, cw)
+        if win not in windows:
+            windows.append(win)
+        if len(windows) >= per_image:
+            break
+    return windows
+
+
+def _sample_candidates(train_images, train_labels, size: int = 256):
+    """Yield ``(description, chw_crop)`` sample candidates, cheapest first.
+
+    The first candidate is the historical one -- the centre crop of the first
+    training image -- so a session that exported before still exports the same
+    test tensors. The rest are crops centred on annotated objects of the
+    session's own training labels. A centre crop can fall entirely inside one
+    large cell (measured on an EM kidney session: 256 px inside a cell, mask
+    all zero), and a zero output is refused by bioimageio.spec ("Output values
+    are too small for reliable testing"), so the label-guided crops are what
+    make such a session exportable at all.
+    """
+    images = list(train_images or [])
+    labels = list(train_labels or [])
+    if not images:
+        return
+    yield "centre crop of train image 0", _center_crop(
+        _to_chw3(_load_array(images[0])), size
+    )
+    for k, (img_path, lab_path) in enumerate(
+        zip(images[:SAMPLE_MAX_IMAGES], labels[:SAMPLE_MAX_IMAGES])
+    ):
+        try:
+            lab = _load_array(lab_path)
+        except Exception as e:  # an unreadable label only skips this image
+            print(f"sample search: label {k} unreadable: {e}", flush=True)
+            continue
+        windows = _object_windows(lab, size)
+        if not windows:
+            continue
+        chw = _to_chw3(_load_array(img_path))
+        for top, left, ch, cw in windows:
+            if chw.shape[1:] != np.squeeze(lab).shape:
+                break  # image and label disagree; do not guess an alignment
+            yield (
+                f"train image {k}, object crop at y={top} x={left}",
+                chw[:, top : top + ch, left : left + cw],
+            )
+
+
+def _pick_sample(candidates, forward, max_tries: int = SAMPLE_MAX_TRIES):
+    """Run ``forward`` on candidates until one yields a non-empty mask.
+
+    Returns ``(description, input_chw, output)`` where ``output`` is the
+    float32 ``(1, H, W)`` array ``forward`` returned. Raises a plain
+    ``RuntimeError`` naming every crop tried when none finds an object, instead
+    of letting the package reach the spec check with an all-zero test tensor.
+    """
+    tried = []
+    for desc, chw in candidates:
+        if len(tried) >= max_tries:
+            break
+        out = np.asarray(forward(chw[None].astype(np.float32)), dtype=np.float32)
+        n = len(np.unique(out)) - (1 if (out == 0).any() else 0)
+        tried.append(f"{desc}: {n} objects")
+        print(f"sample search: {tried[-1]}", flush=True)
+        if n > 0:
+            return desc, chw, out
+    raise RuntimeError(
+        "Could not find a test sample on which the model segments anything, so "
+        "the package would carry an all-zero test output, which BioImage.IO "
+        f"refuses. Tried {len(tried)} crop(s): " + "; ".join(tried)
+    )
+
+
 def _cite():
     return [
         {
@@ -99,6 +214,126 @@ def _authors(raw):
     return out or [{"name": "BioEngine user"}]
 
 
+# Cellpose cuts an image into its own tiles and joins the flows before it separates
+# the objects, so the whole image goes in at once. A fixed size made the consumer cut
+# the image instead, and a fixed OUTPUT size made every image above it fail.
+ANY_SIZE = {"min": 16, "step": 1}
+
+
+def _same_as_input(axis: str) -> dict:
+    return {"tensor_id": "input", "axis_id": axis}
+
+
+# Run in a process of its own, see _check_outside_the_app.
+_OUTSIDE_CHECK = """
+import importlib.util, json, os, sys
+import numpy as np
+import yaml
+
+rdf, names = sys.argv[1], json.loads(sys.argv[2])
+seen = [n for n in names if importlib.util.find_spec(n)]
+if seen:
+    raise SystemExit(f"this check can see the app's own modules {seen}, so it proves nothing")
+
+from bioimageio.core import create_prediction_pipeline, load_model_description, test_model
+from bioimageio.core.digest_spec import create_sample_for_model
+
+summary = test_model(rdf)
+if summary.status != "passed":
+    try:
+        # The reasons themselves: the formatted report is long, and its end says little.
+        detail = "\\n".join(
+            f"{d.name}: {e.msg}"
+            for d in summary.details
+            if d.status != "passed"
+            for e in d.errors
+        )
+    except Exception:
+        detail = ""
+    detail = detail or summary.format()
+    raise SystemExit(f"bioimageio test_model did not pass (status={summary.status}):\\n{detail[:2500]}")
+
+descr = load_model_description(rdf)
+sample = np.load(os.path.join(os.path.dirname(rdf), "input_sample.npy"))
+h, w = sample.shape[-2:]
+H, W = max(h, 256) + 64, max(w, 256) + 32
+image = np.pad(sample, ((0, 0), (0, 0), (0, H - h), (0, W - w)), mode="wrap")
+with create_prediction_pipeline(descr) as pipeline:
+    result = pipeline.predict_sample_without_blocking(
+        create_sample_for_model(descr, inputs=image, sample_id="larger")
+    )
+(out,) = result.members.values()
+if tuple(out.data.shape) != (1, H, W):
+    raise SystemExit(f"an image of {H} x {W} px came back as {tuple(out.data.shape)}")
+
+
+# That the network took the image does not say that the PACKAGE allows it: this call
+# ignores the declared sizes, and a consumer goes by them.
+def allows(size, n, given):
+    if isinstance(size, dict) and "min" in size:
+        return n >= size["min"] and (n - size["min"]) % size["step"] == 0
+    if isinstance(size, dict) and set(size) == {"tensor_id", "axis_id"}:
+        return n == given.get((size["tensor_id"], size["axis_id"]))
+    return n == size
+
+
+with open(rdf, encoding="utf-8") as f:
+    declared = yaml.safe_load(f)
+used, given = {"y": H, "x": W}, {}
+for tensor in declared["inputs"] + declared["outputs"]:
+    for axis in tensor["axes"]:
+        n = used.get(axis.get("id"))
+        if n is None:
+            continue
+        if not allows(axis["size"], n, given):
+            raise SystemExit(
+                f"the package declares {axis['id']} of '{tensor['id']}' as "
+                f"{axis['size']}, which does not allow an image of {H} x {W} px"
+            )
+        given[(tensor["id"], axis["id"])] = n
+if len(given) != 4:
+    raise SystemExit(f"y and x of one input and one output expected, found {sorted(given)}")
+print("OUTSIDE_OK", H, W, int(out.data.max()))
+"""
+
+
+def _check_outside_the_app(rdf: Path, timeout: float = 1800.0) -> str:
+    """Load and run the package where none of the app's files can be imported.
+
+    The check used to run in this process, next to the app's modules. A package that
+    imported one of them passed here and loaded nowhere else, for a month. So it runs
+    in a new process, from an empty folder and without the app on the path, and it
+    also runs one image that is larger than the sample and not square, and holds that
+    image and its result against the sizes the package declares. Raises with
+    the reason when anything fails: an export must not be READY then.
+    """
+    app = HERE.resolve()
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CUDA_VISIBLE_DEVICES": ""}
+    path = [
+        p
+        for p in env.pop("PYTHONPATH", "").split(os.pathsep)
+        if p and Path(p).resolve() != app
+    ]
+    if path:
+        env["PYTHONPATH"] = os.pathsep.join(path)
+    own = sorted(p.stem for p in app.glob("*.py"))
+    with tempfile.TemporaryDirectory() as empty:
+        done = subprocess.run(
+            [sys.executable, "-c", _OUTSIDE_CHECK, str(rdf.resolve()), json.dumps(own)],
+            cwd=empty,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    if done.returncode != 0 or "OUTSIDE_OK" not in done.stdout:
+        raise RuntimeError(
+            "the package does not work outside this app, so it is not offered: "
+            f"{(done.stderr or done.stdout).strip()[-3000:]}"
+        )
+    return done.stdout.strip().splitlines()[-1]
+
+
 def _build_rdf(
     name,
     description,
@@ -106,8 +341,6 @@ def _build_rdf(
     license_id,
     diam_mean,
     provenance,
-    input_shape,
-    output_shape,
     model_type="cpsam",
     cell_diameters=None,
 ):
@@ -139,8 +372,8 @@ def _build_rdf(
                 "axes": [
                     {"type": "batch"},
                     {"type": "channel", "channel_names": ["r", "g", "b"]},
-                    {"size": int(input_shape[1]), "id": "y", "type": "space"},
-                    {"size": int(input_shape[2]), "id": "x", "type": "space"},
+                    {"size": dict(ANY_SIZE), "id": "y", "type": "space"},
+                    {"size": dict(ANY_SIZE), "id": "x", "type": "space"},
                 ],
                 "test_tensor": {"source": "input_sample.npy"},
             }
@@ -150,8 +383,8 @@ def _build_rdf(
                 "id": "masks",
                 "axes": [
                     {"type": "batch"},
-                    {"size": int(output_shape[0]), "id": "y", "type": "space"},
-                    {"size": int(output_shape[1]), "id": "x", "type": "space"},
+                    {"size": _same_as_input("y"), "id": "y", "type": "space"},
+                    {"size": _same_as_input("x"), "id": "x", "type": "space"},
                 ],
                 "test_tensor": {"source": "output_sample.npy"},
             }
@@ -288,9 +521,6 @@ def main(session_id: str, export_dir: str) -> None:
     shutil.copy(str(ckpt), pkg_dir / "model_weights.pth")
     shutil.copy(str(HERE / "cellpose_model.py"), pkg_dir / "model.py")
 
-    input_chw = _center_crop(_to_chw3(_load_array(params["train_images"][0])))
-    input_sample = input_chw[None].astype(np.float32)  # (1, 3, H, W)
-
     sys.path.insert(0, str(HERE))
     from cellpose_model import CellposeSAMWrapper
 
@@ -310,9 +540,18 @@ def main(session_id: str, export_dir: str) -> None:
     )
     wrapper.load_state_dict(torch.load(str(ckpt), map_location="cpu"))
     wrapper.eval()
-    with torch.no_grad():
-        out = wrapper(torch.from_numpy(input_sample).float())
-    output_sample = out.detach().cpu().numpy().astype(np.float32)  # (1, H, W)
+
+    def _forward(batch: np.ndarray) -> np.ndarray:
+        with torch.no_grad():
+            out = wrapper(torch.from_numpy(batch).float())
+        return out.detach().cpu().numpy().astype(np.float32)  # (1, H, W)
+
+    sample_desc, input_chw, output_sample = _pick_sample(
+        _sample_candidates(params.get("train_images"), params.get("train_labels")),
+        _forward,
+    )
+    print(f"sample: {sample_desc}", flush=True)
+    input_sample = input_chw[None].astype(np.float32)  # (1, 3, H, W)
 
     np.save(pkg_dir / "input_sample.npy", input_sample)
     np.save(pkg_dir / "output_sample.npy", output_sample)
@@ -325,8 +564,6 @@ def main(session_id: str, export_dir: str) -> None:
         license_id,
         diam_mean,
         provenance,
-        input_sample.shape[1:],
-        output_sample.shape[1:],
         model_type=model_type,
         cell_diameters=cell_diameters,
     )
@@ -337,19 +574,7 @@ def main(session_id: str, export_dir: str) -> None:
     except Exception as e:  # cover is best-effort
         print(f"cover skipped: {e}", flush=True)
 
-    from bioimageio.core import test_model
-
-    summary = test_model(pkg_dir / "rdf.yaml")
-    status = getattr(summary, "status", None)
-    if status != "passed":
-        detail = ""
-        try:
-            detail = summary.format()
-        except Exception:
-            detail = str(status)
-        raise RuntimeError(
-            f"bioimageio test_model did not pass (status={status}):\n{detail[-3000:]}"
-        )
+    print(_check_outside_the_app(pkg_dir / "rdf.yaml"), flush=True)
 
     zip_path = (
         export_path / f"{name.strip().lower().replace(' ', '-') or 'cellpose-sam'}.zip"
@@ -375,7 +600,7 @@ def main(session_id: str, export_dir: str) -> None:
         "model_type": model_type,
         # Raw cellpose checkpoint, resumable via start_training(init_checkpoint=...).
         "resume_checkpoint_file": "model_weights.pth",
-        "test_model_status": status,
+        "test_model_status": "passed",
         "build_seconds": round(time.time() - t0, 1),
     }
     (export_path / "export_result.json").write_text(json.dumps(result))

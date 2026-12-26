@@ -74,7 +74,11 @@ jobs:
         # 525 passed and 4 skipped and all four run. A floor on the number that
         # ran could not see a 3-case drop, which is why max_skipped exists in
         # .github/app-bundle-suites.json.
-        run: pip install --no-cache-dir -r requirements-test.txt -r requirements-datasets.txt pillow aiofiles fsspec
+        # scipy: cell-tracker 1.3.0's bundle tests import it (mask splitting,
+        # divisions per frame). At runtime the Ray image the app is deployed into
+        # provides it, but this job's image does not, and the published bundle is
+        # immutable, so it is installed here rather than in the app.
+        run: pip install --no-cache-dir -r requirements-test.txt -r requirements-datasets.txt pillow aiofiles fsspec scipy
 
       - name: Install the CPU build of torch, for the app bundle suites
         # Same case as fsspec above, one step worse. model-finetune's two

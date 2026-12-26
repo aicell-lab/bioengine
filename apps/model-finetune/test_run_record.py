@@ -251,3 +251,53 @@ def test_redact_urls_leaves_everything_else_alone(value, expected):
     """The redaction must not become a general mangler: a non-http string, a
     number and a bool all pass through untouched."""
     assert training.redact_urls(value) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # What httpx writes for a refused presigned URL.
+        (
+            "Client error '403 Forbidden' for url "
+            "'https://s3.example/b/a.tif?X-Amz-Signature=SECRET&x=1'\nFor more, "
+            "see https://docs.example/403",
+            "Client error '403 Forbidden' for url "
+            "'https://s3.example/b/a.tif?<redacted>'\nFor more, "
+            "see https://docs.example/403",
+        ),
+        (
+            "tried https://a.example/1?t=SECRET and http://b.example/2?t=SECRET",
+            "tried https://a.example/1?<redacted> and http://b.example/2?<redacted>",
+        ),
+        ("https://me:SECRET@h.example/a.tif", "https://<redacted>@h.example/a.tif"),
+        (
+            "https://SECRET@h.example/a?k=SECRET",
+            "https://<redacted>@h.example/a?<redacted>",
+        ),
+        ("s3://k:SECRET@bucket/a.tif", "s3://<redacted>@bucket/a.tif"),
+        # Cut off in the middle, as a status message with a length limit is.
+        (
+            "GET https://h.example/a?X-Amz-Sig=SECR",
+            "GET https://h.example/a?<redacted>",
+        ),
+        ("HTTPS://h.example/a?k=SECRET", "HTTPS://h.example/a?<redacted>"),
+        # Glued to the word before it, and after a long run of letters.
+        ("urlhttps://h.example/a?k=SECRET", "urlhttps://h.example/a?<redacted>"),
+        (
+            "x" * 100_000 + "https://h.example/a?k=SECRET",
+            "x" * 100_000 + "https://h.example/a?<redacted>",
+        ),
+        # Not credentials: kept as they are.
+        ("https://h.example/a@b.tif", "https://h.example/a@b.tif"),
+        ("why? see step 2: ratio 3://4", "why? see step 2: ratio 3://4"),
+        ("mail me@h.example?", "mail me@h.example?"),
+        ("https://h.example:8080/a.tif", "https://h.example:8080/a.tif"),
+    ],
+)
+def test_a_credential_in_a_url_INSIDE_A_TEXT_is_taken_out(text, expected):
+    once = training.redact_urls(text)
+    assert once == expected
+    assert "SECR" not in once
+    # A record is redacted when it is written and again when it is shown.
+    assert training.redact_urls(once) == once
+    assert training.redact_urls({"a": [text, (text,)]}) == {"a": [once, [once]]}

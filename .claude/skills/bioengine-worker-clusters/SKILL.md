@@ -116,12 +116,61 @@ agreement on a single run does not retire the problem.
   nobody meant to revert. Compare `kubectl get deploy -n <ns> <name> -o
   yaml` against the rendered chart first, and reconcile the file before
   using it.
+- **Read the free disk of every node before a worker roll, and before an app
+  version with a changed environment.** Either can make Ray build an app's
+  Python environment again, up to 7.4 GB on one node, within minutes. On
+  de.NBI, do not start while any node has less than 35 GB free: the kubelet
+  there evicts pods below 15 % (15.4 GB), and one of them is the Ray head,
+  which takes every app with it. It happened on 2026-12-24 that a roll
+  brought that node to its limit in 4 minutes, too fast for an alarm. The
+  KTH nodes are larger (320 GB, 175 GB or more free that day).
+  ```bash
+  for n in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+    kubectl get --raw "/api/v1/nodes/$n/proxy/stats/summary" |
+      python3 -c 'import json,sys; f=json.load(sys.stdin)["node"]["fs"]; print(sys.argv[1], round(f["availableBytes"]/1e9,1), "GB free of", round(f["capacityBytes"]/1e9,1))' "$n"
+  done
+  ```
+  On KTH our user may not read `nodes/proxy`, so this is `Forbidden` there.
+  Read the disk inside the Ray pods instead, one on each node that Ray uses:
+  ```bash
+  for p in $(kubectl -n ray-cluster get pods -l ray.io/node-type -o name); do
+    echo "$p $(kubectl -n ray-cluster exec "$p" -- df -h --output=avail,size /tmp 2>/dev/null | tail -1)"
+  done
+  ```
+  A node that gives no number was not read. That is not a node with room.
 - **Read the `values.yaml` comments before changing a value.** Both charts
   carry long, dated, measured rationales (liveness probe design, resource
   requests, why `--token` was removed). They encode past incidents. If you
   are about to contradict one, say so out loud.
 - **Keep `image.tag` and the startup args as one change** where the
   comments say they are coupled.
+- **Change the version of a pinned app in this order:**
+  1. On the running worker, call `deploy_app` with the `application_id` of
+     the pin, the new `version` and the app's `hypha_token`. Without the
+     `application_id` you start a second instance under a random name, and
+     the pinned one stays as it is. For the token, see the Don'ts.
+     Then read `get_app_status` for this `application_id` until it says
+     `status: RUNNING` and `version_verified: true`. The field `version`
+     alone shows the new version as soon as you have asked for it.
+  2. Set the pin in the chart to the same version, then roll.
+
+  A roll that changes the pin itself interrupts the app again and again.
+  The old and the new worker run side by side for a while, and each one
+  deletes the version that the other has deployed. Measured with an app
+  that starts in 5 s: 4 to 5 gaps and 81 to 84 s without an answer, and
+  the old version came back in between. In the order above there are two
+  short gaps, one for each step: 17 to 18 s in all with the same app. It is
+  not zero, because a starting worker deploys every pinned app again, also
+  at the version that already runs. An app that loads a model is away for
+  as long as it needs to start.
+  - A worker release that ends this fight helps only when both workers have
+    it, so the first roll to that release still needs this order.
+  - The fallback is the strategy `Recreate`, which ends the old worker
+    before it starts the new one. It needs an edit of
+    `templates/deployment.yaml`; the charts have no value for it. Its cost:
+    no worker at all in between, and none until somebody acts if the new
+    one does not start. The apps go on running on Ray, but nobody can
+    deploy or read a status.
 - Record which helm revision you created, so the next reader can tell
   chart state from live state.
 
@@ -141,6 +190,13 @@ agreement on a single run does not retire the problem.
   pinned there. A pinned-but-stale version has already rolled an app back
   six published releases. Before a roll, read the live versions from
   `get_app_status` and make the pins match.
+- **Never roll `model-runner` back below 2.11.25**, by an app deploy or by a
+  helm revision that pins it. Deleting a version of a Hypha artifact moved
+  the later versions onto each other's files, so those version numbers can
+  serve another version's code. Do not delete the old versions to tidy up:
+  that would move the newer ones too.
+  Before a `helm upgrade`, compare the version the chart pins with the
+  version that runs: a chart copy that is behind can pin one of these.
 - **Do not infer `disable_gpu` from `num_gpus`.** They are independent:
   `gpu_enabled` is permission, `num_gpus` is what the app's manifest
   requests. Read `gpu_enabled` from `get_app_status`.

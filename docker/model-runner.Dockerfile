@@ -24,13 +24,18 @@
 #       --build-arg BIOENGINE_VERSION=<bioengine-version> \
 #       -t model-runner:<app-version> .
 #
-# Rebuild whenever apps/model-runner/requirements-*.txt change — the
-# preinstall only short-circuits the deploy-time install while the pins
-# match the deployed app version — and whenever the BioEngine code the
-# app runs on changes (the bioengine/ package, requirements-worker.txt,
-# or the Ray pin), since those are baked in too. A BioEngine-only change
+# Rebuild whenever apps/model-runner/requirements-entry.txt or
+# requirements-runtime.txt change — the preinstall only short-circuits the
+# deploy-time install while the pins match the deployed app version — and
+# whenever the BioEngine code the app runs on changes (the bioengine/
+# package, requirements-worker.txt, or the Ray pin), since those are baked
+# in too. A BioEngine-only change
 # still needs a new model-runner app version to be publishable at all;
 # the build script refuses to overwrite a published tag.
+#
+# requirements-cellpose3.txt is NOT baked: the Cellpose-3 inference venv is
+# built at first use on the replica's HOME (runtime.py ``_ensure_alt_venv``),
+# so a change to that file alone needs no image rebuild.
 
 # Rolling tag — each build picks up current Debian-slim security patches.
 FROM python:3.11-slim

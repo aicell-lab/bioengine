@@ -34,7 +34,7 @@ BioEngine applications run on Ray Serve, providing scalable, distributed computi
 BioEngine applications require only a lightweight set of dependencies:
 
 - **Python**: ≥3.11 (must match Ray cluster version)
-- **Ray**: ≥2.33.0 with client and serve components
+- **Ray**: ≥2.53.0 with client and serve components
 - **Hypha-RPC**: ≥0.21.11
 - **Pydantic**: ≥2.11.0  
 - **HTTPx**: ≥0.28.1
@@ -724,7 +724,7 @@ Before using the `upload_app.py` script, you need to clone the BioEngine reposit
 ```bash
 # Clone the repository
 git clone https://github.com/aicell-lab/bioengine.git
-cd bioengine-worker
+cd bioengine
 
 # Install BioEngine
 pip install .
@@ -840,9 +840,8 @@ The script performs the following steps:
    - Adds metadata like `created_by` field with your user ID
 
 4. **File Management**: If updating an existing artifact:
-   - Uploads all new files
-   - Removes files that existed before but are not in the new directory
-   - Only removes old files after all new files upload successfully
+   - Puts exactly the uploaded files into the new version, and does not commit if any file fails
+   - Leaves earlier versions untouched, and fails if the previously newest one changed
 
 #### Success Output
 
@@ -1137,9 +1136,11 @@ The `deploy_app` method supports these parameters:
 - **`application_env_vars`** *(optional)*: Environment variables per deployment  
 - **`hypha_token`** *(optional)*: Authentication token for user permissions. Use this to run the application with specific user credentials, which determines access to datasets and other resources. Can be obtained from `await login()` or from the [Hypha dashboard](https://hypha.aicell.io/) (Login → Profile Picture → My Workspace → Development tab → Generate Token). See [Per-deployment credentials](#per-deployment-credentials) below.
 - **`disable_gpu`** *(optional)*: Force CPU-only execution (default: False)
-- **`auto_redeploy`** *(optional)*: Whether the worker re-deploys this application by itself when Ray Serve reports it `DEPLOY_FAILED`, `UNHEALTHY` or missing. **Defaults to `True` for a new application**, including entries given to `--startup-applications`; pass `false` to opt out. When updating an existing `application_id` and omitting the argument, the running instance's setting is preserved rather than reset to the default.
+- **`auto_redeploy`** *(optional)*: Whether the worker re-deploys this application by itself when Ray Serve reports it `DEPLOY_FAILED` or missing, or `UNHEALTHY` without being able to repair it. **Defaults to `True` for a new application**, including entries given to `--startup-applications`; pass `false` to opt out. When updating an existing `application_id` and omitting the argument, the running instance's setting is preserved rather than reset to the default.
 
   It defaults on because a short platform outage kills a replica that is still *starting* while one already serving rides it out — so without this the application that dies is the one nobody is watching yet, and it stays dead until someone notices. Retries are bounded: after repeated consecutive failures the worker gives up, logs it, and reports `auto_redeploy_exhausted_at` on the application's status, so a permanently broken application does not retry forever.
+
+  One failed replica is not a reason to re-deploy. Ray Serve reports the whole application `UNHEALTHY` while it replaces that replica, and a re-deploy would replace the healthy ones too, with everything running on them. So as long as every deployment has a running replica, the worker leaves the repair to Ray Serve. If a deployment has none, Ray Serve gets to try each of its replicas 3 times before the worker re-deploys the application. The worker also re-deploys it if no replica of a deployment has stayed up for 2 minutes within 10 minutes. That covers a start that never finishes, and replacements that each run only for a moment.
 - **`max_ongoing_requests`** *(optional)*: Concurrent request limit (default: 10)
 
 #### Per-deployment credentials

@@ -49,6 +49,16 @@ from bioengine._app.bootstrap import (
 )
 from bioengine._app.errors import BioEngineUserError
 from bioengine.apps.proxy_deployment import ProxyDeployment
+from bioengine.apps.unchanged import (
+    framework_id,
+    settings_fingerprint,
+    token_dates,
+)
+from bioengine.cluster.head_preference import (
+    head_preference,
+    prefer_head,
+    serve_accepts_preference,
+)
 from bioengine.utils import (
     create_logger,
     get_pip_requirements,
@@ -649,6 +659,26 @@ class AppBuilder:
             ),
         )
 
+    def _keep_small_replicas_on_head(self, spec: Dict[str, Any]) -> Dict[str, Any]:
+        """On SLURM, let the replicas without a GPU ask for the head node first.
+
+        Call it once the GPU reservations are settled. Returns the options for the
+        proxy, which holds the application's Hypha service. Both stay as they are
+        on a cluster whose nodes this worker does not give back.
+        """
+        if not self.elastic_gpu_cluster:
+            return {}
+        if not serve_accepts_preference():
+            self.logger.warning(
+                f"Ray {ray.__version__} cannot place a replica on the head node by "
+                "preference (Ray 2.54 or newer can). A replica without a GPU may land "
+                "on a GPU job and stop with it when the job is given back."
+            )
+            return {}
+        for meta in spec["classes"].values():
+            prefer_head(meta["ray_actor_options"])
+        return head_preference()
+
     @staticmethod
     def _apply_gpu_memory(
         spec: Dict[str, Any],
@@ -807,8 +837,13 @@ class AppBuilder:
         deploying_user: Optional[tuple] = None,
         admin_users: Optional[List[str]] = None,
         scaling: Optional[Dict[str, Dict[str, Any]]] = None,
+        runs_as: str = "caller",
     ) -> "BuiltApp":
-        """Construct the Ray Serve application for a v0.6.0 BioEngine app."""
+        """Construct the Ray Serve application for a v0.6.0 BioEngine app.
+
+        ``runs_as`` says whose ``hypha_token`` it is: "worker" if the worker made it for
+        an application of its start, else "caller".
+        """
         self.logger.info(
             f"Building application '{application_id}' from artifact "
             f"'{artifact_id}' (version: {version})"
@@ -911,6 +946,7 @@ class AppBuilder:
         # disable_gpu), then sum resource totals.
         gpu_sizing = await self._get_cluster_gpu_sizing()
         self._apply_gpu_memory(spec, disable_gpu, gpu_sizing, self.logger)
+        proxy_placement = self._keep_small_replicas_on_head(spec)
         required_resources = self._sum_resources(spec, proxy_memory_in_gb)
 
         # 6. Generate the proxy service token.
@@ -940,6 +976,34 @@ class AppBuilder:
             json.dumps(spec, sort_keys=True, default=str).encode()
         ).hexdigest()
 
+        # What the next worker compares, see ``unchanged.py``. Not under the name of a
+        # token, since only the dates are kept. The token for the source ends after
+        # 30 days, whatever the other one does.
+        bioengine_uri = self._bioengine_gcs_uri()
+        framework = framework_id(bioengine_uri)
+        fingerprint = settings_fingerprint(
+            application_kwargs=application_kwargs,
+            application_env_vars=application_env_vars,
+            disable_gpu=disable_gpu,
+            max_ongoing_requests=max_ongoing_requests,
+            proxy_memory_in_gb=proxy_memory_in_gb,
+            scaling=scaling or {},
+            resources=required_resources,
+            authorized_users={
+                method: sorted(users)
+                for method, users in effective_authorized_users.items()
+            },
+            auto_redeploy=auto_redeploy,
+            ice_servers=ice_servers,
+            debug=debug,
+            hypha_server=self.server_url,
+            data_server=self.data_server_url,
+            runs_as=runs_as,
+        )
+        dates_of_tokens = token_dates(
+            hypha_token, time.time() + _DOWNLOAD_TOKEN_TTL_SECONDS
+        )
+
         # worker_workspace stamps the app with the Hypha workspace of the
         # worker that deployed it. On recovery after a worker restart,
         # AppsManager.recover_deployed_applications skips apps whose
@@ -955,6 +1019,9 @@ class AppBuilder:
             "entry": entry_id,
             "spec_hash": spec_hash,
             "source_signature": source_signature,
+            "framework_id": framework,
+            "settings_fingerprint": fingerprint,
+            "token_dates": dates_of_tokens,
             "display_name": manifest["name"],
             "description": manifest["description"],
             # Carried so a worker adopting this app can tell it has a frontend
@@ -1008,6 +1075,10 @@ class AppBuilder:
         }
 
         metadata = {
+            "framework_id": framework,
+            "settings_fingerprint": fingerprint,
+            "token_dates": dates_of_tokens,
+            "artifact_id": artifact_id,
             "name": manifest["name"],
             "description": manifest["description"],
             "version": version,
@@ -1072,13 +1143,14 @@ class AppBuilder:
             translated_kwargs=translated_kwargs,
             proxy_args=proxy_args,
             runtime_env=runtime_env,
-            bioengine_uri=self._bioengine_gcs_uri(),
+            bioengine_uri=bioengine_uri,
             proxy_pip=proxy_pip,
             user_replica_framework_pip=user_replica_framework_pip,
             replica_env_vars=replica_env_vars,
             replica_secret_env_vars=replica_secret_env_vars,
             proxy_memory_in_gb=proxy_memory_in_gb,
             scaling=dict(scaling or {}),
+            proxy_placement=proxy_placement,
         )
 
     async def submit(self, built_app: "BuiltApp", application_id: str) -> None:
@@ -1141,6 +1213,7 @@ class AppBuilder:
             _ensure_jsonable(built_app.replica_env_vars),
             built_app.proxy_memory_in_gb,
             _ensure_jsonable(built_app.scaling),
+            _ensure_jsonable(built_app.proxy_placement),
         )
         try:
             await asyncio.to_thread(ray.get, ref)
@@ -1256,6 +1329,7 @@ class BuiltApp:
         "replica_secret_env_vars",
         "proxy_memory_in_gb",
         "scaling",
+        "proxy_placement",
     )
 
     def __init__(
@@ -1272,6 +1346,7 @@ class BuiltApp:
         replica_secret_env_vars: Dict[str, str],
         proxy_memory_in_gb: float,
         scaling: Optional[Dict[str, Dict[str, Any]]] = None,
+        proxy_placement: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.metadata = metadata
         self.spec = spec
@@ -1291,3 +1366,4 @@ class BuiltApp:
         # @bioengine.app decorator declared — an empty map is NOT "one replica
         # with no autoscaling" for a class that declares autoscaling_config.
         self.scaling = dict(scaling or {})
+        self.proxy_placement = dict(proxy_placement or {})

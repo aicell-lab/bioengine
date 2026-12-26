@@ -38,6 +38,8 @@ def _entry():
 
 @pytest.fixture(autouse=True)
 def _sessions(tmp_path, monkeypatch):
+    # The export records lie under the home folder.
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(training, "sessions_root", lambda: tmp_path / "sessions")
     monkeypatch.delenv(trainers.ENV_TRAINERS, raising=False)
     monkeypatch.delenv(trainers.ENV_ALLOWLIST, raising=False)
@@ -194,8 +196,8 @@ async def test_each_BUILT_IN_trains_through_prepare_data_and_train(
     # behaviour is covered elsewhere and needs tifffile, which this image lacks.
     laid_out = []
 
-    def _materialize(sid, train, val, val_fraction, patch_shape):
-        laid_out.append((sid, len(train), patch_shape))
+    def _materialize(sid, train, val, val_fraction, patch_shape, one_or_three_channels):
+        laid_out.append((sid, len(train), patch_shape, one_or_three_channels))
         return {
             "patch_shape": patch_shape,
             "train_images": ["i"],
@@ -224,8 +226,9 @@ async def test_each_BUILT_IN_trains_through_prepare_data_and_train(
     )
     assert training.read_status(sid)["status"] == "COMPLETED", training.read_status(sid)
     assert stage_spy == [(trainer, "prepare_data"), (trainer, "train")]
-    assert laid_out == [(sid, 1, (16, 16))]
     on_microsam = trainer.startswith("microsam")
+    # Only micro-SAM is limited to 1 or 3 channels.
+    assert laid_out == [(sid, 1, (16, 16), on_microsam)]
     composed = inst.runtime if on_microsam else inst.cellpose_runtime
     other = inst.cellpose_runtime if on_microsam else inst.runtime
     # The runtime is asked in its own model type: the interactive trainer's
@@ -1172,7 +1175,7 @@ async def test_an_interactive_run_tells_the_subprocess_to_skip_the_decoder(
     monkeypatch.setattr(
         training,
         "materialize_pairs",
-        lambda sid, t, v, f, ps: {
+        lambda sid, t, v, f, ps, one_or_three_channels: {
             "patch_shape": ps,
             "train_images": ["i"],
             "train_labels": ["l"],
