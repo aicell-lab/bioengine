@@ -300,6 +300,13 @@ def write(folder, name, seed):
 @needs_plantseg
 @pytest.mark.parametrize("patch", [(16, 64, 64), (24, 72, 64), (32, 64, 96)])
 def test_the_COUNT_of_patches_is_that_of_PlantSegs_reader(tmp_path, patch):
+    import inspect
+
+    plantseg3d._plantseg()
+    from plantseg.functionals.prediction.utils.slice_builder import FilterSliceBuilder
+
+    own = inspect.signature(FilterSliceBuilder.__init__).parameters["threshold"]
+    assert plantseg3d.MIN_LABELLED == own.default, "PlantSeg's own rule"
     rng = np.random.default_rng(0)
     for i in range(6):
         shape = tuple(int(p + rng.integers(0, 70)) for p in patch)
