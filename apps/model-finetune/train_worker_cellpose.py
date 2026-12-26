@@ -470,7 +470,9 @@ def main(session_id: str) -> None:
         if resume:
             # A fine-tuned checkpoint carries its architecture — cellpose
             # auto-detects the backbone (cpsam or cpdino) from it.
-            model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=resume)
+            model = cpmodels.CellposeModel(
+                gpu=gpu, pretrained_model=training.require_checkpoint(resume)
+            )
         else:
             base = training.cellpose_base_model(p.get("model_type", "cpsam"))
             model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=base)
