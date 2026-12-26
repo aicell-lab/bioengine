@@ -14,6 +14,7 @@ read by a process that has none of them.
 """
 
 import hashlib
+import itertools
 import math
 import os
 import random
@@ -171,15 +172,17 @@ def _starts(side: int, patch: int) -> range:
 def count_patches(label: np.ndarray, patch: Sequence[int]) -> Tuple[int, int]:
     """``(used, all)`` patches of a volume: PlantSeg leaves out a patch with too little
     in it."""
-    known = (label != 0).astype("int64").cumsum(0).cumsum(1).cumsum(2)
-    known = np.pad(known, ((1, 0),) * 3)
-    z, y, x = (np.asarray(_starts(s, p)) for s, p in zip(label.shape, patch))
-    total = 0
-    for dz, sz in ((patch[0], 1), (0, -1)):
-        for dy, sy in ((patch[1], 1), (0, -1)):
-            for dx, sx in ((patch[2], 1), (0, -1)):
-                total = total + sz * sy * sx * known[np.ix_(z + dz, y + dy, x + dx)]
-    return int((total / np.prod(patch) > MIN_LABELLED).sum()), int(total.size)
+    # Patch by patch: a table of sums would need many times the memory of the volume.
+    least = MIN_LABELLED * float(np.prod(patch))
+    corners = list(
+        itertools.product(*(_starts(s, p) for s, p in zip(label.shape, patch)))
+    )
+    used = sum(
+        np.count_nonzero(label[tuple(slice(c, c + p) for c, p in zip(at, patch))])
+        > least
+        for at in corners
+    )
+    return int(used), len(corners)
 
 
 #: Peak GPU memory of a training step at batch 1, in MB, by patch. Measured.

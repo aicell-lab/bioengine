@@ -1607,6 +1607,56 @@ async def test_a_TIFF_STACK_is_a_volume_only_where_the_call_says_3D(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_BOTH_callers_tell_the_reader_that_the_data_is_3D(monkeypatch):
+    import tifffile
+
+    cls, inst = _volume_app(monkeypatch)
+    stack = np.arange(20 * 32 * 24, dtype="uint16").reshape(20, 32, 24)
+    buf = io.BytesIO()
+    tifffile.imwrite(buf, stack)
+    got = {}
+
+    class Answer:
+        status_code, content = 200, buf.getvalue()
+
+        def raise_for_status(self):
+            pass
+
+    class Runtime:
+        async def evaluate(self, images, **kwargs):
+            got["infer"] = images
+
+        async def prepare_data(self, train, val, **kwargs):
+            got["train"], got["val"] = train, val
+
+    async def get(method, url, **kwargs):
+        return Answer()
+
+    async def fine(*args, **kwargs):
+        return None
+
+    inst._http_retry, inst._check_runtime_available = get, fine
+    inst._runtime_for = lambda model_type: Runtime()
+    url, model = "https://example.org/stack.tif", "plantseg-confocal-3d"
+    await cls.infer(
+        inst,
+        input_arrays=[url],
+        embeddings=None,
+        model_type=model,
+        min_size=None,
+        session_id=None,
+        model_id=None,
+        model_token=None,
+        postprocessing=None,
+        image_dimensions="3D",
+    )
+    params = {"model_type": model, "image_dimensions": "3D"}
+    await inst._prepare_training_data("s", [url], [url], [url], [url], params)
+    arrays = [*got["infer"], *got["train"][0], *got["val"][0]]
+    assert len(arrays) == 5 and all(np.array_equal(a, stack) for a in arrays)
+
+
+@pytest.mark.asyncio
 async def test_a_PACKAGED_2D_model_does_not_take_a_volume(monkeypatch):
     cls, inst = _volume_app(monkeypatch)
 
