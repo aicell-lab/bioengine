@@ -1535,9 +1535,8 @@ def cellpose(monkeypatch):
     package.models = types.SimpleNamespace(CellposeModel=_Cellpose)
     package.train = types.ModuleType("cellpose.train")
     package.train.train_seg = lambda *a, **k: pytest.fail("it trained")
-    for name in ("cellpose", "cellpose.train"):
-        module = package if name == "cellpose" else package.train
-        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(sys.modules, "cellpose", package)
+    monkeypatch.setitem(sys.modules, "cellpose.train", package.train)
     monkeypatch.setitem(sys.modules, "cellpose.models", package.models)
 
 
