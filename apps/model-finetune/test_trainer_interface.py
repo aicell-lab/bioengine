@@ -107,6 +107,9 @@ def test_the_serving_schema_still_lists_exactly_the_built_in_model_types():
         "vit_b-interactive",
         "vit_l-interactive",
         "vit_h-interactive",
+        "plantseg-confocal-3d",
+        "plantseg-lightsheet-3d",
+        "plantseg-scratch-3d",
     )
 
 
@@ -283,7 +286,8 @@ def test_the_registry_holds_the_built_ins_as_registered_trainers():
     reg = trainers.build_registry(
         handles={}, enabled={"microsam", "cellpose"}, environ={}
     )
-    assert reg.names() == ["microsam", "cellpose", "microsam-interactive"]
+    assert reg.names() == ["microsam", "cellpose", "microsam-interactive", "plantseg"]
+    assert not reg.get("plantseg").enabled
     assert all(isinstance(t, trainers.BuiltinTrainer) for t in reg.trainers())
     assert reg.for_model_type("cpsam").name == "cellpose"
     assert reg.for_model_type("vit_h").name == "microsam"
@@ -1140,8 +1144,10 @@ def test_interactive_micro_SAM_is_a_built_in_over_the_SAME_runtime():
     assert reg.for_model_type("vit_b_lm-interactive").name == "microsam-interactive"
     assert inter.enabled and auto.enabled
     # One runtime is one GPU and one MODEL_FINETUNE_BACKENDS value, not two.
-    assert entry.GPU_BACKENDS == ("microsam", "cellpose")
+    assert entry.GPU_BACKENDS == ("microsam", "cellpose", "plantseg")
+    # plantseg is opt-in: a worker that names no backend books no third GPU.
     assert entry._parse_backends(None) == {"microsam", "cellpose"}
+    assert entry._parse_backends("plantseg") == {"plantseg"}
     with pytest.raises(ValueError, match="microsam-interactive"):
         entry._parse_backends("microsam-interactive")
     off = trainers.build_registry(handles={}, enabled={"cellpose"}, environ={})
