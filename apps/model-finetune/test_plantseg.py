@@ -1,8 +1,8 @@
 """The PlantSeg 3D trainer: what a call must say, how volumes are stored, and, where
 PlantSeg is installed, that it learns.
 
-CI has no PlantSeg, so the second half is skipped there. It runs in the environment of
-``requirements-runtime-plantseg.txt``.
+The clustering tests need python-elf and with it numpy 2, which CI does not have. They
+are skipped there and run in the environment of ``requirements-runtime-plantseg.txt``.
 """
 
 import importlib.util
@@ -80,6 +80,11 @@ def test_the_packages_are_pinned_and_the_wrong_ones_are_not_named():
         .read_text()
         .splitlines()
     ]
+    assert [x for x in lines if x.startswith("plantseg")] == [
+        x
+        for x in (HERE / "requirements-test.txt").read_text().splitlines()
+        if x.startswith("plantseg")
+    ], "CI tests another PlantSeg than the runtime installs"
     names = {re.split(r"[ =<>@]", line)[0].lower() for line in lines if line}
     assert not names & {"nifty", "elf", "vigra"}, "other projects on PyPI"
     from_git = [line for line in lines if "git+" in line]
@@ -159,10 +164,14 @@ async def test_the_trainer_prepares_VOLUMES(run):
 
 # ── with PlantSeg installed ──────────────────────────────────────────────────
 
-installed = all(
-    importlib.util.find_spec(m) for m in ("plantseg", "bioimage_cpp", "h5py", "torch")
-)
-needs_plantseg = pytest.mark.skipif(not installed, reason="PlantSeg is not installed")
+
+def needs(*modules):
+    missing = [m for m in modules if importlib.util.find_spec(m) is None]
+    return pytest.mark.skipif(bool(missing), reason=f"not installed: {missing}")
+
+
+needs_plantseg = needs("plantseg", "h5py", "torch")
+needs_elf = needs("elf", "bioimage_cpp")
 
 
 def write(folder, name, seed):
@@ -179,20 +188,19 @@ def test_the_desktop_viewer_is_not_needed():
     assert "napari" not in sys.modules
 
 
-@needs_plantseg
-@pytest.mark.parametrize("method", plantseg3d.CLUSTERING)
-def test_cells_come_back_from_a_perfect_boundary_map(method):
+@needs_elf
+def test_cells_come_back_from_a_perfect_boundary_map():
     raw, label = cells((32, 64, 64), size=16)
     walls = (raw > 100).astype("float32") * 0.98 + 0.01
-    found = plantseg3d.segment(walls, method, min_size=50)
-    assert found.shape == label.shape and found.min() == 1
-    inside = walls < 0.5
-    pairs = {(a, b) for a, b in zip(label[inside], found[inside])}
-    n = len(np.unique(label))
-    assert len(pairs) == n == len({b for _, b in pairs}), "one cell each way"
+    inside, n = walls < 0.5, len(np.unique(label))
+    for method in plantseg3d.CLUSTERING:
+        found = plantseg3d.segment(walls, method, min_size=50)
+        assert found.shape == label.shape and found.min() == 1, method
+        pairs = {(a, b) for a, b in zip(label[inside], found[inside])}
+        assert len(pairs) == n == len({b for _, b in pairs}), f"{method}: 1 to 1"
 
 
-@needs_plantseg
+@needs_elf
 def test_an_empty_map_is_one_cell():
     found = plantseg3d.segment(np.zeros((16, 32, 32), "float32"))
     assert np.unique(found).tolist() == [1]

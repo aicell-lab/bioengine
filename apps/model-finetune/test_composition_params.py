@@ -118,11 +118,19 @@ _MARKER = "_bioengine_app_marker"
 # vacuous. test_every_backend_has_a_parameter keeps it total over GPU_BACKENDS, so
 # adding a third backend without extending this guard fails loudly instead of quietly
 # leaving the new backend unchecked.
-_BACKEND_PARAM = {"microsam": "runtime", "cellpose": "cellpose_runtime"}
+_BACKEND_PARAM = {
+    "microsam": "runtime",
+    "cellpose": "cellpose_runtime",
+    "plantseg": "plantseg_runtime",
+}
 
 # The module-level name in entry.py that holds each backend's runtime class. entry.py sets
 # these to None and only imports the real class when the backend is enabled.
-_BACKEND_CLASS = {"microsam": "RuntimeApp", "cellpose": "CellposeRuntime"}
+_BACKEND_CLASS = {
+    "microsam": "RuntimeApp",
+    "cellpose": "CellposeRuntime",
+    "plantseg": "PlantSegRuntime",
+}
 
 
 class _Leaf:
