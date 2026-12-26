@@ -1460,3 +1460,46 @@ async def test_a_TRANSIENT_AttributeError_while_resolving_is_retried_not_a_contr
     toy.finish(sid)
     await asyncio.wait_for(inst._training_tasks[sid], 5)
     assert training.read_status(sid)["status"] == "COMPLETED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_type,said", [("plantseg-scratch-3d", None), ("cpsam", "3D")]
+)
+async def test_the_published_calls_REFUSE_data_of_other_dimensions(
+    monkeypatch, model_type, said
+):
+    """Before anything is read, stored or sent to a runtime."""
+    cls, inst, _ = _toy_app(monkeypatch, allow=None)
+    inst._enabled_backends = {"microsam", "cellpose", "plantseg"}
+    stack = np.zeros((16, 64, 64), np.uint8)
+    say = {"image_dimensions": said} if said else {"image_dimensions": "2D"}
+    calls = (
+        cls.start_training(
+            inst,
+            train_images=[stack],
+            train_labels=[stack],
+            model_type=model_type,
+            **START_KWARGS,
+            **say,
+        ),
+        cls.infer(
+            inst,
+            input_arrays=[stack],
+            embeddings=None,
+            model_type=model_type,
+            min_size=None,
+            session_id=None,
+            model_id=None,
+            model_token=None,
+            postprocessing=None,
+            **say,
+        ),
+    )
+    for call in calls:
+        with pytest.raises(trainers.TrainingRequestRefused) as e:
+            await call
+        code = trainers.refusal_code_of(str(e.value))
+        assert code == trainers.RefusalCode.IMAGE_DIMENSIONS_MISMATCH
+    root = training.sessions_root()
+    assert not root.exists() or not list(root.iterdir()), "a run was recorded"

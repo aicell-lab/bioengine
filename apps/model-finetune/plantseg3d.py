@@ -25,25 +25,36 @@ import numpy as np
 
 Shape = Tuple[int, int, int]
 
+_ZOO = "https://hypha.aicell.io/bioimage-io/artifacts/"
+
 #: The published PlantSeg networks offered as starting points, and the same network
-#: with random weights. ``resolution`` is the voxel size (um, ZYX) each was trained at.
+#: with random weights. Each is the same file in the BioImage.IO model zoo and on Zenodo,
+#: which refuses some requests from clusters. ``resolution`` is the voxel size (um, ZYX) each was trained at.
 MODELS: Dict[str, Dict[str, Any]] = {
     "plantseg-confocal-3d": {
-        "url": "https://zenodo.org/record/7805434/files/"
-        "unet3d-arabidopsis-ovules-confocal-ds2x.pytorch",
+        "urls": (
+            _ZOO + "passionate-t-rex/files/"
+            "unet3d-arabidopsis-ovules-confocal-ds2x.pytorch",
+            "https://zenodo.org/record/7805434/files/"
+            "unet3d-arabidopsis-ovules-confocal-ds2x.pytorch",
+        ),
         "sha256": "0f11cbd0608d12ef161892586408c6ec1a074f1f27ea6afef9d1ceece3dd3c1f",
         "resolution": (0.235, 0.150, 0.150),
         "trained_on": "confocal images of Arabidopsis ovules",
     },
     "plantseg-lightsheet-3d": {
-        "url": "https://zenodo.org/record/7765026/files/"
-        "unet3d-lateral-root-lightsheet-ds1x.pytorch",
+        "urls": (
+            _ZOO + "thoughtful-turtle/files/"
+            "unet3d-lateral-root-lightsheet-ds1x.pytorch",
+            "https://zenodo.org/record/7765026/files/"
+            "unet3d-lateral-root-lightsheet-ds1x.pytorch",
+        ),
         "sha256": "b8acbc7a6125bc5fc9109ca5126511e04d78dfebf6f983a8bf7f591ccdcb18a0",
         "resolution": (0.25, 0.1625, 0.1625),
         "trained_on": "light-sheet images of Arabidopsis lateral root primordia",
     },
     "plantseg-scratch-3d": {
-        "url": None,
+        "urls": (),
         "sha256": None,
         "resolution": None,
         "trained_on": None,
@@ -104,35 +115,43 @@ def published_weights(model_type: str, folder: Optional[Path] = None) -> Optiona
     import httpx
 
     spec = MODELS[model_type]
-    if spec["url"] is None:
+    if not spec["urls"]:
         return None
     folder = folder or Path.home() / ".bioengine" / "plantseg_weights"
     path = folder / f"{model_type}.pytorch"
 
-    def digest() -> str:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+    def good(file: Path) -> bool:
+        return hashlib.sha256(file.read_bytes()).hexdigest() == spec["sha256"]
 
-    if path.is_file() and digest() == spec["sha256"]:
+    if path.is_file() and good(path):
         return str(path)
     folder.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
+    problems = []
     try:
-        with httpx.stream(
-            "GET", spec["url"], follow_redirects=True, timeout=120.0
-        ) as response:
-            response.raise_for_status()
-            with open(partial, "wb") as f:
-                for chunk in response.iter_bytes(1 << 20):
-                    f.write(chunk)
-        partial.replace(path)
+        for url in spec["urls"]:
+            host = url.split("/")[2]
+            try:
+                with httpx.stream(
+                    "GET", url, follow_redirects=True, timeout=120.0
+                ) as response:
+                    response.raise_for_status()
+                    with open(partial, "wb") as f:
+                        for chunk in response.iter_bytes(1 << 20):
+                            f.write(chunk)
+            except httpx.HTTPError as e:
+                problems.append(f"{host}: {str(e).splitlines()[0]}")
+                continue
+            if good(partial):
+                partial.replace(path)
+                return str(path)
+            problems.append(f"{host}: the file does not have the expected checksum")
     finally:
         partial.unlink(missing_ok=True)
-    if digest() != spec["sha256"]:
-        path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"the published weights of {model_type} do not have the expected checksum"
-        )
-    return str(path)
+    raise RuntimeError(
+        f"the published weights of {model_type} could not be fetched: "
+        + "; ".join(problems)
+    )
 
 
 def _plantseg() -> types.SimpleNamespace:

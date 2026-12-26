@@ -5,6 +5,7 @@ The clustering tests need python-elf and with it numpy 2, which CI does not have
 are skipped there and run in the environment of ``requirements-runtime-plantseg.txt``.
 """
 
+import hashlib
 import importlib.util
 import re
 from pathlib import Path
@@ -148,6 +149,12 @@ def test_what_is_not_a_labelled_volume_is_REFUSED(run, what):
         training.materialize_volumes(SID, [BAD[what]], None, 0.0)
 
 
+def test_a_volume_to_SEGMENT_is_held_to_the_same_rule():
+    for shape in ((24, 64, 56), (4, 64, 64), (64, 64)):
+        with pytest.raises(plantseg3d.NotAVolume):
+            plantseg3d.as_volume(np.zeros(shape))
+
+
 def test_a_single_channel_axis_is_dropped(run):
     data = training.materialize_volumes(SID, [(RAW[None], LABEL[..., None])], None, 0)
     with np.load(data["train_images"][0]) as f:
@@ -160,6 +167,61 @@ async def test_the_trainer_prepares_VOLUMES(run):
         session_id=SID, train=[cells()], val=None, params={"val_fraction": 0.2}
     )
     assert data["train_images"][0].endswith(".npz") and len(data["patch_shape"]) == 3
+
+
+# ── the published weights ────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def web(monkeypatch):
+    """Answers per host; the app's own client, with no network behind it."""
+    import httpx
+
+    answers, asked = {}, []
+
+    def handler(request):
+        asked.append(request.url.host)
+        status, body = answers[request.url.host]
+        return httpx.Response(status, content=body)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx, "stream", client.stream)
+    model = {**plantseg3d.MODELS["plantseg-confocal-3d"]}
+    model["sha256"] = hashlib.sha256(b"good").hexdigest()
+    monkeypatch.setitem(plantseg3d.MODELS, "plantseg-confocal-3d", model)
+    return answers, asked
+
+
+ZOO, ZENODO = "hypha.aicell.io", "zenodo.org"
+
+
+def test_the_weights_come_from_the_ZOO_once(web, tmp_path):
+    answers, asked = web
+    answers.update({ZOO: (200, b"good")})
+    for _ in range(2):
+        path = plantseg3d.published_weights("plantseg-confocal-3d", tmp_path)
+        assert Path(path).read_bytes() == b"good"
+    assert asked == [ZOO]
+
+
+@pytest.mark.parametrize("first", [(403, b"no"), (200, b"other")])
+def test_the_SECOND_source_is_asked_when_the_first_fails(web, tmp_path, first):
+    answers, asked = web
+    answers.update({ZOO: first, ZENODO: (200, b"good")})
+    path = plantseg3d.published_weights("plantseg-confocal-3d", tmp_path)
+    assert Path(path).read_bytes() == b"good" and asked == [ZOO, ZENODO]
+
+
+def test_a_WRONG_file_is_never_kept_and_every_reason_is_named(web, tmp_path):
+    answers, _ = web
+    answers.update({ZOO: (200, b"other"), ZENODO: (403, b"no")})
+    with pytest.raises(RuntimeError, match="checksum.*zenodo.org: .*403"):
+        plantseg3d.published_weights("plantseg-confocal-3d", tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_random_weights_are_not_fetched(tmp_path):
+    assert plantseg3d.published_weights("plantseg-scratch-3d", tmp_path) is None
 
 
 # ── with PlantSeg installed ──────────────────────────────────────────────────
@@ -241,6 +303,37 @@ def test_TRAINING_LEARNS_and_the_check_is_REPEATABLE(tmp_path):
         device="cpu",
     )
     assert again["start_val_loss"] == pytest.approx(out["best_val_loss"], abs=1e-6)
+
+
+@needs_plantseg
+def test_the_check_applies_the_sigmoid_ONCE(tmp_path):
+    """PlantSeg's own check applies it twice. Its loss can rise while the network
+    improves."""
+    import torch
+
+    files = [write(tmp_path, f"v{i}.npz", i) for i in range(2)]
+    torch.manual_seed(0)
+    net = plantseg3d.build_network()
+    raw, label = (np.load(files[1])[k] for k in ("raw", "label"))
+    ps = plantseg3d._plantseg()
+    x = torch.from_numpy((raw - raw.mean()) / raw.std())[None, None].float()
+    walls = ps.augs.StandardLabelToBoundary()(label)
+    with torch.no_grad():
+        logits = net.train()(x)
+    p, t = torch.sigmoid(logits).double().ravel(), torch.from_numpy(walls).ravel()
+    dice = 1 - 2 * (p * t).sum() / ((p * p).sum() + (t * t).sum())
+    out = plantseg3d.train(
+        net,
+        files[:1],
+        files[1:],
+        tmp_path / "net",
+        n_epochs=1,
+        iterations_per_epoch=1,
+        patch=(24, 64, 64),
+        device="cpu",
+    )
+    assert out["n_check_patches"] == 1
+    assert out["start_val_loss"] == pytest.approx(float(dice), abs=1e-4)
 
 
 @needs_plantseg
