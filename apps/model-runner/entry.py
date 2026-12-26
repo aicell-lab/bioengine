@@ -211,6 +211,12 @@ def _busy_retry_later_error(request_id: str, waited_s: float) -> RuntimeError:
     )
 
 
+def _cache_fallback_on(model_cache) -> bool:
+    """MODEL_RUNNER_CACHE_FALLBACK=1 and a cache that implements it (row 1631)."""
+    check = getattr(model_cache, "fallback_enabled", None)
+    return bool(check and check())
+
+
 def _nulled_non_finite(value: Any) -> Any:
     """Replace non-finite floats with ``None``, keeping every field in place.
 
@@ -1874,6 +1880,10 @@ class EntryDeployment:
             # replica replacement. The caller polling after a replacement is exactly
             # the caller who needs to know their job was never checked.
             "checks_skipped": None,
+            # Set when the model was served from a local cache copy because the
+            # Zoo file store failed (MODEL_RUNNER_CACHE_FALLBACK=1, row 1631):
+            # every served file's sha256 and the model version. Omitted when unset.
+            "cache_fallback": None,
             # Background asyncio.Task handle for ``cancel_request``. Never
             # surfaced in the progress dict.
             "_task": None,
@@ -2146,6 +2156,8 @@ class EntryDeployment:
         # before this field existed is merged onto the skeleton on recovery.
         if job.get("checks_skipped"):
             progress["checks_skipped"] = job["checks_skipped"]
+        if job.get("cache_fallback"):
+            progress["cache_fallback"] = job["cache_fallback"]
         return progress
 
     # === Conda env name computation (matches bioimageio.core) ===
@@ -3321,6 +3333,15 @@ class EntryDeployment:
         logger.info(f"📋 Downloading RDF for model '{model_id}' (stage={stage}).")
 
         # Prefer the new ``bioimageio.yaml`` name; fall back to legacy ``rdf.yaml``.
+        if (
+            not stage
+            and _cache_fallback_on(self.model_cache)
+            and self.model_cache.remote_recently_down()
+        ):
+            text = await self.model_cache.fallback_rdf_text(model_id)
+            if text is not None:
+                return _nulled_non_finite(await asyncio.to_thread(yaml.safe_load, text))
+
         response = None
         rdf_url = None
         for rdf_name in ("bioimageio.yaml", "rdf.yaml"):
@@ -3357,6 +3378,15 @@ class EntryDeployment:
                     f"Model '{model_id}' exists but carries neither "
                     "'bioimageio.yaml' nor 'rdf.yaml', so it has no RDF to read."
                 ) from e
+            if not stage and _cache_fallback_on(self.model_cache):
+                text = await self.model_cache.fallback_rdf_text(model_id)
+                if text is not None:
+                    self.model_cache._remote_down_until = (
+                        time.time() + self.model_cache._FALLBACK_REMOTE_DOWN_SEC
+                    )
+                    return _nulled_non_finite(
+                        await asyncio.to_thread(yaml.safe_load, text)
+                    )
             raise RuntimeError(f"Failed to download RDF from {rdf_url}") from e
 
         model_rdf = await asyncio.to_thread(yaml.safe_load, response.text)
@@ -5397,6 +5427,9 @@ class EntryDeployment:
                 )
                 failed_rdf_path = package.source
                 failed_remote_modified = package.latest_remote_modified
+                if getattr(package, "cache_fallback", None):
+                    job["cache_fallback"] = package.cache_fallback
+                    await self._persist_infer_job(job)
 
                 # Package preparation: fetch any gated huggingface.co weight
                 # source with the HF token and repoint the RDF at the local

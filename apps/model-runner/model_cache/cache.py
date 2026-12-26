@@ -1187,6 +1187,414 @@ class ModelCache:
                 return max(metadata.values(), default=0.0)
         return 0.0
 
+    # === Local-cache fallback (row 1631: zoo files/ listing returns 500) ===
+    #
+    # OFF unless MODEL_RUNNER_CACHE_FALLBACK=1, so a deployment that does not
+    # opt in behaves exactly as before. When ON and the remote file listing or
+    # a file fetch fails, the model is served from a copy already on this
+    # node: this app's own cache, or the cache of another BioEngine app on the
+    # same node (``<apps_workdir>/*/home/models``), plus any directory in
+    # MODEL_RUNNER_FALLBACK_CACHE_DIRS. Nothing is ever written to another
+    # app's cache: verified files are COPIED into ``<cache>/.fallback/<id>``.
+    #
+    # A file is served only if its sha256 equals the sha256 the Zoo's own
+    # manifest declares for it (the manifest endpoint does not touch the file
+    # store, so it still answers during a file-store outage). Files the
+    # manifest declares no sha256 for (typically covers and documentation) are
+    # served too, because the RDF loader refuses a package without them, but
+    # they are listed under ``unverified_files`` and ``all_files_verified`` is
+    # then False.
+    # The RDF itself must be declared (``manifest.file_sha256``) and match.
+    _FALLBACK_REMOTE_DOWN_SEC = 120.0
+
+    @staticmethod
+    def fallback_enabled() -> bool:
+        return os.getenv("MODEL_RUNNER_CACHE_FALLBACK", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+    def _fallback_candidate_roots(self) -> List[Path]:
+        roots: List[Path] = []
+        seen = set()
+
+        def add(p: Path) -> None:
+            try:
+                rp = p.resolve()
+            except OSError:
+                return
+            if rp in seen or not os.access(rp, os.R_OK | os.X_OK):
+                return
+            seen.add(rp)
+            roots.append(rp)
+
+        add(self.cache_dir)
+        # <apps_workdir>/<ws>-<app>/home/models -> <apps_workdir>
+        apps_root = self.cache_dir.resolve().parent.parent.parent
+        try:
+            for d in sorted(apps_root.glob("*/home/models")):
+                add(d)
+        except OSError:
+            pass
+        for extra in os.getenv("MODEL_RUNNER_FALLBACK_CACHE_DIRS", "").split(
+            os.pathsep
+        ):
+            if extra.strip():
+                add(Path(extra.strip()))
+        return roots
+
+    async def _fetch_zoo_artifact(self, model_id: str) -> dict:
+        """The artifact record (manifest included) from the Zoo's metadata
+        endpoint, which is served from the database, not the file store."""
+        url = f"https://hypha.aicell.io/bioimage-io/artifacts/{model_id}"
+        response = await self._get_url_with_retry(url=url, params={"stage": "false"})
+        if is_artifact_absent(response):
+            raise unknown_model_error(model_id)
+        response.raise_for_status()
+        return await asyncio.to_thread(yaml.safe_load, response.text)
+
+    @staticmethod
+    def declared_sha256(manifest: dict) -> Dict[str, str]:
+        """Every relative file name the manifest pins to a sha256."""
+        out: Dict[str, str] = {}
+
+        def norm(src: str) -> Optional[str]:
+            if not isinstance(src, str) or "://" in src:
+                return None
+            if ".py:" in src:  # spec 0.4 "file.py:Class"
+                src = src.split(":")[0]
+            while src.startswith("./"):
+                src = src[2:]
+            return src or None
+
+        def walk(x) -> None:
+            if isinstance(x, dict):
+                src, sha = x.get("source"), x.get("sha256")
+                name = norm(src) if isinstance(sha, str) else None
+                if name:
+                    out[name] = sha.lower()
+                # model spec 0.4: architecture: "file.py:Class" + architecture_sha256
+                arch, arch_sha = x.get("architecture"), x.get("architecture_sha256")
+                if isinstance(arch, str) and isinstance(arch_sha, str):
+                    name = norm(arch.split(":")[0])
+                    if name:
+                        out[name] = arch_sha.lower()
+                for v in x.values():
+                    walk(v)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v)
+
+        walk(manifest)
+        for name, sha in (manifest.get("file_sha256") or {}).items():
+            if isinstance(sha, str):
+                out[name] = sha.lower()
+        return out
+
+    @staticmethod
+    def _sha256_of(path: Path) -> str:
+        import hashlib
+
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _verify_dir(self, pkg: Path, declared: Dict[str, str]) -> dict:
+        """Hash every non-hidden file under ``pkg`` against ``declared``.
+
+        Returns ``{"ok": bool, "reason": str, "files": [...], "undeclared": [...]}``.
+        ``ok`` needs: an RDF that is declared and matches, and NO declared file
+        that is present with a different hash.
+        """
+        rdf_name = next(
+            (n for n in ("bioimageio.yaml", "rdf.yaml") if (pkg / n).is_file()), None
+        )
+        if rdf_name is None:
+            return {"ok": False, "reason": "no RDF in the cached copy"}
+        if rdf_name not in declared:
+            return {
+                "ok": False,
+                "reason": f"the Zoo manifest declares no sha256 for {rdf_name}",
+            }
+        files, undeclared = [], []
+        for p in sorted(pkg.rglob("*")):
+            rel = p.relative_to(pkg).as_posix()
+            if not p.is_file() or any(part.startswith(".") for part in rel.split("/")):
+                continue
+            if rel not in declared:
+                undeclared.append(
+                    {
+                        "name": rel,
+                        "sha256": self._sha256_of(p),
+                        "bytes": p.stat().st_size,
+                    }
+                )
+                continue
+            sha = self._sha256_of(p)
+            if sha != declared[rel]:
+                return {
+                    "ok": False,
+                    "reason": f"{rel}: cached sha256 {sha} != Zoo-declared {declared[rel]}",
+                }
+            files.append({"name": rel, "sha256": sha, "bytes": p.stat().st_size})
+        return {
+            "ok": True,
+            "reason": "",
+            "rdf_name": rdf_name,
+            "files": files,
+            "undeclared": undeclared,
+        }
+
+    @staticmethod
+    def _load_serving_record(serve_dir: Path) -> Optional[dict]:
+        """The record of a finished serving copy, if every file it lists is
+        still there at the recorded size. A copy is written once (tmp dir,
+        then one rename) and never modified, so this is enough to reuse it."""
+        try:
+            record = json.loads((serve_dir / ".fallback_record.json").read_text())
+        except (OSError, ValueError):
+            return None
+        for f in list(record.get("files") or []) + list(
+            record.get("unverified_files") or []
+        ):
+            try:
+                if (serve_dir / f["name"]).stat().st_size != f["bytes"]:
+                    return None
+            except OSError:
+                return None
+        return record
+
+    def _serving_package(
+        self, record: dict, serve_dir: Path, remote_error: str, reused: bool
+    ) -> "BioimageioPackage":
+        record = {
+            **record,
+            "reason": remote_error,
+            "reused_serving_copy": reused,
+            "at": time.time(),
+        }
+        self._remote_down_until = time.time() + self._FALLBACK_REMOTE_DOWN_SEC
+        package = BioimageioPackage(
+            package_path=serve_dir,
+            latest_remote_modified=float(
+                record.get("cached_package_last_modified") or 0.0
+            ),
+            replica_id=self.replica_id,
+        )
+        package.cache_fallback = record
+        return package
+
+    async def _fallback_package(
+        self, model_id: str, remote_error: str
+    ) -> "BioimageioPackage":
+        """Serve a verified copy of ``model_id`` from a local cache.
+
+        The serving copy lives in ``.fallback/<model_id>/<artifact
+        last_modified>/``. It is built ONCE (into a tmp dir, then a single
+        rename) and NEVER deleted or replaced while it may be in use: a
+        concurrent request either reuses it or, if it lost the race to build
+        it, drops its own tmp copy and uses the winner's. (2.11.30-dev5 renamed
+        a fresh copy over the dir on every request: concurrent requests failed
+        with ``[Errno 39] Directory not empty``, and a rebuild could delete
+        files another request was loading.)
+        """
+        artifact = await self._fetch_zoo_artifact(model_id)
+        manifest = artifact.get("manifest") or {}
+        declared = self.declared_sha256(manifest)
+        versions = artifact.get("versions") or []
+        version_info = {
+            "rdf_version": manifest.get("version"),
+            "artifact_version": versions[-1].get("version") if versions else None,
+            "artifact_last_modified": artifact.get("last_modified"),
+        }
+        key = str(version_info["artifact_last_modified"] or "unknown")
+        serve_dir = self.cache_dir / ".fallback" / model_id / key
+
+        locks = self.__dict__.setdefault("_fallback_locks", {})
+        lock = locks.setdefault(model_id, asyncio.Lock())
+        async with lock:
+            existing = await asyncio.to_thread(self._load_serving_record, serve_dir)
+            if existing is not None:
+                return self._serving_package(
+                    existing, serve_dir, remote_error, reused=True
+                )
+            record = await self._build_serving_copy(
+                model_id, declared, version_info, serve_dir, remote_error
+            )
+            return self._serving_package(record, serve_dir, remote_error, reused=False)
+
+    async def _build_serving_copy(
+        self,
+        model_id: str,
+        declared: Dict[str, str],
+        version_info: dict,
+        serve_dir: Path,
+        remote_error: str,
+    ) -> dict:
+        attempts = []
+        chosen = None
+        for root in self._fallback_candidate_roots():
+            pkg = root / model_id
+            if not await asyncio.to_thread(pkg.is_dir):
+                continue
+            check = await asyncio.to_thread(self._verify_dir, pkg, declared)
+            attempts.append(
+                {"dir": str(pkg), "ok": check["ok"], "reason": check["reason"]}
+            )
+            if check["ok"]:
+                chosen = (pkg, check)
+                break
+        if chosen is None:
+            raise RuntimeError(
+                f"Remote fetch for model '{model_id}' failed ({remote_error}) and "
+                f"no local copy verified against the Zoo manifest: "
+                f"{attempts or 'no cached copy on this node'}"
+            )
+        src, check = chosen
+        tmp_dir = serve_dir.parent / f".tmp_{serve_dir.name}_{time.time_ns()}"
+
+        def agreement() -> Dict[str, int]:
+            # Independent downloads of the same file by other apps on this node.
+            # Corroboration, not proof: none of them is the Zoo's declared hash.
+            out: Dict[str, int] = {}
+            for root in self._fallback_candidate_roots():
+                other = root / model_id
+                if other.resolve() == src.resolve():
+                    continue
+                for u in check["undeclared"]:
+                    q = other / u["name"]
+                    if q.is_file() and self._sha256_of(q) == u["sha256"]:
+                        out[u["name"]] = out.get(u["name"], 0) + 1
+            return out
+
+        def build() -> dict:
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            served = []
+            for f in check["undeclared"]:
+                # Copied because the RDF loader refuses a package whose covers /
+                # documentation do not exist; reported as UNVERIFIED.
+                dst = tmp_dir / f["name"]
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src / f["name"], dst)
+            for f in check["files"]:
+                dst = tmp_dir / f["name"]
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src / f["name"], dst)
+                sha = self._sha256_of(dst)  # hash of the copy actually served
+                if sha != declared[f["name"]]:
+                    raise RuntimeError(
+                        f"copy of {f['name']} hashed {sha}, Zoo declares {declared[f['name']]}"
+                    )
+                served.append(
+                    {"name": f["name"], "sha256": sha, "bytes": dst.stat().st_size}
+                )
+            latest = 0.0
+            meta = src / ".file_metadata.json"
+            if meta.is_file():
+                shutil.copy2(meta, tmp_dir / ".file_metadata.json")
+                try:
+                    latest = max(json.loads(meta.read_text()).values(), default=0.0)
+                except (OSError, ValueError, TypeError):
+                    latest = 0.0
+            agree = agreement()
+            record = {
+                "cache_fallback": True,
+                "model_id": model_id,
+                "source_dir": str(src),
+                "served_dir": str(serve_dir),
+                **version_info,
+                "cached_package_last_modified": latest or None,
+                "verified_against": "sha256 declared in the Zoo manifest "
+                f"(bioimage-io/{model_id}, metadata endpoint)",
+                "files": served,
+                "all_files_verified": not check["undeclared"],
+                "unverified_files": [
+                    {
+                        **u,
+                        "reason": "the Zoo manifest declares no sha256 for this file",
+                        "same_sha256_in_other_node_caches": agree.get(u["name"], 0),
+                    }
+                    for u in check["undeclared"]
+                ],
+                "missing_declared": sorted(
+                    n for n in declared if not (src / n).is_file()
+                ),
+                "built_at": time.time(),
+            }
+            (tmp_dir / ".fallback_record.json").write_text(json.dumps(record))
+            if serve_dir.exists() and self._load_serving_record(serve_dir) is None:
+                # An incomplete or damaged copy (no record, or a file of the
+                # wrong size) can never be served. Move it aside rather than
+                # delete it: a reader holding its files open keeps them.
+                try:
+                    os.rename(
+                        serve_dir,
+                        serve_dir.parent / f".broken_{serve_dir.name}_{time.time_ns()}",
+                    )
+                except OSError:
+                    pass
+            try:
+                os.rename(tmp_dir, serve_dir)  # atomic; fails if serve_dir exists
+            except OSError:
+                # Another replica finished the same copy first: use theirs.
+                theirs = self._load_serving_record(serve_dir)
+                if theirs is None:
+                    raise
+                return theirs
+            return record
+
+        try:
+            record = await asyncio.to_thread(build)
+        finally:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        logger.warning(
+            f"🛟 CACHE FALLBACK for '{model_id}': built a serving copy of "
+            f"{len(record['files'])} files verified against the Zoo manifest from "
+            f"{record['source_dir']} (rdf {version_info['rdf_version']}, artifact "
+            f"{version_info['artifact_version']}, last_modified "
+            f"{version_info['artifact_last_modified']}); UNVERIFIED (no Zoo sha256) "
+            f"{[u['name'] for u in record['unverified_files']]}; reason: {remote_error}"
+        )
+        for f in record["files"]:
+            logger.warning(
+                f"🛟   {model_id} {f['name']} sha256={f['sha256']} bytes={f['bytes']} verified"
+            )
+        for u in record["unverified_files"]:
+            logger.warning(
+                f"🛟   {model_id} {u['name']} sha256={u['sha256']} bytes={u['bytes']} "
+                f"UNVERIFIED (agrees with {u['same_sha256_in_other_node_caches']} other node caches)"
+            )
+        return record
+
+    def remote_recently_down(self) -> bool:
+        return time.time() < getattr(self, "_remote_down_until", 0.0)
+
+    async def fallback_rdf_text(self, model_id: str) -> Optional[str]:
+        """The RDF text of a local copy whose sha256 matches the Zoo manifest,
+        or None. Used by get_model_rdf when the remote RDF fetch fails."""
+        if not self.fallback_enabled():
+            return None
+        artifact = await self._fetch_zoo_artifact(model_id)
+        declared = self.declared_sha256(artifact.get("manifest") or {})
+        dirs = sorted((self.cache_dir / ".fallback" / model_id).glob("[!.]*"))
+        dirs += [root / model_id for root in self._fallback_candidate_roots()]
+        for d in dirs:
+            for name in ("bioimageio.yaml", "rdf.yaml"):
+                p = d / name
+                if name in declared and await asyncio.to_thread(p.is_file):
+                    if await asyncio.to_thread(self._sha256_of, p) == declared[name]:
+                        logger.warning(
+                            f"🛟 CACHE FALLBACK: RDF for '{model_id}' read from {p} "
+                            f"(sha256 matches the Zoo manifest)"
+                        )
+                        return await asyncio.to_thread(p.read_text)
+        return None
+
     async def get_model_package(
         self,
         model_id: str,
@@ -1219,7 +1627,21 @@ class ModelCache:
                 f"freshness check (cache='reuse')"
             )
         else:
-            await self._create_package(model_id, stage=stage)
+            fallback = self.fallback_enabled() and not stage
+            if fallback and self.remote_recently_down():
+                return await self._fallback_package(
+                    model_id,
+                    remote_error="the Zoo file store failed within the last "
+                    f"{self._FALLBACK_REMOTE_DOWN_SEC:.0f} s; remote not retried",
+                )
+            try:
+                await self._create_package(model_id, stage=stage)
+            except UnknownModelError:
+                raise
+            except RuntimeError as e:
+                if not fallback:
+                    raise
+                return await self._fallback_package(model_id, remote_error=str(e))
 
         # Get latest tracked remote last-modified time from .file_metadata.json
         latest_remote_modified = await self._get_latest_remote_modified_time(
