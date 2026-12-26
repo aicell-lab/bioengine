@@ -50,16 +50,22 @@ class _Builder:
             "_mamba_env_create",
             "_explain_env_create_failure",
             "_mark_env_complete",
+            "_building_mark",
             "_prebuild_conda_envs",
             "_env_python_version",
             "_python_cap_note",
         ):
             setattr(self, name, _method_of(_ENTRY_CLS, name, self))
+        self._split_pip = _ENTRY_CLS._split_pip
+        self._run_build = _ENTRY_CLS._run_build
         self._env_build_lock = asyncio.Lock()
         self.exists = True
 
     def _conda_envs_dir(self) -> Path:
         return self.envs_dir
+
+    def _conda_root_dir(self) -> Path:
+        return self.envs_dir.parent
 
     async def _mamba_env_remove(self, env_name, env_vars) -> None:
         return None

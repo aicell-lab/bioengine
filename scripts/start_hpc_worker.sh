@@ -543,8 +543,10 @@ fi
 add_env "USER" "$USER"
 
 # Add Hypha token if available
+# Through the environment, not as an option: options show up in the process list.
 if [ -n "$HYPHA_TOKEN" ]; then
-    add_env "HYPHA_TOKEN" "$HYPHA_TOKEN"
+    export APPTAINERENV_HYPHA_TOKEN="$HYPHA_TOKEN"
+    export SINGULARITYENV_HYPHA_TOKEN="$HYPHA_TOKEN"
 fi
 
 # === Set up cleanup ===

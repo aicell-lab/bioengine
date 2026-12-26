@@ -57,8 +57,11 @@ as a short Ray task. The task's `runtime_env` carries:
   at top level, must be importable with just `bioengine[worker]` and the
   standard library
 - `env_vars` — `BIOENGINE_APP_DIR`, `BIOENGINE_ARTIFACT_DOWNLOAD_URL`
-  (Hypha `create-zip-file` URL), `BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN`,
-  `BIOENGINE_ARTIFACT_VERSION`
+  (Hypha `create-zip-file` URL), `BIOENGINE_ARTIFACT_VERSION`
+
+The token to read a private artifact is not among them, since Ray writes every
+`runtime_env` into a log. The introspect task gets it as an argument. The build task and
+the replicas fetch it from the proxy actor.
 
 No `py_modules`. The worker doesn't ship the source — the task fetches
 it itself.

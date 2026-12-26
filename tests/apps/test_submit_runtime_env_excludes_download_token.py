@@ -3,10 +3,8 @@
 ``BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN`` is a 30-day workspace-scoped **read** credential the worker
 mints per deploy. Ray's ``runtime_env_agent`` writes every ``runtime_env`` it materialises verbatim
 into a plaintext per-node log, so anything placed in one is readable by whatever can read that log
-and outlives the process that used it. ``split_secret_env_vars`` cannot help here: that key is
-deliberately unprefixed, because the replica setup hook reads it from ``os.environ`` *before*
-``__init__`` and so cannot be served by the proxy actor.
-``test_bind_time_runtime_env_excludes_secrets.py`` says as much and defers this key to here.
+and outlives the process that used it. The replicas and the build task fetch it from the proxy
+actor, see ``tests/_app/test_token_for_the_source.py``.
 
 WHAT THIS GUARDS, in three legs that only make sense together:
 
@@ -15,8 +13,8 @@ WHAT THIS GUARDS, in three legs that only make sense together:
      ``build_and_run_application`` task.
   2. The token must still reach each task by its other channel: the env mapping passed as a task
      **argument**. For introspect that is ``task_env_vars``, which must be derived from the full
-     ``env_vars`` and *not* from ``submit_runtime_env["env_vars"]``; for the build task it is
-     ``BuiltApp.replica_env_vars``, which ``split_secret_env_vars`` must keep the key in **and**
+     ``env_vars`` and *not* from ``submit_runtime_env["env_vars"]``; the build task gets
+     ``BuiltApp.replica_env_vars``, which says that the token is stored in the proxy actor **and**
      which ``submit`` must be the thing actually handed to ``.remote()``.
   3. Both tasks must keep applying that mapping onto ``os.environ`` *before* calling
      ``_ensure_source``.
@@ -52,9 +50,6 @@ same reason — the two task functions only run inside a Ray worker.
 
 WHAT THIS DOES NOT CATCH, stated so nobody reads it as wider than it is:
 
-  * The per-replica surface. Every Serve deployment's ``runtime_env`` still carries the token via
-    ``BuiltApp.replica_env_vars``; a replica has no argument channel. Removing it there needs a
-    credential-free source-materialisation path and is tracked separately.
   * Whether the token is *correct* or scoped as intended — only where it is placed.
   * ``/proc/<pid>/environ``. A value applied to ``os.environ`` is visible there; this is about
     Ray's log, not about hiding a credential from the process using it.
@@ -235,23 +230,30 @@ def test_the_token_is_NOT_in_the_runtime_env_the_task_is_submitted_with(monkeypa
     assert fixture[_ARTIFACT_DOWNLOAD_TOKEN_KEY] not in repr(submitted)
 
 
-def test_split_secret_env_vars_KEEPS_the_token_for_the_build_task():
-    """Leg 2, build side, HELPER only. Not sufficient on its own — see the two tests below.
-
-    This says the helper keeps the key. It says nothing about whether anyone calls it with the
-    right dict, or passes its result to the task. Round 2 found both of those unguarded.
-    """
+def test_split_secret_env_vars_gives_the_token_to_the_proxy_actor():
+    """No replica has the token in its environment, and it is told where the token is."""
     from bioengine.apps.builder import split_secret_env_vars
 
     fixture = _env_vars_fixture()
+    token = fixture[_ARTIFACT_DOWNLOAD_TOKEN_KEY]
     replica_env_vars, secret_env_vars = split_secret_env_vars(fixture)
-    assert replica_env_vars.get(_ARTIFACT_DOWNLOAD_TOKEN_KEY) == (
-        fixture[_ARTIFACT_DOWNLOAD_TOKEN_KEY]
-    ), "the build task would sync source anonymously and fail on a private artifact"
-    assert _ARTIFACT_DOWNLOAD_TOKEN_KEY not in secret_env_vars, (
-        "routing it through the proxy actor would not work: the setup hook reads "
-        "os.environ before __init__"
+    assert token not in repr(replica_env_vars)
+    assert replica_env_vars["BIOENGINE_ARTIFACT_TOKEN_STORED"] == "1"
+    assert secret_env_vars[_ARTIFACT_DOWNLOAD_TOKEN_KEY] == token
+    # The secrets that a replica expects for its own environment do not include it.
+    assert _ARTIFACT_DOWNLOAD_TOKEN_KEY not in replica_env_vars.get(
+        "BIOENGINE_SECRET_KEYS", ""
     )
+
+
+def test_a_public_artifact_needs_no_token():
+    from bioengine.apps.builder import split_secret_env_vars
+
+    fixture = _env_vars_fixture()
+    del fixture[_ARTIFACT_DOWNLOAD_TOKEN_KEY]
+    replica_env_vars, secret_env_vars = split_secret_env_vars(fixture)
+    assert "BIOENGINE_ARTIFACT_TOKEN_STORED" not in replica_env_vars
+    assert _ARTIFACT_DOWNLOAD_TOKEN_KEY not in secret_env_vars
 
 
 def _built_app(replica_env_vars: dict, runtime_env: dict):

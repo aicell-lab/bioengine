@@ -135,7 +135,11 @@ def test_the_secrets_are_those_that_the_replicas_would_have():
     app = SimpleNamespace(
         metadata={"application_env_vars": {"App": variables}},
         replica_env_vars={"api_key": "k", "SIZE": "3", "HOME_TOKEN": "of BioEngine"},
-        replica_secret_env_vars={"HF": "h", "HYPHA_TOKEN": "t"},
+        replica_secret_env_vars={
+            "HF": "h",
+            "HYPHA_TOKEN": "t",
+            "BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN": "new with each build",
+        },
     )
     expected = {"HF": "h", "api_key": "k", "HOME_TOKEN": "of BioEngine"}
     assert secrets_of(app, "worker") == expected

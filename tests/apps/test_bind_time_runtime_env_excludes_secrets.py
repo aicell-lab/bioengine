@@ -23,8 +23,9 @@ verify takes.
 WHAT IT DOES NOT CATCH, and this is the honest boundary:
   * ``split_secret_env_vars`` being changed to split nothing. That function has its own direct tests
     and they would go red.
-  * a secret arriving under a name the prefix does not match. ``BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN``
-    is exactly that case and is tracked separately, not here.
+  * a secret arriving under a name the prefix does not match. For
+    ``BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN`` see
+    ``test_submit_runtime_env_excludes_download_token.py``.
   * anything about the proxy-actor delivery path, which has its own tests.
 """
 

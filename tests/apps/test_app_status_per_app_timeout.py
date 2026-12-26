@@ -640,27 +640,49 @@ def _proxy_actor_read_concurrency() -> int:
     return int(reads) if reads else 1
 
 
-#: Every option that can stop the proxy actor serialising reads onto one thread.
-#: `max_concurrency` is the obvious one; `concurrency_groups` is the other, and
-#: it is arguably the SAFER fix here, because it can widen the read methods while
-#: leaving the registration methods serialised. An oracle that watches only
-#: `max_concurrency` reports a `concurrency_groups` fix as "nothing changed".
+#: The concurrency options that must NOT appear at the proxy actor's
+#: construction site, because the arm below reads the actor's concurrency off
+#: the decorator and an option passed to `.options(...)` never reaches it.
+#:
+#: They are refused there for different reasons, both measured on Ray 2.55.1:
+#:
+#: - `max_concurrency` at `.options(...)` widens Ray's DEFAULT group, which is
+#:   where the mutators live. Three 0.5 s default-group calls took 1.5 s on an
+#:   actor shaped like this one and 0.5 s with `.options(max_concurrency=8)` --
+#:   so `claim_service_registration` would stop being mutually exclusive while
+#:   every group assignment the arm reads still looked right.
+#: - `concurrency_groups` at `.options(...)` is not a widening at all: Ray's
+#:   `.options()` raises `ValueError: Setting 'concurrency_groups' is not
+#:   supported in '.options()'`, so the actor would never be constructed. The
+#:   declaration belongs in the decorator, where it is.
 _WIDENING_OPTIONS = ("max_concurrency", "concurrency_groups")
 
 
 def _proxy_actor_options_call_kwargs() -> List[str]:
     """Keyword names passed to `BioEngineProxyActor.options(...)` in the product.
 
-    WHY SOURCE AND NOT RUNTIME. The actor's width can be set in two places, and
-    only one of them is readable off the class. The decorator's options land in
-    `_default_options`; the ones passed to `.options(...)` at the construction
-    site do not exist until that line runs, which needs a live Ray cluster. So
-    this reads the call out of the source with `ast`.
+    WHY SOURCE AND NOT RUNTIME. The actor's concurrency can be set in two
+    places, and only one of them is readable off the class. The decorator's
+    options land in `_default_options`; the ones passed to `.options(...)` at
+    the construction site do not exist until that line runs, which needs a live
+    Ray cluster. So this reads the call out of the source with `ast`.
 
     RAISES rather than returning empty when the call cannot be found. An empty
-    list would make the assertions below vacuously true, which is the exact
+    list would make the construction-site arm vacuously true, which is the exact
     failure mode these arms exist to prevent: a check that could not run is not
     a pass.
+
+    A `**` SPLAT IS RESOLVED OR REFUSED, NEVER DROPPED. An earlier version read
+    `[kw.arg for kw in node.keywords if kw.arg is not None]`, and in `ast` a
+    keyword with `arg is None` is exactly a `**` splat -- so that comprehension
+    silently discarded it, and `**{"max_concurrency": 8}` at the construction
+    site was invisible while the identical `max_concurrency=8` was not. A splat
+    whose value is a literal dict of string keys is resolved to those names.
+    Anything else -- `**opts`, a call, a comprehension, a non-string key --
+    cannot be read statically, so it RAISES with a CANTRUN message rather than
+    returning a list that silently omits it. Reporting "no concurrency option
+    found" for a call the probe could not read is the same mistake in a new
+    place.
     """
     import ast
     from pathlib import Path
@@ -680,12 +702,130 @@ def _proxy_actor_options_call_kwargs() -> List[str]:
             and isinstance(func.value, ast.Name)
             and func.value.id == "BioEngineProxyActor"
         ):
-            return [kw.arg for kw in node.keywords if kw.arg is not None]
+            names: List[str] = []
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    names.append(kw.arg)
+                    continue
+                # `kw.arg is None` is a `**` splat. Resolve it when it is a
+                # literal mapping with string keys; refuse otherwise.
+                value = kw.value
+                keys = value.keys if isinstance(value, ast.Dict) else [None]
+                if not all(
+                    isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    for k in keys
+                ):
+                    raise AssertionError(
+                        "`BioEngineProxyActor.options(...)` passes a `**` splat "
+                        "this probe cannot read statically "
+                        f"({ast.dump(value)[:120]}), so the construction-site "
+                        "check did NOT run. Treat this as CANTRUN, not as a "
+                        "pass: resolve the splat here, or move the option into "
+                        "the `@ray.remote` decorator where the arms read it. A "
+                        "splat is how `max_concurrency` can be passed without "
+                        "any named keyword appearing at all."
+                    )
+                names.extend(k.value for k in keys)
+            return names
     raise AssertionError(
         "could not find a `BioEngineProxyActor.options(...)` call in "
-        f"{source_path.name}, so the construction-site half of this check did "
-        "NOT run. Treat this as CANTRUN, not as a pass: if that call was "
-        "renamed or removed, re-point this probe before reading the pair below."
+        f"{source_path.name}, so the construction-site check did NOT run. Treat "
+        "this as CANTRUN, not as a pass: if that call was renamed or removed, "
+        "re-point this probe before reading the arms below."
+    )
+
+
+def _probe_against_source(monkeypatch, tmp_path, source: str) -> List[str]:
+    """Run `_proxy_actor_options_call_kwargs` over `source` instead of the product.
+
+    The probe reads `bioengine.cluster.ray_cluster.__file__`, so pointing that
+    at a temporary file is enough to drive it over crafted input. This is how
+    the two arms below cover the splat branches WITHOUT mutating the product:
+    a product mutation can only be run by hand, while these run on every CI job.
+    """
+    import bioengine.cluster.ray_cluster as ray_cluster_module
+
+    path = tmp_path / "ray_cluster_stand_in.py"
+    path.write_text(source)
+    monkeypatch.setattr(ray_cluster_module, "__file__", str(path))
+    return _proxy_actor_options_call_kwargs()
+
+
+def test_a_literal_splat_at_the_construction_site_is_seen(monkeypatch, tmp_path):
+    """A `**{...}` literal is RESOLVED, not dropped.
+
+    In `ast` a keyword whose `arg` is `None` is exactly a splat, and an earlier
+    version of the probe filtered those out, so `**{"max_concurrency": 8}` was
+    the one way of widening the default group at the construction site that
+    named no keyword -- and it never reaches `_default_options` either.
+    """
+    names = _probe_against_source(
+        monkeypatch,
+        tmp_path,
+        'BioEngineProxyActor.options(name="x", **{"max_concurrency": 8})\n',
+    )
+    assert names == ["name", "max_concurrency"], names
+    # The consequence, stated as the thing that matters: a splat-written option
+    # is now in the set the construction-site arm screens against.
+    assert [k for k in names if k in _WIDENING_OPTIONS] == ["max_concurrency"]
+    # Control: with no splat the probe is unchanged, so the line above is not
+    # passing because the probe now reports extra names for every call.
+    assert _probe_against_source(
+        monkeypatch, tmp_path, 'BioEngineProxyActor.options(name="x")\n'
+    ) == ["name"]
+
+
+def test_an_unreadable_splat_is_a_REFUSAL_not_an_empty_answer(monkeypatch, tmp_path):
+    """`**opts` cannot be read statically, so the probe REFUSES.
+
+    Returning the named keywords and quietly omitting what the splat might hold
+    is the same defect as dropping it: the construction-site arm would then
+    screen a set it knows is incomplete and report that as a pass. A check that
+    could not run is not a pass, so this raises and says CANTRUN.
+    """
+    with pytest.raises(AssertionError, match="CANTRUN"):
+        _probe_against_source(
+            monkeypatch,
+            tmp_path,
+            'BioEngineProxyActor.options(name="x", **opts)\n',
+        )
+    # A non-string key is equally unreadable as a kwarg name, and must refuse
+    # for the same reason rather than crashing somewhere later.
+    with pytest.raises(AssertionError, match="CANTRUN"):
+        _probe_against_source(
+            monkeypatch, tmp_path, "BioEngineProxyActor.options(**{1: 2})\n"
+        )
+    # And the refusal is specific to a splat it cannot read: a call with no
+    # `options(...)` at all still raises its own, different message.
+    with pytest.raises(AssertionError, match="could not find"):
+        _probe_against_source(monkeypatch, tmp_path, "x = 1\n")
+
+
+def test_the_construction_site_leaves_the_concurrency_declaration_alone():
+    """No concurrency option is passed to `BioEngineProxyActor.options(...)`.
+
+    `test_the_proxy_actor_widens_reads_but_not_mutators` reads the actor's
+    concurrency off the `@ray.remote` decorator and Ray's resolved group map.
+    Neither can see an option passed at the construction site, because that
+    option exists only when the line runs. So without this arm, the one change
+    that breaks the mutator half outright -- `max_concurrency` at
+    `.options(...)`, which widens the default group the mutators rely on --
+    would leave every arm in this file GREEN. See `_WIDENING_OPTIONS` for what
+    each option does there, measured.
+
+    This probe existed before the `reads` group did, but nothing called it once
+    the serialisation arm it served was replaced, so the construction site had
+    gone unchecked.
+    """
+    passed = _proxy_actor_options_call_kwargs()
+    found = [name for name in passed if name in _WIDENING_OPTIONS]
+    assert not found, (
+        f"`BioEngineProxyActor.options(...)` now passes {found}. "
+        "`max_concurrency` there widens Ray's default group, so the mutators "
+        "-- `claim_service_registration` among them -- are no longer serialised "
+        "and no longer mutually exclusive; `concurrency_groups` there is "
+        "refused by Ray's `.options()` and the actor would not start. Declare "
+        "concurrency in the `@ray.remote` decorator, where the arms read it."
     )
 
 
@@ -771,6 +911,36 @@ def test_the_proxy_actor_widens_reads_but_not_mutators():
     mutator -- copy a neighbour, including its `@ray.method` line -- puts it in
     the widened group silently, and this arm would keep passing because it
     never looked at the new name.
+
+    THE DEFAULT GROUP'S WIDTH IS PART OF THE MUTATOR HALF. Keeping the mutators
+    in the default group serialises them only while that group is one thread
+    wide, and `max_concurrency` in the decorator sets exactly that width.
+    Measured on Ray 2.55.1 with an actor shaped like this one: three 0.5 s
+    default-group calls took 1.5 s, and 0.5 s once the decorator also declared
+    `max_concurrency=8` -- with every group assignment unchanged. The same
+    option at the construction site is checked by
+    `test_the_construction_site_leaves_the_concurrency_declaration_alone`.
+
+    AND THE ACTOR MUST NOT BECOME ONE RAY RUNS AS ASYNCIO. That is decided by
+    Ray, not by this file: `ray.actor` calls
+    `ray._private.async_compat.has_async_methods` on the class as it is,
+    without unwrapping, and it counts async GENERATORS as well as coroutines.
+    So the arm asks that predicate rather than re-deriving it. Measured on Ray
+    2.55.1, an asyncio actor undoes BOTH halves:
+
+    - the widened reads are serialised again. Three 0.5 s sync `reads`-group
+      calls took 0.5 s on a threaded actor and 1.5 s once the class also had
+      one async member -- an async generator in the `reads` group, or an
+      `async def` mutator, either one -- while Ray's group map still said
+      `reads`. Every assertion above the asyncio one stays green there;
+    - an `async def` mutator runs concurrently with itself: three 0.5 s calls
+      took 0.5 s, so a coroutine mutator is not mutually exclusive.
+
+    An `async def` written behind `_touch_on_call`'s plain sync wrapper is
+    deliberately NOT refused here. Ray sees the sync wrapper, the actor stays
+    threaded and serialised, and the method merely hands back an un-awaited
+    coroutine -- a defect, but not a concurrency change, and this arm is about
+    concurrency.
     """
     import inspect
 
@@ -809,6 +979,15 @@ def test_the_proxy_actor_widens_reads_but_not_mutators():
         "application's registration record at the same time."
     )
 
+    default_width = options.get("max_concurrency")
+    assert default_width in (None, 1), (
+        f"the proxy actor's decorator now declares max_concurrency="
+        f"{default_width!r}, which widens Ray's DEFAULT group -- the group the "
+        "mutators are in. They run concurrently with each other again, so "
+        "`claim_service_registration` is no longer mutually exclusive, even "
+        "though every group assignment above still looks right."
+    )
+
     metadata = getattr(BioEngineProxyActor, "__ray_metadata__", None)
     cls = getattr(metadata, "modified_class", None)
     assert cls is not None, (
@@ -836,12 +1015,48 @@ def test_the_proxy_actor_widens_reads_but_not_mutators():
         "the thread every other caller needs."
     )
 
-    coroutines = [n for n in public if inspect.iscoroutinefunction(getattr(cls, n))]
-    assert not coroutines, (
-        f"{len(coroutines)} proxy-actor methods are now `async def` "
-        f"({coroutines}). An async method is not confined to its concurrency "
-        "group's threads, so the mutator serialisation asserted above no "
-        "longer holds for it."
+    # ASK RAY, DO NOT RE-DERIVE IT. See the docstring for why: Ray reads the
+    # class without unwrapping, and counts async generators, which an
+    # `iscoroutinefunction` check does not see.
+    try:
+        from ray._private.async_compat import has_async_methods
+    except Exception as err:  # pragma: no cover - import shape, not behaviour
+        raise AssertionError(
+            "cannot import Ray's own async predicate "
+            f"(ray._private.async_compat.has_async_methods): {err!r}. The "
+            "asyncio half of this check did NOT run, so treat this as CANTRUN "
+            "and not as a pass. If Ray moved it, find where `ray.actor` decides "
+            "whether an actor class is asyncio and assert THAT."
+        ) from err
+    # The names, by Ray's own rule, so the failure says which members did it.
+    # Deliberately NOT unwrapped, because Ray does not unwrap either.
+    async_members = [
+        name
+        for name, fn in inspect.getmembers(cls, inspect.isroutine)
+        if not name.startswith("_")
+        and (inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn))
+    ]
+    blamed = async_members or "no PUBLIC member explains it; look at the private ones"
+    assert not has_async_methods(cls), (
+        f"Ray now runs the proxy actor as asyncio ({blamed}). Its sync `reads` "
+        "methods then share one event-loop thread, so a stalled status read "
+        "costs every other application its status again even though the group "
+        "map still says `reads`; and an `async def` mutator is no longer "
+        "mutually exclusive with itself."
+    )
+    # And the mirror must agree with Ray. Note WHICH direction this can catch:
+    # if Ray WIDENS its rule, the assert above fires and this line is never
+    # reached. This one can only fire when `inspect` sees an async member and
+    # Ray says the actor is not asyncio -- i.e. when Ray NARROWS its rule, or
+    # the two stop meaning the same thing. That is still worth catching,
+    # because it is the case where this arm would otherwise go quiet while
+    # believing itself covered.
+    assert not async_members, (
+        f"{async_members} look async to `inspect` while Ray's own predicate "
+        "says this actor is not asyncio. One of the two is now wrong: either "
+        "Ray stopped counting a shape it used to count, or these members are "
+        "reached in a way this probe cannot see. Either way the asyncio half "
+        "of this arm is no longer measuring what it claims."
     )
 
 
