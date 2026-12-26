@@ -388,6 +388,60 @@ def refuse_ignore_mask(session_id: str) -> None:
         )
 
 
+# --- The training seed -------------------------------------------------------
+#
+# train_seg makes its own randomness deterministic: it calls
+# ``np.random.seed(iepoch)`` at the start of every epoch and
+# ``np.random.seed(42)`` before each validation pass (cellpose/train.py:441 and
+# :488 at 4.2.1.1). So every unseeded run on the same data draws the same
+# images and augmentations, and a replicate cannot be had by re-running. The
+# one random stream it does NOT fix is cpsam's stochastic depth (vit.py,
+# ``rdrop``), drawn from torch's generators, which torch seeds from fresh
+# entropy in every process -- CPU and CUDA alike, measured on torch 2.5.
+#
+# A nonzero seed offsets EVERY np.random.seed(s) call train_seg makes to
+# s + SEED_STRIDE * seed (mod 2**32) and seeds torch with the seed, so both
+# streams are fixed by it. Seed 0 patches nothing, so it is the unseeded
+# trainer exactly, unseeded stochastic depth included. The stride keeps two
+# seeds' per-epoch streams from overlapping for any run under 10007 epochs.
+SEED_STRIDE = 10007
+
+
+class seeded_training:
+    """Context manager: offset numpy's reseeding and seed torch for *seed*.
+
+    Restores ``np.random.seed`` on exit, so nothing after training (the
+    validation metrics) runs under the patch."""
+
+    def __init__(self, seed):
+        self.seed = int(seed or 0)
+        self._orig = None
+
+    def __enter__(self):
+        if not self.seed:
+            return self
+        import numpy as np
+        import torch
+
+        orig = self._orig = np.random.seed
+        offset = SEED_STRIDE * self.seed
+
+        def _offset_seed(s=None):
+            return orig(None if s is None else (int(s) + offset) % (2**32))
+
+        np.random.seed = _offset_seed
+        torch.manual_seed(self.seed)
+        return self
+
+    def __exit__(self, *exc):
+        if self._orig is not None:
+            import numpy as np
+
+            np.random.seed = self._orig
+            self._orig = None
+        return False
+
+
 def main(session_id: str) -> None:
     import torch
     from cellpose import models as cpmodels
@@ -481,26 +535,27 @@ def main(session_id: str) -> None:
             net.dtype = torch.float32
             net.to(torch.float32)
 
-        result = train_seg(
-            net,
-            train_files=p["train_images"],
-            train_labels_files=p["train_labels"],
-            test_files=p["val_images"],
-            test_labels_files=p["val_labels"],
-            save_path=str(sdir),
-            model_name="model",
-            n_epochs=cp_n_epochs,
-            nimg_per_epoch=cp_nimg_per_epoch,
-            learning_rate=p["learning_rate"],
-            weight_decay=p.get("weight_decay", 0.1),
-            batch_size=p.get("batch_size", 1),
-            min_train_masks=p.get("min_train_masks", 1),
-            # None keeps cellpose's own per-backbone default: 256 for cpsam,
-            # 384 for cpdino. cpsam rejects any other value outright.
-            bsize=p.get("train_tile_size"),
-            normalize=True,
-            rescale=False,
-        )
+        with seeded_training(p.get("seed")):
+            result = train_seg(
+                net,
+                train_files=p["train_images"],
+                train_labels_files=p["train_labels"],
+                test_files=p["val_images"],
+                test_labels_files=p["val_labels"],
+                save_path=str(sdir),
+                model_name="model",
+                n_epochs=cp_n_epochs,
+                nimg_per_epoch=cp_nimg_per_epoch,
+                learning_rate=p["learning_rate"],
+                weight_decay=p.get("weight_decay", 0.1),
+                batch_size=p.get("batch_size", 1),
+                min_train_masks=p.get("min_train_masks", 1),
+                # None keeps cellpose's own per-backbone default: 256 for cpsam,
+                # 384 for cpdino. cpsam rejects any other value outright.
+                bsize=p.get("train_tile_size"),
+                normalize=True,
+                rescale=False,
+            )
         stop.set()
         # Flush the batch still pending: a batch is only complete once the NEXT seg
         # call arrives, so without this the final epoch never closes and the live
