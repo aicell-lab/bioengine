@@ -63,9 +63,70 @@ served without an app release.
 | `vit_b`, `vit_l`, `vit_h` | Base SAM — no AIS decoder → AMG fallback |
 | `cpsam` | Cellpose-SAM (SAM ViT-L backbone) — routed to the isolated CellposeRuntime; segmentation only (no embedding/ONNX). Best for fine-tuning cell segmentation with dense masks. |
 | `cpdino`, `cpdino-vitb` | Cellpose-DINO (DINOv3 ViT-L / ViT-B backbone) — same CellposeRuntime, segmentation only. `cpdino-vitb` is the lighter ViT-B variant. |
+| `plantseg-confocal-3d`, `plantseg-lightsheet-3d` | PlantSeg's published 3D U-Nets, for **3D volumes** with bright cell walls or membranes — see *3D volumes with PlantSeg*. Off unless a deployment asks for it. |
+| `plantseg-scratch-3d` | The same 3D U-Net with random weights: for training from nothing, segments only after a run |
 
 Switching `model_type` frees the previous model's VRAM and loads the new one
 (one resident at a time, per runtime).
+
+## 3D volumes with PlantSeg
+
+The `plantseg-*` models segment and train on **volumes**, not on slices. A 3D U-Net
+predicts the cell boundaries, and PlantSeg's clustering makes cells from them.
+
+```python
+run = await svc.start_training(
+    train_images=[volume],      # (Z, Y, X), one channel
+    train_labels=[cells],       # same shape, one whole number per cell
+    val_images=[volume2], val_labels=[cells2],
+    model_type="plantseg-confocal-3d",
+    image_dimensions="3D",      # required, see below
+    learning_rate=1e-4,         # PlantSeg's rate; this app's default is ten times lower
+    n_epochs=20,
+)
+out = await svc.infer(input_arrays=[volume3], session_id=run["session_id"],
+                      image_dimensions="3D",
+                      postprocessing={"method": "gasp", "beta": 0.5})
+```
+
+- **Say that the data is 3D.** Without `image_dimensions="3D"` the call is refused with
+  the code `image_dimensions_mismatch`. The app does not guess: a colour image has three
+  axes too.
+- **Every voxel gets a cell.** PlantSeg has no background class. The space around a tissue
+  comes back as one or more large cells.
+- **Label every cell** of a training volume, or crop it to the part that is labelled.
+- **Whole volumes are held out** for the check (`val_images`, or `val_fraction` of at
+  least two volumes). With a single volume there is no check: the run keeps its last
+  weights and `no_validation_data` is true.
+- **PlantSeg trains only on patches of which more than 10 % is labelled** (not 0). The run
+  records how many it left out (`n_train_patches_left_out`, `n_val_patches_left_out`). A
+  volume without a single such patch is refused before a GPU is taken: crop it to its
+  labelled part, or pass a smaller `patch_shape_3d`.
+- An epoch is one pass over the patches that are used, or `n_samples` patches if given. The best epoch
+  on the check volumes is kept. If no epoch beats the starting weights, the run keeps
+  those and says so (`best_epoch` 0).
+- `patch_shape_3d` (default 80 × 160 × 160 voxels, at least 8 × 64 × 64) is the main
+  GPU-memory knob: about 8.3 GB with the default, 4.6 GB with 64 × 128 × 128 and 2.3 GB
+  with 48 × 96 × 96, at `batch_size` 1. A call that needs more than the card has is
+  refused and names a patch that fits. The run records `peak_gpu_memory_mb` and
+  `training_seconds`.
+- Volumes can be `.npy` files, arrays, or TIFF stacks (one page per plane), images and
+  labels alike.
+- `preflight_training_dataset` checks 2D images only. `start_training` checks volumes
+  itself, before a GPU is taken.
+- `validation_repeats_training` is true on a run that was checked on one of its own
+  training volumes. Its loss then says nothing about new volumes.
+- Volumes are used at the voxel size they come in. The published networks were trained at
+  0.235 × 0.15 × 0.15 µm (confocal) and 0.25 × 0.1625 × 0.1625 µm (light sheet).
+- `export_model` does not support these runs yet.
+
+**What it is made of.** The network, its normalisation, augmentation and loss are
+[PlantSeg](https://github.com/kreshuklab/plant-seg)'s own code; the watershed and the
+clustering are [elf](https://github.com/constantinpape/elf)'s, which PlantSeg uses as
+well. Both are installed from GitHub at a pinned commit. ⚠ **`nifty` and `elf` on PyPI
+are other projects** that share only the name; never add them to a requirements file.
+Two things differ from PlantSeg's own training: the check applies the sigmoid once, not
+twice, and the random changes to the patches do not repeat every epoch.
 
 ## Who can do what with a run identifier
 
@@ -376,15 +437,17 @@ await worker.deploy_app(
 
 ### Selecting backends (`MODEL_FINETUNE_BACKENDS`)
 
-The two GPU runtimes are independent and **each reserves a whole GPU**, so
-running both backends costs **two GPUs** — even to serve one request — and the
+The GPU runtimes are independent and **each reserves a whole GPU**, so
+running both default backends costs **two GPUs** — even to serve one request — and the
 app silently *pends* on a one-GPU worker. Set the `MODEL_FINETUNE_BACKENDS`
 environment variable at deploy time to run only the backend you need:
 
 - unset (default) → **both** backends (`microsam` + `cellpose`) → two GPUs;
 - `cellpose` → only the Cellpose runtime (cpsam / cpdino / cpdino-vitb) → **one GPU**;
 - `microsam` → only the micro-sam runtime (all `vit_*`, and the
-  `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**.
+  `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**;
+- `plantseg` → only the PlantSeg 3D runtime → **one GPU**. It is never on by default:
+  name it, alone or in a list such as `cellpose,plantseg`.
 
 There is no "no built-in" value: an empty value means both, and every value
 must name a runtime. So a worker that trains only with external trainers still
@@ -744,6 +807,7 @@ published contract and are only ever added to, never renamed:
 | `trainer_ambiguous` | an external trainer matches services on different Ray clusters, or matches that do not report a head address |
 | `trainer_config_invalid` | `MODEL_FINETUNE_TRAINERS` / `..._ALLOWLIST` is malformed (fails the deployment) |
 | `feature_unsupported` | the trainer lacks the feature the call needs; the message also carries `[feature:<name>]` (`embedding`, `onnx_decoder`, `automatic_segmentation`, `pool_contribution`, `base_checkpoint_preflight`, `ignore_mask`), so a page can tell which |
+| `image_dimensions_mismatch` | 3D data for a 2D trainer, or a `plantseg-*` model without `image_dimensions="3D"` |
 | `fixed_tile_size` | the model type accepts only one `train_tile_size` |
 | `no_gpu` | the trainer's runtime has no GPU |
 | `insufficient_gpu_memory` | the GPU is smaller than the model type needs |

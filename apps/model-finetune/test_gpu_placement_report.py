@@ -111,9 +111,12 @@ def test_each_enabled_gpu_backend_costs_one_whole_gpu(monkeypatch) -> None:
 
 def test_the_gpu_backend_list_matches_what_entry_actually_composes() -> None:
     """CONTROL with teeth: the count is only right if GPU_BACKENDS is the set of
-    backends ``_parse_backends`` accepts. If someone adds a third backend to the
-    parser and not here, every report under-counts and silently reads sufficient."""
-    assert set(entry.GPU_BACKENDS) == entry._parse_backends(None)
+    backends ``_parse_backends`` accepts. If someone adds a backend to the parser and
+    not here, every report under-counts and silently reads sufficient."""
+    everything = entry._parse_backends(",".join(entry.trainers.BUILTIN_RUNTIMES))
+    assert set(entry.GPU_BACKENDS) == everything
+    # What a worker composes without the setting: the opt-in backend is not in it.
+    assert everything - entry._parse_backends(None) == {"plantseg"}
 
 
 # ── the three answers ────────────────────────────────────────────────────────
@@ -413,7 +416,14 @@ def test_get_training_capabilities_explains_the_unavailable_it_reports(
 
     # The symptom.
     assert caps["models"], "no model records at all — the call did not do its work"
-    assert all(m["reason"] == "runtime unavailable" for m in caps["models"])
+    composed = [m for m in caps["models"] if not m["model_type"].startswith("plantseg")]
+    assert composed and all(m["reason"] == "runtime unavailable" for m in composed)
+    # A backend that is not composed says that instead, and needs no GPU.
+    others = [m for m in caps["models"] if m not in composed]
+    assert others and all(
+        m["reason_code"] == "trainer_not_deployed" and not m["trainable"]
+        for m in others
+    )
     # The explanation, in the same payload.
     assert caps["placement"]["sufficient"] is False
     assert caps["placement"]["gpus_required"] == 2

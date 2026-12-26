@@ -131,7 +131,7 @@ class _Replica:
         return f"{_BASE}{file_path}?X-Amz-Signature=stub"
 
     async def _load_image_from_source(
-        self, source: str, raw: bool = False, is_label: bool = False
+        self, source: str, raw: bool = False, is_label: bool = False, volume=False
     ):
         """Stubbed at the transport only, with the real signature.
 

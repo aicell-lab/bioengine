@@ -41,7 +41,8 @@ from pydantic import Field
 
 def _parse_backends(raw: Optional[str]) -> set:
     """Built-in trainers this worker composes, from ``MODEL_FINETUNE_BACKENDS``
-    (comma list over ``trainers.BUILTIN_NAMES``); unset or empty → all of them. A disabled backend's
+    (comma list over ``trainers.BUILTIN_RUNTIMES``); unset or empty → all but the
+    opt-in ones (``TrainerSpec.opt_in``). A disabled backend's
     runtime class is left ``None`` so its ``EntryApp.__init__`` annotation resolves
     to ``None`` at introspection — the composition graph drops it, so it reserves
     no GPU and never builds its pip env."""
@@ -49,7 +50,7 @@ def _parse_backends(raw: Optional[str]) -> set:
     # runtime, so enabling "microsam" composes both and there is no third GPU.
     builtins = set(trainers.BUILTIN_RUNTIMES)
     if not raw or not raw.strip():
-        return builtins
+        return set(trainers.DEFAULT_RUNTIMES)
     picked = {b.strip().lower() for b in raw.split(",") if b.strip()}
     unknown = picked - builtins
     if unknown:
@@ -110,10 +111,13 @@ _SLOT_BUSY_NOTE = f" [{_SLOT_BUSY_MESSAGE}; that may or may not be related]"
 
 RuntimeApp = None
 CellposeRuntime = None
+PlantSegRuntime = None
 if "microsam" in _ENABLED_BACKENDS:
     from runtime import RuntimeApp
 if "cellpose" in _ENABLED_BACKENDS:
     from runtime_cellpose import CellposeRuntime
+if "plantseg" in _ENABLED_BACKENDS:
+    from runtime_plantseg import PlantSegRuntime
 
 logger = bioengine.logger
 
@@ -319,7 +323,11 @@ TRAINING_PARAM_BACKENDS = trainers.training_param_trainers(trainers.BUILTINS)
 # runtime handle. This is composition wiring -- BioEngine composes one named,
 # concretely-annotated parameter per sub-deployment -- not dispatch: nothing but
 # `_trainer_registry` reads these attributes.
-_BUILTIN_HANDLE_ATTR = {"microsam": "runtime", "cellpose": "cellpose_runtime"}
+_BUILTIN_HANDLE_ATTR = {
+    "microsam": "runtime",
+    "cellpose": "cellpose_runtime",
+    "plantseg": "plantseg_runtime",
+}
 
 
 class _CodedTrainingDisabled(trainers.TrainerRefusal, training_switch.TrainingDisabled):
@@ -836,6 +844,7 @@ class EntryApp:
         self,
         runtime: RuntimeApp = None,
         cellpose_runtime: CellposeRuntime = None,
+        plantseg_runtime: PlantSegRuntime = None,
         declared_gpu_memory_mb: Optional[int] = None,
         declared_gpu_device: Optional[str] = None,
         training_enabled: Optional[bool] = None,
@@ -854,6 +863,7 @@ class EntryApp:
         self._enabled_backends = set(_ENABLED_BACKENDS)
         self.runtime = runtime
         self.cellpose_runtime = cellpose_runtime
+        self.plantseg_runtime = plantseg_runtime
         # Deploy-time declared GPU VRAM (via deploy_app application_kwargs). When
         # set, get_training_capabilities answers entirely CPU-side from it and
         # never composes to a GPU runtime — required under SLURM autoscale, where
@@ -1555,7 +1565,11 @@ class EntryApp:
         )
 
     async def _load_image_from_source(
-        self, source: str, raw: bool = False, is_label: bool = False
+        self,
+        source: str,
+        raw: bool = False,
+        is_label: bool = False,
+        volume: bool = False,
     ) -> Any:
         """The decoded array at *source*; with ``raw``, its bytes (any suffix),
         with the same staged-source error handling.
@@ -1563,7 +1577,10 @@ class EntryApp:
         ``is_label`` keeps a multi-page TIFF at its FIRST page. The pages of an
         image are its channels, but the pages of a label file are separate masks
         (cells, nuclei): stacked, three of them pass for an RGB-coloured instance
-        map and train on the wrong objects without an error."""
+        map and train on the wrong objects without an error.
+
+        ``volume``: the call said that its data is 3D, so the pages of a TIFF are the
+        planes of one volume, in an image and in a label file."""
         ext = Path(source.split("?")[0]).suffix.lower()
         if not raw and ext not in SUPPORTED_FILE_TYPES.__args__:
             raise ValueError(
@@ -1610,6 +1627,10 @@ class EntryApp:
         buffer = BytesIO(resp.content)
         if ext == ".npy":
             return await asyncio.to_thread(np.load, buffer)
+        if volume and ext in (".tif", ".tiff"):
+            import tifffile
+
+            return await asyncio.to_thread(tifffile.imread, buffer)
         if ext in (".tif", ".tiff") and not is_label:
             arr = await asyncio.to_thread(_read_channelled_tiff, resp.content)
             if arr is not None:
@@ -1618,7 +1639,9 @@ class EntryApp:
 
         return await asyncio.to_thread(iio.imread, buffer)
 
-    async def _resolve_image(self, source: Union[np.ndarray, str]) -> np.ndarray:
+    async def _resolve_image(
+        self, source: Union[np.ndarray, str], volume: bool = False
+    ) -> np.ndarray:
         # A region reference is read BEFORE the string path, and only its own
         # shape routes it here: `is_region_source` requires a mapping carrying
         # kind="ngff" and a store_root, so every existing caller — array, URL or
@@ -1638,7 +1661,7 @@ class EntryApp:
                 ngff_region.read_region, source, dict(source)
             )
         if isinstance(source, str):
-            return await self._load_image_from_source(source)
+            return await self._load_image_from_source(source, volume=volume)
         if isinstance(source, np.ndarray):
             return source
         # A MAPPING THAT REACHED HERE IS NOT AN IMAGE, and `np.asarray` does not
@@ -1664,7 +1687,7 @@ class EntryApp:
         return np.asarray(source)
 
     async def _resolve_label_array(
-        self, source: Union[np.ndarray, str], ref_shape: tuple
+        self, source: Union[np.ndarray, str], ref_shape: tuple, volume: bool = False
     ) -> np.ndarray:
         import training
 
@@ -1733,7 +1756,7 @@ class EntryApp:
             return training.decode_staged_label(
                 await self._load_image_from_source(source, raw=True)
             )
-        return await self._load_image_from_source(source, is_label=True)
+        return await self._load_image_from_source(source, is_label=True, volume=volume)
 
     async def _save_staged_label_to_temp(self, label: np.ndarray) -> str:
         """Stage a prepared label. One that carries an ignore mask goes up as
@@ -1958,13 +1981,19 @@ class EntryApp:
             description="Hypha token with read access to model_id — needed for a "
             "draft/staged model in your workspace; omit for published models.",
         ),
+        image_dimensions: Literal["2D", "3D"] = Field(
+            "2D",
+            description="'3D' is required for the plantseg models: each input is a "
+            "volume (Z, Y, X) with one channel, and so is its label output.",
+        ),
         postprocessing: Optional[Dict[str, Any]] = Field(
             None,
             description="Cellpose-SAM mask-generation tuning (cpsam / cpdino only): a "
             "dict of flow_threshold (default 0.4), cellprob_threshold (default 0.0) and "
             "niter. Omit a key to keep its default. Lower cellprob_threshold to pick up "
             "faint cells; raise flow_threshold to admit noisier masks. Ignored by the "
-            "micro-sam (vit_*) path.",
+            "micro-sam (vit_*) path. plantseg takes method ('gasp', 'multicut' or "
+            "'mutex_ws'), beta (default 0.5; higher splits more) and threshold.",
         ),
     ) -> List[Dict[str, Any]]:
         """Automatic instance segmentation (μSAM AIS, or Cellpose when
@@ -1988,6 +2017,9 @@ class EntryApp:
                     "model_id requires input_arrays (images), not embeddings."
                 )
             pkg = await self._fetch_model_package(model_id, model_token)
+            trainers.check_image_dimensions(
+                _spec_for(self, pkg["model_type"]), image_dimensions
+            )
             await self._check_runtime_available(pkg["model_type"])
             images = [await self._resolve_image(src) for src in input_arrays]
             return await self._runtime_for(pkg["model_type"]).evaluate(
@@ -2051,8 +2083,12 @@ class EntryApp:
             "infer",
             served_type,
         )
+        trainers.check_image_dimensions(_spec_for(self, served_type), image_dimensions)
         await self._check_runtime_available(served_type)
-        images = [await self._resolve_image(src) for src in input_arrays]
+        images = [
+            await self._resolve_image(src, image_dimensions == "3D")
+            for src in input_arrays
+        ]
         return await self._runtime_for(served_type).evaluate(
             images=images,
             model_type=served_type,
@@ -2200,12 +2236,14 @@ class EntryApp:
         if len(train_images) != len(train_labels):
             raise ValueError("train_images and train_labels must have equal length.")
 
+        volume = params.get("image_dimensions") == "3D"
+
         async def pairs(images, labels):
             out = []
             for img_src, lbl_src in zip(images, labels):
-                img = await self._resolve_image(img_src)
+                img = await self._resolve_image(img_src, volume)
                 lbl = await self._resolve_label_array(
-                    lbl_src, np.asarray(img).shape[:2]
+                    lbl_src, np.asarray(img).shape[:2], volume
                 )
                 out.append((img, lbl))
             return out
@@ -3517,6 +3555,20 @@ class EntryApp:
             "register further trainers; get_training_capabilities lists every "
             "model type and whether its trainer is allow-listed to train here.",
         ),
+        image_dimensions: Literal["2D", "3D"] = Field(
+            "2D",
+            description="What each image is. '3D' is required for the plantseg models: "
+            "volumes with axes (Z, Y, X), one channel, and labels of the same shape. "
+            "Never guessed, because a colour image has three axes too.",
+        ),
+        patch_shape_3d: Optional[List[int]] = Field(
+            None,
+            min_length=3,
+            max_length=3,
+            description="plantseg only: training patch (Z, Y, X) in voxels, the main "
+            "GPU-memory knob. Default 80x160x160, cut to the smallest volume and to "
+            "multiples of 8.",
+        ),
         n_epochs: int = Field(5, ge=1, description="Number of training epochs."),
         n_objects_per_batch: int = Field(
             8,
@@ -3643,6 +3695,7 @@ class EntryApp:
         registry = _trainer_registry(self)
         trainer_spec = registry.for_model_type(model_type).spec
         registry.require_allowed(trainer_spec.name)
+        trainers.check_image_dimensions(trainer_spec, image_dimensions)
 
         if (
             sum(
@@ -3765,6 +3818,25 @@ class EntryApp:
         gpu = await self._runtime_gpu_memory(model_type)
         trainer = registry.for_model_type(model_type)
         required = trainer.min_training_vram_mb(model_type)
+        if trainer_spec.volumetric and gpu.get("available"):
+            import plantseg3d
+
+            total = gpu.get("total_mb") or 0
+            needs = plantseg3d.training_memory_mb(patch_shape_3d, batch_size)
+            if needs > total:
+                patch = tuple(patch_shape_3d or plantseg3d.PATCH)
+                fits = plantseg3d.largest_patch(total)
+                raise trainers.TrainingRequestRefused(
+                    f"Training with patches of {patch} and batch_size {batch_size} "
+                    f"needs ~{needs} MB of GPU memory, but this runtime's GPU "
+                    f"({gpu.get('device_name') or 'unknown'}) has only {total} MB. "
+                    + (
+                        f"Pass patch_shape_3d={list(fits)} with batch_size 1, which fits."
+                        if fits
+                        else "No patch size fits this GPU."
+                    ),
+                    code=trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY,
+                )
         if gpu.get("available") and (gpu.get("total_mb") or 0) < required:
             fits = [
                 m
@@ -3825,6 +3897,8 @@ class EntryApp:
             pool_provenance=pool_provenance,
             train_tile_size=train_tile_size,
             patch_shape=(patch_size, patch_size),
+            image_dimensions=image_dimensions,
+            patch_shape_3d=patch_shape_3d,
             num_workers=0,
             metrics=selected_metrics,
         )

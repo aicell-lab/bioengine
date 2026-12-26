@@ -1,0 +1,21 @@
+# PlantSeg 3D runtime. An environment of its own: elf needs numpy 2.
+#
+# "nifty" and "elf" on PyPI are OTHER projects (a signal-inference library and a helper
+# for programming puzzles). Never add those names here. elf for bioimages is called
+# python-elf and is on conda and GitHub only.
+torch==2.7.1
+plantseg @ git+https://github.com/kreshuklab/plant-seg.git@9d748063cc9de8d8025aaf691a11483b94a5894c
+# The first elf releases that run on bioimage-cpp need neither nifty nor vigra.
+python-elf @ git+https://github.com/constantinpape/elf.git@577a2869bd60c38961302febead6d7a67661c59b
+bioimage-cpp==0.10.0
+# plantseg declares no dependencies; these are what the files used here import.
+numpy>=2,<2.4
+scipy
+scikit-image
+h5py
+tqdm
+pyyaml
+tensorboard
+bioimageio.core==0.10.4
+pydantic<2.14
+httpx

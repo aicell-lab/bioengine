@@ -67,7 +67,7 @@ class _Replica:
     def __init__(self) -> None:
         self.loaded: list = []
 
-    async def _load_image_from_source(self, source):
+    async def _load_image_from_source(self, source, volume=False):
         self.loaded.append(source)
         return np.zeros((4, 4), dtype=np.uint8)
 
@@ -98,7 +98,7 @@ class _PreflightReplica(_Replica):
         """
         return await _resolve(self, source)
 
-    async def _load_image_from_source(self, source):
+    async def _load_image_from_source(self, source, volume=False):
         self.loaded.append(source)
         if source in self.images:
             return self.images[source]

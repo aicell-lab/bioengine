@@ -24,7 +24,7 @@ import traceback
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import trainers
@@ -354,6 +354,10 @@ MODEL_TRAIN_VRAM_MB = {
     "cpsam": 14000,
     "cpdino": 14000,
     "cpdino-vitb": 10000,
+    # With the smallest patch. start_training asks for what the patch of the call needs.
+    "plantseg-confocal-3d": 1500,
+    "plantseg-lightsheet-3d": 1500,
+    "plantseg-scratch-3d": 1500,
 }
 
 _MAX_VRAM_MB = max(MODEL_TRAIN_VRAM_MB.values())
@@ -380,6 +384,9 @@ MODEL_FAMILY = {
     "cpsam": "cpsam",
     "cpdino": "cpdino",
     "cpdino-vitb": "cpdino",
+    "plantseg-confocal-3d": "plantseg",
+    "plantseg-lightsheet-3d": "plantseg",
+    "plantseg-scratch-3d": "plantseg",
 }
 MODEL_SIZE = {
     "vit_t_lm": "tiny",
@@ -394,6 +401,9 @@ MODEL_SIZE = {
     "cpsam": "large",
     "cpdino": "large",
     "vit_h": "huge",
+    "plantseg-confocal-3d": "tiny",
+    "plantseg-lightsheet-3d": "tiny",
+    "plantseg-scratch-3d": "tiny",
 }
 
 
@@ -3431,6 +3441,111 @@ def materialize_pairs(
 
 def _params_path(session_id: str) -> Path:
     return session_dir(session_id) / "training_params.json"
+
+
+def materialize_volumes(
+    session_id: str,
+    train: List[Tuple[np.ndarray, np.ndarray]],
+    val: Optional[List[Tuple[np.ndarray, np.ndarray]]],
+    val_fraction: float,
+    patch_shape_3d: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Write (volume, instance labels) to one ``.npz`` file per volume, ``raw`` and
+    ``label``, axes (Z, Y, X): the 3D counterpart of :func:`materialize_pairs`. Not
+    HDF5, which PlantSeg reads: this runs on the entry, which has no h5py.
+
+    WHOLE VOLUMES are held out for the check, never patches: two patches of one volume
+    share cells. With a single volume nothing is held out and the run keeps its last
+    weights; ``no_validation_data`` says so.
+
+    The patch is fitted to the smallest volume, as an image crop is in 2D.
+    """
+    import plantseg3d
+
+    def checked(pairs, split):
+        out = []
+        for i, (volume, label) in enumerate(pairs):
+            what = f"{split} volume {i}"
+            raw = plantseg3d.as_volume(volume, what)
+            if ignore_mask_of(label) is not None:
+                raise IgnoreMaskRefused(
+                    REFUSAL_FEATURE_UNSUPPORTED,
+                    "a volumetric trainer cannot exclude unannotated voxels from its "
+                    "loss. Label every cell of the volume, or crop it to the part "
+                    "that is labelled.",
+                )
+            lab = plantseg3d.as_volume(label, f"the labels of {what}")
+            if lab.shape != raw.shape:
+                raise plantseg3d.NotAVolume(
+                    f"{what} has shape {raw.shape} but its labels {lab.shape}"
+                )
+            if not np.issubdtype(lab.dtype, np.integer):
+                if not np.array_equal(lab, np.round(lab)):
+                    raise plantseg3d.NotAVolume(
+                        f"the labels of {what} are not whole numbers"
+                    )
+            if lab.min() < 0:
+                raise plantseg3d.NotAVolume(f"the labels of {what} hold values below 0")
+            if len(np.unique(lab)) < 2:
+                raise plantseg3d.NotAVolume(
+                    f"the labels of {what} hold one value only, so no boundary to learn"
+                )
+            out.append((raw, lab.astype("uint32")))
+        return out
+
+    train = checked(train, "training")
+    val = checked(val, "validation") if val else []
+    if not train:
+        raise ValueError("No training volumes.")
+    if not val and len(train) > 1 and val_fraction > 0:
+        n_val = min(len(train) - 1, max(1, round(len(train) * val_fraction)))
+        val, train = train[:n_val], train[n_val:]
+    smallest = np.min([raw.shape for raw, _ in train + val], axis=0)
+    patch = plantseg3d.fit_patch(smallest, patch_shape_3d or plantseg3d.PATCH)
+
+    def dump(split, pairs):
+        folder = session_dir(session_id) / "data" / split
+        folder.mkdir(parents=True, exist_ok=True)
+        files = []
+        for i, (raw, lab) in enumerate(pairs):
+            path = folder / f"volume_{i:04d}.npz"
+            np.savez_compressed(path, raw=raw, label=lab)
+            files.append(str(path))
+        return files
+
+    counts = {"train": [0, 0], "val": [0, 0]}
+    for split, pairs in (("train", train), ("val", val)):
+        for i, (raw, lab) in enumerate(pairs):
+            used, total = plantseg3d.count_patches(lab, patch)
+            if not used:
+                raise plantseg3d.NotAVolume(
+                    f"{'training' if split == 'train' else 'validation'} volume {i} of "
+                    f"shape {raw.shape} has too few labels: {(lab != 0).mean():.1%} of "
+                    f"its voxels, and no patch of {tuple(patch)} with more than "
+                    f"{plantseg3d.MIN_LABELLED:.0%}. PlantSeg does not train on such "
+                    "patches. Crop the volume to its labelled part, or pass a smaller "
+                    "patch_shape_3d"
+                )
+            counts[split][0] += used
+            counts[split][1] += total
+    repeated = any(
+        a.shape == b.shape and np.array_equal(a, b) for a, _ in train for b, _ in val
+    )
+
+    train_files, val_files = dump("train", train), dump("val", val)
+    return {
+        "train_images": train_files,
+        "train_labels": train_files,
+        "val_images": val_files,
+        "val_labels": val_files,
+        "patch_shape": list(patch),
+        "no_validation_data": not val_files,
+        "validation_repeats_training": repeated,
+        "n_train_patches_left_out": counts["train"][1] - counts["train"][0],
+        "n_val_patches_left_out": counts["val"][1] - counts["val"][0],
+        "n_train_cells": sum(int((np.unique(lab) != 0).sum()) for _, lab in train),
+        "n_train_voxels": sum(int(raw.size) for raw, _ in train),
+    }
 
 
 def write_training_params(session_id: str, params: Dict[str, Any]) -> None:

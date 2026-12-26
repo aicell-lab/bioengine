@@ -4,3 +4,13 @@
 # named: the image's own version is the one production runs.
 imageio>=2.37.0
 tifffile
+# The PlantSeg trainer's training tests, with the pins of
+# requirements-runtime-plantseg.txt. NOT python-elf: it needs numpy 2, which would
+# change the numpy under every other test here. The clustering tests, which need it, are
+# skipped without it.
+plantseg @ git+https://github.com/kreshuklab/plant-seg.git@9d748063cc9de8d8025aaf691a11483b94a5894c
+h5py
+scipy
+scikit-image
+tqdm
+tensorboard
