@@ -551,7 +551,7 @@ worker_service_id = os.environ["BIOENGINE_WORKER_SERVICE_ID"]  # Worker service 
 token = os.environ.get("HYPHA_TOKEN")            # User authentication token
 ```
 
-Do not try to set `HYPHA_TOKEN` yourself through `--env` or `application_env_vars` — it is delivered by the `hypha_token` parameter on `deploy_app` (`--hypha-token` on the CLI), which overwrites whatever the plain variables set. See [Per-deployment credentials](#per-deployment-credentials).
+Do not try to set `HYPHA_TOKEN` yourself through `--env` or `application_env_vars` — it is delivered by the `hypha_token` parameter on `deploy_app` (`--hypha-token` on the CLI), which overwrites whatever the plain variables set. Without it, a new app gets no token: `--hypha-token same` gives it the one the command itself uses. See [Per-deployment credentials](#per-deployment-credentials).
 
 ### Built-in Dataset Access
 
@@ -1166,7 +1166,18 @@ bioengine apps run workspace/my-app --app-id site-a --hypha-token "$SITE_A_TOKEN
 bioengine apps run workspace/my-app --app-id site-b --hypha-token "$SITE_B_TOKEN"
 ```
 
-**Setting `HYPHA_TOKEN` as a plain environment variable does not work, and fails silently.** Neither `--env HYPHA_TOKEN=…` on the CLI nor `application_env_vars={"...": {"HYPHA_TOKEN": "…"}}` is a supported way to deliver the token: `hypha_token` — which the CLI defaults to your own `--token` — is unmasked into the replica environment *after* the plain variables and overwrites whatever they set. The plain value therefore only reaches a replica when `hypha_token` carries no token of its own — over RPC that means omitting it or passing `""`, and on the CLI it means `--hypha-token ''`. On that one path a fresh application really does start up holding the plain value, and the worker then strips it from the state it persists to recover applications, so it does not survive into a redeploy of an adopted application (below). Nothing raises and nothing is logged; the app just runs as the wrong identity. Always use the `hypha_token` parameter / `--hypha-token` flag with a real token.
+The command line gives an app no token unless you ask for it:
+
+| `--hypha-token` | New app | App that is updated |
+|---|---|---|
+| not given | no token | keeps the token it has |
+| `same` | the token of this command (`--token` or `HYPHA_TOKEN`) | the same |
+| `TOKEN` | this token | the same |
+| `''` | no token | its token is cleared |
+
+An app never gets the token of the worker, except startup applications: the worker makes a token of its own for each of them that has no `hypha_token`.
+
+**Setting `HYPHA_TOKEN` as a plain environment variable does not work, and fails silently.** Neither `--env HYPHA_TOKEN=…` on the CLI nor `application_env_vars={"...": {"HYPHA_TOKEN": "…"}}` is a supported way to deliver the token: `hypha_token` is unmasked into the replica environment *after* the plain variables and overwrites whatever they set. The plain value therefore only reaches a replica when `hypha_token` carries no token of its own — that means omitting it or passing `""`. On that one path a fresh application really does start up holding the plain value, and the worker then strips it from the state it persists to recover applications, so it does not survive into a redeploy of an adopted application (below). Nothing raises and nothing is logged; the app just runs as the wrong identity. Always use the `hypha_token` parameter / `--hypha-token` flag with a real token.
 
 An empty `hypha_token` is not the same as an omitted one. Omitting it on an update to an application this worker deployed preserves the token that application already holds; passing `""` injects nothing **and** clears the stored token, so the app really does run without one from then on. The empty string is the only way to say that, because an omitted argument and an explicit `null` are indistinguishable once the call crosses RPC.
 
