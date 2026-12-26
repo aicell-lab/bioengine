@@ -763,6 +763,22 @@ Every code in that last group also carries `[feature:ignore_mask]`, and so does 
 
 `trainer_lost_run`, `trainer_status_invalid`, `trainer_no_checkpoint` and `ignore_mask_not_applied` are not raised by `start_training`. They appear in a run's `message` (`get_training_status`), where the same pattern finds them.
 
+### How the weights of a pool travel (`MODEL_FINETUNE_POOL_LINKS`)
+
+A contribution is one file of about 1.2 GB. By default it goes through the Hypha server.
+`MODEL_FINETUNE_POOL_LINKS=direct` asks Hypha for links straight to the object store
+behind it, so the server does not carry the file. Set it for a deployment with
+`application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
+
+- It concerns the weights only: contributing, starting a run from a pool, scoring and
+  merging. The small index and metadata files always go through the server.
+- The worker must reach the store itself. Where a firewall allows only the Hypha server,
+  keep `server`.
+- A failed direct link is an error that names the store. The app never sends the weights
+  the other way by itself.
+- A signed link is the access to the file, so none is written down: a run that starts
+  from a pool records `pool:<artifact>@<version>`.
+
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 
 > ⚠ **Set this, or `aggregate` refuses every caller.** Unset means *nobody*, not everybody. A worker upgraded past this change with no value configured keeps accepting deposits and stops publishing merges, with a refusal that names this variable. That is deliberate — see below — but it will surprise an operator who has not read this section.

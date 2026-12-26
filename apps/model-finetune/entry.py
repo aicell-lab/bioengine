@@ -397,6 +397,32 @@ _FEATURE_NEEDS = {
 }
 
 
+async def _start_weights(app, session_id: str, init_checkpoint: str) -> bytes:
+    """The weights a run starts from: a file or link the caller named, or a version of a
+    pool, whose signed link is only in memory."""
+    link = app._pool_weights_links.pop(session_id, None)
+    if link is None and init_checkpoint.startswith("pool:"):
+        raise RuntimeError(
+            f"the link to {init_checkpoint} is lost: it is kept in memory only and this "
+            "app has restarted. Start the run again"
+        )
+    url = link or init_checkpoint
+    if not url.startswith(("http://", "https://")):
+        url = await app._get_download_url(url)
+    try:
+        response = await app._http_retry("GET", url, timeout=600.0)
+        if response.status_code != 200:
+            raise FileNotFoundError(
+                f"init_checkpoint download failed ({response.status_code}) for "
+                f"{pool_links.redact(init_checkpoint)}"
+            )
+    except Exception as e:
+        if link is None:
+            raise
+        raise pool_links.failed(link, e, f"Fetching {init_checkpoint}") from None
+    return response.content
+
+
 def _require_feature(spec, feature: str, what: str, model_type) -> None:
     """Refuse *what* unless *spec*'s trainer offers *feature*. The refusal
     names the feature as well as the trainer."""
@@ -2442,35 +2468,16 @@ class EntryApp:
                     )
                 resolved["checkpoint_path"] = self._session_checkpoint(resume_id)
             elif init_checkpoint:
-                url = pool_url = self._pool_weights_links.pop(session_id, None)
-                if url is None:
-                    url = (
-                        init_checkpoint
-                        if init_checkpoint.startswith(("http://", "https://"))
-                        else await self._get_download_url(init_checkpoint)
-                    )
-                try:
-                    resp = await self._http_retry("GET", url, timeout=600.0)
-                    if resp.status_code != 200:
-                        raise FileNotFoundError(
-                            f"init_checkpoint download failed ({resp.status_code}) "
-                            f"for {pool_links.redact(init_checkpoint)}"
-                        )
-                except Exception as e:
-                    if pool_url is None:
-                        raise
-                    raise pool_links.failed(
-                        pool_url, e, f"Fetching {init_checkpoint}"
-                    ) from None
+                content = await _start_weights(self, session_id, init_checkpoint)
                 dest = training.session_dir(session_id) / "init_checkpoint.pt"
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 # dest reaches a train worker as the params' checkpoint_path, so a
                 # plain write_bytes would publish the name at length zero and let
                 # that worker torch.load a prefix from another node.
-                await asyncio.to_thread(_write_file_atomic, dest, resp.content)
+                await asyncio.to_thread(_write_file_atomic, dest, content)
                 resolved["checkpoint_path"] = str(dest)
                 if params.get("pool_provenance"):
-                    self._bump_transport(bytes_down=len(resp.content))
+                    self._bump_transport(bytes_down=len(content))
             training.write_training_params(
                 session_id,
                 {
