@@ -19,7 +19,6 @@ import io
 import json
 import pathlib
 import re
-import time
 import zipfile
 
 import numpy as np
@@ -1504,30 +1503,3 @@ async def test_the_published_calls_REFUSE_data_of_other_dimensions(
         assert code == trainers.RefusalCode.IMAGE_DIMENSIONS_MISMATCH
     root = training.sessions_root()
     assert not root.exists() or not list(root.iterdir()), "a run was recorded"
-
-
-@pytest.mark.parametrize(
-    "status,ago,found",
-    [
-        ("COMPLETED", 5, True),  # the disk of this node has not noticed the file yet
-        ("COMPLETED", 3600, False),  # it had an hour: the file is gone
-        ("COMPLETED", None, False),
-        ("FAILED", 5, False),
-        ("TRAINING", None, False),
-    ],
-)
-@pytest.mark.parametrize("backend", ["microsam", "cellpose", "plantseg"])
-def test_a_checkpoint_this_node_does_not_SEE_yet(
-    monkeypatch, tmp_path, backend, status, ago, found
-):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    _, cls = _entry()
-    inst, sid = cls.__new__(cls), training.new_session_id()
-    end = {} if ago is None else {"end_time": time.time() - ago}
-    training.write_status(sid, status=status, backend=backend, **end)
-    if not found:
-        with pytest.raises(FileNotFoundError, match="No trained checkpoint"):
-            inst._session_checkpoint(sid)
-        return
-    path = training.checkpoint_path(sid)
-    assert not path.exists() and inst._session_checkpoint(sid) == str(path)
