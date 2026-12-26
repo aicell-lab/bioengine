@@ -2464,8 +2464,10 @@ class RuntimeDeployment:
 
         ready = resp.readline()
         if not ready or json.loads(ready).get("status") != "ready":
-            tail_str = "\n".join(tail)[-800:]
+            # After the eviction, which waits for the reader: the child's last
+            # lines, often the error itself, may not have been read before.
             self._evict_warm()
+            tail_str = "\n".join(tail)[-800:]
             shutil.rmtree(lp_dir, ignore_errors=True)
             self._raise_if_gpu_unusable(tail_str)
             if "out of memory" in tail_str.lower():
@@ -2501,8 +2503,8 @@ class RuntimeDeployment:
             line = warm["resp"].readline()
 
         if not line:
+            self._evict_warm()  # first: it waits for the child's last lines
             tail_str = "\n".join(warm["tail"])[-800:]
-            self._evict_warm()
             self._raise_if_gpu_unusable(tail_str)
             if "out of memory" in tail_str.lower():
                 raise RuntimeError(f"CUDA out of memory during inference: {tail_str}")
