@@ -112,6 +112,8 @@ out = await svc.infer(input_arrays=[volume3], session_id=run["session_id"],
   `training_seconds`.
 - Volumes can be `.npy` files, arrays, or TIFF stacks (one page per plane), images and
   labels alike.
+- `preflight_training_dataset` checks 2D images only. `start_training` checks volumes
+  itself, before a GPU is taken.
 - `validation_repeats_training` is true on a run that was checked on one of its own
   training volumes. Its loss then says nothing about new volumes.
 - Volumes are used at the voxel size they come in. The published networks were trained at
