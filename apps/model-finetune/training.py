@@ -2049,7 +2049,8 @@ def has_checkpoint(session_id: str, status: Dict[str, Any]) -> bool:
     The entry polls a run while it trains, so its network disk remembers "no such file"
     and can go on saying so after the checkpoint is written. The record that says a run
     is complete was written after the checkpoint, so for as long as such a cache can
-    last, that record is believed. The runtime opens the file and says if it is gone.
+    last, that record is believed. What opens the file has to say if it is gone: micro-SAM
+    does, and for Cellpose :func:`require_checkpoint` does.
     """
     if checkpoint_path(session_id, status=status).exists():
         return True
@@ -2059,8 +2060,24 @@ def has_checkpoint(session_id: str, status: Dict[str, Any]) -> bool:
     return (
         status.get("status") == "COMPLETED"
         and isinstance(ended, (int, float))
-        and time.time() - ended < DISK_CACHE_SECONDS
+        # Both ways: the clock of the node that trained can be ahead.
+        and abs(time.time() - ended) < DISK_CACHE_SECONDS
     )
+
+
+def require_checkpoint(path: Any) -> str:
+    """*path*, or an error if no file is there.
+
+    Cellpose needs this: given a path that does not exist, it logs "not found, using
+    default model" and loads the published weights. A caller would get the standard
+    model's result as that of their own.
+    """
+    if not Path(path).is_file():
+        raise FileNotFoundError(
+            f"The checkpoint {Path(path).name!r} of this run is not on the disk "
+            "(it may have been removed)."
+        )
+    return str(path)
 
 
 def get_status(session_id: str, *, include_private: bool = False) -> Dict[str, Any]:

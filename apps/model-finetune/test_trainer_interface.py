@@ -19,6 +19,7 @@ import io
 import json
 import pathlib
 import re
+import sys
 import time
 import zipfile
 
@@ -1461,7 +1462,10 @@ async def test_a_TRANSIENT_AttributeError_while_resolving_is_retried_not_a_contr
     "status,ago,found",
     [
         ("COMPLETED", 5, True),  # the disk of this node has not noticed the file yet
-        ("COMPLETED", 3600, False),  # it had an hour: the file is gone
+        ("COMPLETED", 110, True),
+        ("COMPLETED", 130, False),  # it had long enough: the file is gone
+        ("COMPLETED", -110, True),  # the clock of the other node is ahead
+        ("COMPLETED", -130, False),
         ("COMPLETED", None, False),
         ("COMPLETED", "soon", False),
         ("FAILED", 5, False),
@@ -1509,3 +1513,76 @@ def test_an_EXTERNAL_trainers_run_has_only_the_reference_it_gave(monkeypatch, tm
     training.write_status(sid, checkpoint_ref="toy-ckpt:1")
     assert training.get_status(sid)["checkpoint_available"]
     assert inst._session_checkpoint(sid) == "toy-ckpt:1"
+
+
+class _Cellpose:
+    """Cellpose 4.2.1.1 as far as a path that does not exist goes: it says nothing to
+    the caller and loads the published weights."""
+
+    def __init__(self, gpu, pretrained_model):
+        import os
+
+        found = os.path.exists(str(pretrained_model))
+        self.weights = str(pretrained_model) if found else "the published weights"
+        self.net = None
+
+
+@pytest.fixture
+def cellpose(monkeypatch):
+    import types
+
+    package = types.ModuleType("cellpose")
+    package.models = types.SimpleNamespace(CellposeModel=_Cellpose)
+    package.train = types.ModuleType("cellpose.train")
+    package.train.train_seg = lambda *a, **k: pytest.fail("it trained")
+    for name in ("cellpose", "cellpose.train"):
+        module = package if name == "cellpose" else package.train
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(sys.modules, "cellpose.models", package.models)
+
+
+def test_Cellpose_never_serves_the_STANDARD_model_as_a_runs_own(cellpose, tmp_path):
+    import runtime_cellpose
+
+    cls = runtime_cellpose.CellposeRuntime
+    cls = getattr(cls, "func_or_class", cls)
+    rt = cls.__new__(cls)
+    rt._model = rt._loaded_key = None
+    rt._device_cached = "cpu"
+    path = tmp_path / "model"
+    with pytest.raises(FileNotFoundError, match="not on the disk"):
+        rt._ensure_model(str(path))
+    assert rt._loaded_key is None, "the next call has to look again"
+    path.write_bytes(b"weights")
+    assert rt._ensure_model(str(path)).weights == str(path)
+
+
+def test_Cellpose_does_not_RESUME_from_the_standard_model(cellpose, monkeypatch):
+    import types
+
+    import train_worker_cellpose as worker
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: False)),
+    )
+    sid = training.new_session_id()
+    training.write_status(sid, status="TRAINING", backend="cellpose")
+    training.write_training_params(
+        sid,
+        {
+            "model_type": "cpsam",
+            "n_epochs": 1,
+            "learning_rate": 1e-5,
+            "train_images": ["a"],
+            "train_labels": ["b"],
+            "val_images": [],
+            "val_labels": [],
+            "checkpoint_path": str(training.session_dir(sid) / "gone"),
+        },
+    )
+    with pytest.raises(FileNotFoundError):
+        worker.main(sid)
+    st = training.read_status(sid)
+    assert st["status"] == "FAILED" and "not on the disk" in st["message"]
