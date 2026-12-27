@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import subprocess
 import sys
 import types
 import urllib.error
+from pathlib import Path
 
 import pytest
 
@@ -92,7 +95,7 @@ def test_a_site_that_is_busy_is_asked_a_second_time(site):
     assert (site.folder / NAME).read_bytes() == BYTES
 
 
-@pytest.mark.parametrize("wrong", [b"x" * len(BYTES), BYTES[:-1]])
+@pytest.mark.parametrize("wrong", [b"x" * len(BYTES), BYTES + b"x"])
 def test_WRONG_bytes_are_never_put_there(site, wrong):
     site.answers = {HF: wrong}
     with pytest.raises(cw.BaseWeightsUnavailable, match="pinned"):
@@ -109,6 +112,47 @@ def test_the_error_says_WHO_refused_and_what_helps(site):
     assert f"{HF} answered 429 (Too Many Requests)" in text and NAME in text
     assert "Choose another model" in text and "operator" in text
     assert site.asked == [HF, HF]
+
+
+def test_a_download_that_BREAKS_OFF_is_tried_again(site):
+    site.answers = {HF: [BYTES[:300], BYTES]}
+    cw.ensure(NAME)
+    assert site.asked == [HF, HF] and len(site.slept) == 1
+    assert (site.folder / NAME).read_bytes() == BYTES
+    (site.folder / NAME).unlink()
+    site.answers = {HF: BYTES[:300]}
+    with pytest.raises(cw.BaseWeightsUnavailable) as e:
+        cw.ensure(NAME)
+    assert f"broke off after 300 of {len(BYTES)} bytes" in str(e.value)
+    assert "mirror" not in str(e.value) and list(site.folder.iterdir()) == []
+
+
+def test_the_module_does_not_import_bioengine_in_a_NEW_process(tmp_path):
+    """The training subprocess imports it. There, `import bioengine` takes the process for
+    a new replica and can replace the app's source folder while the app runs."""
+    (tmp_path / "cellpose").mkdir()
+    (tmp_path / "cellpose" / "__init__.py").write_text("")
+    models = tmp_path / "models"
+    models.mkdir()
+    (tmp_path / "cellpose" / "models.py").write_text(f"MODEL_DIR = {str(models)!r}")
+    code = f"""
+import sys, io
+sys.path[:0] = [{str(tmp_path)!r}, {str(Path(cw.__file__).parent)!r}]
+import hashlib, cellpose_weights as cw
+digest = hashlib.sha256(b"abc").hexdigest()
+cw.PINS["cpdino"] = (None, digest, 3)
+cw.urllib.request.urlopen = lambda *a, **k: io.BytesIO(b"abc")
+assert "huggingface.co" in cw.ensure("cpdino")   # fetched
+assert cw.ensure("cpdino") is None               # here
+assert cw.status("cpdino")["cached"]
+print([m for m in sys.modules if m.split(".")[0] == "bioengine"])
+"""
+    env = {**os.environ, "BIOENGINE_APP_DIR": str(tmp_path / "app")}
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "[]"
 
 
 @pytest.mark.parametrize("other_error", [_http(404, "Not Found"), _http(403, "No")])
@@ -129,6 +173,16 @@ def test_the_pause_is_the_one_asked_for_but_not_an_hour(asked, pause):
 def test_a_name_that_is_not_Cellposes_is_left_alone(site):
     cw.ensure("/some/checkpoint.pt")
     assert site.asked == []
+
+
+def test_one_bad_moment_does_not_refuse_a_training(site):
+    site.answers = {HF: [_http(429, **{"Retry-After": "60"}), b"x"]}
+    assert cw.status(NAME)["reachable"] is True
+    assert site.slept == [cw.PROBE_PAUSE_S], "not the minute it asked for"
+    longest = cw.TRIES * cw.PROBE_TIMEOUT_S + cw.PROBE_PAUSE_S
+    import entry
+
+    assert longest < entry.BASE_CHECKPOINT_PREFLIGHT_TIMEOUT_S
 
 
 def test_the_status_asks_for_one_byte_only(site):
@@ -227,20 +281,24 @@ async def test_the_runtime_names_the_models_it_cannot_get(runtime, monkeypatch):
     missing = runtime.base_weights_missing()
     assert list(missing) == [NAME] and "answered 429" in missing[NAME]
     assert len(asked) == len(trainers.CELLPOSE.model_types), "remembered"
-    # An old answer is given at once, and a new look starts beside it.
-    runtime._weights_looked_at = 1.0
+    # An old answer is given at once, and a new look starts beside it. A bad answer is
+    # old after a minute, a good one after ten.
+    assert runtime.WEIGHTS_MISSING_TTL_S < runtime.WEIGHTS_REPORT_TTL_S
+    runtime._weights_looked_at -= runtime.WEIGHTS_MISSING_TTL_S + 1
     first = runtime._weights_look
     assert runtime.base_weights_missing() == missing
     assert runtime._weights_look is not first
     await runtime._weights_look
     assert len(asked) == 2 * len(trainers.CELLPOSE.model_types)
+    runtime._weights_missing = {}
+    runtime._weights_looked_at -= runtime.WEIGHTS_MISSING_TTL_S + 1
+    look = runtime._weights_look
+    assert runtime.base_weights_missing() == {} and runtime._weights_look is look
 
 
 def test_the_training_worker_puts_them_there_too():
-    from pathlib import Path
-
     source = Path(cw.__file__).with_name("train_worker_cellpose.py").read_text()
-    put = source.index("cellpose_weights.ensure(base)")
+    put = source.index("= cellpose_weights.ensure(base)")
     assert put < source.index("pretrained_model=base)")
 
 

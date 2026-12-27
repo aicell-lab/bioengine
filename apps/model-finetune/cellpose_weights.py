@@ -8,6 +8,10 @@ in place BEFORE Cellpose looks for it, so its own download never runs for these 
 There is no copy of ours to fall back to: `cpdino` and `cpdino-vitb` are derived from
 DINOv3, whose licence has terms for passing them on. Where a site is refused, its operator
 puts the file into the folder by hand.
+
+NO `import bioengine` here, nor in anything imported here: the training subprocess uses this
+module, and in a process of the app that import can replace the app's source folder while the
+app runs (its start-up hook takes the process for a new replica).
 """
 
 import time
@@ -45,6 +49,8 @@ TRIES = 2
 #: The longest pause between two tries, whatever the server asks for.
 MAX_PAUSE_S = 15.0
 PROBE_TIMEOUT_S = 3.0
+#: The question before a training has 12 seconds: two probes and this pause fit in.
+PROBE_PAUSE_S = 3.0
 
 
 class BaseWeightsUnavailable(RuntimeError):
@@ -75,6 +81,23 @@ def _why(url: str, error: BaseException) -> str:
     return f"{_host(url)}: {type(error).__name__}: {reason}"
 
 
+class _Whole:
+    """The body of a download, which must not end early. ``HTTPResponse.read`` gives a
+    short file without an error, and that is worth a second try; wrong bytes are not."""
+
+    def __init__(self, body: Any, size: int):
+        self.body, self.size, self.got = body, size, 0
+
+    def read(self, n: int) -> bytes:
+        chunk = self.body.read(n)
+        self.got += len(chunk)
+        if not chunk and self.got < self.size:
+            raise OSError(
+                f"the download broke off after {self.got} of {self.size} bytes"
+            )
+        return chunk
+
+
 def _pause(error: BaseException) -> Optional[float]:
     """Seconds to the next try, or None if another try cannot help."""
     if isinstance(error, bcm.MirrorVerificationError):
@@ -90,22 +113,19 @@ def _pause(error: BaseException) -> Optional[float]:
     return 2.0
 
 
-def ensure(name: str) -> None:
+def ensure(name: str) -> Optional[str]:
     """Put the weights *name* where Cellpose looks for them. Blocking. A name that is not
-    one of Cellpose's own is left alone."""
-    import bioengine
-
+    one of Cellpose's own is left alone. Returns a line for the log if it fetched them.
+    """
     if name not in PINS or here(name):
-        return
+        return None
     url = ORIGIN.format(name=name)
     for attempt in range(TRIES):
         try:
             with urllib.request.urlopen(url, timeout=60) as body:
-                bcm.install_verified(str(folder()), name, body, pins=PINS)
-            bioengine.logger.info(
-                f"Cellpose weights '{name}' fetched from {_host(url)} and checked"
-            )
-            return
+                whole = _Whole(body, PINS[name][2])
+                bcm.install_verified(str(folder()), name, whole, pins=PINS)
+            return f"Cellpose weights '{name}' fetched from {_host(url)} and checked"
         except Exception as error:
             pause = _pause(error)
             if pause is None or attempt == TRIES - 1:
@@ -118,13 +138,20 @@ def ensure(name: str) -> None:
 
 
 def _refuses(url: str) -> Optional[str]:
-    """Why *url* cannot be fetched from here, or None. Asks for one byte."""
-    try:
-        request = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
-        urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_S).close()
-        return None
-    except Exception as error:
-        return _why(url, error)
+    """Why *url* cannot be fetched from here, or None. Asks for one byte, and a second time
+    where `ensure` would: one slow answer must not refuse a training."""
+    request = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+    for attempt in range(TRIES):
+        try:
+            urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_S).close()
+            return None
+        except Exception as error:
+            why, pause = _why(url, error), _pause(error)
+        if pause is None:
+            break
+        if attempt < TRIES - 1:
+            time.sleep(min(pause, PROBE_PAUSE_S))
+    return why
 
 
 def status(name: str) -> Dict[str, Any]:
