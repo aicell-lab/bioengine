@@ -528,7 +528,7 @@ Model Runner runs programs that other people have written: the code of a model, 
 
 - **Running or testing a model:** it reads the model and its software, and writes only into a folder of its own. It has no network connection.
 - **Installing a model's packages:** it writes only into the new environment and a temporary folder. It may use https.
-- **Limits:** one hour for a test, an inference or a step of an installation, three quarters of the server's memory, and 8 GB of results for one inference.
+- **Limits:** one hour for a test, an inference or a step of an installation, three quarters of the container's memory, and 8 GB of results for one inference. A model is also stopped when the whole container is almost full.
 
 **The server needs:**
 
@@ -551,6 +551,8 @@ application_env_vars={"*": {"MODELS_WITHOUT_LIMITS": "affable-shark,powerful-chi
 ```
 
 These models then run with all rights of the server. `*` stands for all models: use it only where every model comes from you.
+
+**One thing remains possible:** a package that is being installed could take away the right to run the server's own conda or Python, where these belong to the same user. It cannot change what is in them. Installing conda again repairs it.
 
 **A model cannot download files while it runs.** Name each file in the model's description (`rdf.yaml`) with its https address, and its `sha256` so that a wrong file is noticed. Model Runner then fetches it before the model starts.
 
