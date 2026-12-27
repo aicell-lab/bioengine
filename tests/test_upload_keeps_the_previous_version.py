@@ -69,6 +69,7 @@ class _Hypha:
         self.unreadable = set()  # (version, path) whose GET fails
         self.on_commit = None
         self.fail_put = set()
+        self.put_calls = []
 
     # -- the surface the uploader calls
     async def read(self, artifact_id=None, **kw):
@@ -100,6 +101,11 @@ class _Hypha:
         return [_Entry(entry) for entry in page]
 
     async def put_file(self, artifact_id=None, file_path=None, **kw):
+        self.put_calls.append(file_path)
+        if isinstance(file_path, list):  # One bad name, and there is no answer at all.
+            if set(file_path) & set(self.fail_put):
+                raise RuntimeError("upload stream reset")
+            return {path: f"mem://stage/{path}" for path in file_path}
         if file_path in self.fail_put:
             raise RuntimeError("upload stream reset")
         return f"mem://stage/{file_path}"
@@ -457,3 +463,58 @@ def test_an_http_error_is_told_without_its_signed_url() -> None:
 
     assert "X-Amz-Signature" in str(raised.value)  # what it would have shown
     assert artifact_utils._error_text(raised.value) == "HTTP 404"
+
+
+@pytest.mark.asyncio
+async def test_many_files_need_only_a_few_calls(published) -> None:
+    """Each call costs the server about a second of CPU, whatever it asks for."""
+    files = {f"data/{n}.txt": f"content {n}" for n in range(230)}
+    await _upload(published, "1.1.0", **files)
+
+    assert [len(call) for call in published.put_calls] == [100, 100, 31]
+    stored = published.versions["1.1.0"]
+    assert {name: stored[name].decode() for name in files} == files
+    assert set(stored) == {"manifest.yaml", *files}
+
+
+@pytest.mark.asyncio
+async def test_a_url_is_not_asked_for_long_before_its_file_is_sent(
+    published, monkeypatch
+) -> None:
+    monkeypatch.setattr("bioengine.utils.artifact_utils._BYTES_PER_PART", 1000)
+    sizes = {"a": 700, "b": 400, "c": 5000, "d": 1, "e": 1}
+    await _upload(published, "1.1.0", **{name: "x" * n for name, n in sizes.items()})
+
+    parts = [["manifest.yaml", "a"], ["b"], ["c"], ["d", "e"]]
+    assert published.put_calls == parts
+    assert len(published.versions["1.1.0"]["c"]) == 5000
+
+
+@pytest.mark.asyncio
+async def test_the_file_that_is_refused_is_still_named(published) -> None:
+    published.fail_put = {"bad.txt"}
+    with pytest.raises(RuntimeError) as raised:
+        await _upload(published, "1.1.0", **{"good.txt": "1", "bad.txt": "2"})
+
+    assert "Failed to upload 1 file(s)" in str(raised.value)
+    assert "Failed to get upload URL for 'bad.txt'" in str(raised.value)
+    assert "good.txt" not in str(raised.value)
+    assert "1.1.0" not in published.versions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["mem://stage/one-url", {"manifest.yaml": None}])
+async def test_a_server_without_this_form_is_asked_for_each_file(
+    published, monkeypatch, answer
+) -> None:
+    one = published.put_file
+
+    async def put_file(artifact_id=None, file_path=None, **kw):
+        if isinstance(file_path, list):
+            return answer
+        return await one(artifact_id, file_path)
+
+    monkeypatch.setattr(published, "put_file", put_file)
+    await _upload(published, "1.1.0", **{"app.py": "one", "url": "two"})
+    assert published.put_calls == ["manifest.yaml", "app.py", "url"]
+    assert published.versions["1.1.0"]["app.py"] == b"one"

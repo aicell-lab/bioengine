@@ -113,6 +113,8 @@ class _FakeArtifactManager:
         return [{"name": n, "type": "file", "size": 1} for n in names]
 
     async def put_file(self, artifact_id=None, file_path=None, **kw):
+        if isinstance(file_path, list):
+            return {path: await self.put_file(artifact_id, path) for path in file_path}
         self.put_files.append(file_path)
         return f"https://upload.example/{file_path}"
 
