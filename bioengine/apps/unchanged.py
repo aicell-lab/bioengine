@@ -21,10 +21,17 @@ from typing import Any, Dict, List, Optional, Tuple
 import ray
 
 from bioengine import __version__
+from bioengine._app.mixin import OF_THE_FRAMEWORK
 from bioengine.utils import is_secret_env_var
 
 # For the tokens of an application, and for that of its proxy, which the worker renews.
 TOKEN_RENEW_AFTER_FRACTION = 2 / 3
+
+#: Life of the two tokens that the worker makes for each application and renews while it
+#: runs: that of its proxy and that for its source. A worker may be down for a third of
+#: it before the first one ends.
+#: An open connection to Hypha does not need its token any more, only a new one does.
+RENEWED_TOKEN_LIFE_S = 12 * 3600
 
 
 # Beside the names with an underscore in front, which BioEngine keeps secret itself.
@@ -75,14 +82,14 @@ def framework_id(package_uri: str) -> str:
     return f"{__version__} {package_uri} ray-{ray.__version__}"
 
 
-def token_dates(
-    token: Optional[str], other_tokens_end: float
-) -> Optional[Tuple[float, float]]:
-    """When the tokens of an application have to be renewed, and when the first ends.
+def token_dates(token: Optional[str]) -> Optional[Tuple[float, float]]:
+    """When the Hypha token of an application has to be renewed, and when it ends.
+
+    Only a new deployment can renew it. The tokens that the worker renews while the
+    application runs do not count.
 
     Args:
         token: Its Hypha token, read without checking the signature
-        other_tokens_end: When those end that are made now, at the deployment
 
     Returns:
         None if the token does not say when it was issued and when it ends
@@ -92,16 +99,10 @@ def token_dates(
         claims = json.loads(
             base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
         )
-        lives = [
-            (float(claims["iat"]), float(claims["exp"])),
-            (time.time(), other_tokens_end),
-        ]
+        issued, ends = float(claims["iat"]), float(claims["exp"])
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         return None
-    renewals = [
-        issued + (ends - issued) * TOKEN_RENEW_AFTER_FRACTION for issued, ends in lives
-    ]
-    return min(renewals), min(ends for _, ends in lives)
+    return issued + (ends - issued) * TOKEN_RENEW_AFTER_FRACTION, ends
 
 
 def token_renewal_is_due(dates: Any, now: Optional[float] = None) -> bool:
@@ -144,7 +145,8 @@ def secrets_of(app: Any, runs_as: str) -> Dict[str, str]:
     is not among them, since each worker makes a new one.
     """
     found = dict(app.replica_secret_env_vars)
-    found.pop("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN", None)  # New with each build.
+    for name in OF_THE_FRAMEWORK:  # New with each build.
+        found.pop(name, None)
     if runs_as == "worker":
         found.pop("HYPHA_TOKEN", None)
     for variables in app.metadata["application_env_vars"].values():

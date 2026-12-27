@@ -436,6 +436,17 @@ def _ensure_home_under_app_dir(app_dir: Path, logger: logging.Logger) -> None:
         logger.error("BioEngine: could NOT repair %s. %s.", var, detail)
 
 
+#: The token with which the proxy of an app connects to Hypha.
+PROXY_TOKEN_KEY = "BIOENGINE_PROXY_SERVICE_TOKEN"
+
+#: The proxy actor of each version of the worker is named with this and the version.
+PROXY_ACTOR_NAME_PREFIX = "BIOENGINE_PROXY_ACTOR_"
+
+#: Renewed by the worker, and not for the environment of an app. The first one is fetched
+#: by ``replica_init``, the second one by ``ProxyDeployment``.
+OF_THE_FRAMEWORK = ("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN", PROXY_TOKEN_KEY)
+
+
 def _install_secret_env_vars(instance: Any, logger: logging.Logger) -> None:
     """Put the app's deploy-time secrets into this replica's environment.
 
@@ -489,8 +500,8 @@ def _install_secret_env_vars(instance: Any, logger: logging.Logger) -> None:
             f"'{application_id}' to store them again."
         )
 
-    # ``replica_init`` fetches this one itself, for the download only.
-    secret_env_vars.pop("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN", None)
+    for name in OF_THE_FRAMEWORK:
+        secret_env_vars.pop(name, None)
     os.environ.update(secret_env_vars)
     # Names only, never values: replica logs are readable through
     # get_app_status.

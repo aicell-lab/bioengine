@@ -17,6 +17,7 @@ import ray
 from ray import serve
 
 import bioengine
+from bioengine._app.mixin import PROXY_ACTOR_NAME_PREFIX
 from bioengine.cluster._ray_compat import RAY_PROCESSES, psutil
 from bioengine.cluster.head_preference import HEAD_LABEL_ARG
 from bioengine.cluster.job_memory import ray_memory_of_job
@@ -371,7 +372,7 @@ class RayCluster:
         _safe_version = re.sub(
             r"[^a-zA-Z0-9_]", "_", bioengine.__version__ or "unknown"
         )
-        self.proxy_actor_name = f"BIOENGINE_PROXY_ACTOR_{_safe_version}"
+        self.proxy_actor_name = f"{PROXY_ACTOR_NAME_PREFIX}{_safe_version}"
         self.cluster_status_history = OrderedDict()
         self.max_status_history_length = 100
         self.is_ready = asyncio.Event()
