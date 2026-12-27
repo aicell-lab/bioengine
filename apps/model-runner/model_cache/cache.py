@@ -1227,7 +1227,7 @@ class ModelCache:
 
         ``cache`` is one of ``"skip"`` (force a complete re-download),
         ``"check"`` (verify the cached files against upstream and update the
-        stale ones — the default), or ``"reuse"`` (trust an existing local
+        stale ones, at most once a minute for a published model — the default), or ``"reuse"`` (trust an existing local
         package as-is, with no freshness round-trip; download only if absent).
 
         ``stage`` asks for the author's draft, which is kept apart from the
@@ -1240,7 +1240,7 @@ class ModelCache:
 
         # Before the look: what changes while we look counts as changed after it.
         now = monotonic()
-        if cache == "check" and not allow_unpublished:
+        if cache != "skip" and not allow_unpublished:
             if folder := await asyncio.to_thread(self.fresh_copy, model_id):
                 return BioimageioPackage(
                     package_path=folder,

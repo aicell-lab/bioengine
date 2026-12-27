@@ -24,13 +24,14 @@ _RDF = b"{format_version: 0.4.10, inputs: [], outputs: []}"
 def service(tmp_path, monkeypatch):
     """The real service in front of a zoo that writes down what it is asked."""
     zoo = types.SimpleNamespace(asked=[], files={"rdf.yaml": (_RDF, 1.0)}, now=1000.0)
-    zoo.status = "published"
+    zoo.status, zoo.slow = "published", 0
 
     def answer(request):
         path = request.url.path.removeprefix("/bioimage-io/artifacts/")
-        if path.startswith("test-report"):
+        if path.startswith("test-report"):  # kept for 300 s, not part of this
             return httpx.Response(404, json={"detail": "not found"})
         zoo.asked.append(path)
+        zoo.now += zoo.slow
         if path == "m":
             return httpx.Response(200, json={"manifest": {"status": zoo.status}})
         name = path.removeprefix("m/files/")
@@ -60,10 +61,11 @@ def service(tmp_path, monkeypatch):
         inst._infer_jobs, inst._test_jobs, inst._inference_check_memo = {}, {}, {}
         inst._inference_dir = tmp_path / "requests"
         inst._inference_dir.mkdir()
-        inst.ran = []
+        inst.ran, inst.versions = [], []
 
-        async def run(rdf_path, **_):
+        async def run(rdf_path, remote_modified, **_):
             inst.ran.append(Path(rdf_path).read_bytes())
+            inst.versions.append(remote_modified)
 
         inst._dispatch_predict = run
 
@@ -99,6 +101,9 @@ def test_the_second_image_asks_nothing(service):
         assert state == "completed" and "m" in asked and "m/files/" in asked
         for _ in range(3):
             assert await infer() == ("completed", [])
+        assert await infer(cache="reuse") == ("completed", [])
+        # The GPU part knows by this number that it has the model already.
+        assert inst.versions == [1.0] * 5
 
     service.play(steps)
 
@@ -196,5 +201,72 @@ def test_the_cache_itself_fetches_everything_when_told_to(service):
         service.asked.clear()
         async with await inst.model_cache.get_model_package("m", False, False, "skip"):
             assert service.asked == ["m", "m/files/", "m/files/rdf.yaml"]
+
+    service.play(steps)
+
+
+def test_a_test_always_looks(service):
+    """Publish, then test: the report has to be about the new version."""
+
+    async def steps(infer, inst):
+        await infer()
+        new = _RDF + b" # new"
+        service.files = {"rdf.yaml": (new, 2.0)}
+        async with await inst.model_cache.get_model_package("m", False, True) as p:
+            assert p.package_path.joinpath("rdf.yaml").read_bytes() == new
+
+    service.play(steps)
+
+
+def test_the_minute_starts_before_the_look(service):
+    """What changes while the zoo answers slowly is not seen by that look."""
+
+    async def steps(infer, inst):
+        service.slow = 10
+        async with await inst.model_cache.get_model_package("m", False, False):
+            assert service.now > 1000
+        service.slow, service.now = 0, 1061.0
+        service.asked.clear()
+        async with await inst.model_cache.get_model_package("m", False, False):
+            assert "m/files/" in service.asked
+
+    service.play(steps)
+
+
+def test_a_failed_renewal_is_not_forgotten(service):
+    """The look before it does not count any more."""
+
+    async def steps(infer, inst):
+        await infer()
+        service.status = "request-review"
+        with pytest.raises(Exception):
+            await inst.model_cache.get_model_package("m", False, False, "skip")
+        with pytest.raises(Exception):
+            await inst.model_cache.get_model_package("m", False, False)
+
+    service.play(steps)
+
+
+def test_the_description_is_the_one_that_the_run_uses(service):
+    """A model may still carry its description under the old name as well."""
+
+    async def steps(infer, inst):
+        new = _RDF.replace(b"0.4.10", b"0.5.4")
+        service.files["bioimageio.yaml"] = (new, 1.0)
+        await infer()
+        rdf = await inst._rdf_for_preflight("m")
+        assert rdf["format_version"] == "0.5.4" and inst.ran == [new]
+
+    service.play(steps)
+
+
+@pytest.mark.parametrize("damaged", [b"{", b"\xff", b"", b"- 1"])
+def test_a_damaged_description_here_is_asked_for(service, tmp_path, damaged):
+    async def steps(infer, inst):
+        await infer()
+        (tmp_path / "models" / "m" / "rdf.yaml").write_bytes(damaged)
+        service.asked.clear()
+        assert (await inst._read_rdf_for_preflight("m"))[1] is None
+        assert "m/files/rdf.yaml" in service.asked
 
     service.play(steps)

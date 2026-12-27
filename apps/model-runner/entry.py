@@ -140,16 +140,14 @@ def _read_pip(name: str) -> List[str]:
 # How long the pre-queue RDF read may take before it is abandoned.
 #
 # Round-1 review of #1074 and #1103 independently raised the same cost: this read
-# goes through ``model_cache._get_url_with_retry`` on EVERY submit, so a slow
-# Hypha adds its whole retry budget to every call — including the hot path for a
-# model already warm, and including ``cache='reuse'``, which promises no
-# freshness round-trip.
+# goes through ``model_cache._get_url_with_retry``, so a slow Hypha would add its
+# whole retry budget to the call.
 #
-# Bounded rather than cached DELIBERATELY. A per-model cache would have to decide
-# when a newly published version invalidates it, and getting that wrong makes the
-# pre-check answer about the wrong model. A bound cannot be wrong: the check is
-# an optimisation over failing later, so abandoning it costs only the early
-# refusal, and the run proceeds exactly as it did before.
+# The description comes from the copy here when the model was looked at within the
+# last minute (``ModelCache.fresh_copy``): the run then uses that same copy, so the
+# pre-check and the run are about the same version. Otherwise it is asked for, and
+# that is bounded: the check is an optimisation over failing later, so abandoning
+# it costs only the early refusal, and the run proceeds as it would without it.
 _PREFLIGHT_RDF_TIMEOUT_S = 5.0
 
 # One retry, deliberately SHORTER than the first attempt.
@@ -3903,9 +3901,10 @@ class EntryDeployment:
         ),
         cache: Literal["skip", "check", "reuse"] = Field(
             "check",
-            description="Model-cache policy (same meaning on ``infer``): "
+            description="Model-cache policy: "
             "'check' (default) verifies the cached package "
-            "against upstream and re-downloads if stale, also re-checking "
+            "against upstream on every test (``infer`` does so once a minute) "
+            "and re-downloads if stale, also re-checking "
             "cached test-report currency; 'skip' forces a complete re-download "
             "and bypasses cached test results; 'reuse' trusts the local cache "
             "as-is with no freshness round-trip. A cached report that records a "
@@ -5004,12 +5003,17 @@ class EntryDeployment:
         def read() -> Any:
             folder = self.model_cache.fresh_copy(model_id.rsplit("/", 1)[-1])
             for name in ("bioimageio.yaml", "rdf.yaml") if folder else ():
-                with contextlib.suppress(FileNotFoundError):
-                    return yaml.safe_load((folder / name).read_text(encoding="utf-8"))
+                if (folder / name).is_file():
+                    # What cannot be read here is asked for instead.
+                    with contextlib.suppress(OSError, ValueError, yaml.YAMLError):
+                        return yaml.safe_load((folder / name).read_text("utf-8"))
+                    break
             return None
 
         rdf = await asyncio.to_thread(read)
-        return rdf or await self.get_model_rdf(model_id=model_id)
+        if isinstance(rdf, dict):
+            return rdf
+        return await self.get_model_rdf(model_id=model_id)
 
     async def _read_rdf_for_preflight(self, model_id: str) -> tuple:
         """Read the RDF the two ``infer`` pre-checks share. Returns
@@ -5348,10 +5352,13 @@ class EntryDeployment:
         ),
         cache: Literal["skip", "check", "reuse"] = Field(
             "check",
-            description="Model-cache policy (same meaning on ``test``): "
-            "'check' (default) verifies the cached package "
-            "against upstream and re-downloads if stale, re-checking a warm "
-            "model too; 'skip' forces a complete re-download and reload even if "
+            description="Model-cache policy: "
+            "'check' (default) verifies the cached package against upstream, "
+            "a warm model too, and re-downloads if stale, but at most once a "
+            "minute for each model: for up to one minute after a new version is "
+            "published the answer may still come from the version before. Use "
+            "'skip' to be sure of the newest version (``test`` always looks). "
+            "'skip' forces a complete re-download and reload even if "
             "the model is warm; 'reuse' trusts the local cache and any warm "
             "model as-is with no freshness round-trip.",
         ),
