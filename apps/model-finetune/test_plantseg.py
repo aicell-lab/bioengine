@@ -119,6 +119,36 @@ def test_given_validation_volumes_are_used_as_given(run):
         assert np.array_equal(f["raw"], b[0])
 
 
+def test_the_brightness_goes_WITH_ITS_VOLUME(run):
+    pairs = [cells(seed=i) for i in range(4)]
+    stated = [[float(i), 1.0 + i] for i in range(4)]
+    data = training.materialize_volumes(SID, pairs, None, 0.25, None, stated)
+    files = data["val_images"] + data["train_images"]
+    assert len(data["val_images"]) == 1 and len(files) == 4
+    for file, (raw, _), pair in zip(files, pairs, stated):
+        with np.load(file) as f:
+            assert np.array_equal(f["raw"], raw) and f["brightness"].tolist() == pair
+
+
+@pytest.mark.parametrize(
+    "train, val, n_val, why",
+    [
+        ([[0, 1]], None, 0, "1 brightness pairs for 2"),
+        ([[0, 1], [0, 0]], None, 0, "deviation above 0"),
+        ([[0, 1], [0]], None, 0, "deviation above 0"),
+        ([[0, 1], [float("nan"), 1]], None, 0, "deviation above 0"),
+        ([[0, 1], [0, 1]], None, 1, "or neither"),
+        (None, [[0, 1]], 1, "or neither"),
+        (None, [[0, 1]], 0, "without val_images"),
+    ],
+)
+def test_a_brightness_that_CANNOT_BE_MEANT_is_refused(run, train, val, n_val, why):
+    with pytest.raises(plantseg3d.NotAVolume, match=why):
+        training.materialize_volumes(
+            SID, [cells(), cells(seed=1)], [cells(seed=2)] * n_val, 0, None, train, val
+        )
+
+
 def test_the_patch_fits_the_SMALLEST_volume_and_the_network(run):
     small, large = cells((20, 70, 90)), cells((40, 99, 99))
     data = training.materialize_volumes(SID, [large], [small], 0.0)
@@ -398,6 +428,32 @@ def test_training_patches_VARY_with_their_labels_and_check_patches_do_not(tmp_pa
     for raw, walls in varied + fixed:
         # The walls are the bright voxels, so they must have moved together.
         assert raw[walls > 0].mean() > raw[walls == 0].mean() + 0.5
+
+
+@needs_plantseg
+@pytest.mark.parametrize("augment", [True, False])
+def test_a_BOX_is_scaled_like_the_volume_it_was_cut_from(run, augment):
+    """What the network sees in training is what it sees when it segments the whole."""
+    box, label = cells()
+    whole = np.zeros((60, *box.shape[1:]), "float32")  # mostly empty
+    whole[: len(box)] = box
+    given = [[float(whole.mean()), float(whole.std())]]
+    patch = (24, 64, 64)
+
+    def seen(brightness):
+        data = training.materialize_volumes(
+            SID, [(box, label)], None, 0, patch, brightness
+        )
+        for old in Path(data["train_images"][0]).parent.glob("*.h5"):
+            old.unlink()
+        (found,) = plantseg3d._patches(data["train_images"], patch, augment)
+        steps = found.raw_transform.transforms
+        return steps[0].mean, steps[0].std, data["brightness_basis"]
+
+    assert seen(given) == (*given[0], "given")
+    mean, std, basis = seen(None)
+    assert np.allclose((mean, std), (box.mean(), box.std()), rtol=1e-3)
+    assert basis != "given" and not np.isclose(mean, given[0][0], rtol=0.1)
 
 
 @needs_plantseg

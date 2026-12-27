@@ -3449,6 +3449,8 @@ def materialize_volumes(
     val: Optional[List[Tuple[np.ndarray, np.ndarray]]],
     val_fraction: float,
     patch_shape_3d: Optional[Sequence[int]] = None,
+    train_brightness: Optional[Sequence[Sequence[float]]] = None,
+    val_brightness: Optional[Sequence[Sequence[float]]] = None,
 ) -> Dict[str, Any]:
     """Write (volume, instance labels) to one ``.npz`` file per volume, ``raw`` and
     ``label``, axes (Z, Y, X): the 3D counterpart of :func:`materialize_pairs`. Not
@@ -3459,11 +3461,19 @@ def materialize_volumes(
     weights; ``no_validation_data`` says so.
 
     The patch is fitted to the smallest volume, as an image crop is in 2D.
+
+    *train_brightness* and *val_brightness* hold (mean, standard deviation) of the
+    whole volume each one was cut from. A segmentation scales a volume by its own two
+    numbers; a box around some cells has others than the volume it comes from.
     """
     import plantseg3d
 
-    def checked(pairs, split):
+    def checked(pairs, split, brightness):
         out = []
+        if brightness is not None and len(brightness) != len(pairs):
+            raise plantseg3d.NotAVolume(
+                f"{len(brightness)} brightness pairs for {len(pairs)} {split} volumes"
+            )
         for i, (volume, label) in enumerate(pairs):
             what = f"{split} volume {i}"
             raw = plantseg3d.as_volume(volume, what)
@@ -3490,32 +3500,48 @@ def materialize_volumes(
                 raise plantseg3d.NotAVolume(
                     f"the labels of {what} hold one value only, so no boundary to learn"
                 )
-            out.append((raw, lab.astype("uint32")))
+            stated = None
+            if brightness is not None:
+                stated = [float(x) for x in brightness[i]]
+                if len(stated) != 2 or not np.isfinite(stated).all() or stated[1] <= 0:
+                    raise plantseg3d.NotAVolume(
+                        f"the brightness of {what} must be [mean, standard deviation] "
+                        f"with a deviation above 0, not {list(brightness[i])}"
+                    )
+            out.append((raw, lab.astype("uint32"), stated))
         return out
 
-    train = checked(train, "training")
-    val = checked(val, "validation") if val else []
+    if val and (train_brightness is None) != (val_brightness is None):
+        raise plantseg3d.NotAVolume(
+            "give train_brightness_3d and val_brightness_3d, or neither: else the "
+            "check sees another brightness than the training"
+        )
+    if val_brightness is not None and not val:
+        raise plantseg3d.NotAVolume("val_brightness_3d without val_images")
+    train = checked(train, "training", train_brightness)
+    val = checked(val, "validation", val_brightness) if val else []
     if not train:
         raise ValueError("No training volumes.")
     if not val and len(train) > 1 and val_fraction > 0:
         n_val = min(len(train) - 1, max(1, round(len(train) * val_fraction)))
         val, train = train[:n_val], train[n_val:]
-    smallest = np.min([raw.shape for raw, _ in train + val], axis=0)
+    smallest = np.min([raw.shape for raw, _, _ in train + val], axis=0)
     patch = plantseg3d.fit_patch(smallest, patch_shape_3d or plantseg3d.PATCH)
 
     def dump(split, pairs):
         folder = session_dir(session_id) / "data" / split
         folder.mkdir(parents=True, exist_ok=True)
         files = []
-        for i, (raw, lab) in enumerate(pairs):
+        for i, (raw, lab, stated) in enumerate(pairs):
             path = folder / f"volume_{i:04d}.npz"
-            np.savez_compressed(path, raw=raw, label=lab)
+            extra = {} if stated is None else {"brightness": np.array(stated)}
+            np.savez_compressed(path, raw=raw, label=lab, **extra)
             files.append(str(path))
         return files
 
     counts = {"train": [0, 0], "val": [0, 0]}
     for split, pairs in (("train", train), ("val", val)):
-        for i, (raw, lab) in enumerate(pairs):
+        for i, (raw, lab, _) in enumerate(pairs):
             used, total = plantseg3d.count_patches(lab, patch)
             if not used:
                 raise plantseg3d.NotAVolume(
@@ -3529,7 +3555,9 @@ def materialize_volumes(
             counts[split][0] += used
             counts[split][1] += total
     repeated = any(
-        a.shape == b.shape and np.array_equal(a, b) for a, _ in train for b, _ in val
+        a.shape == b.shape and np.array_equal(a, b)
+        for a, _, _ in train
+        for b, _, _ in val
     )
 
     train_files, val_files = dump("train", train), dump("val", val)
@@ -3543,8 +3571,11 @@ def materialize_volumes(
         "validation_repeats_training": repeated,
         "n_train_patches_left_out": counts["train"][1] - counts["train"][0],
         "n_val_patches_left_out": counts["val"][1] - counts["val"][0],
-        "n_train_cells": sum(int((np.unique(lab) != 0).sum()) for _, lab in train),
-        "n_train_voxels": sum(int(raw.size) for raw, _ in train),
+        "n_train_cells": sum(int((np.unique(lab) != 0).sum()) for _, lab, _ in train),
+        "n_train_voxels": sum(int(raw.size) for raw, _, _ in train),
+        "brightness_basis": (
+            "each training volume's own" if train_brightness is None else "given"
+        ),
     }
 
 

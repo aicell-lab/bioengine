@@ -92,6 +92,7 @@ def main(session_id: str) -> None:
                 k: p[k]
                 for k in (
                     "patch_shape",
+                    "brightness_basis",
                     "n_train_patches_left_out",
                     "n_val_patches_left_out",
                     "validation_repeats_training",

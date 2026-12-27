@@ -411,7 +411,8 @@ PLANTSEG = TrainerSpec(
     ),
     builtin=True,
     features=frozenset({FEATURE_AUTOMATIC_SEGMENTATION}),
-    training_params=_COMMON_PARAMS + ("patch_shape_3d",),
+    training_params=_COMMON_PARAMS
+    + ("patch_shape_3d", "train_brightness_3d", "val_brightness_3d"),
     checkpoint_relpath="models/plantseg.pytorch",
     serve_session_model_type=True,
     local_gpu=True,
@@ -764,6 +765,8 @@ class BuiltinTrainer(Trainer):
                 val,
                 params["val_fraction"],
                 params.get("patch_shape_3d"),
+                params.get("train_brightness_3d"),
+                params.get("val_brightness_3d"),
             )
         return await asyncio.to_thread(
             training.materialize_pairs,

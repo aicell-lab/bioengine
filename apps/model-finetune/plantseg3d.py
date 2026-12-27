@@ -425,8 +425,26 @@ def _hdf5(path: Any) -> str:
         with np.load(path) as data, h5py.File(partial, "w") as f:
             f.create_dataset("raw", data=data["raw"])
             f.create_dataset("label", data=data["label"])
+            if "brightness" in data:
+                f.attrs["brightness"] = data["brightness"]
         partial.replace(out)
     return str(out)
+
+
+def _scaled_as_stated(augmenter, path: str):
+    """*augmenter*, scaling the brightness by the mean and deviation stated in the file.
+    PlantSeg takes those of the training volume itself, which for a box cut from a
+    larger volume are not those a segmentation of the larger volume uses."""
+    import h5py
+
+    with h5py.File(path, "r") as f:
+        stated = f.attrs.get("brightness")
+    if stated is None:
+        return augmenter
+    own = augmenter.raw_transform
+    mean, std = (float(x) for x in stated)
+    augmenter.raw_transform = lambda stats: own({**stats, "mean": mean, "std": std})
+    return augmenter
 
 
 def _patches(
@@ -445,9 +463,13 @@ def _patches(
         return [
             # Each volume its own sequence of changes.
             ps.HDF5Dataset(
-                _hdf5(f), _varied(1000 * seed + i) if augment else _Unchanged(), patch
+                f,
+                _scaled_as_stated(
+                    _varied(1000 * seed + i) if augment else _Unchanged(), f
+                ),
+                patch,
             )
-            for i, f in enumerate(files)
+            for i, f in enumerate(map(_hdf5, files))
         ]
     finally:
         reader["FilterSliceBuilder"] = rule

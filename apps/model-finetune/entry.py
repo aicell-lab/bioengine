@@ -3569,6 +3569,19 @@ class EntryApp:
             "GPU-memory knob. Default 80x160x160, cut to the smallest volume and to "
             "multiples of 8.",
         ),
+        train_brightness_3d: Optional[List[List[float]]] = Field(
+            None,
+            description="plantseg only, and needed when the training volumes are BOXES "
+            "cut from larger volumes: [mean, standard deviation] of the voxels of the "
+            "whole volume each one was cut from, one pair per training volume. The "
+            "network sees brightness relative to these two numbers, and at "
+            "segmentation they are those of the whole volume. Without it each training "
+            "volume is scaled by its own.",
+        ),
+        val_brightness_3d: Optional[List[List[float]]] = Field(
+            None,
+            description="The same for val_images. Give both or neither.",
+        ),
         n_epochs: int = Field(5, ge=1, description="Number of training epochs."),
         n_objects_per_batch: int = Field(
             8,
@@ -3899,6 +3912,8 @@ class EntryApp:
             patch_shape=(patch_size, patch_size),
             image_dimensions=image_dimensions,
             patch_shape_3d=patch_shape_3d,
+            train_brightness_3d=train_brightness_3d,
+            val_brightness_3d=val_brightness_3d,
             num_workers=0,
             metrics=selected_metrics,
         )

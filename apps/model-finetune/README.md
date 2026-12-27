@@ -95,6 +95,12 @@ out = await svc.infer(input_arrays=[volume3], session_id=run["session_id"],
 - **Every voxel gets a cell.** PlantSeg has no background class. The space around a tissue
   comes back as one or more large cells.
 - **Label every cell** of a training volume, or crop it to the part that is labelled.
+- **Training on boxes cut from larger volumes? Give the brightness of the whole volume**:
+  `train_brightness_3d=[[volume.mean(), volume.std()], ...]`, one pair per training volume,
+  and `val_brightness_3d` with `val_images`. The network sees brightness relative to these
+  two numbers. A box around some cells is brighter than a volume that is mostly empty, so
+  without them the network trains on a brightness it does not meet when it segments the
+  whole volume. The run says which it used (`brightness_basis`).
 - **Whole volumes are held out** for the check (`val_images`, or `val_fraction` of at
   least two volumes). With a single volume there is no check: the run keeps its last
   weights and `no_validation_data` is true.
