@@ -522,6 +522,38 @@ so vary one at a time.
 
 ---
 
+## What Model Runner needs from the server
+
+Model Runner runs programs that other people have written: the code of a model, and the packages it asks for. From version 2.11.36 on, these programs get only the rights they need.
+
+- **Running or testing a model:** it reads the model and its software, and writes only into a folder of its own. It has no network connection.
+- **Installing a model's packages:** it writes only into the new environment and a temporary folder. It may use https.
+- **Limits:** one hour for a test, an inference or a step of an installation, three quarters of the server's memory, and 8 GB of results for one inference.
+
+**The server needs:**
+
+1. Linux 5.13 or newer. For models with their own software: Linux 6.7 or newer.
+2. A 64-bit x86 processor.
+3. A container that allows Landlock, a security function of Linux. Docker 29 does. An older Docker or host system may refuse it: update it, or start the container with `--security-opt seccomp=unconfined`. That option removes Docker's own filter from the whole worker, so prefer the update.
+
+Ask the running app whether the limits hold:
+
+```python
+runner = await server.get_service("<workspace>/model-runner")
+print((await runner.get_status())["limits"])
+# {'run': 'in force', 'environment build': 'in force'}
+```
+
+Where something is missing, the value is the reason, and Model Runner refuses the models it cannot limit. If you trust some models, name them when you deploy the app:
+
+```python
+application_env_vars={"*": {"MODELS_WITHOUT_LIMITS": "affable-shark,powerful-chipmunk"}}
+```
+
+These models then run with all rights of the server. `*` stands for all models: use it only where every model comes from you.
+
+**A model cannot download files while it runs.** Name each file in the model's description (`rdf.yaml`) with its https address, and its `sha256` so that a wrong file is noticed. Model Runner then fetches it before the model starts.
+
 ## After deployment
 
 Once the worker is running, it prints its **service ID** (e.g. `ws-user-abc123/bioengine-worker`). Use this to connect from Python:
