@@ -109,13 +109,20 @@ class ModelCache:
         self,
         cache_size_in_gb: float,
         replica_id: str,
+        folder: str = "models",
     ):
-        self.cache_dir = Path.home() / "models"
+        self.cache_dir = Path.home() / folder
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache_size_bytes = int(
             cache_size_in_gb * 1024 * 1024 * 1024
         )  # Convert GB to bytes
         self.replica_id = replica_id
+        # A draft is another model than the published one of the same name: nobody
+        # has reviewed it, and it must never answer a call for the published one.
+        # So it has a cache of its own, with half the room.
+        self.drafts: Optional["ModelCache"] = None
+        if folder == "models":
+            self.drafts = ModelCache(cache_size_in_gb / 2, replica_id, "models-staged")
 
         self.per_file_download_timeout = 180.0
         download_timeout = httpx.Timeout(self.per_file_download_timeout)
@@ -846,7 +853,7 @@ class ModelCache:
         for name, meta in remote_files.items():
             if not check_newer_files:
                 files_to_download.append(meta)
-            elif name not in old_meta or meta["last_modified"] > old_meta[name]:
+            elif name not in old_meta or meta["last_modified"] != old_meta[name]:
                 files_to_download.append(meta)
 
         tasks = [
@@ -875,7 +882,7 @@ class ModelCache:
         Create or update a model package in the cache directory.
 
         Downloads all files of a model artifact from the bioimage.io workspace.
-        If files already exist, they are updated only if newer versions are available.
+        If files already exist, they are updated where the date of a file differs.
         Uses atomic operations to prevent conflicts between replicas.
         """
         import aiofiles
@@ -924,7 +931,8 @@ class ModelCache:
                 for name, remote_file in remote_files.items():
                     if (
                         name not in local_meta
-                        or remote_file["last_modified"] > local_meta[name]
+                        # Also when it is older: a change has been taken back.
+                        or remote_file["last_modified"] != local_meta[name]
                     ):
                         files_need_update = True
                         logger.info(
@@ -1200,7 +1208,14 @@ class ModelCache:
         ``"check"`` (verify the cached files against upstream and update the
         stale ones — the default), or ``"reuse"`` (trust an existing local
         package as-is, with no freshness round-trip; download only if absent).
+
+        ``stage`` asks for the author's draft, which is kept apart from the
+        published model.
         """
+        if stage and self.drafts is not None:
+            return await self.drafts.get_model_package(
+                model_id, stage, allow_unpublished, cache
+            )
 
         # Check if model is published
         if not allow_unpublished:
