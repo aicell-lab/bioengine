@@ -172,7 +172,9 @@ def declared_flags(cli) -> dict:
             if isinstance(param, click.Option):
                 if getattr(param, "hidden", False):
                     continue
-                options |= set(param.opts) | set(param.secondary_opts)
+                # Every command has `--help`; `call` declares its own.
+                flags = set(param.opts) | set(param.secondary_opts)
+                options |= flags - {"-h", "--help"}
             elif isinstance(param, click.Argument):
                 try:
                     metavar = param.make_metavar(click.Context(cmd))

@@ -79,7 +79,7 @@ The end-to-end deploy_app flow is documented step-by-step in `docs/deploy_app_fl
 
 ## Key file locations
 
-- `bioengine/cli/` — `bioengine` CLI; entry point `bioengine.cli.cli:main`
+- `bioengine/cli/` — `bioengine` CLI; entry point `bioengine.cli.start:main`
 - `bioengine/utils/artifact_utils.py` — Hypha artifact CRUD helpers
 - `bioengine/apps/manager.py` — `deploy_app`, `upload_app`, lifecycle
 - `bioengine/apps/builder.py` — `build()` constructs Ray Serve app from artifact

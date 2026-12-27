@@ -1,5 +1,6 @@
 """What an agent finds when it asks the command line about one method of a service."""
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -154,6 +155,11 @@ def test_the_list_says_what_each_method_does(ask, monkeypatch) -> None:
     [
         ("One. Two.", "One."),
         ("  Wrapped\n  line, v1.2 of it\n\nSecond.", "Wrapped line, v1.2 of it"),
+        (
+            "Start, e.g. now; gives it incl. the id. Ask.",
+            "Start, e.g. now; gives it incl. the id.",
+        ),
+        ("No full stop, e.g. this", "No full stop, e.g. this"),
         ("", ""),
         (None, ""),
     ],
@@ -209,3 +215,13 @@ def test_a_missing_package_is_named_and_how_to_get_it(tmp_path, package) -> None
 def test_the_installed_command_starts_there() -> None:
     text = (Path(__file__).parents[2] / "pyproject.toml").read_text()
     assert 'bioengine = "bioengine.cli.start:main"' in text
+
+
+def test_the_check_of_the_published_page_does_not_ask_for_help() -> None:
+    """Every command has ``--help``; the page need not name it for each."""
+    path = Path(__file__).parents[2] / "scripts" / "check_published_cli_reference.py"
+    spec = importlib.util.spec_from_file_location("check_page", path)
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    options = check.declared_flags(main)["call"]["options"]
+    assert "--help" not in options and "--list-methods" in options

@@ -50,6 +50,31 @@ def test_a_multi_line_cause_is_kept_whole():
     assert out.endswith("first line\nsecond line")
 
 
+FRAMES = "".join(f'  File "/x/export.py", line {n}, in f\n    g()\n' for n in range(9))
+RAY_HEADER = """ray.exceptions.RayTaskError(RuntimeError): \x1b[36mray::Runtime.export()
+  File "/x/runtime.py", line 1310, in export
+    raise RuntimeError(
+"""
+
+
+@pytest.mark.parametrize("ray", ["", RAY_HEADER], ids=["plain", "through_ray"])
+@pytest.mark.parametrize(
+    "message",
+    [
+        f"BioImage.IO export failed (rc=1): xport.py\n{FRAMES}KeyError: 'decoder_state'",
+        "App 'demo' failed to load:\n"
+        '  File "/x/demo.py", line 3\n    def f(:\n          ^\n'
+        "SyntaxError: invalid syntax\nFix the file and deploy again.",
+        f"The app stopped here:\n{FRAMES}".rstrip(),
+    ],
+    ids=["output_of_a_process", "syntax_error", "ends_in_a_frame"],
+)
+def test_a_cause_that_quotes_frames_is_kept_whole(message, ray):
+    text = f"{MARKER}\n{FRAMES}{ray}RuntimeError: {message}"
+    out = condense_traceback(f"Call failed: RemoteError:{text}\n{text}")
+    assert out == f"Call failed: RuntimeError: {message}"
+
+
 def test_a_message_without_a_traceback_is_untouched():
     msg = "Invalid manifest at /x/manifest.yaml:\n\nmissing required field 'entry'"
     assert condense_traceback(msg) == msg

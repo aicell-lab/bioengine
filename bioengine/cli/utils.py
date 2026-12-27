@@ -270,19 +270,20 @@ def condense_traceback(msg: str) -> str:
     exception's message on the final line of its traceback, so keeping
     everything after the *last* marker's frames keeps the cause — including a
     multi-line one — and drops every copy of the frames. Ray writes a header of its
-    own, not indented, between the marker and the frames, so the frames are what is
-    looked for.
+    own, not indented, directly before its frames; only that line is skipped,
+    because a message may itself quote frames.
     """
     if _TRACEBACK_MARKER not in msg:
         return msg
     head = msg.split("RemoteError:", 1)[0].split(_TRACEBACK_MARKER, 1)[0].rstrip()
     tail = msg.rsplit(_TRACEBACK_MARKER, 1)[1].splitlines()
-    frames = [i for i, ln in enumerate(tail) if ln.startswith('  File "')]
     start = next(
         (
             i
             for i, ln in enumerate(tail)
-            if ln.strip() and not ln[:1].isspace() and (not frames or i > frames[-1])
+            if ln.strip()
+            and not ln[:1].isspace()
+            and not ("ray::" in ln and "".join(tail[i + 1 : i + 2])[:7] == "  File ")
         ),
         None,
     )
@@ -316,10 +317,16 @@ def _type_of(schema: Dict[str, Any]) -> str:
     return f"{kind} of {_type_of(items)}" if kind == "array" and items else kind
 
 
+_ABBREVIATION = re.compile(r"\b(?:e\.g|i\.e|incl|excl|etc|vs|approx|resp|cf)\.$", re.I)
+
+
 def first_sentence(text: Optional[str]) -> str:
     """The first sentence of a description, on one line."""
     paragraph = " ".join((text or "").strip().split("\n\n")[0].split())
-    return re.split(r"(?<=[.!?])\s", paragraph, maxsplit=1)[0]
+    for end in re.finditer(r"[.!?](?=\s)", paragraph):
+        if not _ABBREVIATION.search(paragraph[: end.end()]):
+            return paragraph[: end.end()]
+    return paragraph
 
 
 def describe_method(name: str, schema: Dict[str, Any]) -> str:
