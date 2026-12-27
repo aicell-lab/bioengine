@@ -2010,8 +2010,17 @@ class RayCluster:
         try:
             # Refresh first: an unrefreshed advertisement ages out and this
             # worker's claim silently stops counting for its co-tenants.
-            self._publish_host_census(self.census_stale_after_seconds)
-            self._co_tenancy_warnings = self._check_host_co_tenancy()
+            try:
+                self._publish_host_census(self.census_stale_after_seconds)
+                self._co_tenancy_warnings = self._check_host_co_tenancy()
+                self._census_failure = None
+            except Exception as e:
+                # Not a reason to leave out the rest, scaling among it. Said once.
+                if getattr(self, "_census_failure", None) != repr(e):
+                    self._census_failure = repr(e)
+                    self.logger.warning(
+                        f"Failed to look for other workers on this computer: {e!r}"
+                    )
 
             # Get the current status of the cluster from the BioEngineProxy
             cluster_status = await self._get_cluster_state_with_reconnect()
