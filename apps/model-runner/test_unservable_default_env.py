@@ -418,11 +418,12 @@ def test_the_smoke_child_is_launched_under_that_interpreter(
 
     launched: List[list] = []
 
-    def _fake_run(cmd, **kwargs):
+    def _fake_run(program, cmd, env, read=(), timeout=None):
         launched.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, stdout="SMOKE_OK\n", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(runtime._ModelProgram, "run", _fake_run)
+    monkeypatch.setattr(runtime, "may_run", lambda model: True)
     harness = _SmokeHarness()
     result = harness._run_inference_smoke_test(str(tmp_path / "rdf.yaml"), python_env)
 

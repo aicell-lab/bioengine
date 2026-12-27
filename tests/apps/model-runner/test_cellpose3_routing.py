@@ -219,8 +219,11 @@ def test_runtime_threads_the_env_through_to_the_child():
     """The interpreter swap must reach the actual spawn, not stop at the API."""
     src = RUNTIME.read_text()
     assert "python_env: Optional[str] = None," in src
-    spawn = src[src.index("proc = subprocess.Popen(") :][:400]
-    assert "self._interpreter(python_env)" in spawn, spawn
+    spawn = src[src.index("    def _spawn_warm(") :]
+    spawn = spawn[: spawn.index("os.close(w_fd)")]
+    assert "interpreter = self._interpreter(python_env)" in spawn, spawn
+    command = "".join(spawn[spawn.index("command = [") :].split())
+    assert command.startswith('command=[interpreter,"-c",'), command
     assert "sys.executable" not in spawn, spawn
 
 

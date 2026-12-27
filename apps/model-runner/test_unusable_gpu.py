@@ -13,11 +13,13 @@ import asyncio
 import collections
 import io
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -37,8 +39,11 @@ def _probe(monkeypatch, *codes):
     """Make the probe process exit with each of ``codes`` in turn; count runs."""
     runs, left = [], list(codes)
 
+    monkeypatch.setattr(runtime, "why_rights_stay", lambda: None)
+
     def run(cmd, **kw):
-        assert cmd[1:] == ["-c", runtime._GPU_PROBE_SCRIPT]
+        assert cmd[-2:] == ["-c", runtime._GPU_PROBE_SCRIPT]
+        assert cmd[3] == str(runtime._STARTER), "with the rights of a model"
         runs.append(cmd)
         code = left.pop(0)
         if isinstance(code, Exception):
@@ -57,6 +62,12 @@ def _dead_child(r, monkeypatch, text, reply=""):
         "stdin": io.StringIO(),
         "resp": io.StringIO(reply),
         "tail": collections.deque(text.splitlines()),
+        "program": types.SimpleNamespace(
+            own=Path("own"), give=Path, take=lambda made, target: None
+        ),
+        "watch": types.SimpleNamespace(
+            begin=lambda: None, rest=lambda: None, note=lambda: ""
+        ),
     }
     r._evict_warm = lambda: evicted.append(1)
     return evicted
@@ -160,6 +171,11 @@ def test_a_replica_without_a_gpu_stays_healthy_unprobed(monkeypatch):
     assert runs == []
 
 
+@pytest.fixture(autouse=True)
+def _any_machine(monkeypatch):
+    monkeypatch.setenv("MODELS_WITHOUT_LIMITS", "*")
+
+
 # --- the load path, where every one of the 183 failures happened --------------
 
 
@@ -173,7 +189,7 @@ def test_a_child_that_dies_while_loading_condemns_the_gpu(monkeypatch, tmp_path)
     monkeypatch.setattr(runtime, "_probe_gpu", lambda: "cuInit failed")
     r = _replica()
     r._interpreter = lambda env: sys.executable
-    r._inference_child_env = lambda env: None
+    r._inference_child_env = lambda env: dict(os.environ)
     with pytest.raises(RuntimeError, match="fault of the server"):
         r._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
     assert r._gpu_unusable == "cuInit failed" and r._warm is None
@@ -209,11 +225,12 @@ def test_the_last_lines_of_a_dead_child_are_never_missed(monkeypatch, tmp_path, 
     monkeypatch.setattr(runtime, "_probe_gpu", lambda: None)
     r = _replica()
     r._interpreter = lambda env: sys.executable
-    r._inference_child_env = lambda env: None
+    r._inference_child_env = lambda env: dict(os.environ)
     with pytest.raises(RuntimeError, match="the reason"):
         r._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
         assert dies == "during a prediction"
-        r._send_predict("in", "out", "s")
+        (tmp_path / "in").mkdir()
+        r._send_predict(str(tmp_path / "in"), str(tmp_path / "out"), "s")
     assert r._warm is None
 
 

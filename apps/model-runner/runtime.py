@@ -20,16 +20,21 @@ inside method bodies (or, for prediction, inside the child process).
 import asyncio
 import concurrent.futures
 import contextlib
+import functools
 import json
 import logging
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterator, List, Literal, Optional
+from typing import Dict, Iterable, Iterator, List, Literal, Optional
 
 import bioengine
 
@@ -684,7 +689,7 @@ CUSTOM_ENV_PYDANTIC_PIN = "pydantic<2.14"
 LOCAL_BUILD_ROOT = "/tmp"
 _BUILD_DIR_PREFIX = "mr-build-"
 #: Below this the node could run full, which stops every pod on it.
-_MIN_LOCAL_FREE_GB = 15.0
+_MIN_LOCAL_FREE_GB = 30.0
 
 
 @contextlib.contextmanager
@@ -754,12 +759,404 @@ def date_back(folder: Path) -> int:
         return sum(pool.map(one, paths))
 
 
-def _run_conda(args: List[str], env: Dict[str, str]) -> "subprocess.CompletedProcess":
-    """Run a conda command. Only ``env create`` builds, so only it gets the
-    local temporary folder."""
-    build = args[1:3] == ["env", "create"]
-    with local_build_env(env) if build else contextlib.nullcontext(env) as env:
-        return subprocess.run(args, capture_output=True, text=True, env=env)
+# --- programs that run model code ------------------------------------------------
+
+_STARTER = Path(__file__).with_name("fewer_rights.py")
+
+#: More than this of a program's output or report is not read.
+_MOST_TEXT = 64 * 1024 * 1024
+
+
+#: The longest one test of a model, one inference or one step of a build may take.
+LONGEST_RUN_S = 3600.0
+
+#: Ray ends one of its own workers at 0.95.
+_ALMOST_FULL = 0.9
+
+#: More than this in the results of one inference is not taken.
+_MOST_RESULTS = 8 * 1024**3
+
+
+@functools.lru_cache(maxsize=1)
+def _most_memory() -> int:
+    """How much memory a model's program may use: three quarters of what this
+    container has, so that the model ends and not the server."""
+    sizes = [os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")]
+    for name in ("memory.max", "memory/memory.limit_in_bytes"):
+        with contextlib.suppress(OSError, ValueError):
+            sizes.append(int(Path("/sys/fs/cgroup", name).read_text()))
+    return min(sizes) * 3 // 4
+
+
+def _look_at_group(group: int) -> int:
+    """The memory all processes of a group hold. On the way, mark each as the
+    first to end when memory runs out: a program can take that mark off itself."""
+    total = 0
+    for folder in Path("/proc").iterdir():
+        if folder.name.isdigit():
+            with contextlib.suppress(OSError, IndexError, ValueError):
+                after_name = (folder / "stat").read_text().rsplit(")", 1)[1].split()
+                if int(after_name[2]) == group:
+                    (folder / "oom_score_adj").write_text("1000")
+                    status = (folder / "status").read_text()
+                    for kind in ("RssAnon:", "RssShmem:"):
+                        total += int(status.split(kind)[1].split()[0]) * 1024
+    return total
+
+
+def _share_of_memory_used(cgroup: Path = Path("/sys/fs/cgroup")) -> float:
+    """How full this container is, whoever uses it and however it is counted.
+    What the kernel can drop at any time, files it has read, does not count."""
+    for used, most, details, dropped in (
+        ("memory.current", "memory.max", "memory.stat", "inactive_file"),
+        (
+            "memory/memory.usage_in_bytes",
+            "memory/memory.limit_in_bytes",
+            "memory/memory.stat",
+            "total_inactive_file",
+        ),
+    ):
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            limit = int((cgroup / most).read_text())
+            if limit < 2**60:  # version 1 says a huge number for "no limit"
+                lines = (cgroup / details).read_text().splitlines()
+                files = int(dict(line.split() for line in lines)[dropped])
+                return (int((cgroup / used).read_text()) - files) / limit
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        lines = Path("/proc/meminfo").read_text().splitlines()
+        sizes = {line.split(":")[0]: int(line.split()[1]) for line in lines}
+        return 1 - sizes["MemAvailable"] / sizes["MemTotal"]
+    return 0.0
+
+
+class _Watch:
+    """Ends a model's program that uses too much memory or takes too long.
+
+    Also when the container is almost full, whatever the reason: a program can
+    hold memory in ways that are not counted as its own, and the kernel might
+    end the server instead of the model."""
+
+    def __init__(self, process: "subprocess.Popen", pause_s: float = 0.1):
+        self.process, self.reason, self._pause_s = process, None, pause_s
+        self.begin()
+        threading.Thread(target=self._look, daemon=True).start()
+
+    def begin(self) -> None:
+        """A new task starts: count its time from now."""
+        self._until = time.monotonic() + LONGEST_RUN_S
+
+    def rest(self) -> None:
+        """Nothing to do for now; waiting is not limited."""
+        self._until = float("inf")
+
+    def _look(self) -> None:
+        looks = 0
+        while self.process.poll() is None:
+            # Ten times a second at the container, which is one small file; once
+            # a second at every process of the group.
+            if time.monotonic() > self._until:
+                self.reason = f"it took more than {LONGEST_RUN_S / 60:.0f} minutes"
+            elif _share_of_memory_used() > _ALMOST_FULL:
+                self.reason = "the server had almost no memory left"
+            elif looks % 10 == 0 and _look_at_group(self.process.pid) > _most_memory():
+                gigabytes = _most_memory() / 1024**3
+                self.reason = f"it used more than {gigabytes:.0f} GB of memory"
+            if self.reason:
+                logger.warning(f"⚠️ Ended the program of a model: {self.reason}")
+                return end_group(self.process)
+            looks += 1
+            time.sleep(self._pause_s)
+
+    def note(self) -> str:
+        return f"\nThe model was stopped: {self.reason}." if self.reason else ""
+
+
+@functools.lru_cache(maxsize=2)
+def why_rights_stay(build: bool = False) -> Optional[str]:
+    """Why a program cannot be started with fewer rights here; ``None`` if it can."""
+    import subprocess
+
+    read = [sys.prefix, sys.base_prefix]
+    wanted = json.dumps({"read": read, "write": [], "build": build})
+    command = [sys.executable, "-I", "-S", str(_STARTER), wanted]
+    done = subprocess.run(
+        [*command, sys.executable, "-c", "pass"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if done.returncode == 0:
+        return None
+    return done.stderr.strip()[-300:] or f"exit code {done.returncode}"
+
+
+def may_run(model_id: str, build: bool = False) -> bool:
+    """Whether the program of this model, or the build of its environment, gets
+    fewer rights. Raises where that is not possible, unless the operator of the
+    server has named the model in ``MODELS_WITHOUT_LIMITS`` (``*`` for all)."""
+    problem = why_rights_stay(build)
+    if not problem:
+        return True
+    named = os.environ.get("MODELS_WITHOUT_LIMITS", "").split(",")
+    if not {"*", model_id} & {name.strip().rsplit("/", 1)[-1] for name in named}:
+        raise RuntimeError(
+            f"This server cannot limit what the {'packages' if build else 'code'} of "
+            f"a model may reach, so it does not run {model_id!r} ({problem}). It "
+            f"needs Linux {'6.7' if build else '5.13'} or newer on a 64-bit x86 "
+            "processor, and a container that allows Landlock. Its operator can allow "
+            "models by name in the setting MODELS_WITHOUT_LIMITS."
+        )
+    logger.warning(f"⚠️ {model_id} runs with all rights of this server: {problem}")
+    return False
+
+
+@functools.lru_cache(maxsize=2)
+def conda_cuda_version(conda_bin: str) -> Optional[str]:
+    """The CUDA version that conda finds on this machine, ``None`` without one.
+
+    conda chooses the packages by it, with or without support for the GPU. A
+    limited build cannot see the GPU, so ask before and tell the build, with
+    ``CONDA_OVERRIDE_CUDA``. This runs no code of a model.
+    """
+    try:
+        done = subprocess.run(
+            [conda_bin, "info", "--json"], capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning(f"⚠️ {conda_bin} did not say which CUDA it finds: {e}")
+        return None
+    # mamba writes "__cuda=13.0=0", conda ["__cuda", "13.0", "0"].
+    found = re.search(r'__cuda[="\s,]+(\d+(?:\.\d+)*)', done.stdout)
+    return found.group(1) if found else None
+
+
+def limited_build(
+    conda_bin: str, write: Iterable[object], read: Iterable[object] = ()
+) -> List[str]:
+    """What to put before a command that installs packages, so that it changes
+    only ``write`` and connects only to port 443, and 53 for names. UDP is closed,
+    so set ``RES_OPTIONS=use-vc`` in its environment: names are then asked for
+    over TCP. Empty where that cannot be set, see ``may_run``."""
+    if why_rights_stay(True):
+        return []
+    conda_folder = Path(shutil.which(conda_bin) or conda_bin).resolve().parent.parent
+    wanted = {
+        "read": [str(p) for p in (sys.base_prefix, conda_folder, *read)],
+        "write": [str(p) for p in write],
+        "build": True,
+    }
+    return [sys.executable, "-I", "-S", str(_STARTER), json.dumps(wanted)]
+
+
+def end_group(process: "subprocess.Popen") -> None:
+    """End a program started with ``start_new_session``, and all it started."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
+#: Put before every script that loads a model. ``bioimageio.spec`` asks GitHub
+#: whether an author's name exists. It accepts that this takes too long, but not
+#: that there is no connection, so say the first.
+_NO_NETWORK = """
+try:
+    import httpx
+    _get = httpx.get
+    def _get_or_time_out(*args, **kwargs):
+        try:
+            return _get(*args, **kwargs)
+        except httpx.TransportError as e:
+            raise httpx.ConnectTimeout(str(e)) from e
+    httpx.get = _get_or_time_out
+except ImportError:
+    pass
+"""
+
+#: Published models whose own code downloads a file when they load, which it no
+#: longer can: the name it looks for, the address of a zip with it, its sha256.
+_DOWNLOADS_OF_MODELS = {
+    "happy-elephant": (
+        "cellpose_nuclei_model",
+        "https://github.com/ai4life-opencalls/oc-1-project-11/raw/"
+        "f483eff3c07886d6df647e0c12a50cf2c695e2f9/resources/trained_models/"
+        "cellpose_nuclei_model.zip",
+        "745def6cea87723d22f458c26688513d421808d92a1dd4a907cd64a872c46a03",
+    )
+}
+
+
+def _fetch_for(model_id: str, folder: Path) -> None:
+    """Put the file this model would download into ``folder``. It is kept for the
+    next time."""
+    import hashlib
+    import io
+    import urllib.request
+    import zipfile
+
+    if model_id not in _DOWNLOADS_OF_MODELS:
+        return
+    name, url, expected = _DOWNLOADS_OF_MODELS[model_id]
+    kept = Path(os.environ["HOME"]) / ".model-runner-downloads" / expected
+    try:
+        if not kept.exists():
+            with urllib.request.urlopen(url, timeout=120) as answer:
+                data = answer.read()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"{url} is not the file that was reviewed")
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=kept.parent, delete=False) as new:
+                new.write(zipfile.ZipFile(io.BytesIO(data)).read(name))
+            os.replace(new.name, kept)
+        shutil.copyfile(kept, folder / name)
+    except Exception as e:
+        raise RuntimeError(
+            f"{model_id} needs the file {name!r} from {url}, and it could not be "
+            f"fetched: {e}. Try again later."
+        ) from e
+
+
+class _ModelProgram:
+    """A program that runs model code: what it may touch, and its own folder.
+
+    It reads the interpreter, the model's files and ``given``, and changes only
+    ``own``. Links cannot be made there, so what it leaves behind can be read
+    without being led to another file.
+    """
+
+    def __init__(self, rdf_path: str):
+        self.model_folder = Path(rdf_path).resolve().parent
+        self.limited = may_run(self.model_folder.name)
+        self.root = Path(tempfile.mkdtemp(prefix="mr-model-")).resolve()
+        self.given, self.own = self.root / "given", self.root / "own"
+        for folder in (self.given, self.own / "home", self.own / "tmp"):
+            folder.mkdir(parents=True)
+        try:
+            _fetch_for(self.model_folder.name, self.own)
+        except BaseException:
+            self.close()
+            raise
+
+    def environment(self, env: Dict[str, str]) -> Dict[str, str]:
+        """``env`` with every place for caches and temporary files in ``own``."""
+        home, tmp = str(self.own / "home"), str(self.own / "tmp")
+        env = {k: v for k, v in env.items() if not k.startswith("XDG_")}
+        env.pop("BIOIMAGEIO_CACHE_PATH", None)
+        return {**env, "HOME": home, "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp}
+
+    def command(
+        self,
+        command: List[str],
+        env: Dict[str, str],
+        read: Iterable[object] = (),
+        keep_fds: Iterable[int] = (),
+        model_env: Optional[Dict[str, str]] = None,
+    ) -> List[str]:
+        if not self.limited:
+            return command
+        wanted = {
+            "read": [
+                *(sys.prefix, sys.base_prefix, str(_STARTER.parent)),
+                *(p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p),
+                *(str(p) for p in (*read, self.model_folder, self.given)),
+            ],
+            "write": [str(self.own)],
+            "keep_fds": list(keep_fds),
+            "env": model_env or {},
+        }
+        starter = [sys.executable, "-I", "-S", str(_STARTER), json.dumps(wanted)]
+        return [*starter, *command]
+
+    def run(
+        self,
+        command: List[str],
+        env: Dict[str, str],
+        read: Iterable[object] = (),
+        timeout: Optional[float] = None,
+        model_env: Optional[Dict[str, str]] = None,
+    ) -> "subprocess.CompletedProcess":
+        """Like ``subprocess.run`` with captured text, of which the end is kept.
+
+        ``model_env`` is added to the program's environment by the starter, once
+        the limits hold."""
+        import subprocess
+
+        env = self.environment(env)
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            process = subprocess.Popen(
+                self.command(command, env, read, model_env=model_env),
+                env=env,
+                cwd=self.own,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+            watch = _Watch(process)
+            try:
+                process.wait(timeout)
+            finally:
+                end_group(process)
+            texts = []
+            for stream in (out, err):
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - 1024 * 1024))
+                texts.append(stream.read().decode(errors="replace"))
+            texts[1] += watch.note()
+        return subprocess.CompletedProcess(command, process.returncode, *texts)
+
+    def report(self, path: Path) -> dict:
+        """A JSON file the program wrote into its own folder."""
+        if path.stat().st_size > _MOST_TEXT:
+            raise RuntimeError("The model's test wrote a report that is too large.")
+        return json.loads(path.read_text())
+
+    def give(self, folder: str) -> Path:
+        """Let the program read the files of ``folder``; no copy if it can be."""
+        given = Path(tempfile.mkdtemp(dir=self.given))
+        for file in Path(folder).iterdir():
+            try:
+                os.link(file, given / file.name)
+            except OSError:
+                shutil.copyfile(file, given / file.name)
+        return given
+
+    def take(self, folder: Path, target: str) -> None:
+        """Copy the arrays the program wrote to ``target``. A copy, because the
+        program still runs and could change a file after it was looked at."""
+        Path(target).mkdir(parents=True, exist_ok=True)
+        left = _MOST_RESULTS
+        for name in sorted(p.name for p in folder.iterdir() if p.suffix == ".npy"):
+            # Neither follows a link nor waits for the other end of a pipe.
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                fd = os.open(folder / name, flags)
+            except OSError as e:
+                raise RuntimeError(f"The model left no plain file at {name!r}.") from e
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise RuntimeError(f"The model left no plain file at {name!r}.")
+            with open(fd, "rb") as source:
+                if source.read(6) != b"\x93NUMPY":
+                    raise RuntimeError(f"The model left no array at {name!r}.")
+                source.seek(0)
+                with open(Path(target) / name, "wb") as copy:
+                    while part := source.read(min(left + 1, 16 * 1024**2)):
+                        left -= len(part)
+                        if left < 0:
+                            gigabytes = _MOST_RESULTS / 1024**3
+                            raise RuntimeError(
+                                f"The results are larger than {gigabytes:.0f} GB."
+                            )
+                        copy.write(part)
+
+    def close(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def __enter__(self) -> "_ModelProgram":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
 
 def _alt_venv_dirname(name: str, requirements: bytes) -> str:
@@ -1053,7 +1450,57 @@ def cap_open_python(dependencies: List) -> tuple:
     return out, note
 
 
-def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
+#: Places whose packages are the same for everybody who names them.
+_COMMON_CHANNELS = (
+    "conda-forge defaults nodefaults main r bioconda pytorch nvidia anaconda"
+).split()
+_COMMON_INDEXES = ("https://pypi.org/", "https://download.pytorch.org/")
+
+
+def _is_fixed(requirement: str) -> bool:
+    """Whether a pip line means the same whoever writes it, and whenever: a
+    package by name from a common index, or an address with a hash. One line,
+    one thing: what is not recognised counts as not fixed."""
+    if not requirement.isprintable():
+        return False  # a line break makes two lines of it
+    line = re.sub(r"(^|\s+)#.*$", "", requirement).strip()  # a comment, as pip does
+    name = r"[A-Za-z0-9][\w.\-]*(\[[\w,.\- ]*\])?"
+    index = "|".join(re.escape(url) for url in _COMMON_INDEXES)
+    kinds = (
+        name + r"\s*([<>=!~(][\w.*+!<>=~,() ]*)?(;[\w.\-<>=!~'\"() ]*)?",
+        name + r" *@ *https://[^\s#]+#sha256=[0-9a-f]{64}",
+        name + r" *@ *git\+https://[^\s@#]+@[0-9a-f]{40}",
+        r"--pre|--no-deps|--prefer-binary",
+        r"(--no-binary|--only-binary)[ =][\w.,:\-]+",
+        rf"(--index-url|--extra-index-url|--find-links|-i|-f)[ =]({index})(?!.*\.\.)[\w./\-+]*",
+    )
+    return any(re.fullmatch(kind, line) for kind in kinds)
+
+
+def may_share_environment(conda_env: dict) -> bool:
+    """Whether two models with this description may use one environment.
+
+    Not if it points to something its author can change afterwards, or that is
+    next to it: a local path, an address without a hash, a channel or an index
+    of their own.
+    """
+    channels = conda_env.get("channels") or []
+    for item in conda_env.get("dependencies") or []:
+        if isinstance(item, dict):
+            if set(item) != {"pip"} or not all(map(_is_fixed, item["pip"])):
+                return False
+            continue
+        # A name and a version. In brackets it could name a channel again.
+        channel, _, package = item.rpartition("::")
+        channels = [*channels, *([channel] if channel else [])]
+        if not re.fullmatch(r"[A-Za-z0-9_][\w.\-]*[\w.*+!<>=~,| \-]*", package):
+            return False
+    return all(channel in _COMMON_CHANNELS for channel in channels)
+
+
+def pin_bioimageio_conda_env(
+    conda_env, core_version: str, spec_version: str, model: str
+):
     """Return ``conda_env`` with ``bioimageio.core``/``.spec`` pinned to the
     given versions in its pip section, and ``pydantic`` bounded; the model's
     other deps are untouched.
@@ -1076,7 +1523,9 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
 
     The env ``name`` is dropped so the hash depends only on channels +
     dependencies: two models declaring the same deps (even under different
-    ``environment.yaml`` names) resolve to the same env and share it.
+    ``environment.yaml`` names) resolve to the same env and share it. If they may
+    not (``may_share_environment``), a comment with the ``model``'s name makes the
+    description, and so the hash, its own.
     """
     from bioimageio.spec.conda_env import BioimageioCondaEnv
 
@@ -1099,6 +1548,7 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
             continue
         kept.append(dep)
 
+    own = [] if may_share_environment(data) else [f"# only for {model}"]
     kept, _ = cap_open_python(kept)
 
     pip = [
@@ -1111,6 +1561,7 @@ def pin_bioimageio_conda_env(conda_env, core_version: str, spec_version: str):
         f"bioimageio.core=={core_version}",
         f"bioimageio.spec=={spec_version}",
         CUSTOM_ENV_PYDANTIC_PIN,
+        *own,
     ]
     kept.append({"pip": pip})
     data["dependencies"] = kept
@@ -1314,7 +1765,6 @@ class _PeakGpuMemorySampler:
         return os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
 
     def start(self) -> "_PeakGpuMemorySampler":
-        import threading
 
         self._stop = threading.Event()
         self._thread = threading.Thread(
@@ -1476,17 +1926,25 @@ def _probe_gpu(attempts: int = 2, pause_s: float = 3.0) -> Optional[str]:
     ``None`` also when the probe cannot tell (no driver, a timeout): a replica is
     only ever taken out of service on a failure the driver reported, and only
     when it reported it ``attempts`` times.
+
+    The process has the rights of a model's program. If a driver needs more than
+    that, the replica says so here; the models would only run on the processor.
     """
     import subprocess
     import sys
 
+    command = [sys.executable, "-c", _GPU_PROBE_SCRIPT]
+    if not why_rights_stay():
+        wanted = {"read": [sys.prefix, sys.base_prefix], "write": []}
+        starter = [sys.executable, "-I", "-S", str(_STARTER), json.dumps(wanted)]
+        command = [*starter, *command]
     reason = None
     for i in range(attempts):
         if i:
             time.sleep(pause_s)
         try:
             r = subprocess.run(
-                [sys.executable, "-c", _GPU_PROBE_SCRIPT],
+                command,
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -1605,6 +2063,9 @@ class RuntimeDeployment:
         # replica. That extra queue is intentional: Ray Serve's
         # autoscaler needs to see it to scale up.
         self._gpu_lock = asyncio.Lock()
+        # Only the entry talks to other services. This part runs models.
+        for name in ("HYPHA_TOKEN", "HF_READ_TOKEN"):
+            os.environ.pop(name, None)
         # One resident inference child, reused for consecutive predicts of
         # the SAME model and evicted (killed → VRAM reclaimed) only on a
         # model switch / test / error / teardown. ``None`` when no child is
@@ -1734,7 +2195,7 @@ class RuntimeDeployment:
             pass
         return cpu_mem, gpu_mem
 
-    def _conda_list(self, env_names, env_vars) -> str:
+    def _conda_list(self, env_names, env_vars, program=None, read=()) -> str:
         """Packages in the environment(s) the test actually ran in.
 
         Upstream leaves ``saved_conda_list`` to a lazy property that shells
@@ -1744,14 +2205,20 @@ class RuntimeDeployment:
 
         ``test_description`` builds one env per weight format, so a multi-format
         model legitimately has several; all are listed rather than picking one.
+
+        ``program`` lists a model's own environment: mamba starts the python in
+        it to ask for the pip packages, and that is the model's code.
         """
         import subprocess
         import sys
 
         def _run(cmd):
-            proc = subprocess.run(
-                cmd, capture_output=True, text=True, env=env_vars, check=False
-            )
+            if program:
+                proc = program.run(cmd, env_vars, read, timeout=300)
+            else:
+                proc = subprocess.run(
+                    cmd, capture_output=True, text=True, env=env_vars, check=False
+                )
             if proc.returncode != 0:
                 return f"`{' '.join(cmd)}` exited with {proc.returncode}"
             return proc.stdout
@@ -1879,7 +2346,11 @@ class RuntimeDeployment:
 
     # === Testing ===
 
-    def _test(self, rdf_path: str, custom_environment: bool = False) -> dict:
+    def _test(
+        self,
+        rdf_path: str,
+        custom_environment: bool = False,
+    ) -> dict:
         """Run ``bioimageio.core.test_description`` in a subprocess.
 
         **Both paths spawn a subprocess.** The point is GPU / CUDA
@@ -1984,6 +2455,10 @@ class RuntimeDeployment:
             mamba_env_vars = self._mamba_env_vars()
 
             solved_env_names = set()
+            program = _ModelProgram(rdf_path)
+            summary = program.own / "tests"
+            conda_program = Path(shutil.which(conda_bin) or conda_bin)
+            may_read = [conda_program.resolve().parent.parent]
 
             def mamba_run_command(args):
                 args = list(args)
@@ -1994,7 +2469,27 @@ class RuntimeDeployment:
                 if "-n" in args and args.index("-n") + 1 < len(args):
                     solved_env_names.add(args[args.index("-n") + 1])
                 logger.info(f"🐍 [conda] running: {' '.join(args)}")
-                proc = _run_conda(args, mamba_env_vars)
+                envs = Path(mamba_env_vars["CONDA_ENVS_PATH"])
+                read = [*may_read, *(envs / name for name in solved_env_names)]
+                model_env = None
+                if program.limited and args[1:3] == ["run", "-n"]:
+                    # Its variables first, then the program itself without conda
+                    # in between: only the process that was started, not its
+                    # children, may use its own folder in /proc, as CUDA must.
+                    write = (
+                        "import json, os; json.dump(dict(os.environ), open('env', 'w'))"
+                    )
+                    asked = [*args[:4], "python", "-c", write]
+                    if program.run(asked, mamba_env_vars, read).returncode == 0:
+                        model_env = program.report(program.own / "env")
+                        args = args[4:]
+                        if args[0] == "bioimageio":
+                            main = "from bioimageio.core.__main__ import main\nmain()"
+                            args = ["python", "-c", _NO_NETWORK + main, *args[1:]]
+                proc = program.run(args, mamba_env_vars, read, model_env=model_env)
+                for report in summary.rglob("*.json"):
+                    if report.stat().st_size > _MOST_TEXT:
+                        report.unlink()
                 # Route child stdio through the replica logger — a
                 # compact tail is enough to diagnose mamba failures
                 # without flooding the log ring with libmamba trace
@@ -2042,7 +2537,10 @@ class RuntimeDeployment:
 
             def _pinned_get_conda_env(*, entry):
                 return pin_bioimageio_conda_env(
-                    _orig_get_conda_env(entry=entry), core_version, spec_version
+                    _orig_get_conda_env(entry=entry),
+                    core_version,
+                    spec_version,
+                    model=program.model_folder.name,
                 )
 
             _rt.get_conda_env = _pinned_get_conda_env
@@ -2051,17 +2549,20 @@ class RuntimeDeployment:
                     rdf_path,
                     runtime_env="as-described",
                     run_command=mamba_run_command,
+                    working_dir=summary,
+                )
+                # Assign BEFORE model_dump so the lazy ``conda_list`` property never
+                # fires; overwriting afterwards would let it run first.
+                envs = Path(mamba_env_vars["CONDA_ENVS_PATH"])
+                read = [*may_read, *(envs / name for name in solved_env_names)]
+                validation_summary.saved_conda_list = (
+                    self._conda_list(solved_env_names, mamba_env_vars, program, read)
+                    if solved_env_names
+                    else "could not determine the model's environment"
                 )
             finally:
                 _rt.get_conda_env = _orig_get_conda_env
-
-            # Assign BEFORE model_dump so the lazy ``conda_list`` property never
-            # fires; overwriting afterwards would let it run first.
-            validation_summary.saved_conda_list = (
-                self._conda_list(solved_env_names, mamba_env_vars)
-                if solved_env_names
-                else "could not determine the model's environment"
-            )
+                program.close()
             return validation_summary.model_dump(mode="json")
         except Exception as e:
             logger.error(f"❌ Model test failed: {str(e)}")
@@ -2098,18 +2599,22 @@ class RuntimeDeployment:
             "    json.dump(summary.model_dump(mode='json'), f)\n"
         )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            summary_path = str(Path(tmpdir) / "summary.json")
+        with _ModelProgram(rdf_path) as program:
+            summary_path = str(program.own / "summary.json")
             logger.info(
                 f"🐍 [test] Spawning bioimageio subprocess for CUDA "
                 f"context isolation: {sys.executable} -c <inline> "
                 f"{rdf_path} {summary_path}"
             )
-            result = subprocess.run(
-                [sys.executable, "-c", script, str(rdf_path), summary_path],
-                capture_output=True,
-                text=True,
-                env=self._inference_child_env(None),
+            result = program.run(
+                [
+                    sys.executable,
+                    "-c",
+                    _NO_NETWORK + script,
+                    str(rdf_path),
+                    summary_path,
+                ],
+                self._inference_child_env(None),
             )
             # Route child stdio through the replica's logger so
             # bioimageio's own log lines (progress, per-weight-format
@@ -2129,8 +2634,7 @@ class RuntimeDeployment:
                     f"{result.returncode} without producing a summary "
                     f"(stderr tail: {(result.stderr or '')[-500:]!r})"
                 )
-            with summary_file.open() as f:
-                return json.load(f)
+            return program.report(summary_file)
 
     async def test(
         self,
@@ -2264,7 +2768,9 @@ class RuntimeDeployment:
                 else:
                     try:
                         inference_check = await asyncio.to_thread(
-                            self._run_inference_smoke_test, rdf_path, python_env
+                            self._run_inference_smoke_test,
+                            rdf_path,
+                            python_env,
                         )
                     except Exception as e:  # pragma: no cover - defensive backstop
                         inference_check = {
@@ -2321,7 +2827,9 @@ class RuntimeDeployment:
             return test_report
 
     def _run_inference_smoke_test(
-        self, rdf_path: str, python_env: Optional[str] = None
+        self,
+        rdf_path: str,
+        python_env: Optional[str] = None,
     ) -> dict:
         """Run the model on its own declared test input under the interpreter
         ``infer()`` serves it with (``_interpreter(python_env)``: the replica's
@@ -2356,13 +2864,14 @@ class RuntimeDeployment:
             "print('SMOKE_OK')\n"
         )
         try:
-            result = subprocess.run(
-                [self._interpreter(python_env), "-c", script, rdf_path],
-                capture_output=True,
-                text=True,
-                env=self._inference_child_env(python_env),
-                timeout=600,
-            )
+            interpreter = self._interpreter(python_env)
+            with _ModelProgram(rdf_path) as program:
+                result = program.run(
+                    [interpreter, "-c", _NO_NETWORK + script, rdf_path],
+                    self._inference_child_env(python_env),
+                    [Path(interpreter).parent.parent],
+                    timeout=600,
+                )
         except subprocess.TimeoutExpired:
             return {"status": "failed", "error": "inference smoke test timed out"}
         except Exception as e:  # pragma: no cover - defensive
@@ -2415,37 +2924,43 @@ class RuntimeDeployment:
         import collections
         import subprocess
         import tempfile
-        import threading
 
+        interpreter = self._interpreter(python_env)
+        env = self._inference_child_env(python_env)
+        program = _ModelProgram(rdf_path)
+        env = program.environment(env)
         r_fd, w_fd = os.pipe()
         tail = collections.deque(maxlen=40)
-        lp_dir = tempfile.mkdtemp(prefix="mr-warm-")
-        lp_path = os.path.join(lp_dir, "load_params.json")
+        lp_path = str(program.given / "load_params.json")
         with open(lp_path, "w") as f:
             json.dump(load_params, f)
 
         logger.info(f"🐍 [predict] Spawning resident inference child for {rdf_path}")
+        command = [
+            interpreter,
+            "-c",
+            _NO_NETWORK + _WARM_CHILD_SCRIPT,
+            rdf_path,
+            lp_path,
+            str(w_fd),
+        ]
         proc = subprocess.Popen(
-            [
-                self._interpreter(python_env),
-                "-c",
-                _WARM_CHILD_SCRIPT,
-                rdf_path,
-                lp_path,
-                str(w_fd),
-            ],
+            program.command(command, env, [Path(interpreter).parent.parent], [w_fd]),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             pass_fds=(w_fd,),
-            env=self._inference_child_env(python_env),
+            env=env,
+            cwd=program.own,
+            start_new_session=True,
             text=True,
+            errors="replace",
         )
         os.close(w_fd)
         resp = os.fdopen(r_fd, "r")
 
         def _drain() -> None:
-            for line in proc.stdout:
+            for line in iter(lambda: proc.stdout.readline(65536), ""):
                 line = line.rstrip()
                 tail.append(line)
                 logger.info(f"[predict:child] {line}")
@@ -2460,22 +2975,24 @@ class RuntimeDeployment:
             "resp": resp,
             "reader": reader,
             "tail": tail,
+            "program": program,
+            "watch": _Watch(proc),
         }
 
-        ready = resp.readline()
+        ready = resp.readline(_MOST_TEXT)
         if not ready or json.loads(ready).get("status") != "ready":
             # After the eviction, which waits for the reader: the child's last
             # lines, often the error itself, may not have been read before.
+            note = self._warm["watch"].note()
             self._evict_warm()
-            tail_str = "\n".join(tail)[-800:]
-            shutil.rmtree(lp_dir, ignore_errors=True)
+            tail_str = "\n".join(tail)[-800:] + note
             self._raise_if_gpu_unusable(tail_str)
             if "out of memory" in tail_str.lower():
                 raise RuntimeError(f"CUDA out of memory during inference: {tail_str}")
             raise RuntimeError(
                 f"Inference child failed to load model (stderr tail: {tail_str!r})"
             )
-        shutil.rmtree(lp_dir, ignore_errors=True)
+        self._warm["watch"].rest()
 
     def _send_predict(
         self,
@@ -2489,22 +3006,27 @@ class RuntimeDeployment:
         one-shot path used to raise is surfaced for the entry to handle.
         """
         warm = self._warm
+        program = warm["program"]
+        given = program.give(input_dir)
+        made = program.own / "out" / given.name
         req = {
-            "input_dir": input_dir,
-            "output_dir": output_dir,
+            "input_dir": str(given),
+            "output_dir": str(made),
             "sample_id": sample_id,
         }
+        warm["watch"].begin()
         try:
             warm["stdin"].write(json.dumps(req) + "\n")
             warm["stdin"].flush()
         except (BrokenPipeError, OSError):
             line = ""
         else:
-            line = warm["resp"].readline()
+            line = warm["resp"].readline(_MOST_TEXT)
+        warm["watch"].rest()
 
         if not line:
             self._evict_warm()  # first: it waits for the child's last lines
-            tail_str = "\n".join(warm["tail"])[-800:]
+            tail_str = "\n".join(warm["tail"])[-800:] + warm["watch"].note()
             self._raise_if_gpu_unusable(tail_str)
             if "out of memory" in tail_str.lower():
                 raise RuntimeError(f"CUDA out of memory during inference: {tail_str}")
@@ -2523,6 +3045,11 @@ class RuntimeDeployment:
             if hint:
                 raise RuntimeError(f"Inference failed: {hint}")
             raise RuntimeError(f"Inference failed: {message}")
+        try:
+            program.take(made, output_dir)
+        finally:
+            shutil.rmtree(given, ignore_errors=True)
+            shutil.rmtree(made, ignore_errors=True)
 
     def _evict_warm(self) -> None:
         """Kill the resident inference child and reap it — reclaiming its
@@ -2534,11 +3061,7 @@ class RuntimeDeployment:
         self._warm = None
         proc = warm["proc"]
         try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=30)
+            end_group(proc)
         except Exception:
             pass
         for stream in ("stdin", "resp"):
@@ -2549,6 +3072,9 @@ class RuntimeDeployment:
         reader = warm.get("reader")
         if reader is not None:
             reader.join(timeout=5)
+        program = warm.get("program")
+        if program is not None:
+            program.close()
 
     def _interpreter(self, python_env: Optional[str]) -> str:
         """Python that runs the inference child.
