@@ -308,8 +308,10 @@ class CellposeRuntime:
         part = await asyncio.to_thread(cellpose_weights.status, name)
         return {"model_type": model_type, "parts": {name: part}, "probe_error": None}
 
-    #: How long the answer below holds. The page asks for it often.
+    #: How long the answer below holds. The page asks for it often. A bad answer holds
+    #: shorter: it can come from one bad minute, or the operator has put the file there.
     WEIGHTS_REPORT_TTL_S = 600.0
+    WEIGHTS_MISSING_TTL_S = 60.0
 
     async def _look_for_weights(self) -> None:
         import training
@@ -328,11 +330,13 @@ class CellposeRuntime:
         Part of ``ping``, so it never waits: an old answer is given and a new look
         starts beside it. Empty is good, and also what is said before the first look."""
         now = time.time()
-        if now - getattr(self, "_weights_looked_at", 0.0) > self.WEIGHTS_REPORT_TTL_S:
+        missing = getattr(self, "_weights_missing", {})
+        holds = self.WEIGHTS_MISSING_TTL_S if missing else self.WEIGHTS_REPORT_TTL_S
+        if now - getattr(self, "_weights_looked_at", 0.0) > holds:
             self._weights_looked_at = now
             # The reference keeps the task alive.
             self._weights_look = asyncio.ensure_future(self._look_for_weights())
-        return dict(getattr(self, "_weights_missing", {}))
+        return dict(missing)
 
     async def soup_memory_budget(self) -> Dict[str, Any]:
         """What this replica promised Ray, and what it is using — the two numbers
@@ -435,12 +439,18 @@ class CellposeRuntime:
             if checkpoint:
                 pretrained = training.require_checkpoint(checkpoint)
             else:
-                cellpose_weights.ensure(base)
+                self._put_weights_there(base)
                 pretrained = base
             self._model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=pretrained)
             self._loaded_key = key
             logger.info(f"✅ Cellpose model ({label}) loaded.")
         return self._model
+
+    @staticmethod
+    def _put_weights_there(name: str) -> None:
+        fetched = cellpose_weights.ensure(name)
+        if fetched:
+            logger.info(fetched)
 
     def _base_state_dict(self, model_type: str = "cpsam") -> Dict[str, Any]:
         """The stock base's state dict for ``model_type``, as CPU tensors.
@@ -488,7 +498,7 @@ class CellposeRuntime:
         from cellpose import models as cpmodels
 
         base = training.cellpose_base_model(model_type)
-        cellpose_weights.ensure(base)
+        self._put_weights_there(base)
         model = cpmodels.CellposeModel(gpu=False, pretrained_model=base)
         return {
             key: value.detach().cpu() for key, value in model.net.state_dict().items()
