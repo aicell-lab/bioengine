@@ -43,6 +43,9 @@ MAX_UNSIZED_BYTES = 4 * 1024**3
 PART_ATTEMPTS = 4
 PART_BACKOFF_S = 2.0
 PART_TIMEOUT_S = 120.0
+# Seconds between two parts. The parts pass the one CPU of the Hypha server: 1.2 GB without
+# a pause kept it busy for four minutes, and calls of others timed out.
+PART_PAUSE_S = 3.0
 
 Target = Union[str, Dict[str, Any]]
 
@@ -98,6 +101,7 @@ def put_parts(
     *,
     attempts: int = PART_ATTEMPTS,
     backoff_s: float = PART_BACKOFF_S,
+    pause_s: float = PART_PAUSE_S,
     timeout: float = PART_TIMEOUT_S,
     put: Callable[[str, bytes, float], Optional[str]] = _put,
     sleep: Callable[[float], None] = time.sleep,
@@ -108,7 +112,7 @@ def put_parts(
     Returns ``{"upload_id", "parts": [{"part_number", "etag"}, ...]}`` for exactly
     the parts this file needed, ready for ``put_file_complete_multipart``. Each part
     is retried on its own, so one slow or refused request costs one part, not the
-    file. Blocks; callers run it in a thread.
+    file. Between two parts it pauses. Blocks; callers run it in a thread.
     """
     path = Path(path)
     size = path.stat().st_size
@@ -148,4 +152,6 @@ def put_parts(
                     f"header, so the upload cannot be completed"
                 )
             done.append({"part_number": n, "etag": etag})
+            if n < needed:
+                sleep(pause_s)
     return {"upload_id": target["upload_id"], "parts": done}

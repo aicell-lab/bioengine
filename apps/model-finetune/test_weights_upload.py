@@ -177,6 +177,25 @@ def test_part_count():
     assert weights_upload.part_count(weights_upload.MAX_UNSIZED_BYTES) >= 59
 
 
+def test_it_pauses_BETWEEN_the_parts_and_not_after_the_last(tmp_path):
+    """Without a pause a large file took the one CPU of the server from everybody."""
+    f = tmp_path / "w.pt"
+    f.write_bytes(b"x" * (3 * MIB + 5))
+    order = []
+    weights_upload.put_parts(
+        f,
+        _target(9, MIB),
+        put=lambda url, data, timeout: order.append("part") or '"e"',
+        sleep=order.append,
+    )
+    pause = weights_upload.PART_PAUSE_S
+    assert order == ["part", pause, "part", pause, "part", pause, "part"]
+    assert pause >= 1
+    # The links of the largest file the app plans for must outlive its pauses.
+    parts = weights_upload.part_count(weights_upload.MAX_UNSIZED_BYTES)
+    assert parts * pause < 3600 / 4
+
+
 # === against a real HTTP server that times out large requests =============
 
 
