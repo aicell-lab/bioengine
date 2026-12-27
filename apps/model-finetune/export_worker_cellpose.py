@@ -22,6 +22,7 @@ This exporter **publishes nothing** — the entry streams the package into a dra
 artifact the caller owns.
 """
 
+import itertools
 import json
 import os
 import shutil
@@ -78,10 +79,14 @@ def _center_crop(chw: np.ndarray, size: int = 256) -> np.ndarray:
     return chw[:, top : top + ch, left : left + cw]
 
 
-# How many forward passes the sample search may spend before giving up. Each is
-# a CPU cellpose pass over one crop (seconds to tens of seconds), so this bounds
-# the extra build time a hard session can cost.
-SAMPLE_MAX_TRIES = 8
+# How many forward passes the sample search may spend on crops, and below on whole
+# images, before giving up. Each is a CPU cellpose pass (seconds to tens of seconds), so
+# this bounds the extra build time a hard session can cost.
+SAMPLE_MAX_CROPS = 6
+# Tries kept for whole images. Without them, the crops of four large images used up
+# every try, and the whole image, which a network can need, was never looked at.
+SAMPLE_MAX_WHOLE = 2
+SAMPLE_MAX_TRIES = SAMPLE_MAX_CROPS + SAMPLE_MAX_WHOLE
 # How many training images the search reads labels from. Labels are read only to
 # place crops; the search stops at the first crop whose mask is non-empty.
 SAMPLE_MAX_IMAGES = 20
@@ -171,7 +176,7 @@ def _large_object_windows(label_hw, size: int = 256, largest: int = SAMPLE_MAX_S
     return [edge] + ([whole] if max(whole[2:]) <= largest else [])
 
 
-def _sample_candidates(train_images, train_labels, size: int = 256):
+def _crop_candidates(train_images, train_labels, size, large, given):
     """Yield ``(description, chw_crop)`` sample candidates, cheapest first.
 
     The first candidate is the historical one -- the centre crop of the first
@@ -184,8 +189,9 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
     make such a session exportable at all.
 
     Then come the images in which EVERY object is larger than a crop, such as
-    one organoid that fills the field (``_large_object_windows``), and at the very
-    end these images as a whole: a network can need all of the surroundings.
+    one organoid that fills the field (``_large_object_windows``).
+
+    *large* gets those images, and *given* the windows of them that were yielded.
     """
     images = list(train_images or [])
     labels = list(train_labels or [])
@@ -194,7 +200,6 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
     yield "centre crop of train image 0", _center_crop(
         _to_chw3(_load_array(images[0])), size
     )
-    large = []
     for k, (img_path, lab_path) in enumerate(
         zip(images[:SAMPLE_MAX_IMAGES], labels[:SAMPLE_MAX_IMAGES])
     ):
@@ -220,17 +225,33 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
         if chw.shape[1:] != np.squeeze(lab).shape:
             continue
         for top, left, ch, cw in _large_object_windows(lab, size):
+            given.add((k, (top, left, ch, cw)))
             yield (
                 f"train image {k}, {ch} x {cw} crop of a large object at y={top} x={left}",
                 chw[:, top : top + ch, left : left + cw],
             )
+
+
+def _sample_candidates(train_images, train_labels, size: int = 256):
+    """The crops of ``_crop_candidates``, SAMPLE_MAX_CROPS at most, and then up to
+    SAMPLE_MAX_WHOLE whole images in which every object is larger than a crop."""
+    large, given = [], set()
+    yield from itertools.islice(
+        _crop_candidates(train_images, train_labels, size, large, given),
+        SAMPLE_MAX_CROPS,
+    )
+    whole_images = 0
     for k, img_path, lab in large:
         whole = (0, 0) + np.squeeze(lab).shape
-        if max(whole) > SAMPLE_MAX_SIDE or whole in _large_object_windows(lab, size):
+        if max(whole) > SAMPLE_MAX_SIDE or (k, whole) in given:
             continue
         chw = _to_chw3(_load_array(img_path))
-        if chw.shape[1:] == whole[2:]:
-            yield f"the whole train image {k}", chw
+        if chw.shape[1:] != whole[2:]:
+            continue
+        yield f"the whole train image {k}", chw
+        whole_images += 1
+        if whole_images == SAMPLE_MAX_WHOLE:
+            return
 
 
 def _pick_sample(candidates, forward, max_tries: int = SAMPLE_MAX_TRIES):
