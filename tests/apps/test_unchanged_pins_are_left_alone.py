@@ -627,10 +627,35 @@ def test_a_replica_notes_its_environment_before_the_app_runs(monkeypatch):
     monkeypatch.setattr(
         mixin,
         "_install_secret_env_vars",
-        lambda *args: monkeypatch.setenv("MY_TOKEN", "a-value"),
+        lambda *args: [
+            monkeypatch.setenv(name, "a-value") for name in ("MY_TOKEN", "SAME")
+        ],
     )
     monkeypatch.setenv("BIOENGINE_REPLICA", "1")
     mixin._setup_replica(SimpleNamespace())
     number, mac = mixin.ENVIRONMENT_AT_START["MY_TOKEN"]
     assert mac == hmac.new(b"a-value", number, hashlib.sha256).hexdigest()
     assert "a-value" not in repr(mixin.ENVIRONMENT_AT_START)
+    # Each has a number of its own, so equal values do not look equal.
+    assert mixin.ENVIRONMENT_AT_START["SAME"] != (number, mac)
+
+
+@pytest.mark.parametrize("other_at", [0, 1])
+def test_every_replica_has_to_have_the_secret(monkeypatch, other_at):
+    def answer(value):
+        mac = hmac.new(value.encode(), b"number", hashlib.sha256).hexdigest()
+        return {"KEY": (b"number", mac)}
+
+    answers = [answer("right"), answer("right")]
+    question = SimpleNamespace(remote=lambda *args: None)
+    monkeypatch.setattr(
+        module,
+        "ray",
+        SimpleNamespace(
+            remote=lambda **options: lambda function: question,
+            get=lambda *args, **options: answers,
+        ),
+    )
+    assert module.what_differs_in_the_secrets(["a", "b"], {"KEY": "right"}) is None
+    answers[other_at] = answer("older")
+    assert "KEY" in module.what_differs_in_the_secrets(["a", "b"], {"KEY": "right"})
