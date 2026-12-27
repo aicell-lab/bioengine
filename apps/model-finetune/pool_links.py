@@ -27,15 +27,31 @@ AUTO, SERVER, DIRECT = "auto", "server", "direct"
 HYPHA = "hypha.aicell.io"
 
 
+def _host(link: str) -> str:
+    """Where *link* goes, in ONE spelling: without a name before "@", without a final dot
+    and without the usual port. Two spellings of the same host would else count as two.
+    """
+    parts = urlsplit(link)
+    host = (parts.hostname or "").rstrip(".")
+    usual = {"https": 443, "http": 80}.get(parts.scheme)
+    return host if parts.port in (None, usual) else f"{host}:{parts.port}"
+
+
 def parse(raw: Optional[str]) -> Tuple[str, Optional[str]]:
     """The setting: the way, and the only host a direct link may have if one is named
     (``direct:<host>``). A misspelt value fails the deployment rather than sending the
     weights a way nobody asked for."""
     value = (raw or "").strip().lower() or AUTO
     way, _, host = value.partition(":")
+    try:
+        # In the spelling of `_host`, which the links are compared in. A port that is
+        # no number is refused there.
+        store = _host(f"https://{host}/") if host else None
+    except ValueError:
+        store = ""
     if (
         way not in (AUTO, SERVER, DIRECT)
-        or (host and way == SERVER)
+        or (host and (way == SERVER or not store))
         or value.endswith(":")
         or any(c in host for c in "/@ ")
     ):
@@ -43,7 +59,7 @@ def parse(raw: Optional[str]) -> Tuple[str, Optional[str]]:
             f"{ENV_VAR} must be '{AUTO}', '{SERVER}', '{DIRECT}' or '{DIRECT}:<host of "
             f"the store>', got {raw!r}"
         )
-    return way, host.rstrip(".") or None
+    return way, store
 
 
 LINKS, STORE = parse(os.getenv(ENV_VAR))
@@ -79,16 +95,6 @@ def failed(url: str, error: BaseException, doing: str) -> PoolLinkFailed:
             f"the Hypha server instead, set {ENV_VAR}={SERVER}"
         )
     return PoolLinkFailed(message)
-
-
-def _host(link: str) -> str:
-    """Where *link* goes, in ONE spelling: without a name before "@", without a final dot
-    and without the usual port. Two spellings of the same host would else count as two.
-    """
-    parts = urlsplit(link)
-    host = (parts.hostname or "").rstrip(".")
-    usual = {"https": 443, "http": 80}.get(parts.scheme)
-    return host if parts.port in (None, usual) else f"{host}:{parts.port}"
 
 
 def way_of(link: str) -> str:

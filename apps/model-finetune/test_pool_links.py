@@ -67,6 +67,8 @@ def way(request, monkeypatch):
         (" Direct ", ("direct", None)),
         ("direct:Store.example", ("direct", "store.example")),
         ("direct:127.0.0.1:9000", ("direct", "127.0.0.1:9000")),
+        ("direct:store.example:443", ("direct", "store.example")),
+        ("auto:Store.example.", ("auto", "store.example")),
     ],
 )
 def test_the_setting(raw, value):
@@ -83,6 +85,7 @@ def test_the_setting(raw, value):
         "direct:store.example/bucket",
         "auto:me@store.example",
         "direct:store example",
+        "direct:store.example:http",
     ],
 )
 def test_a_MISSPELT_setting_fails_the_deployment(raw):

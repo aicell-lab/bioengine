@@ -31,6 +31,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from typing import Dict, Union
 
 import numpy as np
 import yaml
@@ -402,6 +403,24 @@ def _check_outside_the_app(rdf: Path, timeout: float = 1800.0) -> str:
     return done.stdout.strip().splitlines()[-1]
 
 
+#: The model types whose published weights are derived from DINOv3.
+DINO_MODEL_TYPES = ("cpdino", "cpdino-vitb")
+
+
+def _license(model_type: str, pkg_dir: Path) -> Union[str, Dict[str, str]]:
+    """What the package states as its licence. It follows the weights the training
+    started from; the entry's default (CC-BY-4.0, for micro-SAM) does not apply here.
+
+    Cellpose is BSD-3-Clause. Cellpose-DINO is derived from DINOv3 as well, whose licence
+    has to travel with every copy. The format takes ONE SPDX name or a file, and DINOv3 has
+    no such name, so these packages carry a file with both texts.
+    """
+    if model_type not in DINO_MODEL_TYPES:
+        return "BSD-3-Clause"
+    shutil.copy(str(HERE / "LICENSE-cellpose-dino.txt"), pkg_dir / "LICENSE.txt")
+    return {"source": "LICENSE.txt"}
+
+
 def _build_rdf(
     name,
     description,
@@ -414,9 +433,7 @@ def _build_rdf(
 ):
     import torch
 
-    family = (
-        "Cellpose-DINO" if model_type in ("cpdino", "cpdino-vitb") else "Cellpose-SAM"
-    )
+    family = _family(model_type)
     desc = (
         f"Fine-tuned {family} model. {description}".strip()
         if description
@@ -508,13 +525,26 @@ def _build_rdf(
     return rdf
 
 
-def _doc(name: str, session_id: str, diam_mean: float) -> str:
+def _family(model_type: str) -> str:
+    return "Cellpose-DINO" if model_type in DINO_MODEL_TYPES else "Cellpose-SAM"
+
+
+def _doc(
+    name: str, session_id: str, diam_mean: float, model_type: str = "cpsam"
+) -> str:
+    license_text = "BSD-3-Clause (Cellpose license)."
+    if model_type in DINO_MODEL_TYPES:
+        license_text = (
+            "BSD-3-Clause for Cellpose, and the DINOv3 License of Meta, because the "
+            "starting weights are derived from DINOv3. Both texts are in `LICENSE.txt` "
+            "and have to be passed on with the model."
+        )
     return f"""# {name}
 
-Cellpose-SAM model fine-tuned in BioEngine (session `{session_id}`).
+{_family(model_type)} model fine-tuned in BioEngine (session `{session_id}`).
 
 ## Model
-- Architecture: Cellpose-SAM (Transformer), wrapped as `CellposeSAMWrapper`
+- Architecture: {_family(model_type)} (Transformer), wrapped as `CellposeSAMWrapper`
 - Mean diameter: {diam_mean} pixels
 - Flow threshold: 0.4 · Cell-probability threshold: 0.0
 
@@ -530,7 +560,7 @@ masks = model(input_tensor)  # (B, 3, H, W) -> (B, H, W) instance labels
 ```
 
 ## License
-BSD-3-Clause (Cellpose license).
+{license_text}
 """
 
 
@@ -568,10 +598,6 @@ def main(session_id: str, export_dir: str) -> None:
     request = json.loads((export_path / "request.json").read_text())
     name = request["name"]
     provenance = request.get("provenance")
-    # cpsam-derived weights inherit Cellpose's BSD-3-Clause; the entry's SPDX
-    # default (CC-BY-4.0, for micro-sam) does not apply to this backend.
-    license_id = "BSD-3-Clause"
-
     params = training.read_training_params(session_id)
     model_type = params.get("model_type", "cpsam")
     ckpt = training.checkpoint_path(session_id)
@@ -585,6 +611,7 @@ def main(session_id: str, export_dir: str) -> None:
     if pkg_dir.exists():
         shutil.rmtree(pkg_dir)
     pkg_dir.mkdir(parents=True)
+    license_id = _license(model_type, pkg_dir)
 
     shutil.copy(str(ckpt), pkg_dir / "model_weights.pth")
     shutil.copy(str(HERE / "cellpose_model.py"), pkg_dir / "model.py")
@@ -636,7 +663,9 @@ def main(session_id: str, export_dir: str) -> None:
         cell_diameters=cell_diameters,
     )
     (pkg_dir / "rdf.yaml").write_text(yaml.safe_dump(rdf, sort_keys=False))
-    (pkg_dir / "documentation.md").write_text(_doc(name, session_id, diam_mean))
+    (pkg_dir / "documentation.md").write_text(
+        _doc(name, session_id, diam_mean, model_type)
+    )
     try:
         _cover(pkg_dir, input_chw, output_sample[0])
     except Exception as e:  # cover is best-effort
