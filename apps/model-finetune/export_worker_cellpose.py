@@ -80,10 +80,12 @@ def _center_crop(chw: np.ndarray, size: int = 256) -> np.ndarray:
 # How many forward passes the sample search may spend before giving up. Each is
 # a CPU cellpose pass over one crop (seconds to tens of seconds), so this bounds
 # the extra build time a hard session can cost.
-SAMPLE_MAX_TRIES = 6
+SAMPLE_MAX_TRIES = 8
 # How many training images the search reads labels from. Labels are read only to
 # place crops; the search stops at the first crop whose mask is non-empty.
 SAMPLE_MAX_IMAGES = 20
+# The longest side of a crop, or of a whole image, that a CPU pass may be given.
+SAMPLE_MAX_SIDE = 1024
 
 
 def _object_windows(label_hw: np.ndarray, size: int = 256, per_image: int = 2):
@@ -124,7 +126,7 @@ def _object_windows(label_hw: np.ndarray, size: int = 256, per_image: int = 2):
     return windows
 
 
-def _large_object_windows(label_hw, size: int = 256, largest: int = 1024):
+def _large_object_windows(label_hw, size: int = 256, largest: int = SAMPLE_MAX_SIDE):
     """Crop windows for an image whose objects are all larger than ``size``.
 
     For the object nearest to the image centre: first a ``size`` crop on its
@@ -180,8 +182,9 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
     are too small for reliable testing"), so the label-guided crops are what
     make such a session exportable at all.
 
-    Last come the images in which EVERY object is larger than a crop, such as
-    one organoid that fills the field (``_large_object_windows``).
+    Then come the images in which EVERY object is larger than a crop, such as
+    one organoid that fills the field (``_large_object_windows``), and at the very
+    end these images as a whole: a network can need all of the surroundings.
     """
     images = list(train_images or [])
     labels = list(train_labels or [])
@@ -220,6 +223,13 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
                 f"train image {k}, {ch} x {cw} crop of a large object at y={top} x={left}",
                 chw[:, top : top + ch, left : left + cw],
             )
+    for k, img_path, lab in large:
+        whole = (0, 0) + np.squeeze(lab).shape
+        if max(whole) > SAMPLE_MAX_SIDE or whole in _large_object_windows(lab, size):
+            continue
+        chw = _to_chw3(_load_array(img_path))
+        if chw.shape[1:] == whole[2:]:
+            yield f"the whole train image {k}", chw
 
 
 def _pick_sample(candidates, forward, max_tries: int = SAMPLE_MAX_TRIES):

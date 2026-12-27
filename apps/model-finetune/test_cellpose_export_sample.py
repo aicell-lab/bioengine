@@ -203,8 +203,35 @@ def test_a_run_with_only_large_objects_finds_a_sample(tmp_path):
     assert "large object" in desc and out.max() == 1
 
 
+def test_the_whole_image_is_the_LAST_try(tmp_path):
+    lab = _one_large(box=(100, 600, 100, 800))
+    images, labels = _files(tmp_path, [lab, lab])
+
+    def forward(batch):  # needs all of the surroundings
+        inside = batch[0, 0] > 0
+        return (inside * (inside.shape == lab.shape))[None]
+
+    found = list(ewc._sample_candidates(images, labels))
+    assert ["whole train image" in d for d, _ in found] == [False] * 5 + [True] * 2
+    desc, chw, out = ewc._pick_sample(iter(found), forward)
+    assert desc == "the whole train image 0" and chw.shape == (3, 700, 900)
+
+
+def test_an_image_too_large_for_the_CPU_is_not_tried_as_a_whole(tmp_path):
+    lab = _one_large(1100, 900, (50, 1050, 50, 850))
+    names = [d for d, _ in ewc._sample_candidates(*_files(tmp_path, [lab]))]
+    assert len(names) == 2 and not any("whole train image" in n for n in names)
+
+
+def test_a_crop_that_is_the_whole_image_already_is_not_tried_twice(tmp_path):
+    lab = _one_large(box=(50, 650, 50, 850))
+    names = [d for d, _ in ewc._sample_candidates(*_files(tmp_path, [lab]))]
+    assert "700 x 900 crop" in names[-1] and len(names) == 3
+
+
 def test_smaller_objects_of_any_image_come_before_the_large_ones(tmp_path):
     images, labels = _files(tmp_path, [_one_large(), _label_with_cells()])
     names = [desc for desc, _ in ewc._sample_candidates(images, labels)]
     assert names[0].startswith("centre crop")
-    assert ["large object" in n for n in names] == [False] * 3 + [True] * 2
+    assert ["large object" in n for n in names[:-1]] == [False] * 3 + [True] * 2
+    assert names[-1] == "the whole train image 0"
