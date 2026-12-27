@@ -53,7 +53,7 @@ def parse(raw: Optional[str]) -> Tuple[str, Optional[str]]:
         way not in (AUTO, SERVER, DIRECT)
         or (host and (way == SERVER or not store))
         or value.endswith(":")
-        or any(c in host for c in "/@ ")
+        or any(c in host for c in "/@ ?#")
     ):
         raise ValueError(
             f"{ENV_VAR} must be '{AUTO}', '{SERVER}', '{DIRECT}' or '{DIRECT}:<host of "

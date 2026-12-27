@@ -86,6 +86,8 @@ def test_the_setting(raw, value):
         "auto:me@store.example",
         "direct:store example",
         "direct:store.example:http",
+        "direct:store?x",
+        "direct:store#x",
     ],
 )
 def test_a_MISSPELT_setting_fails_the_deployment(raw):

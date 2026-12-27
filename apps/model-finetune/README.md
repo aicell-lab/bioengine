@@ -318,7 +318,8 @@ launch instead of OOMing mid-train.
     CPU forward pass** of the wrapper (so `test_model` reproduces it
     deterministically — the served GPU path bypasses this RDF). Its input is a
     256 px crop of a training image; where every object is larger than that, a
-    crop on the edge of one, or the whole object up to 1024 px. `provenance` →
+    crop on the edge of one, the whole object or, as the last try, the whole image,
+    each up to 1024 px. `provenance` →
     `config.cellpose_provenance`; the license is Cellpose's `BSD-3-Clause`. A model
     trained from cpdino or cpdino-vitb also carries `LICENSE.txt` as an attachment, with
     the DINOv3 License beside it, because those weights are derived from DINOv3.
@@ -888,7 +889,8 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
   the store from the app and from the replica that trains, in a few seconds, and says which
   way the weights will take and what is in the way.
 - Straight to the store a file goes as one upload. Through the Hypha server it goes in parts
-  of 20 MiB, because its gateway ends a request after about 90 seconds.
+  of 20 MiB, because its gateway ends a request after about 90 seconds, with a pause of
+  3 seconds after each part, because they pass the one CPU of the server.
 - It concerns the weights only: contributing, starting a run from a pool, scoring and
   merging. The small index and metadata files always go through the server.
 - The replica that moves a file is the one that tries. An answer holds for ten minutes.
