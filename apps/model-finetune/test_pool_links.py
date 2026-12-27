@@ -10,6 +10,7 @@ The links carry a marker, and the real code paths are driven with them.
 
 import ast
 import logging
+import urllib.error
 from pathlib import Path
 
 import httpx
@@ -58,8 +59,9 @@ def way(request, monkeypatch):
 @pytest.mark.parametrize(
     "raw,value",
     [
-        (None, ("server", None)),
-        ("", ("server", None)),
+        (None, ("auto", None)),
+        ("", ("auto", None)),
+        ("auto:store.example", ("auto", "store.example")),
         ("server", ("server", None)),
         (" Direct ", ("direct", None)),
         ("direct:Store.example", ("direct", "store.example")),
@@ -70,7 +72,18 @@ def test_the_setting(raw, value):
     assert pool_links.parse(raw) == value
 
 
-@pytest.mark.parametrize("raw", ["drect", "direct:", "server:store.example"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "drect",
+        "direct:",
+        "server:store.example",
+        "direct:https://store.example",
+        "direct:store.example/bucket",
+        "auto:me@store.example",
+        "direct:store example",
+    ],
+)
 def test_a_MISSPELT_setting_fails_the_deployment(raw):
     with pytest.raises(ValueError, match="MODEL_FINETUNE_POOL_LINKS"):
         pool_links.parse(raw)
@@ -90,6 +103,8 @@ def test_the_server_is_the_one_the_app_connects_to():
         ("direct", None, HOST, True),
         ("direct", None, pool_links.HYPHA, False),
         ("direct", HOST, HOST, True),
+        ("direct", HOST, HOST + ".", True),
+        ("direct", None, pool_links.HYPHA + ".", False),
         ("direct", HOST, "other.example", False),
         ("direct", HOST, pool_links.HYPHA, False),
         ("server", None, pool_links.HYPHA, True),
@@ -114,23 +129,33 @@ async def test_a_DIRECT_link_to_another_place_is_not_used(
         return
     with pytest.raises(pool_links.PoolLinkFailed) as e:
         await getattr(pool_links, call)(Hypha(), "ws/pool", "w.pt")
-    assert host in str(e.value) and MARKER not in str(e.value)
+    assert host.rstrip(".") in str(e.value) and MARKER not in str(e.value)
 
 
 def test_WHICH_files_of_a_pool_do_not_use_the_setting():
     """Read off the source: the calls on a pool that always go through the server. A new
     one fails here, and whoever adds it has to say what kind of file it is."""
     source = Path(pool_links.__file__).with_name("entry.py").read_text()
-    chosen, fixed = 0, []
+    chosen, fixed = [], []
     for node in ast.walk(ast.parse(source)):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
         call = ast.unparse(node)
         if ast.unparse(node.func.value) == "pool_links":
-            chosen += node.func.attr in ("get", "put")
+            if node.func.attr in ("get", "put"):
+                near = {k.arg: ast.unparse(k.value) for k in node.keywords}.get("near")
+                chosen.append((node.func.attr, near))
         elif node.func.attr in ("get_file", "put_file") and "pool_artifact_id" in call:
             fixed.append(call.split("file_path=")[1].rstrip(")"))
-    assert chosen == 5
+    # Contributing and merging move their files on the runtime, so that is where the store
+    # has to answer. The start of a run and the scoring fetch the weights in the app.
+    assert sorted(chosen, key=str) == [
+        ("get", "runtime"),
+        ("get", None),
+        ("get", None),
+        ("put", "runtime"),
+        ("put", "runtime"),
+    ]
     assert sorted(fixed) == [
         "path",  # a member's metadata
         "paths['manifest']",
@@ -231,6 +256,7 @@ async def _start(monkeypatch, way):
 async def test_a_run_from_a_POOL_records_the_version_and_not_the_link(monkeypatch, way):
     seen = await _start(monkeypatch, way)
     assert seen["init_checkpoint"] == "pool:ws/pool@v3"
+    assert seen["pool_provenance"]["weights_way"] == "direct"  # where LINK goes
     assert MARKER not in repr(seen)
 
 
@@ -592,3 +618,257 @@ def test_redact_is_the_rule_of_the_run_records(name):
     assert pool_links.redact(text) == training.redact_urls(text)
     assert MARKER not in pool_links.redact(RuntimeError(text))
     assert f"https://{HOST}/b/{name}" in pool_links.redact(text)
+
+
+# --- the default: try the store, and take the way that works ---
+
+
+class _Asked:
+    """Hypha: signs a link to the store if asked for one, else to itself."""
+
+    def __init__(self, host=HOST):
+        self.host, self.asked = host, []
+
+    async def get_file(self, artifact_id, file_path, **kwargs):
+        self.asked.append(kwargs)
+        host = self.host if kwargs.get("use_proxy") is False else pool_links.HYPHA
+        return f"https://{host}/w.pt?X-Amz-Signature={MARKER}"
+
+    put_file = get_file
+
+
+class _Runtime:
+    """The replica that moves the weights; *answer* is what its own try says."""
+
+    def __init__(self, answer=None):
+        self.answer, self.tried = answer, []
+
+    async def store_unreachable(self, host):
+        self.tried.append(host)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+@pytest.fixture
+def auto(monkeypatch):
+    monkeypatch.setattr(pool_links, "LINKS", pool_links.AUTO)
+    monkeypatch.setattr(pool_links, "STORE", None)
+    monkeypatch.setattr(pool_links, "_ANSWERS", {})
+    here = []
+    monkeypatch.setattr(pool_links, "unreachable", lambda host: here.append(host))
+    return here
+
+
+@pytest.fixture
+def said(monkeypatch):
+    """What the app logs, each line with its level in front."""
+    import bioengine
+
+    lines = []
+
+    class Logger:
+        def info(self, text):
+            lines.append("info: " + text)
+
+        def warning(self, text):
+            lines.append("warning: " + text)
+
+    # A fresh object is made at each access, so the module gets a fixed one.
+    monkeypatch.setitem(vars(bioengine), "logger", Logger())
+    return lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["get", "put"])
+async def test_AUTO_goes_straight_to_a_store_that_answers(auto, said, call):
+    hypha, runtime = _Asked(), _Runtime()
+    link = await getattr(pool_links, call)(hypha, "ws/pool", "w.pt", near=runtime)
+    assert pool_links.way_of(link) == "direct" and hypha.asked == [{"use_proxy": False}]
+    assert runtime.tried == [HOST] and auto == []
+    assert len(said) == 1 and HOST in said[0] and MARKER not in said[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["get", "put"])
+@pytest.mark.parametrize(
+    "answer", ["URLError: timed out", RuntimeError("replica gone")]
+)
+async def test_AUTO_goes_through_the_server_when_the_store_does_not_answer(
+    auto, said, call, answer
+):
+    hypha, runtime = _Asked(), _Runtime(answer)
+    link = await getattr(pool_links, call)(hypha, "ws/pool", "w.pt", near=runtime)
+    assert pool_links.way_of(link) == "server"
+    assert hypha.asked == [{"use_proxy": False}, {}]
+    assert len(said) == 1 and said[0].startswith("warning")
+    assert str(answer) in said[0] and HOST in said[0] and MARKER not in said[0]
+
+
+@pytest.mark.asyncio
+async def test_AUTO_asks_the_process_that_MOVES_the_file(auto, said):
+    await pool_links.get(_Asked(), "ws/pool", "w.pt")
+    assert auto == [HOST]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_holds_for_a_while_and_then_not(auto, said, monkeypatch):
+    runtime = _Runtime()
+    for _ in range(3):
+        await pool_links.get(_Asked(), "ws/pool", "w.pt", near=runtime)
+    assert runtime.tried == [HOST]
+    monkeypatch.setattr(pool_links, "HOLDS_S", -1.0)
+    await pool_links.get(_Asked(), "ws/pool", "w.pt", near=runtime)
+    assert runtime.tried == [HOST] * 2
+
+
+@pytest.mark.asyncio
+async def test_AUTO_with_a_host_uses_no_other_store(auto, said, monkeypatch):
+    monkeypatch.setattr(pool_links, "STORE", "mine.example")
+    runtime = _Runtime()
+    link = await pool_links.get(_Asked(), "ws/pool", "w.pt", near=runtime)
+    assert pool_links.way_of(link) == "server" and runtime.tried == []
+
+
+@pytest.mark.asyncio
+async def test_a_Hypha_without_a_store_of_its_own_is_not_tried(auto, said):
+    hypha, runtime = _Asked(host=pool_links.HYPHA), _Runtime()
+    link = await pool_links.get(hypha, "ws/pool", "w.pt", near=runtime)
+    assert pool_links.way_of(link) == "server" and runtime.tried == [] and said == []
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_signs_no_such_link_is_used_as_before(auto, said):
+    class Old:
+        """Does not know ``use_proxy``, or refuses it."""
+
+        async def get_file(self, artifact_id, file_path, **kwargs):
+            if kwargs:
+                raise TypeError(f"unexpected keyword argument, see {LINK}")
+            return f"https://{pool_links.HYPHA}/w.pt"
+
+    runtime = _Runtime()
+    link = await pool_links.get(Old(), "ws/pool", "w.pt", near=runtime)
+    assert pool_links.way_of(link) == "server" and runtime.tried == []
+    assert len(said) == 1 and "unexpected keyword" in said[0] and MARKER not in said[0]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_that_has_another_reason_is_still_raised(auto, said):
+    class Closed:
+        async def get_file(self, *a, **k):
+            raise PermissionError("no access to the pool")
+
+    with pytest.raises(PermissionError, match="no access"):
+        await pool_links.get(Closed(), "ws/pool", "w.pt")
+
+
+def _opening(monkeypatch, *results):
+    calls = []
+
+    class Open:
+        def close(self):
+            pass
+
+    def urlopen(url, timeout):
+        calls.append((url, timeout))
+        result = results[len(calls) - 1]
+        if isinstance(result, Exception):
+            raise result
+        return Open()
+
+    monkeypatch.setattr(pool_links.urllib.request, "urlopen", urlopen)
+    return calls
+
+
+REFUSED = urllib.error.HTTPError("u", 400, "Bad Request", {}, None)
+TIMEOUT = urllib.error.URLError(TimeoutError("timed out"))
+
+
+@pytest.mark.parametrize(
+    "results,tries,fine",
+    [
+        (("ok",), 1, True),
+        ((REFUSED,), 1, True),  # an error of the store is an answer
+        ((TIMEOUT, REFUSED), 2, True),
+        ((TIMEOUT, TIMEOUT), 2, False),
+    ],
+)
+def test_what_counts_as_an_answer(monkeypatch, results, tries, fine):
+    calls = _opening(monkeypatch, *results)
+    reason = pool_links.unreachable(HOST)
+    assert (reason is None) == fine and (fine or "timed out" in reason)
+    assert calls == [(f"https://{HOST}/", pool_links.TRY_S)] * tries
+
+
+def test_a_site_without_a_way_waits_only_some_seconds():
+    assert pool_links.TRIES * pool_links.TRY_S <= 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting,here,there,way,words",
+    [
+        ("auto", None, None, "direct", None),
+        ("auto", None, "timed out", "server", "about 1.2 GB"),
+        ("auto", "timed out", None, "server", "about 1.2 GB"),
+        ("direct", None, "timed out", "direct", "will fail"),
+        ("direct", None, None, "direct", None),
+        ("server", None, None, "server", None),
+    ],
+)
+async def test_the_CHECK_says_the_way_before_a_training(
+    auto, monkeypatch, setting, here, there, way, words
+):
+    monkeypatch.setattr(pool_links, "LINKS", setting)
+    monkeypatch.setattr(pool_links, "unreachable", lambda host: here)
+    # an old answer must not stand in for the try
+    monkeypatch.setattr(
+        pool_links, "_ANSWERS", {("runtime", HOST): (float("inf"), "old")}
+    )
+    runtime = _Runtime(there)
+    said = await pool_links.describe(LINK, near=runtime)
+    assert runtime.tried == [HOST]
+    assert said["way"] == way and said["setting"] == setting and said["store"] == HOST
+    assert said["store_answers"] == {"app": here is None, "training": there is None}
+    assert (said["note"] is None) if words is None else (words in said["note"])
+    assert MARKER not in str(said)
+
+
+@pytest.mark.asyncio
+async def test_the_check_of_the_app_asks_the_replica_that_trains(auto):
+    import entry
+
+    runtime = _Runtime("timed out")
+
+    class App:
+        class _hypha:
+            get_service = staticmethod(lambda name: _service())
+
+        def _runtime_for(self, model_type):
+            assert model_type == "cpsam"
+            return runtime
+
+    async def _service():
+        return _Asked()
+
+    cls = getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
+    method = getattr(cls.check_pool_links, "__wrapped__", cls.check_pool_links)
+    said = await method(App())
+    assert said["way"] == "server" and said["store"] == HOST and runtime.tried == [HOST]
+
+
+@pytest.mark.asyncio
+async def test_the_runtime_tries_the_store_ITSELF(
+    runtime_cls, monkeypatch
+):  # noqa: F811
+    calls = _opening(monkeypatch, TIMEOUT, TIMEOUT)
+    assert "timed out" in await runtime_cls.store_unreachable(object(), HOST)
+    assert len(calls) == 2
+
+
+def test_a_failure_after_a_good_try_names_the_way_out(auto):
+    text = str(pool_links.failed(LINK, TIMEOUT, "Sending the weights"))
+    assert "short try before" in text and "MODEL_FINETUNE_POOL_LINKS=server" in text
+    server = f"https://{pool_links.HYPHA}/w.pt"
+    assert "short try" not in str(pool_links.failed(server, TIMEOUT, "Sending"))

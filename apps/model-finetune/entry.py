@@ -5492,6 +5492,7 @@ class EntryApp:
                 "pool_artifact_id": init_from_pool,
                 "community_version": cc.get("version"),
                 "community_sha256": cc.get("sha256"),
+                "weights_way": pool_links.way_of(url),
             }
             return url, provenance
         finally:
@@ -5499,6 +5500,24 @@ class EntryApp:
                 await asyncio.wait_for(client.disconnect(), timeout=2.0)
             except Exception:
                 pass
+
+    @bioengine.method
+    async def check_pool_links(self) -> Dict[str, Any]:
+        """Try, in a few seconds, which way the weights of a shared pool take from this
+        worker: straight to the store behind Hypha, or through the Hypha server.
+
+        Call it BEFORE a training whose model is meant for a pool: contributing comes
+        after the training, and its file is about 1.2 GB. Returns ``way`` ('direct' or
+        'server'), ``store`` (its host), ``store_answers`` for the app and for the
+        replica that trains, and ``note``, which says what to do if something is in the
+        way, else None. Moves no weights and needs no pool.
+        """
+        am = await self._hypha.get_service("public/artifact-manager")
+        # Any public file: only the host of its direct link is used.
+        link = await am.get_file(
+            "bioimage-io/model-finetune", file_path="manifest.yaml", use_proxy=False
+        )
+        return await pool_links.describe(link, near=self._runtime_for("cpsam"))
 
     @bioengine.method(context=True)
     async def contribute(
@@ -5604,7 +5623,9 @@ class EntryApp:
             except FileNotFoundError:
                 index = None  # uninitialized pool: the first contribution bootstraps it
             async with self._staged(am, pool_artifact_id):
-                w_url = await pool_links.put(am, pool_artifact_id, paths["weights"])
+                w_url = await pool_links.put(
+                    am, pool_artifact_id, paths["weights"], near=runtime
+                )
                 # The checkpoint is torch + a runtime-local file, neither reachable from
                 # the torch-free CPU entry; the GPU runtime inspects it, PUTs the weights
                 # to the presigned URL, and returns the signature + hashes, so nothing
@@ -6096,7 +6117,9 @@ class EntryApp:
                 out = []
                 for p in paths:
                     if p not in url_cache:
-                        url_cache[p] = await pool_links.get(am, pool_artifact_id, p)
+                        url_cache[p] = await pool_links.get(
+                            am, pool_artifact_id, p, near=runtime
+                        )
                     spec = {"key": p, "url": url_cache[p]}
                     recorded = sha_by_path.get(p)
                     if pool.is_usable_digest(recorded):
@@ -6409,7 +6432,9 @@ class EntryApp:
                 # builds the soup and PUTs it straight to the pool, so the head weights
                 # never traverse the CPU entry.
                 async with self._staged(am, pool_artifact_id):
-                    w_url = await pool_links.put(am, pool_artifact_id, paths["weights"])
+                    w_url = await pool_links.put(
+                        am, pool_artifact_id, paths["weights"], near=runtime
+                    )
                     mat = _fold(
                         await runtime.materialize_soup(
                             await _specs(s_paths),

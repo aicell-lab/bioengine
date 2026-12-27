@@ -642,6 +642,11 @@ class CellposeRuntime:
             )
             time.sleep(_WEIGHTS_PUT_BACKOFF_S * 2**attempt)
 
+    async def store_unreachable(self, host: str) -> Optional[str]:
+        """Why the store of the pools does not answer THIS replica, or None. It is the
+        one that moves the weights, and it can be on another node than the app."""
+        return await asyncio.to_thread(pool_links.unreachable, host)
+
     def _send_weights(self, url: str, path: Path) -> None:
         path.stat()  # a missing file is no fault of the store
         try:

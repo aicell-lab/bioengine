@@ -765,19 +765,28 @@ Every code in that last group also carries `[feature:ignore_mask]`, and so does 
 
 ### How the weights of a pool travel (`MODEL_FINETUNE_POOL_LINKS`)
 
-A contribution is one file of about 1.2 GB. By default it goes through the Hypha server.
-`MODEL_FINETUNE_POOL_LINKS=direct` asks Hypha for links straight to the object store
-behind it, so the server does not carry the file. Set it for a deployment with
-`application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
+A contribution is one file of about 1.2 GB. Hypha can sign a link straight to the object
+store behind it, and then its server does not carry the file. Not every site reaches that
+store: a firewall can allow the Hypha server and nothing else.
 
+| Value | What happens |
+|---|---|
+| `auto` (default) | The app tries the store for a few seconds before it moves weights. If the store answers, they go straight there, else through the Hypha server. The log says which way was taken. |
+| `direct` | Always straight to the store. If that fails, it is an error. |
+| `server` | Always through the Hypha server. |
+
+`auto:<host>` and `direct:<host>` name the only store the links may point to. Set the value
+with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
+
+- **Before a training whose model is meant for a pool, call `check_pool_links()`.** It tries
+  the store from the app and from the replica that trains, in a few seconds, and says which
+  way the weights will take and what is in the way. An upload of 1.2 GB through the Hypha
+  server has failed with a timeout, and without the check you notice it after the training.
 - It concerns the weights only: contributing, starting a run from a pool, scoring and
   merging. The small index and metadata files always go through the server.
-- The worker must reach the store itself. Where a firewall allows only the Hypha server,
-  keep `server`.
-- `direct:<host>` names the only store the links may point to. Without a host, a direct
-  link to the Hypha server itself is refused. Both are looked at before each transfer.
-- A failed direct link is an error that names the store. The app never sends the weights
-  the other way by itself.
+- The replica that moves a file is the one that tries. An answer holds for ten minutes.
+- A run that starts from a pool records the way its weights took
+  (`pool_provenance.weights_way`).
 - A signed link is the access to the file, so none is written down: a run that starts
   from a pool records `pool:<artifact>@<version>`. A link that a caller gives as `init_checkpoint`
   is recorded without its signature.
