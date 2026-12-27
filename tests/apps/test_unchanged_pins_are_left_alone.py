@@ -5,6 +5,8 @@ It used to deploy each of them again, which interrupted them and ended their job
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -166,11 +168,16 @@ def test_a_replica_that_works_says_whether_it_has_the_secrets():
         )
     answers = [x for x in run.stdout.splitlines() if x.startswith("ANSWERS ")]
     assert answers, run.stderr[-3000:]
-    right, wrong, missing, replicas, same_process = json.loads(answers[0][8:])
+    right, wrong, missing, replicas, same_process, careful, rest = json.loads(
+        answers[0][8:]
+    )
     assert right is None
     assert wrong == "it differs in its variable HF_READ_TOKEN"
     assert missing == "it differs in its variable OTHER_TOKEN"
     assert replicas == 1 and same_process
+    # An app may remove or change a variable: what it started with counts.
+    assert careful == [None, "it differs in its variable HF_READ_TOKEN", None]
+    assert rest == ["it differs in its variable OTHER_TOKEN", False]  # no value noted
 
 
 def test_without_a_replica_the_secrets_cannot_be_compared():
@@ -604,3 +611,26 @@ async def test_the_status_says_when_the_tokens_end():
     assert "2096-10-02 07:06 UTC" in message
     entry["token_dates"] = None  # deployed without a token
     assert "tokens" not in (await harness.status(SERVE_RUNNING_OLD))["message"]
+
+
+def test_a_replica_notes_its_environment_before_the_app_runs(monkeypatch):
+    """After its secrets have come, and only as numbers that do not show them."""
+    from bioengine._app import mixin
+
+    for step in (
+        "_register_with_proxy_actor",
+        "_ensure_working_directory",
+        "_purge_stale_app_modules",
+    ):
+        monkeypatch.setattr(mixin, step, lambda *args: None)
+    monkeypatch.setattr(mixin, "ENVIRONMENT_AT_START", {})
+    monkeypatch.setattr(
+        mixin,
+        "_install_secret_env_vars",
+        lambda *args: monkeypatch.setenv("MY_TOKEN", "a-value"),
+    )
+    monkeypatch.setenv("BIOENGINE_REPLICA", "1")
+    mixin._setup_replica(SimpleNamespace())
+    number, mac = mixin.ENVIRONMENT_AT_START["MY_TOKEN"]
+    assert mac == hmac.new(b"a-value", number, hashlib.sha256).hexdigest()
+    assert "a-value" not in repr(mixin.ENVIRONMENT_AT_START)

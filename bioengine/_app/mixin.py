@@ -13,14 +13,17 @@ the class's ``check_health`` method that Ray Serve polls.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import inspect
 import logging
 import os
+import secrets
 import tempfile
 import time
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 
 def _setup_replica(instance: Any) -> None:
@@ -62,6 +65,7 @@ def _setup_replica(instance: Any) -> None:
     # Must stay after _register_with_proxy_actor: the handle it stores is how
     # the secrets are fetched.
     _install_secret_env_vars(instance, logger)
+    _note_environment()
 
 
 def _baked_identity(cls: type) -> Dict[str, Optional[str]]:
@@ -445,6 +449,23 @@ PROXY_ACTOR_NAME_PREFIX = "BIOENGINE_PROXY_ACTOR_"
 #: Renewed by the worker, and not for the environment of an app. The first one is fetched
 #: by ``replica_init``, the second one by ``ProxyDeployment``.
 OF_THE_FRAMEWORK = ("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN", PROXY_TOKEN_KEY)
+
+
+#: The environment that this replica started with: of each variable a random number and
+#: the HMAC of it with the value as key, so not the value. Empty where no app runs.
+ENVIRONMENT_AT_START: Dict[str, Tuple[bytes, str]] = {}
+
+
+def _note_environment() -> None:
+    """Note what this replica starts with, before any method of the app runs.
+
+    A worker that starts asks for it, to see whether the app runs with the values of
+    today. An app may change or remove a variable afterwards.
+    """
+    for name, value in os.environ.items():
+        number = secrets.token_bytes(16)
+        mac = hmac.new(os.fsencode(value), number, hashlib.sha256).hexdigest()
+        ENVIRONMENT_AT_START[name] = (number, mac)
 
 
 def _install_secret_env_vars(instance: Any, logger: logging.Logger) -> None:
