@@ -105,10 +105,14 @@ def test_a_crop_with_one_real_object_is_accepted(sampler):
     assert sampler(None, _crop((7, 24), (9, 400))) is True
 
 
-def test_a_crop_filled_by_one_object_is_accepted(sampler):
-    """Large objects relative to the patch: no background at all is still a crop
-    with foreground, so excluding background must not need a second label."""
-    assert sampler(None, np.full((64, 64), 3, dtype=np.int32)) is True
+def test_a_crop_filled_by_one_object_is_REFUSED_and_by_two_is_not(sampler):
+    """This said the opposite, and it was wrong: micro-SAM takes the first value of a crop
+    for background, so with one object and nothing else it finds none and the training
+    ends. test_micro_sam_crops.py shows that with micro-SAM's own code."""
+    one = np.full((64, 64), 3, dtype=np.int32)
+    assert sampler(None, one) is False
+    one[:20] = 5
+    assert sampler(None, one) is True
 
 
 def test_the_sampler_and_the_label_transform_use_one_min_size():

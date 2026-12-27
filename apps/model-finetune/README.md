@@ -232,6 +232,12 @@ launch instead of OOMing mid-train.
   `n_objects_per_batch`/`patch_size` are micro-sam knobs; `diam_mean` (mean object
   diameter, px) is the cellpose knob (cpsam and cpdino alike). Only one session
   trains at a time across both backends (`QUEUED` while another holds the slot).
+  micro-sam trains on crops of `patch_size`, or of the smallest TRAINING image if that is
+  smaller; a smaller validation image is padded. Every crop holds an object of at least 25
+  connected pixels with some background: where chance finds none, it is cut around an
+  object. Images without such an object are left out and counted
+  (`n_train_images_without_objects`, `n_val_images_without_objects`); if none is left the
+  run ends before the training and says why. A run that fails later keeps its best model.
   The starting checkpoint comes from one of three sources: the base model
   (default), `resume_session_id` (continue a prior session on this worker), or
   `init_checkpoint` — an http(s) URL (or `get_upload_url` path) to a weights file
