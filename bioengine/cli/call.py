@@ -5,10 +5,11 @@ Connects to a Hypha service by ID and invokes a method with JSON arguments.
 Designed for AI agent use: JSON output by default, structured errors.
 
 Examples:
-  bioengine call bioimage-io/model-runner ping
-  bioengine call bioimage-io/model-runner search --args '{"keywords": ["nucleus"]}'
+  bioengine call bioimage-io/model-runner --list-methods
+  bioengine call bioimage-io/model-runner infer --help
+  bioengine call bioimage-io/model-runner get_status
+  bioengine call bioimage-io/model-runner search_models --args '{"keywords": ["nucleus"]}'
   bioengine call bioimage-io/my-app process --arg text=hello --arg max_length=100
-  bioengine call bioimage-io/my-app --list-methods
 """
 
 from __future__ import annotations
@@ -22,9 +23,12 @@ import click
 
 from bioengine.cli.utils import (
     connect_service,
+    describe_method,
     error_exit,
+    first_sentence,
     get_server_url,
     get_token,
+    plain,
     print_json,
 )
 
@@ -46,8 +50,26 @@ def _parse_value(s: str):
     return s
 
 
-@click.command("call")
-@click.argument("service_id")
+def _methods(svc) -> dict:
+    """The methods of a service with their schemas, which can be empty."""
+    found = {}
+    for name in dir(svc):
+        method = None if name.startswith("_") else getattr(svc, name, None)
+        if callable(method):
+            found[name] = plain(getattr(method, "__schema__", None) or {})
+    return found
+
+
+def _no_such_method(service_id: str, method: str, methods: dict) -> None:
+    error_exit(
+        f"Method '{method}' not found on service '{service_id}'. "
+        f"It has: {', '.join(methods)}",
+        f"bioengine call {service_id} <method> --help shows what one does and takes.",
+    )
+
+
+@click.command("call", add_help_option=False)
+@click.argument("service_id", required=False, default=None, metavar="SERVICE_ID")
 @click.argument("method", required=False, default=None)
 @click.option(
     "--args",
@@ -75,7 +97,7 @@ def _parse_value(s: str):
     "list_methods",
     is_flag=True,
     default=False,
-    help="List available methods on the service instead of calling one.",
+    help="List the service's methods, with the first sentence of each.",
 )
 @click.option(
     "--json",
@@ -92,8 +114,28 @@ def _parse_value(s: str):
     help="Hypha auth token. Can also be set via HYPHA_TOKEN env var.",
 )
 @click.option("--server-url", envvar="BIOENGINE_SERVER_URL", default=None, hidden=True)
+@click.option(
+    "--help",
+    "show_help",
+    is_flag=True,
+    default=False,
+    help=(
+        "Show this message and exit. After a METHOD: its description, parameters, "
+        "types and defaults (with --json the schema)."
+    ),
+)
+@click.pass_context
 def call_command(
-    service_id, method, args_json, arg_pairs, list_methods, as_json, token, server_url
+    ctx,
+    service_id,
+    method,
+    args_json,
+    arg_pairs,
+    list_methods,
+    as_json,
+    token,
+    server_url,
+    show_help,
 ):
     """
     Call any method on any deployed BioEngine service.
@@ -101,7 +143,12 @@ def call_command(
     SERVICE_ID is the Hypha service identifier, e.g. 'bioimage-io/model-runner'
     or 'my-workspace/my-app'. METHOD is the name of the method to call.
 
-    Use --list-methods to discover available methods without calling one.
+    Read what a method does, takes and returns before the first call to it. Some
+    return a request id to ask with, not the result:
+
+    \b
+      bioengine call <service-id> --list-methods
+      bioengine call <service-id> <method> --help
 
     \b
     Arguments are passed as a JSON object via --args, or as individual
@@ -111,11 +158,16 @@ def call_command(
 
     \b
     Examples:
-      bioengine call bioimage-io/model-runner ping
-      bioengine call bioimage-io/model-runner --list-methods
-      bioengine call bioimage-io/model-runner search --args '{"keywords": ["nucleus"]}'
+      bioengine call bioimage-io/model-runner infer --help
+      bioengine call bioimage-io/model-runner get_status
+      bioengine call bioimage-io/model-runner search_models --args '{"keywords": ["nucleus"]}'
       bioengine call bioimage-io/my-app process --arg text=hello --arg max_length=100
     """
+    if show_help and not (service_id and method):
+        click.echo(ctx.get_help())
+        return
+    if not service_id:
+        raise click.UsageError("Missing argument 'SERVICE_ID'.", ctx)
     server_url = get_server_url(server_url)
     token = get_token(token)
     force_json = as_json or not sys.stdout.isatty()
@@ -124,25 +176,46 @@ def call_command(
         try:
             svc = await connect_service(server_url, service_id, token)
         except Exception as exc:
-            error_exit(
-                f"Could not connect to service '{service_id}': {exc}",
-                "Check the service ID and make sure the service is running.",
-            )
+            if show_help:
+                click.echo(ctx.get_help() + "\n")
+            hint = "Check the service ID and make sure the service is running."
+            if "Authentication error" in str(exc):
+                hint = (
+                    "The server refuses the token. It comes from --token, HYPHA_TOKEN "
+                    "or BIOENGINE_TOKEN. A public service needs none."
+                )
+            what = f"Could not connect to service '{service_id}'"
+            if show_help:
+                what = f"No help for '{method}'. {what}"
+            error_exit(f"{what}: {exc}", hint)
+
+        methods = _methods(svc)
+        if show_help:
+            if method not in methods:
+                _no_such_method(service_id, method, methods)
+            if as_json:
+                print_json(methods[method])
+            else:
+                click.echo(describe_method(method, methods[method]))
+            return
 
         if list_methods:
-            # Discover available methods from service info
-            methods = []
-            for attr in dir(svc):
-                if not attr.startswith("_"):
-                    obj = getattr(svc, attr, None)
-                    if callable(obj):
-                        methods.append(attr)
+            texts = {
+                m: first_sentence(s.get("description")) for m, s in methods.items()
+            }
             if force_json:
-                print_json({"service_id": service_id, "methods": methods})
+                print_json(
+                    {
+                        "service_id": service_id,
+                        "methods": list(methods),
+                        "descriptions": texts,
+                    }
+                )
             else:
                 click.echo(f"Methods on '{service_id}':")
-                for m in methods:
-                    click.echo(f"  {m}")
+                for m, text in texts.items():
+                    click.echo(f"  {m}" + (f"  - {text}" if text else ""))
+                click.echo(f"\nMore: bioengine call {service_id} <method> --help")
             return
 
         if not method:
@@ -170,10 +243,7 @@ def call_command(
 
         fn = getattr(svc, method, None)
         if fn is None:
-            error_exit(
-                f"Method '{method}' not found on service '{service_id}'.",
-                "Use --list-methods to see available methods.",
-            )
+            _no_such_method(service_id, method, methods)
 
         try:
             if kwargs:

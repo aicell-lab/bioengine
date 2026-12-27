@@ -44,7 +44,7 @@ dependencies = [
 ]
 
 [project.scripts]
-bioengine = "bioengine.cli.cli:main"
+bioengine = "bioengine.cli.start:main"
 
 [project.optional-dependencies]
 cli = [

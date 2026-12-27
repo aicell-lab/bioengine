@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 from functools import wraps
 from io import BytesIO
@@ -268,19 +269,77 @@ def condense_traceback(msg: str) -> str:
     of frames below the ``Error:`` prefix, repeated. Python writes an
     exception's message on the final line of its traceback, so keeping
     everything after the *last* marker's frames keeps the cause — including a
-    multi-line one — and drops every copy of the frames.
+    multi-line one — and drops every copy of the frames. Ray writes a header of its
+    own, not indented, between the marker and the frames, so the frames are what is
+    looked for.
     """
     if _TRACEBACK_MARKER not in msg:
         return msg
     head = msg.split("RemoteError:", 1)[0].split(_TRACEBACK_MARKER, 1)[0].rstrip()
     tail = msg.rsplit(_TRACEBACK_MARKER, 1)[1].splitlines()
+    frames = [i for i, ln in enumerate(tail) if ln.startswith('  File "')]
     start = next(
-        (i for i, ln in enumerate(tail) if ln.strip() and not ln[:1].isspace()), None
+        (
+            i
+            for i, ln in enumerate(tail)
+            if ln.strip() and not ln[:1].isspace() and (not frames or i > frames[-1])
+        ),
+        None,
     )
     if start is None:
         return msg
     cause = "\n".join(tail[start:]).strip()
     return f"{head} {cause}" if head else cause
+
+
+def plain(value: Any) -> Any:
+    """The same with real dicts. In those of hypha_rpc a key named ``items``, as in the
+    schema of every list, hides the method, so that ``json.dumps`` fails."""
+    if isinstance(value, dict):
+        return {key: plain(value[key]) for key in value}
+    if isinstance(value, (list, tuple)):
+        return [plain(one) for one in value]
+    return value
+
+
+def _type_of(schema: Dict[str, Any]) -> str:
+    """The type of a parameter in a few words, from its JSON schema."""
+    if "enum" in schema:
+        return " | ".join(json.dumps(value) for value in schema["enum"])
+    for key in ("anyOf", "oneOf"):
+        if key in schema:
+            return " | ".join(dict.fromkeys(_type_of(one) for one in schema[key]))
+    kind = schema.get("type", "any")
+    if isinstance(kind, list):
+        return " | ".join(kind)
+    items = schema.get("items")
+    return f"{kind} of {_type_of(items)}" if kind == "array" and items else kind
+
+
+def first_sentence(text: Optional[str]) -> str:
+    """The first sentence of a description, on one line."""
+    paragraph = " ".join((text or "").strip().split("\n\n")[0].split())
+    return re.split(r"(?<=[.!?])\s", paragraph, maxsplit=1)[0]
+
+
+def describe_method(name: str, schema: Dict[str, Any]) -> str:
+    """Name, description, parameters, types and defaults of one method, as text."""
+    lines = [name, "", (schema.get("description") or "No description.").strip(), ""]
+    parameters = schema.get("parameters") or {}
+    properties = parameters.get("properties") or {}
+    required = parameters.get("required") or []
+    lines.append("Parameters:" if properties else "It takes no parameters.")
+    for key, one in properties.items():
+        if key in required:
+            default = "required"
+        elif "default" in one:
+            default = f"default: {json.dumps(one['default'], default=str)}"
+        else:
+            default = "optional"
+        lines.append(f"  {key}  ({_type_of(one)}, {default})")
+        for line in (one.get("description") or "").strip().splitlines():
+            lines.append(f"      {line}" if line.strip() else "")
+    return "\n".join(lines)
 
 
 def error_exit(msg: str, hint: str = "") -> None:

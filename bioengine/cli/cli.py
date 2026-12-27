@@ -33,7 +33,8 @@ def main():
     Call any deployed service:
       bioengine call <service-id> <method>
       bioengine call bioimage-io/model-runner --list-methods
-      bioengine call bioimage-io/model-runner ping --json
+      bioengine call bioimage-io/model-runner infer --help
+      bioengine call bioimage-io/model-runner get_status --json
 
     \b
     Deploy and manage apps:
