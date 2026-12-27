@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import ray
 from ray.util.state import StateApiClient, get_log
 
+from bioengine._app.mixin import PROXY_TOKEN_KEY
 from bioengine.cluster._ray_compat import (
     GcsClientOptions,
     GlobalState,
@@ -1626,6 +1627,7 @@ class BioEngineProxyActor:
                 "issued_at": issued_at,
                 "ttl_seconds": ttl_seconds,
             }
+        self.keep_tokens(application_id, {PROXY_TOKEN_KEY: token})
         # No token value, here or anywhere: these logs are readable through
         # get_app_status.
         logger.info(
@@ -1633,6 +1635,25 @@ class BioEngineProxyActor:
             f"(TTL {ttl_seconds / 86400:.0f} days), awaiting collection by its "
             f"proxy replica."
         )
+
+    @_touch_on_call
+    def keep_tokens(self, application_id: str, tokens: Dict[str, str]) -> None:
+        """Hold the tokens that the new replicas of an app start with, by their names in
+        ``mixin.OF_THE_FRAMEWORK``. The secrets of the app stay as they are.
+
+        Unlike a pending token they stay there for the next replica, and a proxy that
+        runs does not collect them.
+        """
+        with self._state_lock:
+            self._app_secret_env_vars.setdefault(application_id, {}).update(tokens)
+
+    @_touch_on_call
+    @ray.method(concurrency_group="reads")
+    def has_proxy_token(self, application_id: str) -> bool:
+        """Whether a new proxy replica of an app could start. False after Ray has
+        restarted this actor, until the worker has made a new token."""
+        with self._state_lock:
+            return PROXY_TOKEN_KEY in self._app_secret_env_vars.get(application_id, {})
 
     @_touch_on_call
     @ray.method(concurrency_group="reads")

@@ -107,6 +107,7 @@ async def test_a_successful_delete_still_drops_all_tracking(caplog) -> None:
     assert manager._missing_from_status == {}
     assert manager._deleted_pending_redeploy == set()
     assert manager._identity_warned == set()
+    assert manager._stopped_here == {APP_ID}  # Nobody may adopt it again.
     assert any("completed" in m for m in _messages(caplog))
 
 
@@ -163,3 +164,18 @@ async def test_a_second_stop_attempt_can_still_delete_it() -> None:
     await manager._undeploy_application(application_id=APP_ID, user_id="u")
 
     assert manager._deployed_applications == {}
+
+
+@pytest.mark.asyncio
+async def test_a_stop_also_clears_the_actors_of_other_versions(monkeypatch) -> None:
+    """Those that have deployed the app before. They hold tokens for its replicas."""
+    manager = _make_manager(delete_raises=False)
+    manager.ray_cluster.proxy_actor_name = "BIOENGINE_PROXY_ACTOR_0_2"
+    cleared = []
+    manager._clear_tokens = AsyncMock(
+        side_effect=lambda app, except_in: cleared.append((app, except_in))
+    )
+    await manager._undeploy_application(application_id=APP_ID, user_id="u")
+    assert cleared == [(APP_ID, "BIOENGINE_PROXY_ACTOR_0_2")]
+    own = manager.ray_cluster.proxy_actor_handle
+    own.clear_application_replicas.remote.assert_awaited_once_with(APP_ID)

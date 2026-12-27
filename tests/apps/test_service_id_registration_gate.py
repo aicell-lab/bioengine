@@ -35,6 +35,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from bioengine._app.mixin import PROXY_TOKEN_KEY
 from bioengine.apps import proxy_deployment as pd_module
 from bioengine.apps.manager import AppsManager
 from bioengine.cluster.proxy_actor import BioEngineProxyActor
@@ -262,6 +263,62 @@ def test_clearing_an_application_drops_its_uncollected_token() -> None:
     assert actor.has_pending_token(APP_ID) is False
 
 
+def test_a_renewed_token_is_the_one_a_new_proxy_starts_with() -> None:
+    actor = _bare_actor()
+    actor.set_app_secret_env_vars(APP_ID, {"MY_KEY": "x", PROXY_TOKEN_KEY: "old"})
+    actor.set_pending_token(APP_ID, "new", 0.0, 1.0)
+    assert actor.take_pending_token(APP_ID)["token"] == "new"
+    assert actor.get_app_secret_env_vars(APP_ID) == {
+        "MY_KEY": "x",
+        PROXY_TOKEN_KEY: "new",
+    }
+
+
+def test_the_actor_says_whether_it_has_a_token_for_a_new_proxy() -> None:
+    actor = _bare_actor()
+    assert actor.has_proxy_token(APP_ID) is False
+    actor.keep_tokens(APP_ID, {PROXY_TOKEN_KEY: "token"})
+    assert actor.has_proxy_token(APP_ID) is True
+    assert actor.has_pending_token(APP_ID) is False
+    actor.clear_application_replicas(APP_ID)
+    assert actor.has_proxy_token(APP_ID) is False
+
+
+@pytest.mark.parametrize("answers", [["token"], [None, None, "token"]])
+def test_a_proxy_waits_for_its_token(monkeypatch, answers) -> None:
+    monkeypatch.setattr(pd_module.ray, "get", lambda ref, timeout: ref)
+    monkeypatch.setattr(pd_module.time, "sleep", lambda s: None)
+    actor = MagicMock()
+    actor.get_app_secret_env_vars.remote.side_effect = [
+        {PROXY_TOKEN_KEY: a} if a else {} for a in answers
+    ]
+    assert pd_module._fetch_proxy_token(actor, APP_ID) == "token"
+
+
+def test_a_proxy_waits_while_ray_restarts_the_actor(monkeypatch) -> None:
+    answers = iter(
+        [pd_module.RayActorError(), pd_module.GetTimeoutError(), {PROXY_TOKEN_KEY: "t"}]
+    )
+
+    def get(ref, timeout):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(pd_module.ray, "get", get)
+    monkeypatch.setattr(pd_module.time, "sleep", lambda s: None)
+    assert pd_module._fetch_proxy_token(MagicMock(), APP_ID) == "t"
+
+
+@pytest.mark.parametrize("actor", [None, MagicMock()])
+def test_a_proxy_without_a_token_says_so(monkeypatch, actor) -> None:
+    monkeypatch.setattr(pd_module.ray, "get", lambda ref, timeout: {})
+    monkeypatch.setattr(pd_module, "_PROXY_TOKEN_WAIT_S", -1)
+    with pytest.raises(RuntimeError, match="BioEngineProxyActor"):
+        pd_module._fetch_proxy_token(actor, APP_ID)
+
+
 # ===== the proxy pushes the state it is in =====
 
 
@@ -375,6 +432,7 @@ def _construct_proxy(monkeypatch, handle: _Handle, replica_tag: str = "replica-0
             deployment="ProxyDeployment", replica_tag=replica_tag, app_name=APP_ID
         ),
     )
+    monkeypatch.setattr(pd_module, "_fetch_proxy_token", lambda handle, app: "tok")
     return ProxyDouble(
         application_id=APP_ID,
         application_name="Nuclei Segmentation",
@@ -385,7 +443,6 @@ def _construct_proxy(monkeypatch, handle: _Handle, replica_tag: str = "replica-0
         max_ongoing_requests=1,
         server_url="https://hypha.example",
         workspace="bioimage-io",
-        proxy_service_token="tok",
         proxy_service_token_issued_at=time.time(),
         proxy_service_token_ttl_seconds=float(3600 * 24 * 30),
         worker_client_id=WORKER_CLIENT_ID,

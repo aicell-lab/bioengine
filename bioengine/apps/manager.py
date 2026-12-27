@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import hashlib
 import logging
 import os
@@ -8,7 +9,7 @@ import uuid
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from haikunator import Haikunator
 from hypha_rpc import connect_to_server
@@ -30,7 +31,12 @@ from bioengine.apps.app_claims import (
     WORKER_SILENT_AFTER_S,
     AppClaims,
 )
-from bioengine.apps.builder import AppBuilder
+from bioengine._app.mixin import (
+    OF_THE_FRAMEWORK,
+    PROXY_ACTOR_NAME_PREFIX,
+    PROXY_TOKEN_KEY,
+)
+from bioengine.apps.builder import AppBuilder, _ARTIFACT_DOWNLOAD_TOKEN_KEY
 from bioengine.apps.placement import describe_placement
 from bioengine.apps.timeouts import APP_TEARDOWN_BUDGET_SECONDS
 from bioengine.apps.unchanged import (
@@ -255,12 +261,19 @@ def slurm_wait_note(jobs: Optional[Dict[str, Any]]) -> str:
 
 def _token_note(application_info: Dict[str, Any]) -> str:
     """What to say of an application whose tokens end before long, else nothing."""
+    if application_info.get("proxy_actor_is_gone"):
+        return (
+            f"The Ray actor '{application_info['proxy_actor_name']}', which holds the "
+            "tokens for its replicas, is gone. The application works on, but a new "
+            "replica cannot start, and once its token has ended the application cannot "
+            "connect to Hypha again. Deploy it again."
+        )
     dates = application_info.get("token_dates")
     if not dates or not token_renewal_is_due(dates):
         return ""
     ends = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(dates[1]))
     return (
-        f"The tokens that the application was deployed with end at {ends}. Deploy it "
+        f"The Hypha token that the application was deployed with ends at {ends}. Deploy it "
         "again before that. For an application that is pinned at the worker's start, "
         "a restart of the worker is enough."
     )
@@ -553,6 +566,9 @@ _CONTROLLER_RECOVERY_COOLDOWN_SECONDS = 25.0
 # signal becomes noise an operator filters. Long enough to stay visible, rare enough to read.
 _ORPHAN_REPORT_COOLDOWN_SECONDS = 300.0
 
+# How often to look for applications in Ray that nobody looks after.
+_LATE_ADOPTION_INTERVAL_SECONDS = 60.0
+
 # Whether ``delete_app_version`` may delete anything. Off, because deleting any version
 # of a Hypha artifact, even the newest, can damage a released one: the deleted version's
 # files stay behind, the next upload finds and removes them, and Hypha then also removes
@@ -636,12 +652,10 @@ _PRE_FAN_OUT_STATUS_TIMEOUT_SECONDS = 30.0
 APP_STATUS_UNAVAILABLE = "STATUS_UNAVAILABLE"
 
 # Mint a proxy's replacement Hypha token once this much of its life has passed.
-# It is a deploy-time credential with a 30-day TTL and a deploy is the only
-# thing that used to mint one, so an app the worker *adopted* rather than
-# deployed kept the original and died at 30 days with HTTP 401 — reported as
-# UNHEALTHY, which points at the app rather than at the credential. Renewed at
-# two thirds, so a worker down for a week still has ten days of margin when it
-# returns; the margin is the point rather than the cadence.
+# A deploy is the only thing that used to mint one, so an app the worker
+# *adopted* rather than deployed kept the original and died at its end with
+# HTTP 401 — reported as UNHEALTHY, which points at the app rather than at the
+# credential. For the life of these tokens see ``RENEWED_TOKEN_LIFE_S``.
 _TOKEN_RENEW_AFTER_FRACTION = TOKEN_RENEW_AFTER_FRACTION
 
 
@@ -1059,6 +1073,12 @@ class AppsManager:
 
     # None where no other worker can meet this one.
     app_claims: Optional[AppClaims] = None
+
+    # Applications in Ray that belong to another workspace, or that this version cannot adopt.
+    _not_adoptable: FrozenSet[str] = frozenset()
+    # Applications stopped through this worker, and not deployed through it since.
+    _stopped_here: FrozenSet[str] = frozenset()
+    _next_late_adoption: float = 0.0
 
     def __init__(
         self,
@@ -1901,7 +1921,9 @@ class AppsManager:
             return []
 
         candidates = sorted(names - set(self._deployed_applications))
-        orphans = [c for c in candidates if await self._is_this_workers_app(c)]
+        # All at the same time: one that does not answer takes the whole timeout.
+        ours = await asyncio.gather(*map(self._is_this_workers_app, candidates))
+        orphans = [c for c, is_ours in zip(candidates, ours) if is_ours]
         if orphans:
             self.logger.error(
                 "Ray Serve is holding application(s) this worker does not track: "
@@ -1910,13 +1932,8 @@ class AppsManager:
             )
         return orphans
 
-    async def _is_this_workers_app(self, application_id: str) -> bool:
-        """Whether an untracked Serve application was deployed by THIS worker's workspace.
-
-        Reads the app's own ``app_data`` the same way the adoption path does. Anything that
-        cannot be established — no handle, no data, a timeout, a sibling's marker — answers
-        False, because the caller turns True into an ERROR naming the app as unmanaged.
-        """
+    async def _read_app_data(self, application_id: str) -> Optional[Dict[str, Any]]:
+        """What an application says about itself. None if it does not answer."""
         try:
             handle = await self.ray_cluster.call_with_reconnect(
                 serve.get_app_handle, application_id
@@ -1926,11 +1943,21 @@ class AppsManager:
             )
         except Exception as exc:
             self.logger.debug(
-                f"Not reporting '{application_id}' as an orphan: its app_data could not be "
-                f"read ({type(exc).__name__}), so whose it is cannot be established."
+                f"The app_data of '{application_id}' could not be read "
+                f"({type(exc).__name__}), so whose it is cannot be established."
             )
-            return False
-        if not isinstance(app_data, dict):
+            return None
+        return app_data if isinstance(app_data, dict) else None
+
+    async def _is_this_workers_app(self, application_id: str) -> bool:
+        """Whether an untracked Serve application was deployed by THIS worker's workspace.
+
+        Reads the app's own ``app_data`` the same way the adoption path does. Anything that
+        cannot be established — no handle, no data, a timeout, a sibling's marker — answers
+        False, because the caller turns True into an ERROR naming the app as unmanaged.
+        """
+        app_data = await self._read_app_data(application_id)
+        if app_data is None:
             return False
         return _belongs_to_worker_workspace(
             application_id=application_id,
@@ -1963,7 +1990,7 @@ class AppsManager:
         # monitor tick. That is not free. The sweep costs one `serve.status`, plus — for every
         # application Ray Serve holds that this worker does not track, which on a shared
         # cluster is every OTHER tenant's app — a `get_app_handle` and a `get_app_data`, each
-        # with a 10s timeout, issued sequentially inside the tick.
+        # with a 10s timeout.
         #
         # Stamped BEFORE the call, so a sweep that raises also waits out the cooldown instead
         # of retrying at tick frequency.
@@ -2058,6 +2085,7 @@ class AppsManager:
                 continue
 
             self._deployed_applications.pop(application_id, None)
+            self._stopped_here |= {application_id}
             absences.pop(application_id, None)
             reconciled.append(application_id)
             self.logger.info(
@@ -2284,6 +2312,11 @@ class AppsManager:
                     application_id
                 ),
             )
+            # The versions that have deployed it before have actors of their own.
+            await self._clear_tokens(
+                application_id,
+                except_in=getattr(self.ray_cluster, "proxy_actor_name", None),
+            )
             self.logger.info(
                 f"Cleared application replica history for '{application_id}'."
             )
@@ -2478,6 +2511,7 @@ class AppsManager:
             return
 
         self._deployed_applications.pop(application_id, None)
+        self._stopped_here |= {application_id}
         self._redeploy_backoff.pop(application_id, None)
         self._identity_warned.discard(application_id)
         self._missing_from_status.pop(application_id, None)
@@ -3308,8 +3342,13 @@ class AppsManager:
         )
         self_registration = await self._reported_self_registration(application_id)
 
+        app_actor = None
+        with contextlib.suppress(Exception):
+            app_actor = await self._proxy_actor_for(application_info)
         token_issued_at = await self._reported_token_issued_at(
-            application_id, application_info.get("proxy_service_token_issued_at")
+            application_id,
+            application_info.get("proxy_service_token_issued_at"),
+            app_actor,
         )
 
         # Report what the replicas actually loaded, not just the requested
@@ -3506,7 +3545,7 @@ class AppsManager:
             return None
 
     async def _reported_token_issued_at(
-        self, application_id: str, deployed_at: Optional[float]
+        self, application_id: str, deployed_at: Optional[float], handle: Any = None
     ) -> Optional[float]:
         """The serving replica's token issue time, falling back to deploy time.
 
@@ -3521,11 +3560,10 @@ class AppsManager:
         under-states the remaining life, which errs toward alerting.
         """
         try:
+            handle = handle or self.ray_cluster.proxy_actor_handle
             reported = await _read_proxy_actor(
                 self.ray_cluster,
-                self.ray_cluster.proxy_actor_handle.get_reported_token_issued_at.remote(
-                    application_id
-                ),
+                handle.get_reported_token_issued_at.remote(application_id),
             )
         except Exception as exc:
             self.logger.debug(
@@ -3695,13 +3733,68 @@ class AppsManager:
             logger=self.logger,
         )
 
-    async def recover_deployed_applications(self) -> None:
-        """Recover app tracking state for already running Ray Serve BioEngine apps."""
+    async def _may_adopt(self, application_id: str) -> bool:
+        """Whether nobody has stopped an untracked app, or looks after it already.
+
+        The last claim counts, so an app that was stopped here and that another worker
+        has deployed since is that worker's, and free once that worker is gone.
+        """
+        claim = self.app_claims and await self.app_claims.of_another_worker(
+            application_id
+        )
+        if claim and not claim["former"]:
+            return (
+                claim["action"] == "deploy"
+                and claim["silent_for"] >= WORKER_SILENT_AFTER_S
+            )
+        return application_id not in self._stopped_here
+
+    async def _adopt_late_applications(self) -> None:
+        """Adopt the applications that nobody has looked after since the worker started.
+
+        The proxy of an application can be starting, or its node can be busy, when the
+        worker starts, and another worker can deploy one and end after that. Without this
+        they would get no new tokens. Never raises.
+        """
+        if time.time() < self._next_late_adoption:
+            return
+        self._next_late_adoption = time.time() + _LATE_ADOPTION_INTERVAL_SECONDS
+        names = await self._serve_application_names()
+        if names is None:
+            return
+        self._not_adoptable &= names  # The name can come back as another application.
+        untracked = sorted(
+            names - set(self._deployed_applications) - self._not_adoptable
+        )
+        # All at the same time: one that does not answer takes the whole timeout.
+        answers = await asyncio.gather(*map(self._read_app_data, untracked))
+        free = {
+            application_id
+            for application_id, app_data in zip(untracked, answers)
+            if app_data is not None and await self._may_adopt(application_id)
+        }
+        if not free:
+            return
+        try:
+            await self.recover_deployed_applications(only=free)
+        except Exception as exc:
+            self.logger.warning(f"Could not try to adopt {sorted(free)}: {exc!r}.")
+
+    async def recover_deployed_applications(
+        self, only: Optional[Set[str]] = None
+    ) -> None:
+        """Recover app tracking state for already running Ray Serve BioEngine apps.
+
+        Args:
+            only: Look at these applications alone.
+        """
         serve_status = await self.ray_cluster.call_with_reconnect(serve.status)
         recovered_count = 0
 
         for application_id, application in serve_status.applications.items():
             if application_id in self._deployed_applications:
+                continue
+            if only is not None and application_id not in only:
                 continue
 
             if "ProxyDeployment" not in application.deployments:
@@ -3723,6 +3816,7 @@ class AppsManager:
                 # most reliable marker (the new builder always sets it).
                 recovered_format = app_data.get("format_version")
                 if recovered_format != "0.6.0":
+                    self._not_adoptable |= {application_id}
                     self.logger.warning(
                         f"Refusing to recover application '{application_id}': "
                         f"app_data carries format_version={recovered_format!r}, "
@@ -3742,6 +3836,7 @@ class AppsManager:
                     current_workspace=self.server.config.workspace,
                     logger=self.logger,
                 ):
+                    self._not_adoptable |= {application_id}
                     continue
 
                 required_keys = {
@@ -3765,6 +3860,7 @@ class AppsManager:
                 }
                 missing_keys = sorted(required_keys - set(app_data.keys()))
                 if missing_keys:
+                    self._not_adoptable |= {application_id}
                     raise ValueError(
                         "Missing required app_data keys: " f"{missing_keys}"
                     )
@@ -3788,6 +3884,9 @@ class AppsManager:
                         artifact_id=app_data["artifact_id"],
                         server_url=self.server.config.public_base_url,
                     )
+
+                if application_id in self._deployed_applications:
+                    continue  # Somebody has deployed it here since the question above.
 
                 self._deployed_applications[application_id] = {
                     "display_name": app_data["display_name"],
@@ -3825,6 +3924,7 @@ class AppsManager:
                     "deployed_by_worker_client_id": app_data.get(
                         "deployed_by_worker_client_id"
                     ),
+                    "proxy_actor_name": app_data.get("proxy_actor_name"),
                     "proxy_service_token_issued_at": app_data.get(
                         "proxy_service_token_issued_at"
                     ),
@@ -3858,14 +3958,20 @@ class AppsManager:
                 recovered_count += 1
             except Exception as e:
                 self.logger.warning(
-                    f"Failed to recover application '{application_id}' from Ray Serve: {e}"
+                    f"Failed to recover application '{application_id}' from Ray Serve: "
+                    f"{e!r}."
+                    + (
+                        ""
+                        if application_id in self._not_adoptable
+                        else " This worker adopts it once it answers."
+                    )
                 )
 
         if recovered_count:
             self.logger.info(
                 f"Recovered {recovered_count} application(s) from existing Ray Serve state."
             )
-        else:
+        elif only is None:
             self.logger.info("No existing Ray Serve applications needed recovery.")
 
     async def deploy_startup_applications(self) -> None:
@@ -4020,6 +4126,187 @@ class AppsManager:
             self._startup_retry_task.cancel()
         self._startup_retry_task = None
 
+    async def _proxy_actor_for(self, application_info: Dict[str, Any]) -> Any:
+        """The actor from which the replicas of an app read their tokens.
+
+        That of the version which has deployed the app, since the name of the actor has
+        the version in it. So for an adopted app it may be another one than the worker's.
+        None if the app records no name: a worker from before this way has deployed it,
+        and its proxy has its token as an argument.
+
+        Raises:
+            ValueError: That actor is gone. Only a new deployment helps.
+        """
+        name = application_info.get("proxy_actor_name")
+        if not name:
+            return None
+        if name == getattr(self.ray_cluster, "proxy_actor_name", None):
+            return self.ray_cluster.proxy_actor_handle
+        if not ray.is_initialized():  # The lookup would start a Ray of its own.
+            raise RuntimeError("there is no connection to Ray")
+        # In a thread: the lookup waits for the head node of Ray.
+        return await asyncio.to_thread(ray.get_actor, name, namespace="bioengine")
+
+    async def _clear_tokens(
+        self, application_id: str, except_in: Optional[str] = None
+    ) -> bool:
+        """Clear an app in the proxy actors of all versions, but not in ``except_in``.
+
+        Asks Ray for them instead of remembering the versions that have deployed the app,
+        because a worker that ends would forget them. Returns whether all of them did it.
+        """
+        if not ray.is_initialized():  # The question would start a Ray of its own.
+            return False
+        try:
+            named = await asyncio.to_thread(
+                ray.util.list_named_actors, all_namespaces=True
+            )
+        except Exception as exc:
+            self.logger.warning(
+                f"Could not look for old tokens of '{application_id}': {exc!r}"
+            )
+            return False
+        done = True
+        for name in sorted(
+            actor["name"]
+            for actor in named
+            if actor["namespace"] == "bioengine"
+            and actor["name"].startswith(PROXY_ACTOR_NAME_PREFIX)
+            and actor["name"] != except_in
+        ):
+            try:
+                actor = await asyncio.to_thread(
+                    ray.get_actor, name, namespace="bioengine"
+                )
+                await _read_proxy_actor(
+                    self.ray_cluster,
+                    actor.clear_application_replicas.remote(application_id),
+                )
+            except ValueError:
+                continue  # It has ended since.
+            except Exception as exc:
+                done = False
+                self.logger.warning(
+                    f"Could not clear the tokens of '{application_id}' in the actor "
+                    f"'{name}': {exc!r}"
+                )
+        return done
+
+    async def _make_proxy_token(self, ttl_seconds: float) -> str:
+        return await self.server.generate_token(
+            {
+                "workspace": self.server.config.workspace,
+                "permission": "read_write",
+                "expires_in": int(ttl_seconds),
+            }
+        )
+
+    async def _belongs_to_another_worker(self, application_id: str) -> bool:
+        """Whether another worker has deployed or stopped an app after this one.
+
+        Asked right before a token is put into an actor. That worker writes its claim
+        first and clears the old tokens last, so none can stay behind after that. The
+        look of the monitor at all claims comes too late for this.
+        """
+        claim = self.app_claims and await self.app_claims.of_another_worker(
+            application_id
+        )
+        if not claim or claim.get("former"):
+            return False
+        gone = claim["silent_for"] >= WORKER_SILENT_AFTER_S
+        info = self._deployed_applications.get(application_id)
+        if claim["action"] == "stop" and gone and info:
+            if not info.get("failed_stop_logged"):
+                info["failed_stop_logged"] = True
+                self.logger.warning(
+                    f"The worker '{claim['client_id']}' has stopped application "
+                    f"'{application_id}' and is gone, but the application still runs. "
+                    "It gets no new tokens. Stop it again, or deploy it again."
+                )
+        return claim["action"] == "stop" or not gone
+
+    async def _refill_tokens(
+        self, application_id: str, application_info: Dict[str, Any], app_actor: Any
+    ) -> None:
+        """Keep valid tokens in the actor of an app, for replicas that start later.
+
+        New ones after two thirds of their life, if Ray has restarted that actor empty,
+        and once after this worker has adopted the app, since it does not know how old
+        they are. Never raises; the next tick tries again.
+        """
+        ttl_seconds = application_info.get("proxy_service_token_ttl_seconds")
+        if not ttl_seconds or ttl_seconds <= 0:
+            return
+        made_at = application_info.setdefault("tokens_made_at", {})
+        deployed_at = (
+            0
+            if application_info.get("recovered_app")
+            else application_info["proxy_service_token_issued_at"]
+        )
+        try:
+            if not await _read_proxy_actor(
+                self.ray_cluster, app_actor.has_proxy_token.remote(application_id)
+            ):
+                made_at.update(dict.fromkeys(OF_THE_FRAMEWORK, 0))
+            # Each has its own time, so that a failure with one is tried again and does
+            # not wait for the next renewal of the other.
+            for name, make in (
+                (PROXY_TOKEN_KEY, lambda: self._make_proxy_token(ttl_seconds)),
+                (
+                    _ARTIFACT_DOWNLOAD_TOKEN_KEY,
+                    lambda: self.app_builder.make_download_token(
+                        application_info["artifact_id"], or_raise=True
+                    ),
+                ),
+            ):
+                now = time.time()
+                if (
+                    now - made_at.get(name, deployed_at)
+                    < ttl_seconds * _TOKEN_RENEW_AFTER_FRACTION
+                ):
+                    continue
+                if await self._belongs_to_another_worker(application_id):
+                    return
+                token = await make()
+                # Again, since the other worker may have come in between.
+                if await self._belongs_to_another_worker(application_id):
+                    return
+                if token:  # None for the source of a public app
+                    await _read_proxy_actor(
+                        self.ray_cluster,
+                        app_actor.keep_tokens.remote(application_id, {name: token}),
+                    )
+                    self.logger.info(
+                        f"Made a new {name} for the replicas of '{application_id}' that "
+                        "start later."
+                    )
+                made_at[name] = now
+        except Exception as exc:
+            self.logger.warning(
+                f"Could not make sure that a new replica of '{application_id}' gets "
+                f"valid tokens: {exc!r}. The next tick tries again."
+            )
+
+    async def _clear_old_tokens(
+        self, application_id: str, application_info: Dict[str, Any]
+    ) -> None:
+        """Clear an app that this worker has deployed in the actors of other versions.
+
+        Once, and only when the new deployment runs: until then a replica of the old one
+        may still start and need them.
+        """
+        tries = application_info.get("clear_old_tokens_tries", 5)
+        if (
+            tries <= 0
+            or application_info.get("recovered_app")
+            or not application_info.get("proxy_actor_name")
+        ):
+            return
+        done = await self._clear_tokens(
+            application_id, except_in=application_info["proxy_actor_name"]
+        )
+        application_info["clear_old_tokens_tries"] = 0 if done else tries - 1
+
     async def _renew_proxy_tokens(self) -> None:
         """Mint replacements for proxy tokens that are two-thirds spent.
 
@@ -4046,41 +4333,76 @@ class AppsManager:
         for application_id, application_info in list(
             self._deployed_applications.items()
         ):
+            # A stop clears the tokens of the app; nothing may put new ones there.
+            removal = application_info.get("undeployment_task")
+            if removal is not None and not removal.done():
+                continue
+            # Another worker has deployed it since, and has cleared the tokens of before.
+            claim = application_info.get("handed_over_to")
+            if claim and not claim.get("former"):
+                continue
+            try:
+                app_actor = await self._proxy_actor_for(application_info)
+                application_info["proxy_actor_is_gone"] = False
+            except ValueError:
+                app_actor = None
+                application_info["proxy_actor_is_gone"] = True
+            except Exception as exc:
+                self.logger.warning(
+                    f"Could not look for the actor with the tokens of "
+                    f"'{application_id}': {exc!r}. The next tick tries again."
+                )
+                continue
+            # Before the check below: a deployment ends only when its proxy has started,
+            # and that proxy may be waiting for this token.
+            if app_actor is not None:
+                await self._refill_tokens(application_id, application_info, app_actor)
             if not application_info["is_deployed"].is_set():
                 continue
+            await self._clear_old_tokens(application_id, application_info)
             token_note = _token_note(application_info)
-            if token_note and not application_info.get("token_note_logged"):
-                application_info["token_note_logged"] = True
+            if token_note and application_info.get("token_note_logged") != token_note:
+                application_info["token_note_logged"] = token_note
                 self.logger.warning(f"Application '{application_id}': {token_note}")
             ttl_seconds = application_info.get("proxy_service_token_ttl_seconds")
             if not ttl_seconds or ttl_seconds <= 0:
                 continue
+            if application_info["proxy_actor_is_gone"]:
+                continue  # Nobody would collect it.
 
             issued_at = None
             try:
+                # The proxy collects its renewed token from the actor it was deployed
+                # with -- the worker's own for an app this worker deployed, an older
+                # version's for an adopted one. Depositing on the worker's own actor
+                # would never reach an adopted app's proxy, so it would lose Hypha at
+                # the end of the TTL. Fall back to the worker's own only for an app that
+                # records no actor (deployed before this token path; its proxy still
+                # carries the token itself).
+                app_handle = app_actor or handle
                 issued_at = await self._reported_token_issued_at(
                     application_id,
                     application_info.get("proxy_service_token_issued_at"),
+                    app_handle,
                 )
                 if issued_at is None:
                     continue
                 if now - issued_at < ttl_seconds * _TOKEN_RENEW_AFTER_FRACTION:
                     continue
                 if await _read_proxy_actor(
-                    self.ray_cluster, handle.has_pending_token.remote(application_id)
+                    self.ray_cluster,
+                    app_handle.has_pending_token.remote(application_id),
                 ):
                     continue
 
-                token = await self.server.generate_token(
-                    {
-                        "workspace": self.server.config.workspace,
-                        "permission": "read_write",
-                        "expires_in": int(ttl_seconds),
-                    }
-                )
+                if await self._belongs_to_another_worker(application_id):
+                    continue
+                token = await self._make_proxy_token(ttl_seconds)
+                if await self._belongs_to_another_worker(application_id):
+                    continue
                 await _read_proxy_actor(
                     self.ray_cluster,
-                    handle.set_pending_token.remote(
+                    app_handle.set_pending_token.remote(
                         application_id=application_id,
                         token=token,
                         issued_at=time.time(),
@@ -4088,10 +4410,10 @@ class AppsManager:
                     ),
                 )
             except Exception as exc:
+                spent = (now - (issued_at or now)) / max(ttl_seconds, 1)
                 self.logger.warning(
-                    f"Could not renew the proxy Hypha token for "
-                    f"'{application_id}' ({(now - (issued_at or now)) / 86400:.1f} "
-                    f"days into a {ttl_seconds / 86400:.0f}-day TTL): {exc}. "
+                    f"Could not renew the proxy Hypha token for '{application_id}' "
+                    f"({spent:.0%} into a {ttl_seconds / 3600:.0f}-hour TTL): {exc}. "
                     f"Keeping the current token; the next tick retries."
                 )
 
@@ -4145,6 +4467,7 @@ class AppsManager:
         # Ahead of the auto-redeploy filter and its early return: a proxy token
         # expires whether or not the app opted into auto-redeploy, and the app
         # that hit this first was an adopted one with the flag unset.
+        await self._adopt_late_applications()
         await self._renew_proxy_tokens()
         if self.app_claims:
             await self.app_claims.beat()
@@ -6255,6 +6578,7 @@ class AppsManager:
                 )
 
             # Store deployment state with proper timestamps
+            self._stopped_here -= {application_id}
             self._deployed_applications[application_id] = {
                 "display_name": app.metadata["name"],
                 "description": app.metadata["description"],
@@ -6284,6 +6608,7 @@ class AppsManager:
                 "deployed_by_worker_client_id": app.metadata[
                     "deployed_by_worker_client_id"
                 ],
+                "proxy_actor_name": app.metadata.get("proxy_actor_name"),
                 "proxy_service_token_issued_at": app.metadata[
                     "proxy_service_token_issued_at"
                 ],
