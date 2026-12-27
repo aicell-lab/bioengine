@@ -335,7 +335,14 @@ def test_a_large_known_s3_file_is_minted_with_exactly_its_parts_and_the_ttl():
     )
     ((name, kw),) = store.calls
     assert name == "start"
-    assert kw == {"file_path": "temp/x/pkg.zip", "part_count": 59, "expires_in": 21600}
+    # Both: the links live that long, and the file is DELETED after it. Without ``ttl``
+    # every large export stays in the storage for ever.
+    assert kw == {
+        "file_path": "temp/x/pkg.zip",
+        "part_count": 59,
+        "expires_in": 21600,
+        "ttl": 21600,
+    }
     assert len(t["parts"]) == 59
 
 
