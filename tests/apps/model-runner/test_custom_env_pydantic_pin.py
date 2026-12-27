@@ -92,6 +92,10 @@ def ns():
         "_PROBE_VERSIONS",
         "_python_spec_admits_cap",
         "cap_open_python",
+        "_COMMON_CHANNELS",
+        "_COMMON_INDEXES",
+        "_is_fixed",
+        "may_share_environment",
         "pin_bioimageio_conda_env",
     )
 
@@ -152,7 +156,7 @@ def _pip_of(result):
 
 
 def _pin(ns, dependencies):
-    return ns["pin_bioimageio_conda_env"](_FakeEnv(dependencies), "0.11.0", "0.5.12.0")
+    return ns["pin_bioimageio_conda_env"](_FakeEnv(dependencies), "0.11.0", "0.5.12.0", "m")
 
 
 # --------------------------------------------------------------------------- the fix

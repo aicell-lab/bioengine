@@ -21,6 +21,7 @@ Heavier helper modules:
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
 import os
@@ -28,6 +29,8 @@ import random
 import re
 import shutil
 import signal
+import stat
+import tempfile
 import time
 import traceback
 import uuid
@@ -49,16 +52,21 @@ from model_cache import BioimageioPackage, ModelCache
 from model_cache.cache import is_artifact_absent, unknown_model_error
 from runtime import (
     CONDA_IMPLEMENTATIONS,
+    LONGEST_RUN_S,
     SINGLE_INPUT_KEY,
     RuntimeDeployment,
     model_declares_own_environment,
     cap_open_python,
     clock_ahead,
+    conda_cuda_version,
     date_back,
+    limited_build,
     local_build_env,
+    may_run,
     pin_bioimageio_conda_env,
     rdf_declares_own_environment,
     resolve_conda_binary,
+    why_rights_stay,
 )
 
 logger = logging.getLogger("ray.serve")
@@ -1077,6 +1085,13 @@ class EntryDeployment:
         workspace_perms = dict(scope.get("workspaces") or {})
         token_permission = workspace_perms.get(self._TEST_REPORTS_WORKSPACE)
         self._test_reports_writable = token_permission in ("rw", "a")
+        limits = await asyncio.to_thread(self._limits_in_force)
+        for part, state in limits.items():
+            if state != "in force":
+                logger.warning(
+                    f"⚠️ No limits for models here ({part}): {state}. Only models "
+                    "named in MODELS_WITHOUT_LIMITS are accepted for it."
+                )
         if self._is_anonymous:
             logger.warning(
                 "⚠️ No HYPHA_TOKEN — connected anonymously in PUBLIC READ-ONLY "
@@ -1282,7 +1297,7 @@ class EntryDeployment:
         ``rayproject/ray`` layout no image this repo builds has (myco #0527).
         """
         env_vars = self._safe_subprocess_env()
-        mamba_root = Path(os.environ["HOME"]) / ".bioengine-conda"
+        mamba_root = self._conda_root_dir()
         (mamba_root / "envs").mkdir(parents=True, exist_ok=True)
         (mamba_root / "pkgs").mkdir(parents=True, exist_ok=True)
         env_vars["CONDA_ENVS_PATH"] = str(mamba_root / "envs")
@@ -1292,10 +1307,6 @@ class EntryDeployment:
     # === Conda env pre-creation for custom_environment tests ===
 
     # === Conda env cache housekeeping (sweep + LRU eviction) ===
-
-    # Written into an env directory only after ``mamba env create`` exits 0.
-    # Its absence is what distinguishes a half-built env from a usable one.
-    _ENV_COMPLETE_MARKER = ".bioengine-env-complete"
 
     def _conda_root_dir(self) -> Path:
         return Path(os.environ["HOME"]) / ".bioengine-conda"
@@ -1362,40 +1373,22 @@ class EntryDeployment:
             logger.warning(f"⚠️ Failed to clean the conda package cache: {e}")
 
     async def _mamba_env_remove(self, env_name: str, env_vars: Dict[str, str]) -> None:
-        """Non-blocking ``mamba env remove``. Best-effort — logs
-        warnings on failure but never raises, since the caller
-        (sweep + LRU eviction) shouldn't fail the whole test call
-        because one stale env couldn't be reaped.
+        """Remove an environment. Best-effort — logs warnings on failure but
+        never raises, since the caller (sweep + LRU eviction) shouldn't fail the
+        whole test call because one stale env couldn't be reaped.
 
-        A no-op when no conda implementation is installed — nothing built the
-        env, so nothing here can reap it (#0527).
+        The files only, without conda: that would run the scripts that packages
+        bring for their removal, with the rights of this process.
         """
-        conda_bin = resolve_conda_binary()
-        if conda_bin is None:
-            return
         try:
-            proc = await asyncio.create_subprocess_exec(
-                conda_bin,
-                "env",
-                "remove",
-                "-n",
-                env_name,
-                "--yes",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env_vars,
-            )
-            _, stderr = await proc.communicate()
-            if proc.returncode == 0:
-                logger.info(f"🧹 Removed conda env {env_name}")
-            else:
-                tail = (stderr or b"").decode(errors="replace")[-300:]
-                logger.warning(
-                    f"⚠️ Could not remove conda env {env_name}: rc="
-                    f"{proc.returncode}, tail={tail!r}"
-                )
-        except Exception as e:
-            logger.warning(f"⚠️ Exception removing conda env {env_name}: {e}")
+            self._finished_mark(env_name).unlink(missing_ok=True)
+            env_dir = self._conda_envs_dir() / env_name
+            await asyncio.to_thread(shutil.rmtree, env_dir)
+            logger.info(f"🧹 Removed conda env {env_name}")
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            logger.warning(f"⚠️ Could not remove conda env {env_name}: {e}")
 
     def _touch_env(self, env_name: str) -> None:
         """Bump the env directory's mtime so LRU tracks actual use
@@ -2156,7 +2149,7 @@ class EntryDeployment:
 
     # === Conda env name computation (matches bioimageio.core) ===
 
-    def _compute_conda_env_name(self, wf) -> tuple:
+    def _compute_conda_env_name(self, wf, model: str) -> tuple:
         """Return ``(env_name, encoded_yaml)`` for a weight-format entry.
 
         This is a MECHANICAL REPRODUCTION of the env-name algorithm inline
@@ -2202,6 +2195,7 @@ class EntryDeployment:
             get_conda_env(entry=wf),
             versions["bioimageio.core"],
             versions["bioimageio.spec"],
+            model=model,
         )
         conda_env.name = None
         dumped_env = conda_env.model_dump(mode="json", exclude_none=True)
@@ -2289,7 +2283,9 @@ class EntryDeployment:
             wf = getattr(descr.weights, wf_name, None)
             if not wf:
                 continue
-            env_name, encoded = self._compute_conda_env_name(wf)
+            env_name, encoded = self._compute_conda_env_name(
+                wf, Path(rdf_path).resolve().parent.name
+            )
             env_specs.append((wf_name, env_name, encoded))
             env_meta[wf_name] = {
                 "env_name": env_name,
@@ -2397,85 +2393,45 @@ class EntryDeployment:
         try:
             meta = self._conda_envs_dir() / env_name / "conda-meta"
             for f in meta.glob("python-[0-9]*.json"):
-                return json.loads(f.read_text()).get("version")
+                info = f.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_size < 16 * 1024**2:
+                    return json.loads(f.read_text()).get("version")
         except Exception:
             return None
         return None
 
+    def _finished_mark(self, env_name: str) -> Path:
+        """Exists once a build has succeeded. Beside the environment, where the
+        build itself cannot write. An environment without it is built again,
+        also one from before builds were limited to their own folder."""
+        return self._conda_root_dir() / f".built-{env_name}"
+
     def _mark_env_complete(self, env_name: str) -> None:
-        try:
-            marker = self._conda_envs_dir() / env_name / self._ENV_COMPLETE_MARKER
-            marker.touch()
-        except OSError as e:
-            logger.debug(f"could not mark env {env_name} complete: {e}")
+        self._finished_mark(env_name).touch()
 
     def _building_mark(self, env_name: str) -> Path:
         """Exists from before a build starts until it has finished.
 
-        Beside the environments, not inside: conda refuses a prefix that is
-        already there. What a cancelled build or a killed replica leaves can
-        hold ``bioimageio`` and still lack the model's own packages, so without
+        Beside the environments, not inside, where a package could remove it.
+        What a cancelled build or a killed replica leaves can hold ``bioimageio`` and still lack the model's own packages, so without
         this it would pass for an environment from before the marker existed.
         """
         return self._conda_root_dir() / f".building-{env_name}"
 
     async def _mamba_env_exists(self, env_name: str, env_vars: Dict[str, str]) -> bool:
-        """True only for a *complete* env — one whose build finished.
+        """True only for a *complete* env, one whose build succeeded here.
 
-        A bare ``python --version`` probe is not sufficient. An interrupted
-        ``mamba env create`` leaves a directory with a working ``python`` but
-        no ``bioimageio``, and ``mamba run -n <env>`` only *prepends* the env
-        to PATH, so the missing binary falls through to the serving runtime's
-        ``bioimageio``: the model is silently tested against the wrong stack
-        and still reported as ``test_environment=custom``.
-
-        Fast path is the marker this class writes after a successful build.
-        Envs predating the marker are admitted only if ``bioimageio`` resolves
-        *inside* their own prefix, then marked so the probe runs once. Every
-        env built here has ``bioimageio.core`` pinned into its pip section by
-        ``pin_bioimageio_conda_env``, so the console script is always expected.
-
-        With no conda implementation installed an unmarked directory is
-        reported as NOT existing: the completeness probe cannot be run, and an
-        unverifiable env must not be admitted as usable (#0527).
+        An interrupted ``mamba env create`` leaves a directory with a working
+        ``python`` but no ``bioimageio``, and ``mamba run -n <env>`` only
+        *prepends* the env to PATH, so the missing binary falls through to the
+        serving runtime's ``bioimageio``: the model is silently tested against
+        the wrong stack and still reported as ``test_environment=custom``.
         """
-        env_dir = self._conda_envs_dir() / env_name
-        if (env_dir / self._ENV_COMPLETE_MARKER).exists():
-            return True
-        if not env_dir.is_dir():
-            return False
-        if self._building_mark(env_name).exists():
-            logger.warning(
-                f"♻️ The build of conda env {env_name} did not finish — rebuilding"
-            )
-            return False
-        conda_bin = resolve_conda_binary()
-        if conda_bin is None:
-            return False
-        proc = await asyncio.create_subprocess_exec(
-            conda_bin,
-            "run",
-            "-n",
-            env_name,
-            "python",
-            "-c",
-            "import os, shutil, sys\n"
-            "p = shutil.which('bioimageio') or ''\n"
-            "sys.exit(0 if p and os.path.realpath(p).startswith("
-            "os.path.realpath(sys.prefix) + os.sep) else 1)\n",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env_vars,
+        return (
+            self._finished_mark(env_name).exists()
+            and not self._building_mark(env_name).exists()
+            and (self._conda_envs_dir() / env_name).is_dir()
         )
-        await proc.communicate()
-        if proc.returncode != 0:
-            logger.warning(
-                f"♻️ Conda env {env_name} is present but incomplete "
-                f"(no bioimageio inside its prefix) — rebuilding"
-            )
-            return False
-        self._mark_env_complete(env_name)
-        return True
 
     @staticmethod
     def _explain_env_create_failure(stderr_text: str) -> Optional[str]:
@@ -2527,25 +2483,31 @@ class EntryDeployment:
 
     @staticmethod
     async def _run_build(cmd: List[str], env: Dict[str, str]) -> Tuple[int, bytes]:
-        """Run one step of a build: its exit code and stderr."""
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-        )
-        try:
-            _, stderr = await proc.communicate()
-        except asyncio.CancelledError:
-            # Stop the build and everything it started before its folder is
-            # removed. The mark of an unfinished build stays, so the next test
-            # discards the half-built environment.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            await proc.wait()
-            raise
-        return proc.returncode, stderr or b""
+        """Run one step of a build: its exit code and the end of its stderr."""
+        with tempfile.TemporaryFile() as errors:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=errors,
+                env=env,
+                start_new_session=True,
+            )
+            late = b""
+            try:
+                await asyncio.wait_for(proc.wait(), LONGEST_RUN_S)
+            except asyncio.TimeoutError:
+                late = b"\nThe build was stopped, it took more than an hour."
+            finally:
+                # Also when the test is cancelled: end the build and everything
+                # it started before its folder is removed. The mark of an
+                # unfinished build stays, so the next test discards the
+                # half-built environment.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+            errors.seek(max(0, errors.seek(0, os.SEEK_END) - 4 * 1024**2))
+            return proc.returncode, errors.read() + late
 
     async def _mamba_env_create(
         self,
@@ -2566,7 +2528,6 @@ class EntryDeployment:
         ``_execute_test`` refuses the whole call before reaching here; this
         keeps the precondition stated at the spawn site too.
         """
-        import tempfile
 
         conda_bin = resolve_conda_binary()
         if conda_bin is None:
@@ -2576,106 +2537,111 @@ class EntryDeployment:
                 "image, so custom_environment=True cannot be served here"
             )
 
-        with tempfile.NamedTemporaryFile(
-            mode="wb", suffix=".yaml", delete=False
-        ) as tmp:
-            tmp.write(yaml_bytes)
-            tmp_path = tmp.name
+        building = self._building_mark(env_name)
+        building.parent.mkdir(parents=True, exist_ok=True)
+        building.touch()
+        self._finished_mark(env_name).unlink(missing_ok=True)
+        # Reached only when ``_mamba_env_exists`` said no, so any directory
+        # still sitting here is a failed build — clear it so mamba starts
+        # from scratch rather than layering onto a partial prefix.
+        env_dir = self._conda_envs_dir() / env_name
+        if env_dir.exists():
+            logger.warning(
+                f"🧹 Discarding incomplete conda env {env_name} before rebuild"
+            )
+            await self._mamba_env_remove(env_name, env_vars)
+
+        logger.info(f"🐍 {conda_bin} env create ({wf!r}) → {env_name}")
+        create = [conda_bin, "env", "create", "--yes", f"--name={env_name}"]
+        ahead = await asyncio.to_thread(clock_ahead, building.parent)
+        first, pip_lines = self._split_pip(yaml_bytes) if ahead > 1 else (b"", [])
+        # In a thread: removing what a build left behind can take seconds.
+        build = local_build_env(env_vars)
+        build_env = await asyncio.to_thread(build.__enter__)
+        own = None
         try:
-            building = self._building_mark(env_name)
-            building.parent.mkdir(parents=True, exist_ok=True)
-            building.touch()
-            # Reached only when ``_mamba_env_exists`` said no, so any directory
-            # still sitting here is a failed build — clear it so mamba starts
-            # from scratch rather than layering onto a partial prefix.
-            env_dir = self._conda_envs_dir() / env_name
-            if env_dir.exists():
-                logger.warning(
-                    f"🧹 Discarding incomplete conda env {env_name} before rebuild"
+            # One folder for all the build writes besides the environment.
+            # The packages go there too, not to those of other builds:
+            # installing one runs its code, and could change what the next
+            # environment is made of. So an environment depends on nothing
+            # but its description, and models with the same one can share it.
+            own = await asyncio.to_thread(
+                tempfile.mkdtemp, prefix="build-", dir=build_env.get("TMPDIR")
+            )
+            build_env = {
+                **build_env,
+                **{name: own for name in ("HOME", "TMPDIR", "TMP", "TEMP")},
+                "CONDA_PKGS_DIRS": f"{own}/packages",
+                "RES_OPTIONS": "use-vc",
+            }
+            # Ray's own modules. They do not belong into a model's environment,
+            # and pip stops at a folder that it may not read.
+            for name in ("PYTHONPATH", "VIRTUAL_ENV"):
+                build_env.pop(name, None)
+            cuda = await asyncio.to_thread(conda_cuda_version, conda_bin)
+            if cuda:
+                build_env["CONDA_OVERRIDE_CUDA"] = cuda
+            env_dir.mkdir(parents=True, exist_ok=True)
+            limited = limited_build(conda_bin, [env_dir, own])
+            create = [*limited, *create]
+            # In that folder, because mamba puts its list for pip beside it.
+            spec = Path(own, "conda.yaml")
+            await asyncio.to_thread(spec.write_bytes, first or yaml_bytes)
+            create.append(f"--file={spec}")
+            if not pip_lines:
+                returncode, stderr = await self._run_build(create, build_env)
+            else:
+                # The file server's clock runs ahead, so the python that conda
+                # has just installed is dated in the future, and a package that
+                # pip compiles with meson refuses to build. So: conda's part,
+                # then the dates, then pip's part, with the options that the
+                # program would have used itself. Only conda upgrades (-U);
+                # with mamba that would replace what its own part installed.
+                logger.info(
+                    f"🕒 Files here are dated {ahead:.0f} s ahead; building "
+                    f"{env_name} in two steps."
                 )
-                await self._mamba_env_remove(env_name, env_vars)
-                shutil.rmtree(env_dir, ignore_errors=True)
-
-            logger.info(f"🐍 {conda_bin} env create ({wf!r}) → {env_name}")
-            create = [conda_bin, "env", "create", "--yes", f"--name={env_name}"]
-            ahead = await asyncio.to_thread(clock_ahead, building.parent)
-            first, pip_lines = self._split_pip(yaml_bytes) if ahead > 1 else (b"", [])
-            # In a thread: removing what a build left behind can take seconds.
-            build = local_build_env(env_vars)
-            build_env = await asyncio.to_thread(build.__enter__)
-            parts: List[Path] = []
-            try:
-                if not pip_lines:
+                pip_part = Path(own, "pip.txt")
+                await asyncio.to_thread(pip_part.write_text, "\n".join(pip_lines))
+                returncode, stderr = await self._run_build(create, build_env)
+                if returncode == 0:
+                    await asyncio.to_thread(date_back, env_dir)
                     returncode, stderr = await self._run_build(
-                        [*create, f"--file={tmp_path}"], build_env
+                        limited
+                        + [conda_bin, "run", "-n", env_name, "python", "-m", "pip"]
+                        + ["install", "--no-input", "-r", str(pip_part)]
+                        + (["-U"] if Path(conda_bin).name == "conda" else []),
+                        build_env,
                     )
-                else:
-                    # The file server's clock runs ahead, so the python that conda
-                    # has just installed is dated in the future, and a package that
-                    # pip compiles with meson refuses to build. So: conda's part,
-                    # then the dates, then pip's part, with the options that the
-                    # program would have used itself. Only conda upgrades (-U);
-                    # with mamba that would replace what its own part installed.
-                    logger.info(
-                        f"🕒 Files here are dated {ahead:.0f} s ahead; building "
-                        f"{env_name} in two steps."
-                    )
-                    folder = Path(build_env.get("TMPDIR") or tempfile.gettempdir())
-                    conda_part = folder / f"{env_name[:12]}.yaml"
-                    pip_part = folder / f"{env_name[:12]}.txt"
-                    parts = [conda_part, pip_part]
-                    await asyncio.to_thread(conda_part.write_bytes, first)
-                    await asyncio.to_thread(pip_part.write_text, "\n".join(pip_lines))
-                    returncode, stderr = await self._run_build(
-                        [*create, f"--file={conda_part}"], build_env
-                    )
-                    if returncode == 0:
-                        await asyncio.to_thread(date_back, env_dir)
-                        returncode, stderr = await self._run_build(
-                            [conda_bin, "run", "-n", env_name, "python", "-m", "pip"]
-                            + ["install", "--no-input", "-r", str(pip_part)]
-                            + (["-U"] if Path(conda_bin).name == "conda" else []),
-                            build_env,
-                        )
-            finally:
-                for part in parts:  # on the shared disk when the local one is short
-                    with contextlib.suppress(OSError):
-                        part.unlink()
-                await asyncio.to_thread(build.__exit__, None, None, None)
-            if returncode != 0:
-                text = (stderr or b"").decode(errors="replace")
-                # Match on the FULL stderr, not the tail below: a noisy build
-                # pushes the git line out of the last kilobyte.
-                explanation = self._explain_env_create_failure(text)
-                raise EnvBuildError(
-                    f"mamba env create failed for weight format "
-                    f"{wf!r} (env {env_name}): {explanation or text[-1000:]}",
-                    weight_format=wf,
-                    env_name=env_name,
-                )
-            self._mark_env_complete(env_name)
-            building.unlink(missing_ok=True)
-            logger.info(f"✅ Built conda env for {wf!r}: {env_name}")
         finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+            if own:
+                await asyncio.to_thread(shutil.rmtree, own, ignore_errors=True)
+            await asyncio.to_thread(build.__exit__, None, None, None)
+        if returncode != 0:
+            text = (stderr or b"").decode(errors="replace")
+            # Match on the FULL stderr, not the tail below: a noisy build
+            # pushes the git line out of the last kilobyte.
+            explanation = self._explain_env_create_failure(text)
+            raise EnvBuildError(
+                f"mamba env create failed for weight format "
+                f"{wf!r} (env {env_name}): {explanation or text[-1000:]}",
+                weight_format=wf,
+                env_name=env_name,
+            )
+        self._mark_env_complete(env_name)
+        building.unlink(missing_ok=True)
+        logger.info(f"✅ Built conda env for {wf!r}: {env_name}")
 
-    # === HuggingFace-gated weight localization (package preparation) ===
+    # === Files that a description names elsewhere (package preparation) ===
 
-    # ``bioimageio.core`` resolves a remote weight ``source`` with a plain
-    # ``httpx.get`` and no auth header, so a gated ``huggingface.co`` URL
-    # (e.g. ``facebook/sam3``) returns 401 in the test/infer subprocess —
-    # which is also where ``_safe_subprocess_env`` strips every ``*TOKEN*``
-    # var. So we fetch such weights here instead, during package
-    # preparation in the trusted EntryDeployment process, with the read-only HF
-    # token, and repoint the local RDF ``source`` at the downloaded file.
-    # The subprocess then loads a local file with no HF access and never
-    # sees the token. Same shape as ``_prebuild_conda_envs``: EntryDeployment
-    # prepares artifacts on the shared PVC-backed HOME, the RuntimeDeployment
-    # subprocess consumes them.
+    # The programs that load a model have no network connection, so every file
+    # they need is fetched here first, and the local RDF is pointed at the copy.
+    # That was so before for closed files on huggingface.co, with the read-only
+    # token of this process, which the program never sees. Same shape as
+    # ``_prebuild_conda_envs``: EntryDeployment prepares artifacts on the shared
+    # PVC-backed HOME, the RuntimeDeployment subprocess consumes them.
     _HF_WEIGHTS_DIRNAME = ".hf_weights"
+    _LARGEST_DOWNLOAD = 20 * 1024**3
 
     @staticmethod
     def _sha256_file(path: Path) -> str:
@@ -2687,9 +2653,19 @@ class EntryDeployment:
                 h.update(chunk)
         return h.hexdigest()
 
-    async def _stream_download(
-        self, url: str, dest: Path, headers: Dict[str, str]
-    ) -> None:
+    @staticmethod
+    async def _refuse_inner_address(url: "httpx.URL") -> None:
+        """Only https, and only a public address. The description of a model is
+        its author's text, and this process stands inside the server's network."""
+        if url.scheme != "https":
+            raise ValueError("only https addresses are fetched")
+        found = await asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443)
+        for *_, address in found:
+            ip = ipaddress.ip_address(address[0].partition("%")[0])
+            if not (getattr(ip, "ipv4_mapped", None) or ip).is_global:
+                raise ValueError("this is not a public address")
+
+    async def _stream_download(self, url: str, dest: Path) -> None:
         """Stream a (potentially multi-GB) file to ``dest`` off the loop.
 
         Never holds the whole body in memory — chunks are written through
@@ -2697,79 +2673,104 @@ class EntryDeployment:
         """
         import aiofiles
 
+        token = os.getenv("HF_READ_TOKEN")
         timeout = httpx.Timeout(60.0, read=300.0)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            async with client.stream("GET", url, headers=headers) as resp:
-                resp.raise_for_status()
-                async with aiofiles.open(dest, "wb") as f:
-                    async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
-                        await f.write(chunk)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            next_url = httpx.URL(url)
+            for _ in range(10):
+                await self._refuse_inner_address(next_url)
+                headers = {}
+                if token and next_url.host == "huggingface.co":
+                    headers["Authorization"] = f"Bearer {token}"
+                async with client.stream("GET", next_url, headers=headers) as resp:
+                    if resp.is_redirect:
+                        next_url = next_url.join(resp.headers["location"])
+                        continue
+                    resp.raise_for_status()
+                    left = self._LARGEST_DOWNLOAD
+                    async with aiofiles.open(dest, "wb") as f:
+                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                            left -= len(chunk)
+                            if left < 0:
+                                raise ValueError("the file is larger than 20 GB")
+                            await f.write(chunk)
+                    return
+            raise ValueError("too many redirects")
 
-    async def _ensure_hf_weight_file(
-        self,
-        url: str,
-        local_path: Path,
-        expected_sha: Optional[str],
-        token: str,
-        model_id: str,
-        fmt: str,
-    ) -> bool:
-        """Download ``url`` to ``local_path`` (HF-authenticated) if not
-        already present with the expected sha256. Returns True iff the file
-        is in place and (when a sha is declared) verified.
-        """
+    async def _ensure_file(
+        self, url: str, local_path: Path, expected_sha: Optional[str], model_id: str
+    ) -> None:
+        """``url`` at ``local_path``, with the sha256 that the description gives."""
         if await asyncio.to_thread(local_path.exists):
             if (
                 not expected_sha
                 or await asyncio.to_thread(self._sha256_file, local_path)
                 == expected_sha
             ):
-                logger.info(
-                    f"✅ Reusing cached HF weight for '{model_id}' [{fmt}]: "
-                    f"{local_path.name}"
-                )
-                return True
+                logger.info(f"✅ Reusing {local_path.name} for '{model_id}'")
+                return
             await asyncio.to_thread(local_path.unlink, True)
 
         await asyncio.to_thread(
             lambda: local_path.parent.mkdir(parents=True, exist_ok=True)
         )
-        tmp = local_path.with_name(local_path.name + ".partial")
-        logger.info(
-            f"🤗 Downloading gated HF weight for '{model_id}' [{fmt}] from {url}"
-        )
+        tmp = local_path.with_name(f"{local_path.name}.{uuid.uuid4().hex[:8]}.partial")
+        host = httpx.URL(url).host
+        logger.info(f"📥 Downloading {local_path.name} for '{model_id}' from {host}")
         try:
-            await self._stream_download(url, tmp, {"Authorization": f"Bearer {token}"})
+            await asyncio.wait_for(self._stream_download(url, tmp), 3600)
+            if expected_sha:
+                actual = await asyncio.to_thread(self._sha256_file, tmp)
+                if actual != expected_sha:
+                    raise ValueError(
+                        f"its sha256 is {actual}, the description says {expected_sha}"
+                    )
+            await asyncio.to_thread(tmp.rename, local_path)
         except Exception as e:
+            why = str(e) or type(e).__name__
+            if isinstance(e, httpx.HTTPStatusError):
+                why = f"it answered {e.response.status_code} {e.response.reason_phrase}"
+                if e.response.status_code in (401, 403) and host == "huggingface.co":
+                    why += "; a closed file needs HF_READ_TOKEN on this server"
+            raise RuntimeError(
+                f"Model '{model_id}' needs the file {local_path.name!r} from {host}, "
+                f"and it could not be fetched: {why}. The model itself was not run."
+            ) from e
+        finally:
             await asyncio.to_thread(tmp.unlink, True)
-            logger.error(
-                f"❌ Failed to download HF weight for '{model_id}' [{fmt}]: {e}"
-            )
-            return False
 
-        if expected_sha:
-            actual = await asyncio.to_thread(self._sha256_file, tmp)
-            if actual != expected_sha:
-                await asyncio.to_thread(tmp.unlink, True)
-                logger.error(
-                    f"❌ HF weight sha256 mismatch for '{model_id}' [{fmt}]: "
-                    f"expected {expected_sha}, got {actual}"
-                )
-                return False
+    @staticmethod
+    def _files_elsewhere(rdf: dict) -> List[Tuple[Any, Any, Optional[str]]]:
+        """Every place in an RDF that names a file by address and is needed to
+        run the model: the container, the key in it, and the sha256 beside it."""
+        found = []
 
-        await asyncio.to_thread(tmp.rename, local_path)
-        logger.info(
-            f"✅ Downloaded HF weight for '{model_id}' [{fmt}]: {local_path.name}"
-        )
-        return True
+        def walk(item):
+            if isinstance(item, dict):
+                source = item.get("source")
+                if isinstance(source, str) and re.match(r"https?://", source):
+                    found.append((item, "source", item.get("sha256")))
+                item = list(item.values())
+            if isinstance(item, list):
+                for value in item:
+                    walk(value)
 
-    async def _localize_hf_weights(self, package, model_id: str) -> None:
-        """Replace gated ``huggingface.co`` weight sources in the cached RDF
-        with locally-downloaded copies (see the section comment above).
+        for part in ("weights", "inputs", "outputs"):
+            walk(rdf.get(part))
+        for part in ("test_inputs", "test_outputs"):  # format 0.4
+            names = rdf.get(part)
+            for i, name in enumerate(names if isinstance(names, list) else []):
+                if isinstance(name, str) and re.match(r"https?://", name):
+                    found.append((names, i, None))
+        return found
 
-        No-op for models without such a source. Idempotent — the weight file
-        persists under a dot-dir the cache's file-delete step ignores, so a
-        re-run only re-downloads after a real package refresh.
+    async def _localize_files(self, package, model_id: str) -> None:
+        """Fetch the files that the cached RDF names by address, and point it at
+        the copies (see the section comment above). Raises when one is missing.
+
+        No-op for models without such a file. Idempotent — the files persist
+        under a dot-dir the cache's file-delete step ignores, so a re-run only
+        re-downloads after a real package refresh.
         """
         import aiofiles
 
@@ -2779,51 +2780,29 @@ class EntryDeployment:
                 content = await f.read()
             rdf = await asyncio.to_thread(yaml.safe_load, content)
         except (OSError, yaml.YAMLError) as e:
-            logger.warning(
-                f"⚠️ Could not read RDF for HF weight localization of "
-                f"'{model_id}': {e}"
-            )
+            logger.warning(f"⚠️ Could not read the RDF of '{model_id}': {e}")
+            return
+        if not isinstance(rdf, dict):
             return
 
-        weights = (rdf or {}).get("weights") or {}
-        if not isinstance(weights, dict):
-            return
+        names: Dict[str, str] = {}  # of the file: its address
+        places = self._files_elsewhere(rdf)
+        for container, key, sha256 in places:
+            url = container[key]
+            name = url.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 1)[-1]
+            name = re.sub(r"[^\w.\-]", "_", name).lstrip(".") or "file"
+            if names.setdefault(name, url) != url:  # two files of the same name
+                name = f"{len(names)}-{name}"
+                names[name] = url
+            local_path = package.package_path / self._HF_WEIGHTS_DIRNAME / name
+            await self._ensure_file(url, local_path, sha256, model_id)
+            container[key] = f"{self._HF_WEIGHTS_DIRNAME}/{name}"
 
-        token = os.getenv("HF_READ_TOKEN")
-        changed = False
-        for fmt, entry in weights.items():
-            if not isinstance(entry, dict):
-                continue
-            source = entry.get("source")
-            if not isinstance(source, str) or not source.startswith(
-                "https://huggingface.co/"
-            ):
-                continue
-            basename = source.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
-            if not basename:
-                continue
-            if not token:
-                logger.warning(
-                    f"⚠️ Model '{model_id}' weight '{fmt}' has gated HuggingFace "
-                    f"source '{source}' but HF_READ_TOKEN is not set — leaving it "
-                    f"unchanged; bioimageio will fail to download it."
-                )
-                continue
-            local_path = package.package_path / self._HF_WEIGHTS_DIRNAME / basename
-            if not await self._ensure_hf_weight_file(
-                source, local_path, entry.get("sha256"), token, model_id, fmt
-            ):
-                continue
-            entry["source"] = f"{self._HF_WEIGHTS_DIRNAME}/{basename}"
-            changed = True
-
-        if changed:
+        if places:
             rewritten = await asyncio.to_thread(yaml.safe_dump, rdf, sort_keys=False)
             async with aiofiles.open(rdf_path, "w") as f:
                 await f.write(rewritten)
-            logger.info(
-                f"🤗 Localized gated HuggingFace weight source(s) for '{model_id}'."
-            )
+            logger.info(f"📥 {len(places)} file(s) of '{model_id}' are local now.")
 
     async def _get_download_url(self, file_path: str) -> str:
         # Temporary S3 file path — resolve to a presigned download URL
@@ -3014,6 +2993,10 @@ class EntryDeployment:
         ``test_reports_writable`` here. Artifact/version identity is NOT
         returned — read that from the worker's ``get_app_status`` instead.
 
+        ``limits`` says for running a model and for building its environment:
+        ``"in force"``, or why this server cannot limit what they may reach. In
+        that case only models named in ``MODELS_WITHOUT_LIMITS`` are accepted.
+
         ``queue`` is the service-level backlog, counted by what each unfinished
         job is waiting on. Read it instead of the worker's ``get_load`` when
         asking "is the runner busy": ``get_load`` reports the proxy's semaphore
@@ -3029,6 +3012,15 @@ class EntryDeployment:
             "s3_upload_available": not self._is_anonymous,
             "test_reports_writable": self._test_reports_writable,
             "queue": self._queue_snapshot(),
+            "limits": self._limits_in_force(),
+        }
+
+    @staticmethod
+    def _limits_in_force() -> Dict[str, str]:
+        """Whether models run with fewer rights here, or why that is not possible."""
+        return {
+            part: why_rights_stay(build) or "in force"
+            for part, build in (("run", False), ("environment build", True))
         }
 
     async def _runnable_model_ids(self) -> Set[str]:
@@ -3850,10 +3842,9 @@ class EntryDeployment:
         async with package:
             logger.info(f"📍 Model source for '{model_id}': {package.source}")
 
-            # Package preparation: fetch any gated huggingface.co weight
-            # source with the HF token and repoint the RDF at the local copy,
-            # so the test subprocess loads it offline without the token.
-            await self._localize_hf_weights(package, model_id)
+            # Package preparation: fetch what the RDF names by address and point
+            # it at the copies; the programs that load a model have no network.
+            await self._localize_files(package, model_id)
             test_report: Optional[dict] = None
             tested_at: Optional[float] = None
             should_run_test = True
@@ -3953,6 +3944,9 @@ class EntryDeployment:
                     # its normal env-create flow — graceful degrade
                     # to pre-1.10.0 behavior with no correctness gap.
                     if custom_environment:
+                        # Before the wait for a build that would not be allowed.
+                        alias = model_id.rsplit("/", 1)[-1]
+                        await asyncio.to_thread(may_run, alias, True)
                         self._update_test_job(job, state="env_setup")
                         needed_envs = await self._prebuild_conda_envs(
                             rdf_path=package.source,
@@ -5495,11 +5489,8 @@ class EntryDeployment:
                 failed_rdf_path = package.source
                 failed_remote_modified = package.latest_remote_modified
 
-                # Package preparation: fetch any gated huggingface.co weight
-                # source with the HF token and repoint the RDF at the local
-                # copy, so the infer subprocess loads it offline without the
-                # token.
-                await self._localize_hf_weights(package, model_id)
+                # Package preparation, as in ``_execute_test``.
+                await self._localize_files(package, model_id)
 
                 # Move to ``running`` before the RPC. The RPC itself
                 # may queue at the runtime router; the poll refines
