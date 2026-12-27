@@ -3527,7 +3527,7 @@ class EntryApp:
         patch_size: int = Field(
             512,
             ge=16,
-            description="micro-sam only: square training patch side (clamped to the smallest image).",
+            description="micro-sam only: square training patch side (at most the smallest training image).",
         ),
         diam_mean: float = Field(
             30.0,
