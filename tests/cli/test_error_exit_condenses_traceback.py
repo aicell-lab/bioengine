@@ -57,7 +57,18 @@ RAY_HEADER = """ray.exceptions.RayTaskError(RuntimeError): \x1b[36mray::Runtime.
 """
 
 
-@pytest.mark.parametrize("ray", ["", RAY_HEADER], ids=["plain", "through_ray"])
+# As a deployed app sends it: Ray leaves out the first "File" line, not its code.
+RAY_LIVE = """ray.exceptions.RayTaskError(TypeError): ray::ServeReplica:app:Entry.handle() \
+(pid=1, ip=10.0.0.1, actor_id=cbf7, repr=<ray.serve.ServeReplica:app:Entry object>)
+    async for result in self._replica_impl.handle(
+  File "/x/replica.py", line 1640, in handle
+    raise self._maybe_wrap(e) from e
+"""
+
+
+@pytest.mark.parametrize(
+    "ray", ["", RAY_HEADER, RAY_LIVE], ids=["plain", "through_ray", "live"]
+)
 @pytest.mark.parametrize(
     "message",
     [
@@ -66,8 +77,9 @@ RAY_HEADER = """ray.exceptions.RayTaskError(RuntimeError): \x1b[36mray::Runtime.
         '  File "/x/demo.py", line 3\n    def f(:\n          ^\n'
         "SyntaxError: invalid syntax\nFix the file and deploy again.",
         f"The app stopped here:\n{FRAMES}".rstrip(),
+        "The task ray::work() failed.",
     ],
-    ids=["output_of_a_process", "syntax_error", "ends_in_a_frame"],
+    ids=["output_of_a_process", "syntax_error", "ends_in_a_frame", "names_a_task"],
 )
 def test_a_cause_that_quotes_frames_is_kept_whole(message, ray):
     text = f"{MARKER}\n{FRAMES}{ray}RuntimeError: {message}"

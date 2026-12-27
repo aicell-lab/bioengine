@@ -257,6 +257,9 @@ def print_table(rows: list, headers: list) -> None:
 
 
 _TRACEBACK_MARKER = "Traceback (most recent call last):"
+_RAY_HEADER = re.compile(
+    r"(?:ray\.exceptions\.RayTaskError(?:\(\w+\))?: )?(?:\x1b\[\d+m)?ray::\S+\(\)"
+)
 
 
 def condense_traceback(msg: str) -> str:
@@ -270,8 +273,8 @@ def condense_traceback(msg: str) -> str:
     exception's message on the final line of its traceback, so keeping
     everything after the *last* marker's frames keeps the cause — including a
     multi-line one — and drops every copy of the frames. Ray writes a header of its
-    own, not indented, directly before its frames; only that line is skipped,
-    because a message may itself quote frames.
+    own, not indented, before its frames; only that line is skipped, because a
+    message may itself quote frames.
     """
     if _TRACEBACK_MARKER not in msg:
         return msg
@@ -281,9 +284,7 @@ def condense_traceback(msg: str) -> str:
         (
             i
             for i, ln in enumerate(tail)
-            if ln.strip()
-            and not ln[:1].isspace()
-            and not ("ray::" in ln and "".join(tail[i + 1 : i + 2])[:7] == "  File ")
+            if ln.strip() and not ln[:1].isspace() and not _RAY_HEADER.match(ln)
         ),
         None,
     )
