@@ -41,6 +41,10 @@ class StagingAm:
             # matches on. Paraphrasing it here would make the test pass against
             # a matcher that cannot recognise the real thing.
             raise AssertionError(STAGE_ERROR)
+        # Like Hypha: one path gives one URL, a list gives a URL for each path.
+        if isinstance(file_path, list):
+            self.minted.extend(file_path)
+            return {p: f"https://signed.invalid/{p}" for p in file_path}
         self.minted.append(file_path)
         return f"https://signed.invalid/{file_path}"
 
@@ -192,6 +196,25 @@ async def test_the_CALLER_is_recorded_in_the_label_users_document(monkeypatch):
     users_path = core.label_users_path(LABEL)
     assert users_path in docs, f"no users document was written: {sorted(docs)}"
     assert "u1" in str(docs[users_path])
+
+
+@pytest.mark.asyncio
+async def test_the_user_list_is_written_only_when_it_CHANGES(monkeypatch):
+    b, am, docs = _broker(monkeypatch, staged=True)
+    written: list = []
+
+    async def _write_json_file(_a, path, data):
+        written.append(path)
+        docs[path] = data
+
+    monkeypatch.setattr(b, "_write_json_file", _write_json_file)
+
+    await _save(b)
+    await _save(b)
+
+    assert written == [core.label_users_path(LABEL)]
+    # Each save asked for its two files in one request.
+    assert len([c for c in am.calls if c.startswith("put_file")]) == 2
 
 
 @pytest.mark.asyncio
