@@ -135,7 +135,9 @@ def test_any_other_failure_of_the_exporter_is_not_retried(tmp_path):
 
 def test_the_worker_hands_such_an_example_to_micro_sam(tmp_path, monkeypatch):
     images, labels = _saved(tmp_path, [_label(), _label((5, 25, 10, 20))])
-    (tmp_path / "request.json").write_text('{"name": "One object"}')
+    (tmp_path / "request.json").write_text(
+        '{"name": "One object", "description": "Mine", "authors": [{"name": "A"}]}'
+    )
     (tmp_path / "best.pt").write_bytes(b"x")
     params = dict(model_type="vit_t_lm", train_images=images, train_labels=labels)
     monkeypatch.setattr(
@@ -145,7 +147,7 @@ def test_the_worker_hands_such_an_example_to_micro_sam(tmp_path, monkeypatch):
         ew.training, "checkpoint_path", lambda _: tmp_path / "best.pt", raising=False
     )
     # the real one imports bioimageio, which this test does not need
-    monkeypatch.setattr(ew, "_authors", lambda raw: [])
+    monkeypatch.setattr(ew, "_authors", lambda raw: [a["name"] for a in raw])
     got = {}
 
     def export_sam_model(**kwargs):
@@ -162,3 +164,6 @@ def test_the_worker_hands_such_an_example_to_micro_sam(tmp_path, monkeypatch):
     assert set(np.unique(got["label_image"])) == {0, 1, 2}
     assert got["model_type"] == "vit_t_lm" and got["name"] == "One object"
     assert got["checkpoint_path"] == str(tmp_path / "best.pt")
+    assert got["description"] == "Mine" and got["authors"] == ["A"]
+    assert got["output_path"].startswith(str(tmp_path))
+    assert got["output_path"].endswith(".zip")
