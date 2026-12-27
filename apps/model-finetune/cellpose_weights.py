@@ -1,17 +1,20 @@
-"""Cellpose's own starting weights: checked, from the site that publishes them or from
-our copy.
+"""Cellpose's own starting weights, checked, from the site that publishes them.
 
 Cellpose fetches them from Hugging Face at the first use, with one try, no checksum and
 the certificate check switched off. Hugging Face refuses some sites (429), and then the
 user gets "HTTP Error 429" with no word on who refused or what to do. Here the file is put
 in place BEFORE Cellpose looks for it, so its own download never runs for these names.
+
+There is no copy of ours to fall back to: `cpdino` and `cpdino-vitb` are derived from
+DINOv3, whose licence has terms for passing them on. Where a site is refused, its operator
+puts the file into the folder by hand.
 """
 
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 import base_checkpoint_mirror as bcm
@@ -37,13 +40,6 @@ PINS: Dict[str, Tuple[Optional[str], str, int]] = {
 }
 
 ORIGIN = "https://huggingface.co/mouseland/cellpose-sam/resolve/main/{name}"
-#: World-readable and pinned to one version, so it needs no token: an app that the worker
-#: adopted after a restart has none.
-MIRROR = (
-    "https://hypha.aicell.io/bioimage-io/artifacts/cellpose-checkpoint-mirror/"
-    "files/{name}?version=v0"
-)
-SOURCES = (ORIGIN, MIRROR)
 
 TRIES = 2
 #: The longest pause between two tries, whatever the server asks for.
@@ -52,7 +48,7 @@ PROBE_TIMEOUT_S = 3.0
 
 
 class BaseWeightsUnavailable(RuntimeError):
-    """The starting weights are not here and no source gives them."""
+    """The starting weights are not here and cannot be fetched."""
 
 
 def folder() -> Path:
@@ -101,32 +97,24 @@ def ensure(name: str) -> None:
 
     if name not in PINS or here(name):
         return
-    reasons: List[str] = []
-    for source in SOURCES:
-        url = source.format(name=name)
-        for attempt in range(TRIES):
-            try:
-                with urllib.request.urlopen(url, timeout=60) as body:
-                    bcm.install_verified(str(folder()), name, body, pins=PINS)
-                bioengine.logger.info(
-                    f"Cellpose weights '{name}' fetched from {_host(url)} and checked"
-                )
-                return
-            except Exception as error:
-                pause = _pause(error)
-                if pause is None or attempt == TRIES - 1:
-                    reasons.append(_why(url, error))
-                    break
-                time.sleep(pause)
-    raise BaseWeightsUnavailable(unavailable(name, reasons))
-
-
-def unavailable(name: str, reasons: List[str]) -> str:
-    return (
-        f"The starting weights '{name}' are not on this server and cannot be fetched: "
-        f"{'; '.join(reasons)}. Choose another model, or ask the operator of this server "
-        "to put the file there."
-    )
+    url = ORIGIN.format(name=name)
+    for attempt in range(TRIES):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as body:
+                bcm.install_verified(str(folder()), name, body, pins=PINS)
+            bioengine.logger.info(
+                f"Cellpose weights '{name}' fetched from {_host(url)} and checked"
+            )
+            return
+        except Exception as error:
+            pause = _pause(error)
+            if pause is None or attempt == TRIES - 1:
+                raise BaseWeightsUnavailable(
+                    f"The starting weights '{name}' are not on this server and cannot be "
+                    f"fetched: {_why(url, error)}. Choose another model, or ask the "
+                    "operator of this server to put the file there."
+                ) from None
+            time.sleep(pause)
 
 
 def _refuses(url: str) -> Optional[str]:
@@ -144,16 +132,8 @@ def status(name: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {"cached": here(name), "reachable": None, "url": None}
     if out["cached"]:
         return out
-    reasons = []
-    for source in SOURCES:
-        url = source.format(name=name)
-        why = _refuses(url)
-        if why is None:
-            return {**out, "reachable": True, "url": url}
-        reasons.append(why)
-    return {
-        **out,
-        "reachable": False,
-        "url": SOURCES[0].format(name=name),
-        "reason": "; ".join(reasons),
-    }
+    url = ORIGIN.format(name=name)
+    why = _refuses(url)
+    if why is None:
+        return {**out, "reachable": True, "url": url}
+    return {**out, "reachable": False, "url": url, "reason": why}

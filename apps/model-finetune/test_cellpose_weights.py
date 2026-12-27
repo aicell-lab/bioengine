@@ -1,4 +1,4 @@
-"""Cellpose's starting weights: from its own site, else from our copy, and checked.
+"""Cellpose's starting weights: from its own site, checked, and with a clear word if not.
 
 A site that Hugging Face refuses (429) could not use Cellpose-DINO at all: one try, and
 "HTTP Error 429" as the only word to the user, after the images had been annotated.
@@ -54,7 +54,7 @@ def site(tmp_path, monkeypatch):
     return out
 
 
-HF, OURS = "huggingface.co", "hypha.aicell.io"
+HF = "huggingface.co"
 
 
 def _http(code, reason="Too Many Requests", **headers):
@@ -85,30 +85,38 @@ def test_half_a_file_is_not_the_file(site):
     assert (site.folder / NAME).read_bytes() == BYTES
 
 
-def test_a_refused_site_gets_our_copy_after_a_second_try(site):
-    site.answers = {HF: [_http(429), _http(429)], OURS: BYTES}
+def test_a_site_that_is_busy_is_asked_a_second_time(site):
+    site.answers = {HF: [_http(429), BYTES]}
     cw.ensure(NAME)
-    assert site.asked == [HF, HF, OURS] and len(site.slept) == 1
+    assert site.asked == [HF, HF] and len(site.slept) == 1
     assert (site.folder / NAME).read_bytes() == BYTES
 
 
-def test_WRONG_bytes_are_never_put_there(site):
-    site.answers = {HF: b"x" * len(BYTES), OURS: BYTES[:-1]}
-    with pytest.raises(cw.BaseWeightsUnavailable, match="does not match the pinned"):
+@pytest.mark.parametrize("wrong", [b"x" * len(BYTES), BYTES[:-1]])
+def test_WRONG_bytes_are_never_put_there(site, wrong):
+    site.answers = {HF: wrong}
+    with pytest.raises(cw.BaseWeightsUnavailable, match="pinned"):
         cw.ensure(NAME)
     # Another try gives the same bytes, so there is none.
-    assert site.asked == [HF, OURS] and list(site.folder.iterdir()) == []
+    assert site.asked == [HF] and list(site.folder.iterdir()) == []
 
 
 def test_the_error_says_WHO_refused_and_what_helps(site):
-    site.answers = {HF: _http(429), OURS: _http(404, "Not Found")}
+    site.answers = {HF: _http(429)}
     with pytest.raises(cw.BaseWeightsUnavailable) as e:
         cw.ensure(NAME)
     text = str(e.value)
-    assert f"{HF} answered 429 (Too Many Requests)" in text
-    assert f"{OURS} answered 404" in text and NAME in text
-    assert "Choose another model" in text
-    assert site.asked == [HF, HF, OURS], "a 404 stays a 404"
+    assert f"{HF} answered 429 (Too Many Requests)" in text and NAME in text
+    assert "Choose another model" in text and "operator" in text
+    assert site.asked == [HF, HF]
+
+
+@pytest.mark.parametrize("other_error", [_http(404, "Not Found"), _http(403, "No")])
+def test_a_plain_no_is_not_asked_again(site, other_error):
+    site.answers = {HF: other_error}
+    with pytest.raises(cw.BaseWeightsUnavailable, match=str(other_error.code)):
+        cw.ensure(NAME)
+    assert site.asked == [HF]
 
 
 @pytest.mark.parametrize(
@@ -130,12 +138,11 @@ def test_the_status_asks_for_one_byte_only(site):
     assert site.ranged == [True] and not site.folder.exists()
 
 
-def test_a_site_that_gets_them_NOWHERE_is_refused_with_the_reason(site):
-    site.answers = {HF: _http(429), OURS: _http(404, "Not Found")}
-    found = {"parts": {NAME: cw.status(NAME)}}
-    refusal = training.base_checkpoint_refusal(NAME, found)
+def test_a_site_that_is_REFUSED_gets_the_reason_before_the_start(site):
+    site.answers = {HF: _http(429)}
+    refusal = training.base_checkpoint_refusal(NAME, {"parts": {NAME: cw.status(NAME)}})
     assert "answered 429" in refusal and "Nothing was started" in refusal
-    site.answers = {HF: _http(429), OURS: b"x"}
+    site.answers = {HF: b"x"}
     found = {"parts": {NAME: cw.status(NAME)}}
     assert training.base_checkpoint_refusal(NAME, found) is None
 
