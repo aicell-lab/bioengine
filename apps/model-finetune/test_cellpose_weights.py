@@ -263,3 +263,26 @@ async def test_the_list_of_models_says_it_BEFORE_an_annotation(monkeypatch, capa
         assert said[NAME]["reason_code"] == "base_checkpoint_unavailable"
         assert "answered 429" in said[NAME]["reason"]
     assert said["cpsam"]["trainable"] is True and said["vit_b_lm"]["trainable"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_training_is_REFUSED_before_it_starts(runtime, monkeypatch):
+    """The preflight of start_training, against the real runtime methods."""
+    import entry
+
+    cls = entry.EntryApp.func_or_class
+    app = cls.__new__(cls)
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: runtime)
+    runtime._gpu_lock = types.SimpleNamespace(locked=lambda: False)
+    runtime.start_time = 0.0
+    monkeypatch.setattr(type(runtime), "_store_report", lambda self: {})
+    reason = "huggingface.co answered 429"
+    gone = {"cached": False, "reachable": False, "url": "u", "reason": reason}
+    monkeypatch.setattr(cw, "status", lambda name: gone)
+    assert trainers.CELLPOSE.has(trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT)
+    with pytest.raises(trainers.TrainingRequestRefused, match="answered 429") as e:
+        await app._refuse_unavailable_base_checkpoint(NAME)
+    assert trainers.refusal_code_of(e.value) == "base_checkpoint_unavailable"
+    monkeypatch.setattr(cw, "status", lambda name: {**gone, "cached": True})
+    await app._refuse_unavailable_base_checkpoint(NAME)
+    assert "base_weights_missing" in (await runtime.ping())["capabilities"]

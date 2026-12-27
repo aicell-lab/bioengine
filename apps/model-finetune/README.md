@@ -762,7 +762,7 @@ published contract and are only ever added to, never renamed:
 | `no_gpu` | the trainer's runtime has no GPU |
 | `insufficient_gpu_memory` | the GPU is smaller than the model type needs |
 | `store_unwritable` | the runtime cannot write its run store |
-| `base_checkpoint_unavailable` | this site cannot obtain the model type's base weights (micro-SAM preflight) |
+| `base_checkpoint_unavailable` | this site cannot obtain the model type's base weights (micro-SAM and Cellpose) |
 | `training_disabled` | the training switch is off (`MODEL_FINETUNE_TRAINING` / `training_enabled`) |
 | `trainer_lost_run` | an external trainer answered `UNKNOWN` for a running session (recorded on the run, which ends `FAILED`) |
 | `trainer_status_invalid` | an external trainer's `status` answer had no valid state word (recorded on the run) |
