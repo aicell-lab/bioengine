@@ -4765,15 +4765,21 @@ class AnnotationBroker:
         # effect", which contradicted that docstring; the conclusion held but
         # the reason was wrong.
         async def _mint_and_record_user():
-            minted["png"] = await self._am.put_file(artifact_id, file_path=paths["png"])
-            minted["geojson"] = await self._am.put_file(
-                artifact_id, file_path=paths["geojson"]
+            # One request for both: each separate request costs the artifact
+            # server about as much again.
+            urls = await self._am.put_file(
+                artifact_id, file_path=[paths["png"], paths["geojson"]]
             )
+            minted["png"] = urls[paths["png"]]
+            minted["geojson"] = urls[paths["geojson"]]
             current = await self._read_json_file(artifact_id, users_path, default={})
             updated = core.upsert_label_user(
                 current, safe_user, caller["id"], caller["email"]
             )
-            await self._write_json_file(artifact_id, users_path, updated)
+            # Written only when it changes: otherwise every save would upload
+            # the same document again, at the artifact server's expense.
+            if updated != current:
+                await self._write_json_file(artifact_id, users_path, updated)
 
         await self._ensure_staged(artifact_id, _mint_and_record_user)
 

@@ -48,6 +48,8 @@ class Am:
         self.staged = True
 
     async def put_file(self, _artifact_id, file_path=None, **_kw):
+        if isinstance(file_path, list):
+            return {p: f"https://signed.invalid/put/{p}" for p in file_path}
         return f"https://signed.invalid/put/{file_path}"
 
     async def edit(self, artifact_id=None, stage=None, **_kw):
