@@ -144,6 +144,7 @@ class CellposeRuntime:
     @bioengine.async_init
     async def _start_busy_log(self) -> None:
         self._busy.start()
+        self.base_weights_missing()  # so that the first page already gets an answer
         # The store verdict is established ONCE here, so the first caller gets
         # an answer rather than "not probed yet". It shares this hook because
         # an app may declare only one `@bioengine.async_init` -- adding a
@@ -287,7 +288,8 @@ class CellposeRuntime:
         return {
             "status": "ok",
             # What the entry may ask of this version, see the preflight there.
-            "capabilities": ["base_checkpoint_status", "base_weights_missing"],
+            "capabilities": ["base_checkpoint_status"],
+            "base_weights_missing": self.base_weights_missing(),
             "loaded_checkpoint": self._loaded_key,
             "gpu_busy": self._gpu_lock.locked(),
             "uptime": time.time() - self.start_time,
@@ -306,26 +308,31 @@ class CellposeRuntime:
         part = await asyncio.to_thread(cellpose_weights.status, name)
         return {"model_type": model_type, "parts": {name: part}, "probe_error": None}
 
-    #: How long the answer below holds. The page asks it often.
+    #: How long the answer below holds. The page asks for it often.
     WEIGHTS_REPORT_TTL_S = 600.0
 
-    async def base_weights_missing(self) -> Dict[str, str]:
-        """model_type -> why its starting weights cannot be had here. Empty is good."""
+    async def _look_for_weights(self) -> None:
         import training
 
-        at, answer = getattr(self, "_weights_report", (None, {}))
-        if at is None or time.time() - at > self.WEIGHTS_REPORT_TTL_S:
-            types = trainers.CELLPOSE.model_types
-            found = await asyncio.gather(
-                *(self.base_checkpoint_status(m) for m in types)
-            )
-            answer = {
-                m: refusal
-                for m, status in zip(types, found)
-                if (refusal := training.base_checkpoint_refusal(m, status))
-            }
-            self._weights_report = (time.time(), answer)
-        return answer
+        types = trainers.CELLPOSE.model_types
+        found = await asyncio.gather(*(self.base_checkpoint_status(m) for m in types))
+        self._weights_missing = {
+            m: refusal
+            for m, status in zip(types, found)
+            if (refusal := training.base_checkpoint_refusal(m, status))
+        }
+
+    def base_weights_missing(self) -> Dict[str, str]:
+        """model_type -> why its starting weights cannot be had here, as last seen.
+
+        Part of ``ping``, so it never waits: an old answer is given and a new look
+        starts beside it. Empty is good, and also what is said before the first look."""
+        now = time.time()
+        if now - getattr(self, "_weights_looked_at", 0.0) > self.WEIGHTS_REPORT_TTL_S:
+            self._weights_looked_at = now
+            # The reference keeps the task alive.
+            self._weights_look = asyncio.ensure_future(self._look_for_weights())
+        return dict(getattr(self, "_weights_missing", {}))
 
     async def soup_memory_budget(self) -> Dict[str, Any]:
         """What this replica promised Ray, and what it is using — the two numbers

@@ -1489,6 +1489,14 @@ class EntryApp:
             self._store_view_unreachable_at = failures
         return failures
 
+    def _weights_missing_by_backend(self) -> Dict[str, Dict[str, str]]:
+        """backend -> model_type -> why its starting weights cannot be had at this site,
+        from the runtime's last ``ping``. A courtesy for the page, BEFORE an annotation;
+        the refusal itself is made by the preflight of start_training."""
+        if getattr(self, "_weights_missing", None) is None:
+            self._weights_missing = {}
+        return self._weights_missing
+
     async def _backend_store_view(self, backend: str) -> Dict[str, Any]:
         """A backend's store verdict for the STATUS surface, from the cache.
 
@@ -1524,6 +1532,7 @@ class EntryApp:
             )
         except Exception as exc:
             failures[backend] = time.time()
+            self._weights_missing_by_backend().pop(backend, None)
             logger.warning(
                 f"could not read the {backend} runtime's store verdict: "
                 f"{type(exc).__name__}: {str(exc)[:120]}. Not asking it again "
@@ -1533,6 +1542,11 @@ class EntryApp:
         # Cleared on success, so a runtime that comes back is asked again
         # without waiting out the window.
         failures.pop(backend, None)
+        # In the same answer, so that the page's poll costs no second call.
+        missing = (out or {}).get("base_weights_missing")
+        self._weights_missing_by_backend()[backend] = (
+            missing if isinstance(missing, dict) else {}
+        )
         store = (out or {}).get("store")
         return store if isinstance(store, dict) else {}
 
@@ -3442,24 +3456,6 @@ class EntryApp:
                     f"{str(exc)[:160]}); the next pass retries"
                 )
 
-    async def _base_weights_missing(self, asked: bool) -> Dict[str, str]:
-        """model_type -> why Cellpose's starting weights cannot be had at this site, so
-        the page can say it BEFORE an annotation. Empty if nobody can tell: this is a
-        courtesy, the refusal is made by the preflight of start_training."""
-        if not asked:
-            return {}
-        try:
-            runtime = self._runtime_for("cpsam")
-            pong = await asyncio.wait_for(runtime.ping(), timeout=2.0)
-            if "base_weights_missing" not in ((pong or {}).get("capabilities") or []):
-                return {}  # a runtime from before this method
-            return dict(
-                await asyncio.wait_for(runtime.base_weights_missing(), timeout=8.0)
-            )
-        except Exception as exc:
-            logger.warning(f"could not ask for the Cellpose weights: {exc!r}")
-            return {}
-
     @bioengine.method
     async def get_training_capabilities(self) -> Dict[str, Any]:
         """Which models this worker's GPU(s) can fine-tune. The annotate-page
@@ -3518,10 +3514,7 @@ class EntryApp:
         views = await asyncio.gather(
             *(self._gpu_view(b) for b in probes),
             *(self._backend_store_view(b) for b in probes),
-            self._base_weights_missing("cellpose" in probes),
         )
-        weights_missing = views[-1]
-        views = views[:-1]
         gpu_by_rt = dict(zip(probe_for, views[: len(probes)]))
         store_by_rt = dict(zip(probe_for, views[len(probes) :]))
         gpus = {
@@ -3537,6 +3530,7 @@ class EntryApp:
             spec = trainer.spec
             gpu = gpus[trainer.name]
             store = stores.get(trainer.name) or {}
+            weights_missing = self._weights_missing_by_backend().get(trainer.name, {})
             allow_refusal = registry.refusal(trainer.name)
             for m in spec.model_types:
                 required = trainer.min_training_vram_mb(m)

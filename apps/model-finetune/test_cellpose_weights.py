@@ -215,10 +215,18 @@ async def test_the_runtime_names_the_models_it_cannot_get(runtime, monkeypatch):
         }
 
     monkeypatch.setattr(cw, "status", status)
-    missing = await runtime.base_weights_missing()
+    assert runtime.base_weights_missing() == {}, "it never waits"
+    await runtime._weights_look
+    missing = runtime.base_weights_missing()
     assert list(missing) == [NAME] and "answered 429" in missing[NAME]
-    assert await runtime.base_weights_missing() == missing
     assert len(asked) == len(trainers.CELLPOSE.model_types), "remembered"
+    # An old answer is given at once, and a new look starts beside it.
+    runtime._weights_looked_at = 1.0
+    first = runtime._weights_look
+    assert runtime.base_weights_missing() == missing
+    assert runtime._weights_look is not first
+    await runtime._weights_look
+    assert len(asked) == 2 * len(trainers.CELLPOSE.model_types)
 
 
 def test_the_training_worker_puts_them_there_too():
@@ -230,39 +238,50 @@ def test_the_training_worker_puts_them_there_too():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("capable", [True, False])
-async def test_the_list_of_models_says_it_BEFORE_an_annotation(monkeypatch, capable):
+async def test_the_list_of_models_says_it_BEFORE_an_annotation(monkeypatch):
     import entry
 
-    class Runtime:
-        async def ping(self):
-            return {"capabilities": ["base_weights_missing"] if capable else []}
+    pings = []
 
-        async def base_weights_missing(self):
-            return {NAME: "huggingface.co answered 429"}
+    class Runtime:
+        def __init__(self, answer):
+            self.answer = answer
+
+        async def ping(self):
+            pings.append(self.answer)
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return {"store": {"writable": True}, **self.answer}
 
     async def gpu(self, backend):
         return {"available": True, "total_mb": 48000, "source": "detected"}
 
-    async def store(self, backend):
-        return {"writable": True}
-
     cls = entry.EntryApp.func_or_class
     app = cls.__new__(cls)
     app._enabled_backends = {"microsam", "cellpose"}
-    app.runtime = app.cellpose_runtime = None
-    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: Runtime())
+    runtimes = {}
+    monkeypatch.setattr(
+        cls, "_runtime_for", lambda self, m: runtimes["cp" in m and "cellpose"]
+    )
     monkeypatch.setattr(cls, "_gpu_view", gpu)
-    monkeypatch.setattr(cls, "_backend_store_view", store)
     monkeypatch.setattr(cls, "_training_parameter_schema", lambda self: [])
-    said = {
-        m["model_type"]: m for m in (await app.get_training_capabilities())["models"]
-    }
-    assert said[NAME]["trainable"] is not capable
-    if capable:
-        assert said[NAME]["reason_code"] == "base_checkpoint_unavailable"
-        assert "answered 429" in said[NAME]["reason"]
-    assert said["cpsam"]["trainable"] is True and said["vit_b_lm"]["trainable"] is True
+
+    async def said(cellpose):
+        runtimes.update({"cellpose": Runtime(cellpose), False: Runtime({})})
+        listed = (await app.get_training_capabilities())["models"]
+        return {m["model_type"]: m for m in listed}
+
+    models = await said({"base_weights_missing": {NAME: f"{HF} answered 429"}})
+    assert models[NAME]["trainable"] is False
+    assert models[NAME]["reason_code"] == "base_checkpoint_unavailable"
+    assert "answered 429" in models[NAME]["reason"]
+    assert models["cpsam"]["trainable"] is True
+    assert models["vit_b_lm"]["trainable"] is True
+    assert len(pings) == 2, "one call for each backend, as before"
+    # It is there again; a runtime from before this answer; one that does not answer.
+    for answer in ({"base_weights_missing": {}}, {}, RuntimeError("gone")):
+        await said({"base_weights_missing": {NAME: "gone"}})
+        assert (await said(answer))[NAME]["reason_code"] is None
 
 
 @pytest.mark.asyncio
@@ -285,4 +304,7 @@ async def test_a_training_is_REFUSED_before_it_starts(runtime, monkeypatch):
     assert trainers.refusal_code_of(e.value) == "base_checkpoint_unavailable"
     monkeypatch.setattr(cw, "status", lambda name: {**gone, "cached": True})
     await app._refuse_unavailable_base_checkpoint(NAME)
-    assert "base_weights_missing" in (await runtime.ping())["capabilities"]
+    pong = await runtime.ping()
+    assert "base_checkpoint_status" in pong["capabilities"]
+    assert isinstance(pong["base_weights_missing"], dict)
+    await runtime._weights_look
