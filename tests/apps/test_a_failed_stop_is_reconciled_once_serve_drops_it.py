@@ -185,6 +185,7 @@ async def test_serve_dropping_it_removes_the_entry_from_the_application_list() -
         "Ray Serve has reported it absent on the full tolerance of consecutive sweeps with no "
         "build in flight, so the worker must no longer list it"
     )
+    assert manager._stopped_here == {APP_ID}  # Nobody may adopt it if it comes back.
 
 
 @pytest.mark.asyncio
