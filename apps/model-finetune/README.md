@@ -858,10 +858,10 @@ Every code in that last group also carries `[feature:ignore_mask]`, and so does 
 ### Where Cellpose's starting weights come from
 
 Before Cellpose looks for `cpsam_v2`, `cpdino` or `cpdino-vitb`, the app puts the file into
-its model folder: from Hugging Face, where Cellpose publishes them, or, where that site
-refuses, from the public artifact `bioimage-io/cellpose-checkpoint-mirror`. Each file is
-compared with a sha256 in `cellpose_weights.py` before it gets its name. An operator can
-also put a file there by hand.
+its model folder, from Hugging Face, where Cellpose publishes them. Each file is compared
+with a sha256 in `cellpose_weights.py` before it gets its name. Hugging Face refuses some
+sites (429). There the operator puts the file into the folder by hand, `.cellpose/models`
+in the home folder of the app; the app takes it if its size is right.
 
 If a site gets a file nowhere, `get_training_capabilities` lists the model as not trainable
 with the code `base_checkpoint_unavailable` and says which address refused, and
