@@ -4998,6 +4998,19 @@ class EntryDeployment:
         logger.info(f"✅ Presigned upload URL generated for '{file_path}'.")
         return {"upload_url": upload_url, "file_path": file_path}
 
+    async def _rdf_for_preflight(self, model_id: str) -> Any:
+        """The description from the copy here, if that was looked at a moment ago."""
+
+        def read() -> Any:
+            folder = self.model_cache.fresh_copy(model_id.rsplit("/", 1)[-1])
+            for name in ("bioimageio.yaml", "rdf.yaml") if folder else ():
+                with contextlib.suppress(FileNotFoundError):
+                    return yaml.safe_load((folder / name).read_text(encoding="utf-8"))
+            return None
+
+        rdf = await asyncio.to_thread(read)
+        return rdf or await self.get_model_rdf(model_id=model_id)
+
     async def _read_rdf_for_preflight(self, model_id: str) -> tuple:
         """Read the RDF the two ``infer`` pre-checks share. Returns
         ``(model_rdf, checks_skipped)``.
@@ -5025,7 +5038,7 @@ class EntryDeployment:
             attempts += 1
             try:
                 model_rdf = await asyncio.wait_for(
-                    self.get_model_rdf(model_id=model_id),
+                    self._rdf_for_preflight(model_id),
                     timeout=attempt_timeout,
                 )
                 if not isinstance(model_rdf, dict):
@@ -5478,6 +5491,8 @@ class EntryDeployment:
         # (1,2,256,256) crop, all three inside one ~5-minute window. So the read is
         # retried once, and when BOTH attempts fail the fact is recorded on the job
         # and surfaced by ``get_infer_status`` as ``checks_skipped``.
+        if cache == "skip":  # everything anew, the description too
+            self.model_cache.forget(model_id.rsplit("/", 1)[-1])
         model_rdf, checks_skipped = await self._read_rdf_for_preflight(model_id)
         if isinstance(model_rdf, dict) and not (
             default_blocksize_parameter is not None or _rdf_is_cellpose(model_rdf)
