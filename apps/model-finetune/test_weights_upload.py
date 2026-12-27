@@ -346,6 +346,15 @@ def test_a_large_known_s3_file_is_minted_with_exactly_its_parts_and_the_ttl():
     assert len(t["parts"]) == 59
 
 
+def test_the_file_of_a_pool_is_never_deleted_by_a_ttl():
+    """The artifact manager does not know ``ttl``, and a pool keeps its weights."""
+    entry = _entry()
+    store = _Store()
+    asyncio.run(entry._server_target(store, "w.pt", artifact_id="ws/pool", ttl=60))
+    ((_, kw),) = store.calls
+    assert kw["expires_in"] == 60 and "ttl" not in kw
+
+
 def test_a_store_without_multipart_keeps_the_single_put():
     entry = _entry()
     store = _Store(multipart=False)
