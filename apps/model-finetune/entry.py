@@ -3526,7 +3526,10 @@ class EntryApp:
                     "allowlisted": allow_refusal is None,
                     # Optional trainer features (trainers.FEATURE_*), e.g.
                     # "embedding" for the in-browser annotation path.
-                    "features": sorted(spec.features),
+                    "features": sorted(
+                        spec.features
+                        | training.TRAINER_FEATURES.get(spec.name, frozenset())
+                    ),
                     "min_gpu_memory_mb": required,
                     "family": trainer.model_family(m),
                     "size": trainer.model_size(m),

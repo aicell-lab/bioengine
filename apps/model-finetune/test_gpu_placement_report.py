@@ -420,6 +420,16 @@ def test_get_training_capabilities_explains_the_unavailable_it_reports(
     assert caps["placement"]["gpus_in_cluster"] == 1.0
     assert caps["placement"]["gpus_free"] == 1.0  # both views reach the RPC surface
     assert "MODEL_FINETUNE_BACKENDS" in caps["placement"]["advice"]
+    # What the page has to know BEFORE an annotation: may areas stay unlabelled? The
+    # answer is compared with what the training itself asks, so the two cannot differ.
+    import training
+
+    said = {m["backend"]: "ignore_mask" in m["features"] for m in caps["models"]}
+    assert said == {
+        name: training.backend_supports(name, training.FEATURE_IGNORE_MASK)
+        for name in said
+    }
+    assert said["microsam"] is True and said["cellpose"] is False
 
 
 def test_the_entry_starts_one_replica_so_it_can_speak_while_the_app_hangs() -> None:

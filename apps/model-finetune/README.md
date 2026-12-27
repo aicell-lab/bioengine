@@ -744,7 +744,8 @@ receives the error as a string, so the code is in the message, first, as
 `[refusal:<code>]` (match `\[refusal:([a-z_]+)\]`). `get_training_capabilities()`
 reports the same code per model as `reason_code` (null when it `fits`), so a
 page can say why a model cannot train without attempting a call. Each model
-also lists its trainer's optional `features` (e.g. `embedding`). The codes are a
+also lists its trainer's optional `features` (e.g. `embedding`; `ignore_mask`: areas of
+an image may stay unlabelled, which the other trainers refuse). The codes are a
 published contract and are only ever added to, never renamed:
 
 | code | when |
