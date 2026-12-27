@@ -460,7 +460,7 @@ dependencies: [python=3.11, {pip: ["--no-binary=x", "x==1"]}]
 """
 
 
-def _conda_on_a_fast_clock(tmp_path, monkeypatch, name="mamba"):
+def _conda_on_a_fast_clock(tmp_path, monkeypatch, name="mamba", limits=False):
     """A stand-in conda whose files are dated five minutes ahead, and a pip step
     that refuses, as meson does, when the environment's python is. It keeps the
     files it was given."""
@@ -484,9 +484,16 @@ def _conda_on_a_fast_clock(tmp_path, monkeypatch, name="mamba"):
     )
     conda.chmod(0o755)
     monkeypatch.setattr(entry, "resolve_conda_binary", lambda: str(conda))
-    # It has to write notes outside and to set dates, which a program with fewer
-    # rights cannot. Those rights are not what these tests are about.
-    monkeypatch.setattr(entry, "limited_build", lambda conda, write: [])
+    # A program with fewer rights cannot set dates, so the clock can only be
+    # played without them. With ``limits`` it has them, and room for its notes.
+    real = entry.limited_build
+
+    def limited(conda, write):
+        starter = real(conda, [*write, tmp_path]) if limits else []
+        assert bool(starter) is (limits and runtime.why_rights_stay(True) is None)
+        return starter
+
+    monkeypatch.setattr(entry, "limited_build", limited)
     inst = object.__new__(_ENTRY)
     return inst, lambda: (tmp_path / "calls").read_text().splitlines()
 
@@ -517,15 +524,15 @@ def test_a_package_that_checks_the_clock_is_built(
 
 
 @pytest.mark.parametrize("name, upgrades", [("mamba", False), ("conda", True)])
-@pytest.mark.parametrize("free_gb", [60, 1])
+@pytest.mark.parametrize("free_gb, limits", [(60, False), (1, False), (60, True)])
 def test_the_pip_step_is_the_programs_own(
-    disks, monkeypatch, tmp_path, name, upgrades, free_gb
+    disks, monkeypatch, tmp_path, name, upgrades, free_gb, limits
 ):
     """The options the program would use itself, on the disk of the whole build,
     after the clock of the folder that holds the environments was read."""
     _free(monkeypatch, free_gb)
     local, shared = disks
-    inst, calls = _conda_on_a_fast_clock(tmp_path, monkeypatch, name)
+    inst, calls = _conda_on_a_fast_clock(tmp_path, monkeypatch, name, limits)
     asked = []
     monkeypatch.setattr(entry, "clock_ahead", lambda f: asked.append(f) or 279.0)
     env = inst._mamba_env_vars()
