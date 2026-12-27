@@ -2489,3 +2489,213 @@ def test_a_calibrated_track_duration_is_first_to_last_detection_not_a_frame_coun
         '["Track duration (median, frames)", median(s.track_durations_frames || []).toFixed(0)]'
         in page
     )
+
+
+# ------------------------------------------- 1.5.1: axis orders, a failed run
+def _echo_runner():
+    """A Model Runner whose model returns its own input."""
+
+    class MR:
+        async def infer(self, model_id, inputs, return_download_url):
+            self.sent = next(iter(inputs.values()))
+            return "r1"
+
+        async def get_infer_status(self, **k):
+            return {
+                "state": "completed",
+                "completed_at": 1,
+                "result": {"o": self.sent.astype(np.float32)},
+            }
+
+    return MR()
+
+
+def _rdf04(axes, shape):
+    return {
+        "name": "echo",
+        "inputs": [{"name": "i", "axes": axes, "data_type": "float32", "shape": shape}],
+        "outputs": [
+            {
+                "name": "o",
+                "axes": axes,
+                "data_type": "float32",
+                "shape": {
+                    "reference_tensor": "i",
+                    "scale": [1.0] * 4,
+                    "offset": [0.0] * 4,
+                },
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("tiled", [False, True])
+@pytest.mark.parametrize("axes", ["bcyx", "byxc", "bxyc", "bcxy"])
+def test_cells_come_back_in_place_for_every_axis_order(monkeypatch, axes, tiled):
+    # 1.5.0 took the last two input axes for y and x: a full frame of a channels-last
+    # model was refused as too large, and an x-before-y output came back transposed.
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    one = {"b": 1, "c": 1}
+    if tiled:
+        shape = [one.get(a, 256) for a in axes]
+    else:
+        shape = {
+            "min": [one.get(a, 16) for a in axes],
+            "step": [0 if a in one else 16 for a in axes],
+        }
+    spec = core.spec_from_rdf("echo", _rdf04(axes, shape))
+    assert ("tile" in spec) is tiled
+    frame = np.zeros((600, 900), np.float32)
+    for y, x in ((40, 700), (300, 150), (560, 860)):  # wide blobs, not on a diagonal
+        frame[y - 10 : y + 10, x - 20 : x + 20] = 1
+    lab = run(core.segment_frame(_echo_runner(), "echo", frame, spec, "hypha.example"))
+    assert lab.shape == frame.shape and lab.max() == 3
+    assert np.array_equal(lab > 0, frame > 0)
+
+
+@pytest.mark.parametrize("axes", [["batch", "y", "x", "channel"], None])
+def test_a_foreground_boundary_output_is_read_in_the_models_axis_order(axes):
+    fg = np.zeros((40, 60), np.float32)
+    fg[5:20, 10:50] = 1
+    out = np.stack([fg, np.zeros_like(fg)])[None]  # (b, c, y, x)
+    if axes:
+        out = np.moveaxis(out, 1, -1)
+    spec = {"name": "m", "kind": "fg_boundary", "output_axes": axes}
+    lab = core.output_to_labels(out, spec, fg.shape)
+    assert lab.max() == 1 and lab[12, 30] == 1 and lab[30, 30] == 0
+
+
+def test_the_size_limit_still_refuses_for_a_channels_last_model(monkeypatch):
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    spec = dict(_LABELS_SPEC, axes=["batch", "y", "x", "channel"], dtype="float32")
+    big = np.zeros((1, 256, 256, 3), np.float64)  # 1.5 MB for an 8x8 frame
+    with pytest.raises(core.ResultRefused, match="larger than"):
+        run(
+            core.segment_frame(
+                _inline_runner(big), "m", np.zeros((8, 8)), spec, "hypha.example"
+            )
+        )
+
+
+def test_a_failed_run_stops_calling_the_model_runner(ct_module, monkeypatch):
+    # 1.5.0: gather raised at the first failed frame, and the other frames went on
+    # calling (and retrying) for a run that nobody could collect.
+    t = ct_module.CellTracker()
+    t._store = None
+    calls, stopped = [], []
+
+    async def svc(_):
+        return "MR"
+
+    async def seg(mr, model_id, img, spec, runner):
+        calls.append(int(img.flat[0]))
+        if len(calls) == 1:
+            await asyncio.sleep(0.01)  # the frames sent with it are under way
+            raise RuntimeError("Model Runner failed 3 times")
+        try:
+            await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)  # a frame that is slow to stop
+            stopped.append(1)
+            raise
+        return np.zeros((8, 8), np.uint16)
+
+    monkeypatch.setattr(t, "_svc", svc)
+    monkeypatch.setattr(t, "_segment_frame", seg)
+    n = 40
+    t._jobs["job-f"] = {
+        "job_id": "job-f",
+        "owner": "u",
+        "owner_hash": "h",
+        "state": "queued",
+        "phase": "queued",
+        "model_id": "m",
+        "model_runner": ct_module.MODEL_RUNNER_ID,
+        "model_spec": None,
+        "n_frames": n,
+        "frames_segmented": 0,
+        "frames_linked": 0,
+        "params": {},
+        "_images": [np.full((8, 8), i, np.uint16) for i in range(n)],
+    }
+
+    async def go():
+        await t._run("job-f", False)
+        at_end, stopped_at_end = len(calls), len(stopped)
+        await asyncio.sleep(0.5)  # long enough for the other frames to start
+        return at_end, stopped_at_end
+
+    at_end, stopped_at_end = run(go())
+    assert t._jobs["job-f"]["state"] == "failed"
+    assert "failed 3 times" in str(t._jobs["job-f"]["error"])
+    assert len(calls) == at_end <= ct_module.SEG_CONCURRENCY + 1
+    # the frames under way had stopped before the run was reported as failed
+    assert stopped_at_end == at_end - 1 > 0
+
+
+def test_a_run_stored_by_1_5_0_resumes_with_the_models_output_axes(
+    ct_module, monkeypatch
+):
+    # The deploy of a new version restarts the app, which resumes unfinished runs from
+    # their stored record. One written by 1.5.0 has no output axes.
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    rdf = _rdf04("bxyc", [1, 256, 256, 1])
+    mr = _echo_runner()
+
+    async def get_model_rdf(model_id):
+        return rdf
+
+    mr.get_model_rdf = get_model_rdf
+
+    async def svc(_):
+        return mr
+
+    t = ct_module.CellTracker()
+    monkeypatch.setattr(t, "_svc", svc)
+    t._store = store.JobStore(SlowArrayBackend(), root="r")
+    jid = "job-cccccccccccc"
+    _stored_job(t, "user-a", jid, n=2, side=16, state="running")
+    ha = store.owner_hash("user-a")
+    frame = np.zeros((600, 900), np.uint16)
+    for y, x in ((40, 700), (300, 150), (560, 860)):
+        frame[y - 10 : y + 10, x - 20 : x + 20] = 1
+    old = dict(core.spec_from_rdf("echo", rdf), name="echo")
+    del old["output_axes"]
+    meta = run(t._store.get_meta(ha, jid))
+    meta.update(
+        model_id="echo",
+        model_runner=ct_module.MODEL_RUNNER_ID,
+        model_spec=old,
+        params={
+            "tracker": "lap",
+            "max_link_distance": 12.0,
+            "max_frame_gap": 2,
+            "allow_splitting": True,
+        },
+    )
+    run(t._store.put_meta(ha, meta))
+    run(t._store.put_inputs(ha, jid, [frame, frame]))
+
+    async def go():
+        await t._resume_stale()
+        await t._job_tasks[jid]
+
+    run(go())
+    j = t._jobs[jid]
+    assert j["state"] == "completed", j.get("error")
+    assert j["model_spec"]["output_axes"] == ["batch", "x", "y", "channel"]
+    for m in j["_masks"]:
+        assert m.max() == 3 and np.array_equal(np.asarray(m) > 0, frame > 0)
+
+
+def test_an_x_first_output_of_another_shape_is_refused_not_guessed():
+    spec = {
+        "name": "m",
+        "kind": "labels",
+        "output_axes": ["batch", "x", "y", "channel"],
+    }
+    with pytest.raises(core.ResultRefused, match="transposed"):
+        core.output_to_labels(np.ones((8, 8), np.uint16), spec, (8, 8))
+    # y before x: leading axes may be dropped, as before
+    spec["output_axes"] = ["batch", "channel", "y", "x"]
+    assert core.output_to_labels(np.ones((8, 8), np.uint16), spec, (8, 8)).max() == 1
