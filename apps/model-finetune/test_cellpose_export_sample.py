@@ -127,3 +127,84 @@ def test_sample_candidates_start_with_the_centre_crop_then_use_the_labels(tmp_pa
     assert np.array_equal(cands[0][1], ewc._center_crop(ewc._to_chw3(img)))
     assert len(cands) >= 2 and all(c.shape == (3, 256, 256) for _, c in cands)
     assert cands[1][0].startswith("train image 0, object crop")
+
+
+# --- images in which every object is larger than a crop ---
+
+
+def _one_large(h=700, w=900, box=(100, 600, 60, 560)):
+    lab = np.zeros((h, w), dtype=np.uint16)
+    y0, y1, x0, x1 = box
+    lab[y0:y1, x0:x1] = 4
+    return lab
+
+
+def _cut(lab, window):
+    top, left, h, w = window
+    assert top >= 0 and left >= 0
+    assert top + h <= lab.shape[0] and left + w <= lab.shape[1]
+    return lab[top : top + h, left : left + w]
+
+
+@pytest.mark.parametrize(
+    "box",
+    [(100, 600, 60, 560), (0, 500, 0, 400), (200, 700, 500, 900), (5, 695, 5, 300)],
+)
+def test_a_large_object_is_shown_at_its_edge_and_then_whole(box):
+    lab = _one_large(box=box)
+    edge, whole = ewc._large_object_windows(lab)
+    part = _cut(lab, edge)
+    assert part.shape == (256, 256)
+    assert 0.2 < (part > 0).mean() < 0.8, "the crop must show object and background"
+    assert (_cut(lab, whole) > 0).sum() == (lab > 0).sum()
+
+
+def test_the_edge_crop_stays_inside_the_image_beside_a_border():
+    # The most room is to the left, and there the object ends near the top.
+    lab = _one_large(300, 900, (0, 150, 400, 900))
+    part = _cut(lab, ewc._large_object_windows(lab)[0])
+    assert part.shape == (256, 256) and 0.2 < (part > 0).mean() < 0.8
+
+
+def test_a_very_large_object_is_shown_at_its_edge_only():
+    lab = _one_large(2000, 2000, (100, 1500, 100, 1500))
+    assert len(ewc._large_object_windows(lab)) == 1
+
+
+def test_of_several_large_objects_the_central_one_is_taken():
+    lab = _one_large(1200, 1200, (0, 300, 0, 300))
+    lab[400:800, 400:800] = 9
+    whole = ewc._large_object_windows(lab)[1]
+    assert (_cut(lab, whole) == 9).sum() == 400 * 400
+
+
+def test_a_label_without_an_object_has_no_large_window():
+    assert ewc._large_object_windows(np.zeros((50, 50), "uint16")) == []
+
+
+def _files(tmp_path, labels):
+    images, files = [], []
+    for k, lab in enumerate(labels):
+        images.append(str(tmp_path / f"i{k}.npy"))
+        files.append(str(tmp_path / f"l{k}.npy"))
+        np.save(images[-1], (lab > 0).astype("float32"))
+        np.save(files[-1], lab)
+    return images, files
+
+
+def test_a_run_with_only_large_objects_finds_a_sample(tmp_path):
+    images, labels = _files(tmp_path, [_one_large(box=(50, 650, 50, 850))] * 2)
+
+    def forward(batch):  # finds an object only where it sees its edge
+        inside = batch[0, 0] > 0
+        return (inside if 0 < inside.mean() < 1 else inside * 0)[None]
+
+    desc, chw, out = ewc._pick_sample(ewc._sample_candidates(images, labels), forward)
+    assert "large object" in desc and out.max() == 1
+
+
+def test_smaller_objects_of_any_image_come_before_the_large_ones(tmp_path):
+    images, labels = _files(tmp_path, [_one_large(), _label_with_cells()])
+    names = [desc for desc, _ in ewc._sample_candidates(images, labels)]
+    assert names[0].startswith("centre crop")
+    assert ["large object" in n for n in names] == [False] * 3 + [True] * 2

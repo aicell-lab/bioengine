@@ -107,7 +107,9 @@ For the per-caller run listing, and what an id does and does not grant, see `lis
   smaller objects. `session_id` serves a fine-tuned checkpoint (micro-sam **or**
   cellpose — the session's backend picks the runtime). `model_type` in
   `{cpsam, cpdino, cpdino-vitb}` (or a cellpose `session_id`/`model_id`) routes to
-  the Cellpose runtime; `embeddings` are micro-sam only.
+  the Cellpose runtime; `embeddings` are micro-sam only. A `postprocessing` key
+  the model does not use has no effect, and each item then carries a `warning`
+  that names it.
 - **`compute_embedding(inputs, model_type="vit_l_lm", return_url=False, embedding_upload_url=None, session_id=None)`**
   Run the resident encoder once. Returns `{features (1,256,64,64) f32,
   original_image_shape [H,W], input_size [h,w], sam_scale, mask_threshold,
@@ -304,14 +306,19 @@ launch instead of OOMing mid-train.
     prompt head *and* the AIS decoder in one `{model_state, decoder_state}`
     checkpoint (run without prompts for AIS), via
     `micro_sam.bioimageio.export_sam_model`. `provenance` → `config.microsam_provenance`;
-    `license` is **ignored** (`export_sam_model` hard-codes `CC-BY-4.0`). Needs a
-    training label with **≥ 2 instances** (test data uses label ids 1 & 2).
+    `license` is **ignored** (`export_sam_model` hard-codes `CC-BY-4.0`). The
+    package carries a test example made from a training image. One labelled
+    object is enough. A model with a decoder is tried on up to 5 of the images
+    until it finds something; if it finds nothing in any, the export is refused
+    and says so.
   - **cpsam / cpdino / cpdino-vitb** — a `pytorch_state_dict` package wrapping the
     fine-tuned Cellpose net (`CellposeSAMWrapper` bundled as `model.py`, which
     rebuilds the SAM or DINOv3 backbone from the session's `model_type`, with
     cellpose flow-dynamics postprocessing). The RDF's `output_sample` is a **real
     CPU forward pass** of the wrapper (so `test_model` reproduces it
-    deterministically — the served GPU path bypasses this RDF). `provenance` →
+    deterministically — the served GPU path bypasses this RDF). Its input is a
+    256 px crop of a training image; where every object is larger than that, a
+    crop on the edge of one, or the whole object up to 1024 px. `provenance` →
     `config.cellpose_provenance`; license is Cellpose's `BSD-3-Clause`.
 
   **Draft-only.** The package is staged on temporary storage; `export_model`

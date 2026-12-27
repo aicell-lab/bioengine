@@ -21,6 +21,7 @@ result on ``bioimageio.core.test_model``, and re-zip; no package rewrite.
 CC-BY-4.0 on the RDF.
 """
 
+import functools
 import json
 import shutil
 import sys
@@ -42,17 +43,78 @@ def _load_array(path: str) -> np.ndarray:
     return np.asarray(arr)
 
 
-def _pick_label_with_two_instances(label_paths):
-    """export_sam_model derives its decoder test data from label ids 1 and 2, so
-    the label image must carry at least two instances; return the first that does."""
-    for lp in label_paths:
-        lbl = _load_array(lp)
-        ids = np.unique(lbl)
-        if ids[ids > 0].size >= 2:
-            return lbl
+# How many annotated training images the search for a test example looks at. A
+# model with a decoder needs one it finds something in, and each try runs the
+# model on the CPU. A model without a decoder takes the first one.
+EXAMPLE_MAX_IMAGES = 5
+
+# What micro-SAM's exporter raises when its test image holds nothing for the
+# model to find. If the text ever changes, the export fails with micro-SAM's own
+# message instead of trying the next image.
+_NOTHING_FOUND = "did not find any objects"
+
+
+def _two_objects(label):
+    """*label* reduced to the objects 1 and 2, or None without any object.
+
+    A model without a decoder is packaged with two example prompts, and micro-SAM
+    makes them from the label ids 1 and 2. With two or more objects these are the
+    two largest. An image with ONE object is as good an example: the object is
+    cut in two along its longer side. Only the test prompts come from here, so
+    nothing about the model itself depends on it.
+    """
+    label = np.asarray(label)
+    ids, sizes = np.unique(label[label > 0], return_counts=True)
+    out = np.zeros(label.shape, dtype="uint16")
+    if ids.size >= 2:
+        largest = ids[np.argsort(-sizes, kind="stable")]
+        out[label == largest[0]] = 1
+        out[label == largest[1]] = 2
+        return out
+    if not ids.size or sizes[0] < 2:
+        return None
+    where = np.nonzero(label > 0)
+    along = max(where, key=np.ptp)
+    order = np.argsort(along, kind="stable")
+    cut = max(1, order.size * 3 // 4)
+    for value, part in ((1, order[:cut]), (2, order[cut:])):
+        out[tuple(axis[part] for axis in where)] = value
+    return out
+
+
+def _examples(image_paths, label_paths):
+    """Up to EXAMPLE_MAX_IMAGES training images, each WITH ITS OWN labels."""
+    given = 0
+    for image_path, label_path in zip(image_paths, label_paths):
+        label = _two_objects(_load_array(label_path))
+        if label is None:
+            continue
+        yield _load_array(image_path), label
+        given += 1
+        if given == EXAMPLE_MAX_IMAGES:
+            return
+
+
+def _export_with_an_example(export, image_paths, label_paths):
+    """Call ``export(image=, label_image=)`` with the first example that works."""
+    tried = 0
+    for image, label_image in _examples(image_paths, label_paths):
+        tried += 1
+        try:
+            return export(image=image, label_image=label_image)
+        except RuntimeError as exc:
+            if _NOTHING_FOUND not in str(exc):
+                raise
+            print(f"example {tried}: the model finds no object in it", flush=True)
+    if not tried:
+        raise ValueError(
+            "The package needs a test example, and none of the training images "
+            "has a labelled object."
+        )
     raise ValueError(
-        "Export needs a training label with at least two instances to derive "
-        "test data, but none of the session's labels qualify."
+        f"The package needs a test example with at least one object the model "
+        f"finds, and it finds none in the {tried} training image(s) tried. "
+        "Train for more epochs or with more annotated objects, then export again."
     )
 
 
@@ -149,9 +211,6 @@ def main(session_id: str, export_dir: str) -> None:
     # microsam-interactive's public model type is "<vit>-interactive"; micro-SAM
     # knows it by the runtime model type its trainer spec recorded.
     sam_model_type = params.get("runtime_model_type") or model_type
-    image = _load_array(params["train_images"][0])
-    label_image = _pick_label_with_two_instances(params["train_labels"])
-
     export_kwargs = {}
     if request.get("description"):
         export_kwargs["description"] = request["description"]
@@ -160,14 +219,17 @@ def main(session_id: str, export_dir: str) -> None:
         export_kwargs["authors"] = authors
 
     zip_path = export_path / f"{_slug(name)}.zip"
-    export_sam_model(
-        image=image,
-        label_image=label_image,
-        model_type=sam_model_type,
-        name=name,
-        output_path=str(zip_path),
-        checkpoint_path=str(ckpt),
-        **export_kwargs,
+    _export_with_an_example(
+        functools.partial(
+            export_sam_model,
+            model_type=sam_model_type,
+            name=name,
+            output_path=str(zip_path),
+            checkpoint_path=str(ckpt),
+            **export_kwargs,
+        ),
+        params["train_images"],
+        params["train_labels"],
     )
 
     pkg_dir = export_path / "package"
