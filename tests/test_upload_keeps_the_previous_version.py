@@ -52,6 +52,7 @@ class _Artifact:
         self.parent_id = "ws/applications"
         self.type = "application"
         self.versions = versions
+        self.staging = None
 
 
 class _Entry(dict):
@@ -70,17 +71,24 @@ class _Hypha:
         self.on_commit = None
         self.fail_put = set()
         self.put_calls = []
+        self.announced = set()  # names that got a URL, sent or not
+        self.on_put = lambda path: None
 
     # -- the surface the uploader calls
-    async def read(self, artifact_id=None, **kw):
+    async def read(self, artifact_id=None, version=None, **kw):
         versions = [
             {"version": v, "created_at": i} for i, v in enumerate(self.versions)
         ]
-        return _Artifact(artifact_id, versions)
+        artifact = _Artifact(artifact_id, versions)
+        if version == "stage" and self.stage is not None:  # else it says None
+            artifact.staging = [{"path": path} for path in sorted(self.announced)]
+            artifact.staging.append({"_intent": "new_version"})
+        return artifact
 
     async def edit(self, artifact_id=None, version=None, stage=None, **kw):
         assert version == "new" and stage is True
-        self.stage = self.stage or {}
+        if self.stage is None:
+            self.stage, self.announced = {}, set()
         return _Artifact(artifact_id, [])
 
     async def list_files(
@@ -102,12 +110,16 @@ class _Hypha:
 
     async def put_file(self, artifact_id=None, file_path=None, **kw):
         self.put_calls.append(file_path)
+        if self.stage is None:
+            raise AssertionError("Artifact must be in staging mode.")
         if isinstance(file_path, list):  # One bad name, and there is no answer at all.
             if set(file_path) & set(self.fail_put):
                 raise RuntimeError("upload stream reset")
+            self.announced.update(file_path)
             return {path: f"mem://stage/{path}" for path in file_path}
         if file_path in self.fail_put:
             raise RuntimeError("upload stream reset")
+        self.announced.add(file_path)
         return f"mem://stage/{file_path}"
 
     async def get_file(self, artifact_id=None, file_path=None, version=None, **kw):
@@ -115,12 +127,17 @@ class _Hypha:
         return {path: f"mem://{version}/{path}" for path in file_path}
 
     async def remove_file(self, artifact_id=None, file_path=None, **kw):
-        if self.stage is not None and file_path in self.stage:
-            del self.stage[file_path]
+        if self.stage is not None and file_path in self.announced | set(self.stage):
+            self.announced.discard(file_path)
+            self.stage.pop(file_path, None)
         else:
             self._version(None).pop(file_path, None)
 
     async def commit(self, artifact_id=None, version=None, **kw):
+        if self.stage is None:
+            raise AssertionError("Artifact must be in staging mode to commit.")
+        for path in sorted(self.announced - set(self.stage)):
+            raise FileNotFoundError(f"File '{path}' does not exist in the artifact.")
         self.versions[version], self.stage = self.stage, None
         if self.on_commit:
             self.on_commit()
@@ -174,7 +191,11 @@ def hypha(monkeypatch):
         async def put(self, url, data=None, content=None):
             body = content if content is not None else data
             path = url.removeprefix("mem://stage/")
-            server.stage[path] = body.encode() if isinstance(body, str) else body
+            body = body.encode() if isinstance(body, str) else body
+            # A URL goes on working after the commit: it points into that version.
+            open_stage = server.stage is not None
+            (server.stage if open_stage else server._version(None))[path] = body
+            server.on_put(path)
             return _Response(b"")
 
         def stream(self, method, url):
@@ -518,3 +539,87 @@ async def test_a_server_without_this_form_is_asked_for_each_file(
     await _upload(published, "1.1.0", **{"app.py": "one", "url": "two"})
     assert published.put_calls == ["manifest.yaml", "app.py", "url"]
     assert published.versions["1.1.0"]["app.py"] == b"one"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent", [1, 5, 21])
+async def test_nothing_is_sent_into_a_version_that_somebody_else_published(
+    published, sent
+) -> None:
+    """Another client commits the same stage while this one still holds upload URLs."""
+    count = []
+
+    def commit_after(path):
+        count.append(path)
+        if len(count) == sent:
+            published.announced = set(published.stage)  # it has sent all of its own
+            published.versions["1.1.0"], published.stage = published.stage, None
+            published.theirs = published.hashes("1.1.0")
+
+    published.on_put = commit_after
+    with pytest.raises(RuntimeError) as raised:
+        await _upload(published, "1.1.0", **{f"f{n}.txt": "mine" for n in range(20)})
+
+    assert len(count) == sent
+    assert published.hashes("1.1.0") == published.theirs
+    assert "COMMITTED BY SOMETHING ELSE" in str(raised.value)
+    assert "1.1.0 appeared while this upload was running" in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_an_upload_that_was_killed_does_not_block_the_next(published) -> None:
+    """Hypha notes a file when it gives the URL, and commits nothing while one is missing."""
+
+    class Killed(BaseException):
+        pass
+
+    def kill(path):
+        raise Killed()
+
+    published.on_put = kill
+    with pytest.raises(Killed):
+        await _upload(published, "1.1.0", **{f"f{n}.txt": "x" for n in range(20)})
+    assert len(published.announced) == 21 and len(published.stage) == 1
+
+    published.on_put = lambda path: None
+    await _upload(published, "1.1.0", **{"other.txt": "y"})
+    assert set(published.versions["1.1.0"]) == {"manifest.yaml", "other.txt"}
+    assert set(published.versions["1.0.0"]) == {"manifest.yaml", *V1}
+
+
+@pytest.mark.asyncio
+async def test_a_file_is_not_sent_if_the_stage_cannot_be_read(published) -> None:
+    """Not known is not open."""
+    read = published.read
+
+    async def no_answer(*args, **kwargs):
+        raise TimeoutError()
+
+    def lose(path):
+        published.read = no_answer
+
+    published.on_put = lose
+    with pytest.raises(RuntimeError, match="Failed to upload 1 file"):
+        await _upload(published, "1.1.0", **{"app.py": "one"})
+    published.read = read
+    assert list(published.stage) == ["manifest.yaml"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["published and staged again", "discarded"])
+async def test_nothing_is_sent_when_the_stage_is_another_one(published, what) -> None:
+    """The first leaves an open stage, the second no new version: each has one sign."""
+    count = []
+
+    def after_two(path):
+        count.append(path)
+        if len(count) == 2:
+            if what != "discarded":
+                published.versions["1.1.0"] = published.stage
+            published.announced = set()
+            published.stage = None if what == "discarded" else {}
+
+    published.on_put = after_two
+    with pytest.raises(RuntimeError, match="is no longer open for this upload"):
+        await _upload(published, "1.1.0", **{f"f{n}.txt": "mine" for n in range(9)})
+    assert len(count) == 2

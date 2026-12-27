@@ -64,6 +64,7 @@ class _Artifact:
         self.config = config if config is not None else {"permissions": {"*": "r"}}
         self.versions = versions if versions is not None else []
         self.parent_id = parent_id
+        self.staging = None
 
 
 class _FakeArtifactManager:
@@ -93,9 +94,12 @@ class _FakeArtifactManager:
         # An EXISTING artifact, already in the right collection, with its release history —
         # which is the only situation this contract can arise in. `parent_id` matches the
         # collection so stage_artifact takes the edit path rather than delete-and-recreate.
-        return _Artifact(
+        artifact = _Artifact(
             artifact_id, parent_id="ws/applications", versions=self.versions
         )
+        if kw.get("version") == "stage":  # any other read hides an open stage
+            artifact.staging = [{"_intent": "new_version"}]
+        return artifact
 
     async def edit(self, *a, **kw):
         self.edits.append((a, kw))

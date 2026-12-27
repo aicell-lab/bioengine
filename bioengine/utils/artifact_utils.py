@@ -865,6 +865,42 @@ async def get_upload_urls(
     return {name: urls[name] for name in file_names if name in urls}
 
 
+async def _announced_files(artifact_manager: ObjectProxy, artifact_id: str) -> Set[str]:
+    """
+    The files that the open stage expects, also those that were never sent.
+
+    Hypha notes a file when it gives the upload URL, and refuses to commit while one of
+    them is missing. An upload that was killed leaves such names behind.
+    """
+    info = await artifact_manager.read(artifact_id, version="stage", silent=True)
+    return {
+        entry["path"]
+        for entry in getattr(info, "staging", None) or []
+        if "path" in entry and not entry.get("_remove")
+    }
+
+
+async def _why_not_ours_any_more(
+    artifact_manager: ObjectProxy,
+    artifact_id: str,
+    versions_at_stage: Optional[Set[str]],
+) -> Optional[str]:
+    """
+    Why nothing may be sent to the stage any more, None if it is still open.
+
+    An upload URL points into the version that is being made. It goes on working after
+    somebody else has committed that version, and would then change a published file.
+    """
+    # Without the version Hypha answers as if nothing were staged.
+    info = await artifact_manager.read(artifact_id, version="stage", silent=True)
+    versions = {str(v["version"]) for v in getattr(info, "versions", None) or []}
+    if not getattr(info, "staging", None) or (
+        versions_at_stage is not None and versions - versions_at_stage
+    ):
+        return f"not sent, because the artifact {_NO_LONGER_STAGED}"
+    return None
+
+
 def _in_parts(files: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
     """Split an upload, so that no URL ends before its file has been sent."""
     parts: List[List[Dict[str, Any]]] = [[]]
@@ -1035,6 +1071,9 @@ def get_static_site_url(artifact_id: str, server_url: str) -> str:
 
 
 _STAGING_ASSERTION = "must be in staging mode"
+
+# The same, found by this side.
+_NO_LONGER_STAGED = f"is no longer open for this upload ({_STAGING_ASSERTION})"
 
 
 def _collision_hint(upload_errors) -> str:
@@ -1376,7 +1415,7 @@ async def create_application_from_files(
     try:
         leftover_files = set(
             await list_version_files(artifact_manager, artifact.id, "stage")
-        )
+        ) | await _announced_files(artifact_manager, artifact.id)
         # What the newest published version holds, to prove below that it was not
         # touched.
         if versions_at_stage:
@@ -1426,6 +1465,13 @@ async def create_application_from_files(
         for file in part:
             file_name = file["name"]
             try:
+                # Asking for a URL is such a check too, so this is as often as before.
+                if file_name in urls:
+                    refusal = await _why_not_ours_any_more(
+                        artifact_manager, artifact.id, versions_at_stage
+                    )
+                    if refusal:
+                        raise RuntimeError(refusal)
                 await upload_file_to_artifact(
                     artifact_manager=artifact_manager,
                     artifact_id=artifact.id,
@@ -1515,12 +1561,24 @@ async def create_application_from_files(
 
     # Commit the artifact under the manifest version tag (always a new tag —
     # stage_artifact rejects same-or-lower versions before we reach this point).
-    await commit_artifact(
-        artifact_manager=artifact_manager,
-        artifact_id=artifact.id,
-        version=application_manifest.get("version"),
-        logger=logger,
-    )
+    try:
+        await commit_artifact(
+            artifact_manager=artifact_manager,
+            artifact_id=artifact.id,
+            version=application_manifest.get("version"),
+            logger=logger,
+        )
+    except RuntimeError as e:
+        hint = _collision_hint([("", e)])
+        if not hint:
+            raise
+        state = await describe_artifact_state(
+            artifact_manager=artifact_manager,
+            artifact_id=artifact.id,
+            versions_at_stage=versions_at_stage,
+            logger=logger,
+        )
+        raise RuntimeError(f"{e}. {state}{hint}")
 
     # A committed version is what a pinned deploy runs, so an upload that altered one
     # must not report success. The new version is already published at this point, and
