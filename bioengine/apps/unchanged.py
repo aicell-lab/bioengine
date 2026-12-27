@@ -144,6 +144,7 @@ def secrets_of(app: Any, runs_as: str) -> Dict[str, str]:
     is not among them, since each worker makes a new one.
     """
     found = dict(app.replica_secret_env_vars)
+    found.pop("BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN", None)  # New with each build.
     if runs_as == "worker":
         found.pop("HYPHA_TOKEN", None)
     for variables in app.metadata["application_env_vars"].values():

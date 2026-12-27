@@ -15,6 +15,8 @@ import io
 import json
 import subprocess
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -185,6 +187,34 @@ def test_a_child_that_dies_while_loading_condemns_the_gpu(monkeypatch, tmp_path)
     with pytest.raises(RuntimeError, match="^CUDA out of memory during inference"):
         healthy._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
     assert healthy._gpu_unusable is None
+
+
+@pytest.mark.parametrize("dies", ["while loading", "during a prediction"])
+def test_the_last_lines_of_a_dead_child_are_never_missed(monkeypatch, tmp_path, dies):
+    """Its output is read in a thread, which can lag behind the child's end."""
+
+    class Late(threading.Thread):
+        def run(self):
+            time.sleep(0.3)
+            super().run()
+
+    ready = 'import os, sys; os.write(int(sys.argv[3]), b\'{"status": "ready"}\\n\'); input(); '
+    monkeypatch.setattr(threading, "Thread", Late)
+    monkeypatch.setattr(
+        runtime,
+        "_WARM_CHILD_SCRIPT",
+        (ready if dies == "during a prediction" else "")
+        + "print('RuntimeError: the reason'); raise SystemExit(1)",
+    )
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda: None)
+    r = _replica()
+    r._interpreter = lambda env: sys.executable
+    r._inference_child_env = lambda env: None
+    with pytest.raises(RuntimeError, match="the reason"):
+        r._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
+        assert dies == "during a prediction"
+        r._send_predict("in", "out", "s")
+    assert r._warm is None
 
 
 # --- a condemned replica does no more work ------------------------------------

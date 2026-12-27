@@ -390,7 +390,7 @@ class CellposeRuntime:
             base = training.cellpose_base_model(model_type)
             label = f"finetuned: {checkpoint}" if checkpoint else f"base {base}"
             logger.info(f"🔄 Loading Cellpose model ({label}) gpu={gpu}...")
-            pretrained = checkpoint if checkpoint else base
+            pretrained = training.require_checkpoint(checkpoint) if checkpoint else base
             self._model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=pretrained)
             self._loaded_key = key
             logger.info(f"✅ Cellpose model ({label}) loaded.")

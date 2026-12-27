@@ -5,7 +5,7 @@ description: Reference material for agents helping maintain the BioEngine codeba
 
 # BioEngine maintainer skill
 
-Reference material for agents helping maintain `aicell-lab/bioengine`. The always-on hard rules (sync-first, PR-vs-push gates, version bumps, the `application_id` vs `artifact_id` distinction, `hypha_token` parameter, cleanup) live in `CLAUDE.md` at the repo root. This skill holds the slower-moving reference content.
+Reference material for agents helping maintain `aicell-lab/bioengine`. The always-on hard rules (sync-first, every change through a PR, version bumps, the `application_id` vs `artifact_id` distinction, `hypha_token` parameter, cleanup) live in `CLAUDE.md` at the repo root. This skill holds the slower-moving reference content.
 
 For the **user-facing** agent skill (for agents *using* BioEngine to deploy apps) see `../bioimage.io/public/skills/bioengine/SKILL.md` (cloned as a sibling of this repo) or the published copy at <https://bioimage.io/skills/bioengine/SKILL.md>.
 
@@ -86,10 +86,13 @@ The end-to-end deploy_app flow is documented step-by-step in `docs/deploy_app_fl
 - `bioengine/_app/bootstrap.py` — `introspect_app_in_ray_task`, `build_and_run_application`
 - `bioengine/_app/replica_init.py` — replica-side source materialisation
 - `bioengine/_app/decorators.py` — `@bioengine.app` / `@bioengine.method` / lifecycle hooks + `_scan_class` (no `@bioengine.cached` since 0.11.24 — see "No framework GPU model cache")
-- `apps/demo-app/` — reference single-deployment app (keep at version 1.0.0)
-- `apps/composition-demo/` — reference multi-deployment app (keep at version 1.0.0)
+- `apps/demo-app/` — reference single-deployment app
+- `apps/composition-demo/` — reference multi-deployment app
 - `apps/model-runner/` — production model-runner
+- `apps/model-finetune/` — production fine-tuning service and its trainer plugins
+- `apps/annotation-broker/` — production annotation broker
 - `apps/cellpose-finetuning/` — Cellpose fine-tuning
+- `apps/` holds further apps; list the directory for the full set
 - `pyproject.toml` — package version + deps
 - `../bioimage.io/public/skills/bioengine/` — user-facing agent skill (sibling repo)
 
@@ -180,13 +183,13 @@ The CLI runs the same validator the worker uses — legacy manifests fail fast w
 
 ## Production deployments (external-cluster mode) — example targets
 
-**Production BioEngine only runs in external-cluster mode.** The active production deployments as of `0.11.22` are on KTH (SciLifeLab 2) and deNBI. The `bioimage.io` UI pins its canonical worker to KTH. NOT every maintainer will have credentials to these clusters — the notes below describe the shape so a maintainer with access can act, and let a maintainer without access hand off cleanly.
+**Production BioEngine only runs in external-cluster mode.** The active production deployments are on KTH (SciLifeLab 2) and deNBI. The `bioimage.io` UI pins its canonical worker to KTH. NOT every maintainer will have credentials to these clusters — the notes below describe the shape so a maintainer with access can act, and let a maintainer without access hand off cleanly.
 
 Different maintainers may run production on entirely different clusters — the pattern (KubeRay + helm chart with `values.yaml` `image.tag` + startup-application pins) is what generalizes; the specific repos below are the current KTH/deNBI examples.
 
 | Target | Compute backend | Worker service ID pattern | Helm chart | Notes |
 |---|---|---|---|---|
-| **KTH (SciLifeLab 2 K8s)** | KubeRay on `scilifelab-2-dev` cluster, `hypha` namespace + `ray-cluster` namespace | `bioimage-io/bioengine-worker-kth-<hash>:bioengine-worker` | `aicell-lab/kth-k8s` repo, chart at `bioengine-worker/`. `values.yaml` `image.tag` + startup-app pins; `Chart.yaml` `appVersion` mirrors the bioengine version. `helm upgrade bioengine-worker-kth <chart> -f values.yaml -n hypha` | Split PVCs (hypha `bioengine-pvc` 10 GiB, ray-cluster `bioengine-pvc` 500 GiB Trident RWX NFS) — Entry↔Runtime can share HOME cross-node. **Canonical production endpoint the bioimage.io UI pins to `bioimage-io/bioengine-worker-kth-*:bioengine-worker`** — flip only when necessary. |
+| **KTH (SciLifeLab 2 K8s)** | KubeRay on the KTH Kubernetes cluster, `hypha` namespace + `ray-cluster` namespace | `bioimage-io/bioengine-worker-kth-<hash>:bioengine-worker` | `aicell-lab/kth-k8s` repo, chart at `bioengine-worker/`. `values.yaml` `image.tag` + startup-app pins; `Chart.yaml` `appVersion` mirrors the bioengine version. `helm upgrade bioengine-worker-kth <chart> -f values.yaml -n hypha` | Split PVCs (hypha `bioengine-pvc` 10 GiB, ray-cluster `bioengine-pvc` 500 GiB Trident RWX NFS) — Entry↔Runtime can share HOME cross-node. **Canonical production endpoint the bioimage.io UI pins to `bioimage-io/bioengine-worker-kth-*:bioengine-worker`** — flip only when necessary. |
 | **deNBI cloud K8s + Ray** | deNBI K8s | `bioimage-io/bioengine-worker-denbi-<hash>:bioengine-worker` | `denbi-k8s` repo (NOT `aicell-lab/kth-k8s`). Uses the **startup-application** mechanism — apps are pinned in `values.yaml` and cycled with the worker. `helm upgrade -f values.yaml` is REQUIRED (a plain `helm upgrade` silently reuses stored user-supplied values and drops the new pins) | Manila NFS RWX for HOME — Entry↔Runtime env sharing works cross-node. If the maintainer doesn't own `denbi-k8s`, the change is a coordination task: describe the values.yaml bump (image tag + startup-app version) and hand off. |
 
 **Coordinated framework + app upgrades.** A bioengine version bump that changes app-facing API (0.11.22's rename `@bioengine.multiplexed → @bioengine.cached` was one) requires a matching app version bump landing at the same helm upgrade. On a single-commit helm upgrade the worker pod cycles → boots the new worker image → deploys the new app version → all in one atomic hop. Bumping the worker image alone would boot on 0.11.22 and immediately `AttributeError` while trying to deploy an app that still uses the removed API. The clean-break style used in 0.11.22 (no deprecation shim) makes this coordination mandatory rather than merely advisable.
@@ -211,7 +214,7 @@ assert status["test_reports_writable"], (
 Beyond the production external-cluster deployments, the other two supported modes each have their own workflow. Concrete targets vary per maintainer — the examples below happen to be the current maintainer's setup.
 
 - **`single-machine` mode** — local Ray cluster on a workstation. Used for dev validation of the `ray.init(...)` path (different code path from KubeRay-mode; regressions in one won't necessarily show in the other). Launch with `python -m bioengine.worker --mode single-machine --head-num-cpus 2` or via docker-compose (`--head-num-cpus` is required in this mode). Typically this is a maintainer's own workstation.
-- **`slurm` mode** — on-demand worker per SLURM job on an HPC cluster, launched via apptainer. The bioengine version is picked up from `bioengine[worker]==<version>` in the job's env at submission time — no persistent helm, no active push required for framework bumps. Watch out for cluster-specific apptainer gotchas: e.g. `apptainer build sif` may fail on newer apptainer versions with `yama.ptrace_scope=2` — `apptainer build --sandbox` is the workaround (and the `start_hpc_worker.sh` script accepts sandbox dirs from 0.9.8+). Example: the current maintainer runs this on NSC's Berzelius (A100-SXM4-80GB); other maintainers will have their own HPC.
+- **`slurm` mode** — on-demand worker per SLURM job on an HPC cluster, launched via apptainer. The bioengine version is picked up from `bioengine[worker]==<version>` in the job's env at submission time — no persistent helm, no active push required for framework bumps. Watch out for cluster-specific apptainer gotchas: e.g. `apptainer build sif` may fail on newer apptainer versions with `yama.ptrace_scope=2` — `apptainer build --sandbox` is the workaround (and the `start_hpc_worker.sh` script accepts sandbox dirs from 0.9.8+).
 
 ## No framework GPU model cache (removed in 0.11.24)
 
@@ -247,15 +250,23 @@ The BioEngineWorker registers as a Hypha service. Key methods:
 
 The worker admin list does **not** honour a `"*"` entry — it is dropped at startup, so no admin-gated worker method authorizes an anonymous caller. App manifests may still use `authorized_users: ['*']`; that is a separate list. The users named in `--admin-users` cannot be removed on a running worker.
 
+## `hypha_token` on `deploy_app` — detail
+
+The mechanics of `hypha_token` (omitted vs `''`, adopted apps, `recovered_app`, why a plain `HYPHA_TOKEN` env var is overwritten, why a token cannot be narrowed below workspace scope) are in `docs/apps-guide.md` → *Per-deployment credentials*. One fact is about where the worker runs, not about the parameter:
+
+**`hypha_token=''` controls only what the worker injects; it cannot remove what a replica inherits.** On a `--mode single-machine` worker Ray runs inside the worker's own container, so a Serve replica inherits the worker process's environment, and an app reading `os.getenv("HYPHA_TOKEN")` (model-runner does, `apps/model-runner/entry.py`) comes up holding the worker's own credential. Measured 2026-11-14 on a single-machine worker: deployed with `hypha_token=''` into a container started with `-e HYPHA_TOKEN`, `get_status()` reported `test_reports_writable: true`, every replica process carried the variable, and an unreviewed app version overwrote a published report on a shared public artifact. On `--mode=external-cluster` the replica is a KubeRay pod in another namespace that inherits nothing from the worker pod, and there the fence holds — measured the same day: `is_anonymous: true, s3_upload_available: false, test_reports_writable: false`.
+
+So on a single-machine worker the fence is the container's environment: start the validation worker with no `HYPHA_TOKEN`, or with a credential that holds no `rw`/`a` permission on the workspace the app writes to. Assert it from the app's own `get_status()` before the call you are fencing, and read `is_anonymous`: `test_reports_writable` is computed from the permission on **one** workspace, so it reads `false` for a live credential scoped elsewhere. An absent key and a `false` value are indistinguishable through `.get()`, so compare `st.get(k, '<ABSENT>') is False`.
+
 ## Dev image testing workflow
 
 For deployment-side PRs (changes under `bioengine/**`, `bioengine/cluster/**`, `bioengine/apps/builder.py`, `bioengine/_app/bootstrap.py`, runtime_env transport, Ray client/server plumbing, Hypha service registration in the worker), validate on a live cluster before marking the PR ready. CI catches unit failures; it doesn't catch deployment topology issues. Validation must cover **both** modes — external-cluster and single-machine — because they exercise different code paths (the KubeRay-mode worker delegates to a remote Ray cluster carrying its own deps, the single-machine worker runs `ray.init` in-process). A change that's green on one mode can be broken on the other (e.g. an in-process `ray.init` exposes pip-resolved dep skew the kuberay pod hides).
 
-**Never validate on the production worker.** Both modes run against the dedicated `bioengine-devtest` Hypha workspace, never `bioimage-io`. Changing a production worker — `bioengine-worker-kth` in namespace `hypha`, or the deNBI equivalent — needs explicit permission from the maintainer each time, even when this workflow would otherwise call for it. A dev image on the production worker exposes every real consumer to unmerged code, and it stays exposed until someone remembers to roll it back.
+**Never validate worker code on the production worker.** Both modes run against the dedicated `bioengine-devtest` Hypha workspace, never `bioimage-io`. (App changes follow the *Dev app testing workflow* below: an `<app>-dev` `application_id` on the live worker, or `bioengine-devtest`.) Changing a production worker — `bioengine-worker-kth` in namespace `hypha`, or the deNBI equivalent — needs explicit permission from the maintainer each time, even when this workflow would otherwise call for it. A dev image on the production worker exposes every real consumer to unmerged code, and it stays exposed until someone remembers to roll it back.
 
 1. Pick the next bioengine version (one above current `pyproject.toml` on `main` AND the latest published GHCR tag — bump from the higher) and append `-devN`. Example: next release `0.11.5` → `ghcr.io/aicell-lab/bioengine-worker:0.11.5-dev1`. Bump the suffix (`-dev2`, …) for each follow-up fix in the PR cycle.
 2. Build + push directly with `docker buildx build --builder multiarch-builder --platform linux/amd64 -f docker/worker.Dockerfile -t ghcr.io/aicell-lab/bioengine-worker:<version>-devN --push .` using `GITHUB_PAT`. Bypasses `docker-publish-worker.yml` (which enforces strictly-increasing canonical tags). **Build single-arch only** (`--platform linux/amd64`) — both KTH and the single-machine test host are amd64. Multi-arch (`linux/amd64,linux/arm64`) adds ~25 min of QEMU cross-compile to the dev cycle for zero validation value; the canonical CI build covers arm64 once the PR is merged.
-3. **External-cluster validation** (KTH): deploy a *second* worker side-by-side with production — a separate helm release (`bioengine-worker-devtest`) in namespace `hypha` running the dev tag, with `--workspace=bioengine-devtest`, that workspace's admin token, its own `--client-id`, and its own `--workspace-dir`. Point it at the **same** Ray head (`ray://raycluster-kuberay-head-svc.ray-cluster.svc.cluster.local:10001`) so it exercises the real cluster topology. Leave the production release alone. The dev tag lives **only** in the devtest release's values — never in the production `values.yaml` on `kth-k8s` main.
+3. **External-cluster validation** (KTH): deploy a *second* worker side-by-side with production — a separate helm release (`bioengine-worker-devtest`) in namespace `hypha` running the dev tag, with `--workspace=bioengine-devtest`, that workspace's admin token, its own `--client-id`, and its own `--workspace-dir`. Point it at the **same** Ray head as the production release (copy the address from its values) so it exercises the real cluster topology. Leave the production release alone. The dev tag lives **only** in the devtest release's values — never in the production `values.yaml` on `kth-k8s` main.
 
    Two constraints the shared Ray cluster imposes:
 
@@ -266,7 +277,7 @@ For deployment-side PRs (changes under `bioengine/**`, `bioengine/cluster/**`, `
 4. **Single-machine validation** (local docker): run the dev image as `docker run … python -m bioengine.worker --mode single-machine --head-num-cpus 2 …` against the same `bioengine-devtest` workspace. Deploy a small CPU-only `@bioengine.app` and confirm it reaches RUNNING and serves over the Hypha proxy. This catches `ray.init` / replica-startup regressions the external-cluster path doesn't exercise. The worker requires an **admin** token — `worker.py` rejects a merely read-write one with "Provided token does not have admin permissions" — so use the devtest workspace's admin token.
 5. Only after **both** modes are green: bump `pyproject.toml` to the canonical version in a separate commit, push, `gh pr ready <PR>`. CI publishes the canonical image.
 6. After merge + canonical image published:
-   - Upgrade the production workers to the canonical tag — KTH and deNBI in the same session, per `model_runner_kth_denbi_sync.md`. This touches production, so get the maintainer's go-ahead first.
+   - Upgrade the production workers to the canonical tag — KTH and deNBI are upgraded in the same piece of work. This touches production, so get the maintainer's go-ahead first.
    - `helm upgrade` the devtest release to the canonical tag, or tear it down if no further dev cycle is imminent.
    - Delete every dev image tag from GHCR. The PAT has `delete:packages`.
 
@@ -289,7 +300,7 @@ Don't blanket-delete: dev tags + `:latest` move-tags are intentional. Only purge
 
 ## Dev app testing workflow
 
-For app-side changes (anything under `apps/<name>/**` that changes the deployment's API surface or behaviour — e.g. a new method signature, changed return shape, a new dependency), validate on a live cluster by running the dev version SIDE-BY-SIDE with production, not by replacing it. The pattern:
+For app-side changes (anything under `apps/<name>/**` that changes the deployment's API surface or behaviour — e.g. a new method signature, changed return shape, a new dependency), validate on a live cluster by running the dev version SIDE-BY-SIDE with production under an `<app>-dev` `application_id`, or in the `bioengine-devtest` workspace — **never on the production `application_id`**. The pattern:
 
 ### Running `scripts/upload_app.py` — the three things that are not in `--help`
 
@@ -349,25 +360,37 @@ curl -sL "https://hypha.aicell.io/bioimage-io/artifacts/<name>/files/<file>?vers
 4. **Iteration is a fresh upload + redeploy.** For each dev iteration bump the `apps/<app>/manifest.yaml` version (the artifact rejects re-uploading the same version), `worker.upload_app` again, then `worker.deploy_app(artifact_id, application_id="<app>-dev", version=<new>)`. The application_id is stable across iterations, so `deploy_app` updates the existing dev deployment in place rather than spawning a new random-name instance (see the `application_id ≠ artifact_id` warning in CLAUDE.md).
 
 5. **Promoting to production.** When the dev version is validated:
-   - Bump the pin in `kth-k8s/bioengine-worker/values.yaml` (and `denbi-k8s/…/values.yaml`) to the new version. Commit + `helm upgrade -f values.yaml`. Per `model_runner_kth_denbi_sync.md` these two sites must ship in the same session.
+   - Bump the pin in `kth-k8s/bioengine-worker/values.yaml` (and `denbi-k8s/…/values.yaml`) to the new version. Commit + `helm upgrade -f values.yaml`. KTH and deNBI are upgraded in the same piece of work.
    - After the production restart picks up the new version, `worker.stop_app(application_id="<app>-dev")` to reclaim cluster resources. The dev version stays in the artifact history — do NOT delete versions off the artifact.
 
 6. **Cleanup on abandon.** If the dev version is abandoned rather than promoted, still `worker.stop_app("<app>-dev")` to free the replica slot. Leave the version on the artifact; artifact-version deletes rewrite history and break consumers of `worker.list_apps(...).artifact_versions`.
 
 Compare with the worker-side dev image workflow above: that pattern varies the **image tag** (`0.11.5-dev1`), this pattern varies the **application_id** (`<app>-dev`). Both let you drive a live-cluster smoke test without disturbing the running production surface, at different layers of the stack.
 
+## Merging
+
+CLAUDE.md carries the one-line rules; this is the detail behind them.
+
+**Separate the push from `gh pr ready`.** Issued a second apart they race: GitHub evaluated `ready_for_review` against the *pre-push* head (where `check-app-version` rightly failed, its manifest not yet bumped) and `synchronize` against the new head *while still a draft* (all checks skipped). The merge head then carried skipped runs only, and the real verdicts sat on a commit the branch had moved past — measured on PR #339. Repair without a junk commit: `gh pr ready <n> --undo`, confirm `isDraft` and the head, then `gh pr ready <n>` again, which re-fires the event against the current head.
+
+**Wait for each required check by name, not for "every check has reported".** A skipped run is `completed`, and a readied head legitimately carries both the skipped set from its draft days and the real set, so a count is satisfiable by the wrong runs. Require `completed/success` for each required check *name*. "No checks reported" means *not yet queued* — a run can take over a minute to appear — and nothing stops a merge issued while a required check is merely absent. The evidence is `gh api repos/<org>/<repo>/commits/<head-sha>/check-runs` with a non-zero `total_count` and each required name `completed/success`; `gh pr checks` alone does not distinguish *pending* from *absent*. The PAT does not bypass every rule — measured 2026-11-06, `gh pr merge` refuses a branch that is not up to date with `main` — but it does not wait for you. The repo sets `delete_branch_on_merge: true`, so a check that queues after the merge dies with `fatal: bad object <head-sha>` and leaves a permanent red run.
+
+**A green `check-version` is a point-in-time comparison.** It compares the branch against `origin/main` *as it was when the run executed* and is not re-run when `main` advances, so a branch whose reserved rung `main` has since passed keeps a stale green. Merging on it passes the PR gate and then fails `docker-publish-worker.yml`, which compares against the newest GHCR tag. Before merging, read the branch's `pyproject.toml` version and confirm it is strictly greater than both `origin/main`'s and the newest published GHCR tag. Measured 2026-11-04 with `main` at 0.16.67: 8 of 18 open non-draft PRs reported `check-version: success` while at or below it, the oldest reserving 0.16.52.
+
+**GHCR membership needs a full page.** The package-versions API pages over digests, most of them untagged, so a short page drops tagged versions out of the middle while still showing the newest. Measured 2026-11-06: `per_page=40` returned 8 semver tags and no `0.16.75`; `per_page=100` returned 20 with `0.16.75` on page one. Both reported the same newest tag.
+
 ## Cleanup rules
 
 ### Test deployments
 
-After testing an app is complete, stop and delete temporary apps on the live worker:
+After testing an app is complete, stop every test deployment. Delete an artifact only when it was created for the test:
 
 ```python
-await worker.stop_app(application_id=app_id)   # stops the Ray Serve deployment
-await worker.delete_app(artifact_id=app_id)    # deletes the Hypha artifact
+await worker.stop_app(application_id=app_id)      # stops the Ray Serve deployment
+await worker.delete_app(artifact_id=artifact_id)  # ONLY a throwaway test artifact
 ```
 
-Don't leave test/throwaway deployments on `bioimage-io/bioengine-worker` — they consume shared cluster resources.
+Never delete a *version* of a kept artifact, `-devN` pre-releases included: Hypha re-indexes every later version onto other versions' files when one is deleted. Don't leave test deployments on the production worker — they consume shared cluster resources.
 
 ### Failed deployments
 
@@ -538,7 +561,7 @@ Previously-merged PRs and existing issues that violate this style stay as-is; ap
 
 A test that re-implements a production predicate inside its own assertion is true by construction, so it reads as coverage of exactly the property it cannot test. The known instance is `test_the_private_package_dir_is_not_leaked_to_the_caller` at `536a767^`, which filtered underscore keys out itself and then asserted none were present — green no matter what `get_export_status` did.
 
-**"Look for a test that makes no call to the unit under test" does NOT find it.** Measured 2026-11-05 with `.dev/sweep-0233-instrument.py` against that exact file: the `no-prod-sourced-assert` arm scores **0 of 11**. The test calls `training.write_export` and `training.get_export`, so "calls no production symbol" is false for it — and the subject of its assertion *is* a value production code returned, so tightening the rule to "no production-sourced value in the asserted expression" scores 0 as well. The unit actually under test was `get_export_status`, named in the test's own name and never called. The rule has to be per-**unit** (does this test call the thing its name claims), not per-module (does it touch production at all) — and that mapping is a naming convention rather than a fact about the code, so it is not reliably mechanical.
+**"Look for a test that makes no call to the unit under test" does NOT find it.** Measured 2026-11-05 with an AST sweep over that exact file: the `no-prod-sourced-assert` arm scores **0 of 11**. The test calls `training.write_export` and `training.get_export`, so "calls no production symbol" is false for it — and the subject of its assertion *is* a value production code returned, so tightening the rule to "no production-sourced value in the asserted expression" scores 0 as well. The unit actually under test was `get_export_status`, named in the test's own name and never called. The rule has to be per-**unit** (does this test call the thing its name claims), not per-module (does it touch production at all) — and that mapping is a naming convention rather than a fact about the code, so it is not reliably mechanical.
 
 **What does find it: a comprehension carrying an `if` filter inside an `assert`** — that is where a re-implemented predicate hides. On the pre-fix file that arm flags **1 of 11**, the right one.
 
@@ -554,17 +577,11 @@ A test that re-implements a production predicate inside its own assertion is tru
 
 Skills live in `../bioimage.io/public/skills/bioengine/` (sibling repo). They're Markdown documents describing BioEngine to a user-facing AI agent, published at <https://bioimage.io/skills/bioengine/SKILL.md>.
 
-```
-bioimage.io/public/skills/bioengine/
-├── SKILL.md                        # Main entry point — load first
-├── references/
-│   ├── manifest_reference.md
-│   └── cli_reference.md
-└── apps/                           # App-specific subskills
-    ├── model-runner/
-    ├── cellpose-finetuning.md
-    └── cell-image-search.md
-```
+- `SKILL.md` — main entry point; load first.
+- `references/` — reference documents (manifest, CLI, …).
+- `apps/` — app-specific subskills, one `<app>.md` or `<app>/` directory per app.
+
+List the directory on bioimage.io `main` for the current set; a local sibling clone may be behind.
 
 CLI lives in `bioengine/cli/` in this repo. Install with `pip install "bioengine[cli] @ git+https://github.com/aicell-lab/bioengine.git"` or `pip install -e ".[cli]"` for development.
 

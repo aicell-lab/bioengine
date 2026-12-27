@@ -3135,9 +3135,21 @@ class SlurmWorkers:
         Raises:
             Exception: If Ray is not initialized or scaling decision fails
         """
-        pending = self.ray_cluster.status["cluster"]["pending_resources"]["total"] > 0
+        view = self.ray_cluster.status["cluster"]["pending_resources"]
+        # The requests that Ray cannot place count too. Ray keeps them apart from its
+        # records of tasks, so they are there when the lists behind "total" are not
+        # complete (see "incomplete").
+        demands = view.get("demands")
+        pending = view["total"] > 0 or bool(demands)
         if pending:
             await self._check_scale_up()
+        incomplete = view.get("incomplete") or ()
+        if "actors" in incomplete or (incomplete and demands is None):
+            # A replica that builds its environment already has its node, so Ray has no
+            # request for it. Only the list of actors shows it, and its GPU draws no
+            # power. Without that list do not end a job for a quiet GPU. A job that Ray
+            # reports as idle still ends.
+            pending = True
         # Scale-down is checked either way. Pending demand that no permitted worker
         # can satisfy — a request above `max_workers`, or above what one node holds —
         # never clears, and while it stood this check was skipped, so an idle worker

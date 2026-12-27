@@ -22,6 +22,7 @@ import tempfile
 import time
 import traceback
 import uuid
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -2038,6 +2039,48 @@ def shape_status(
     return st
 
 
+#: How long another node's network disk may answer from its cache that a file does not
+#: exist. The usual limit is 60 s; doubled for clocks that differ.
+DISK_CACHE_SECONDS = 120.0
+
+
+def has_checkpoint(session_id: str, status: Dict[str, Any]) -> bool:
+    """Whether the run left a checkpoint, asked on a node that did not train it.
+
+    The entry polls a run while it trains, so its network disk remembers "no such file"
+    and can go on saying so after the checkpoint is written. The record that says a run
+    is complete was written after the checkpoint, so for as long as such a cache can
+    last, that record is believed. What opens the file has to say if it is gone: micro-SAM
+    does, and for Cellpose :func:`require_checkpoint` does.
+    """
+    if checkpoint_path(session_id, status=status).exists():
+        return True
+    if trainers.builtin_spec(session_backend(session_id, status=status)) is None:
+        return False  # an external trainer leaves no file here
+    ended = status.get("end_time")
+    return (
+        status.get("status") == "COMPLETED"
+        and isinstance(ended, (int, float))
+        # Both ways: the clock of the node that trained can be ahead.
+        and abs(time.time() - ended) < DISK_CACHE_SECONDS
+    )
+
+
+def require_checkpoint(path: Any) -> str:
+    """*path*, or an error if no file is there.
+
+    Cellpose needs this: given a path that does not exist, it logs "not found, using
+    default model" and loads the published weights. A caller would get the standard
+    model's result as that of their own.
+    """
+    if not Path(path).is_file():
+        raise FileNotFoundError(
+            f"The checkpoint {Path(path).name!r} of this run is not on the disk "
+            "(it may have been removed)."
+        )
+    return str(path)
+
+
 def get_status(session_id: str, *, include_private: bool = False) -> Dict[str, Any]:
     st = read_status(session_id)
     if not st:
@@ -2055,7 +2098,7 @@ def get_status(session_id: str, *, include_private: bool = False) -> Dict[str, A
         # parsed is read a SECOND time, once per run in every listing. The read
         # count is pinned by a test, which is what caught it.
         # An external trainer keeps its checkpoint and hands back a reference.
-        checkpoint_available=checkpoint_path(session_id, status=st).exists()
+        checkpoint_available=has_checkpoint(session_id, st)
         or bool(st.get("checkpoint_ref")),
     )
     if not include_private:
@@ -3248,6 +3291,19 @@ def coerce_label_array(label: np.ndarray) -> np.ndarray:
     )
 
 
+def patch_that_fits(asked: Tuple[int, int], sizes: List[Tuple[int, int]]) -> tuple:
+    """The training patch: the one asked for, or as much of it as every image holds."""
+    return tuple(min(p, *sides) for p, sides in zip(asked, zip(*sizes)))
+
+
+def set_aside_half_a_checkpoint(session_id: str) -> None:
+    """A run that ended while its best model was being written left half a file under
+    that name, and whoever asks for the model would get it."""
+    path = checkpoint_path(session_id)
+    if path.exists() and not zipfile.is_zipfile(path):
+        path.replace(path.with_name(path.name + ".incomplete"))
+
+
 def materialize_pairs(
     session_id: str,
     train: List[Tuple[np.ndarray, np.ndarray]],
@@ -3258,7 +3314,9 @@ def materialize_pairs(
 ) -> Dict[str, Any]:
     """Write (image, instance-label) arrays to per-split TIFFs, drop empty-label
     pairs, split train/val when val is not supplied, and clamp the patch shape to
-    the smallest image so training never requests a crop larger than an image.
+    the smallest TRAINING image so training never requests a crop larger than one. A
+    validation image has no say: one of 100 x 100 made a whole training use crops of
+    that size. Where it is smaller than the patch, the loader pads it.
 
     IGNORE MASKS. A label that carries one (:func:`ignore_mask_of`, set by
     `rasterize_geojson` for a payload with regions) puts the whole run in ignore
@@ -3349,6 +3407,9 @@ def materialize_pairs(
         return imgs, lbls, igns
 
     train_imgs, train_lbls, train_igns = dump("train", train)
+    # The size of the image AS WRITTEN: read off the raw array, a channel-first
+    # (C, H, W) image clamped the patch to C pixels.
+    ph = patch_that_fits(patch_shape, image_sizes)
     val_imgs, val_lbls, val_igns = dump("val", val)
     manifest = ignore_manifest_path(session_id)
     if with_ignore:
@@ -3356,18 +3417,13 @@ def materialize_pairs(
     elif manifest.exists():
         manifest.unlink()
 
-    # The size of the image AS WRITTEN: read off the raw array, a channel-first
-    # (C, H, W) image clamped the patch to C pixels.
-    min_h = min(h for h, _ in image_sizes)
-    min_w = min(w for _, w in image_sizes)
-    ph = (min(patch_shape[0], min_h), min(patch_shape[1], min_w))
-
     prepared = {
         "train_images": train_imgs,
         "train_labels": train_lbls,
         "val_images": val_imgs,
         "val_labels": val_lbls,
         "patch_shape": ph,
+        "patch_shape_asked": tuple(patch_shape),
         "n_train": len(train_imgs),
         "n_val": len(val_imgs),
         "val_reused_train": val_reused_train,

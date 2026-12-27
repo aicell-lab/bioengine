@@ -10,11 +10,13 @@ writes the terminal status. Runs in the runtime's pip env (micro-sam / torch-em 
 """
 
 import contextlib
+import copyreg
 import inspect
 import sys
 import threading
 import time
 import traceback
+from functools import partial
 
 import training
 
@@ -27,24 +29,173 @@ import training
 SAM_MIN_OBJECT_SIZE = 25
 
 
-def make_sampler():
-    """The crop sampler for both loaders: accept a crop only if it holds at least
-    ONE real object of SAM_MIN_OBJECT_SIZE pixels or more.
+def usable_pieces(labels):
+    """The pieces of objects that micro-SAM trains on, as ``(piece ids, piece map)``.
 
-    torch_em's MinInstanceSampler counts ``np.unique(y)``, and the background
-    label 0 is one of those values. So ``min_num_instances=1`` — what this worker
-    used to pass — is met by a background-only crop and rejects nothing, and the
-    first empty crop crashed training. ``exclude_ids=[0]`` takes background out
-    of the count, so 1 now means one object. (micro_sam's own default,
-    ``MinInstanceSampler(2, min_size=25)``, gets the same effect by counting
-    background as one of the two whenever a crop has any, which it nearly
-    always does; excluding it says what is meant.)
+    Its label transform takes each connected piece of an object for itself and removes
+    those below SAM_MIN_OBJECT_SIZE. The same function finds the pieces here.
     """
-    from torch_em.data import MinInstanceSampler
+    import bioimage_cpp as bic
+    import numpy as np
 
-    return MinInstanceSampler(
-        min_num_instances=1, exclude_ids=[0], min_size=SAM_MIN_OBJECT_SIZE
+    pieces = bic.segmentation.label(np.asarray(labels).astype("uint32"))
+    ids, sizes = np.unique(pieces, return_counts=True)
+    return ids[(sizes >= SAM_MIN_OBJECT_SIZE) & (ids != 0)], pieces
+
+
+def objects_seen(labels) -> int:
+    """How many objects micro-SAM finds in *labels*, a crop or an image. Without any
+    background it takes the first object for that (``np.unique(gt)[1:]``)."""
+    import numpy as np
+
+    usable, pieces = usable_pieces(labels)
+    has_background = not np.isin(pieces, usable).all()
+    return len(usable) - (not has_background)
+
+
+class ObjectSampler:
+    """Accepts a crop only if micro-SAM will find an object in it.
+
+    ``MinInstanceSampler`` counts the pixels of an object together, wherever they are,
+    and that let two kinds of crop through which then ended the training with "No
+    foreground objects were found":
+
+    * an object cut by the edge into pieces, each too small for the label transform;
+    * ONE object that fills the crop: see :func:`objects_seen`.
+
+    That sampler is still asked FIRST. It draws a random number for each crop it
+    refuses, so asking it as before keeps every run without such crops the same, number
+    for number.
+    """
+
+    def __init__(self):
+        from torch_em.data import MinInstanceSampler
+
+        # min_num_instances=1 alone is met by background, which is a value too.
+        self.rule = dict(
+            min_num_instances=1, exclude_ids=[0], min_size=SAM_MIN_OBJECT_SIZE
+        )
+        self.first = MinInstanceSampler(**self.rule)
+
+    def __reduce__(self):
+        # torch_em writes the loaders into every checkpoint. This class is not there
+        # where a checkpoint is read, so a stored one is torch_em's own again.
+        return partial(type(self.first), **self.rule), ()
+
+    def __call__(self, raw, labels) -> bool:
+        return bool(self.first(raw, labels)) and objects_seen(labels) >= 1
+
+
+def make_sampler():
+    """The crop sampler for both loaders."""
+    return ObjectSampler()
+
+
+def crop_around_an_object(labels, patch_shape, sampler):
+    """Where to cut *labels* so that the crop holds an object the sampler accepts."""
+    import numpy as np
+
+    objects = labels
+    if isinstance(sampler, training.IgnoreAwareSampler):
+        objects = training._split_sentinel(labels)[0]
+    usable, pieces = usable_pieces(objects)
+    if not len(usable):
+        raise RuntimeError("an image without an object was not left out")
+    border = np.zeros(pieces.shape, bool)
+    for axis in range(pieces.ndim):
+        differs = np.diff(pieces.astype("int64"), axis=axis) != 0
+        first, second = [slice(None)] * pieces.ndim, [slice(None)] * pieces.ndim
+        first[axis], second[axis] = slice(None, -1), slice(1, None)
+        border[tuple(first)] |= differs
+        border[tuple(second)] |= differs
+    for attempt in range(220):
+        spots = pieces == np.random.choice(usable)
+        if attempt >= 20:
+            # The object is much larger than a crop. At its border there is background,
+            # or another object, however little of it the image holds.
+            spots &= border
+        spots = np.argwhere(spots)
+        if not len(spots):
+            continue
+        crop = []
+        for at, size, side in zip(
+            spots[np.random.randint(len(spots))], patch_shape, labels.shape
+        ):
+            start = max(0, min(int(at) - size // 2, side - size))
+            crop.append(slice(start, start + size))
+        if sampler(None, labels[tuple(crop)]):
+            return tuple(crop)
+    raise RuntimeError(
+        "no crop of an image was found that holds an object with some background. Label "
+        "more of the image, or use a larger one"
     )
+
+
+def draw_around_objects(loader) -> None:
+    """Where torch_em's random crops of an image never hold an object, crop around one.
+
+    It gives up after 500 with "Could not sample a valid batch", and one image with a few
+    small objects ended the whole training. Nothing changes for an image where chance
+    finds a crop, and only the PLACE of the crop is chosen here: torch_em still cuts,
+    pads and transforms it.
+    """
+    import numpy as np
+    from torch_em.data import ImageCollectionDataset, SegmentationDataset
+
+    def or_around_an_object(base):
+        class Dataset(base):
+            def __reduce_ex__(self, protocol):
+                # In a checkpoint it is torch_em's own class: see ObjectSampler.
+                state = getattr(self, "__getstate__", lambda: self.__dict__)()
+                return copyreg._reconstructor, (base, object, None), state
+
+            def _get_sample(self, index):
+                try:
+                    return super()._get_sample(index)
+                except RuntimeError as e:
+                    if "Could not sample a valid batch" not in str(e):
+                        raise
+                if base is SegmentationDataset:
+                    labels = np.asarray(self.labels[:])
+                else:
+                    if self.sample_random_index:
+                        index = np.random.randint(len(self.raw_images))
+                    labels = self._load_data(
+                        self.raw_images[index], self.label_images[index]
+                    )[1]
+                crop = crop_around_an_object(labels, self.patch_shape, self.sampler)
+                before = dict(self.__dict__)
+                self.sampler, self.sample_random_index = None, False
+                self._sample_bounding_box = lambda *shape: crop
+                try:
+                    return super()._get_sample(index)
+                finally:
+                    self.__dict__.clear()
+                    self.__dict__.update(before)
+
+        return Dataset
+
+    kinds = {
+        k: or_around_an_object(k) for k in (SegmentationDataset, ImageCollectionDataset)
+    }
+    for dataset in getattr(loader.dataset, "datasets", None) or [loader.dataset]:
+        dataset.__class__ = kinds[type(dataset)]
+
+
+def with_objects(kind: str, images, labels, masks=None):
+    """The images micro-SAM can train on: those in which it finds an object."""
+    import tifffile
+
+    keep = [i for i, p in enumerate(labels) if objects_seen(tifffile.imread(p)) >= 1]
+    if not keep:
+        raise ValueError(
+            f"None of the {len(labels)} {kind} image(s) has an object of at least "
+            f"{SAM_MIN_OBJECT_SIZE} connected pixels with some background "
+            "around it, which is what micro-SAM trains on. The training was not started. Check the labels, or use images "
+            "at a higher resolution."
+        )
+    pick = lambda x: x if x is None else [x[i] for i in keep]  # noqa: E731
+    return pick(images), pick(labels), pick(masks), len(labels) - len(keep)
 
 
 # --- Ignore mask -------------------------------------------------------------
@@ -213,6 +364,7 @@ def _heartbeat(session_id: str, stop: threading.Event, interval: float = 60.0) -
 
 
 def main(session_id: str) -> None:
+    import tifffile
     import torch
     from micro_sam.training import default_sam_loader, train_sam
 
@@ -249,7 +401,23 @@ def main(session_id: str) -> None:
         masks = training.load_ignore_masks(
             session_id, p["train_labels"], p["val_labels"]
         )
-        train_labels, val_labels = p["train_labels"], p["val_labels"]
+        masks = masks or {"train": None, "val": None}
+        train_images, train_labels, masks["train"], n_train_out = with_objects(
+            "training", p["train_images"], p["train_labels"], masks["train"]
+        )
+        val_images, val_labels, masks["val"], n_val_out = with_objects(
+            "validation", p["val_images"], p["val_labels"], masks["val"]
+        )
+        if masks["train"] is None:
+            masks = None
+        if n_train_out and p.get("patch_shape_asked"):
+            # An image that is not trained on does not decide how large the crops are.
+            patch = training.patch_that_fits(
+                p["patch_shape_asked"],
+                [tifffile.TiffFile(path).pages[0].shape for path in train_labels],
+            )
+            common["patch_shape"] = patch
+            training.write_training_params(session_id, {**p, "patch_shape": patch})
         extra = {}
         if masks is not None:
             import micro_sam.training.training as mst
@@ -274,7 +442,7 @@ def main(session_id: str) -> None:
             extra["verify_n_labels_in_loader"] = None
             training.write_status_best_effort(session_id, ignore_mask=True)
         train_loader = default_sam_loader(
-            raw_paths=p["train_images"],
+            raw_paths=train_images,
             label_paths=train_labels,
             is_train=True,
             shuffle=True,
@@ -282,11 +450,19 @@ def main(session_id: str) -> None:
             **common,
         )
         val_loader = default_sam_loader(
-            raw_paths=p["val_images"],
+            raw_paths=val_images,
             label_paths=val_labels,
             is_train=False,
             shuffle=False,
             **common,
+        )
+        draw_around_objects(train_loader)
+        draw_around_objects(val_loader)
+        training.write_status_best_effort(
+            session_id,
+            n_val_crops=len(val_loader.dataset),
+            n_train_images_without_objects=n_train_out,
+            n_val_images_without_objects=n_val_out,
         )
         calls = [0]
         if masks is not None:
@@ -338,10 +514,16 @@ def main(session_id: str) -> None:
         )
     except Exception as e:
         stop.set()
+        message = str(e)[:600]
+        training.set_aside_half_a_checkpoint(session_id)
+        if training.checkpoint_path(session_id).exists():
+            message += (
+                " -- The best model that this run had before is saved and can be used."
+            )
         training.write_status(
             session_id,
             status="FAILED",
-            message=str(e)[:800],
+            message=message,
             traceback=traceback.format_exc()[-2500:],
             end_time=time.time(),
             terminated_by="child",

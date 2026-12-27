@@ -23,6 +23,15 @@ With none of them set the worker prompts for an interactive login, which is fine
 
 **Prefer `--token-file` or `HYPHA_TOKEN` for anything unattended.** A token passed with `--token` lands in `/proc/<pid>/cmdline`, which is world-readable: any user who can run a process next to the worker can read it, and any routine "what is this running with?" diagnostic copies it into its own output. `/proc/<pid>/environ` is readable only by the process owner, and a mounted file is readable only by whoever the mount permits. The worker prints a warning to stderr when `--token` is used.
 
+**The worker keeps its own token to itself.** At its start it takes its credentials out of its environment and its arguments, so nothing that it starts gets them. An app has a token only if it is deployed with one, see [Per-deployment credentials](apps-guide.md#per-deployment-credentials). What to know:
+
+- In `single-machine` and `slurm` mode, use `HYPHA_TOKEN`. Apps can run beside the worker there, as the same user, and can open a file given with `--token-file`; the worker warns about it.
+- If you start the worker from a script of your own inside the container, start it with `exec python -m bioengine.worker ...`, so that the script does not stay behind with the token.
+- On a SLURM site the shell from which you call `start_hpc_worker.sh` keeps the token too. An Apptainer without setuid, the default since version 1.1, separates the container from it. With a setuid installation it does not; ask your site if you are not sure.
+- After an update of the worker, deploy private apps again that are not in `--startup-applications`. The new worker does not have the token for their source, so a new replica can start only where the source is already on the disk.
+
+This protects the token of the worker. It does not make it safe to run code that you do not trust.
+
 On Kubernetes, mount the Secret and point `--token-file` at it rather than expanding it into an argument:
 
 ```yaml
@@ -212,9 +221,9 @@ apptainer exec \
 A single-machine worker runs its own Ray cluster. If that cluster dies, the worker cannot bring it back. It logs `The Ray cluster of this worker is gone` and ends with an error, usually after 3 to 5 minutes, or after about one minute if Ray's control store died. Give the container a restart policy, so that it starts again by itself:
 
 ```bash
-docker run -d --restart on-failure --name bioengine-worker ... \
+docker run -d --restart on-failure --name bioengine-worker -e HYPHA_TOKEN ... \
   ghcr.io/aicell-lab/bioengine-worker:latest \
-  python -m bioengine.worker --mode single-machine --token-file /path/to/token ...
+  python -m bioengine.worker --mode single-machine ...
 ```
 
 - `--restart` replaces `--rm`; Docker refuses the two together.

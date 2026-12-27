@@ -11,7 +11,7 @@
     "annotation-broker": 0,
     "cell-tracker": 0,
     "model-finetune": 6,
-    "model-runner": 0,
+    "model-runner": 1,
     "trackmate-tracker": 0
   }
 }
