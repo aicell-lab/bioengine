@@ -1,0 +1,265 @@
+"""Cellpose's starting weights: from its own site, else from our copy, and checked.
+
+A site that Hugging Face refuses (429) could not use Cellpose-DINO at all: one try, and
+"HTTP Error 429" as the only word to the user, after the images had been annotated.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import sys
+import types
+import urllib.error
+
+import pytest
+
+import base_checkpoint_mirror as bcm
+import cellpose_weights as cw
+import trainers
+import training
+
+BYTES = b"the weights" * 100
+NAME = "cpdino"
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    """A server with an empty model folder; ``site.answers`` is what the net gives."""
+    models = types.ModuleType("cellpose.models")
+    models.MODEL_DIR = tmp_path / "models"
+    package = types.ModuleType("cellpose")
+    package.models = models
+    monkeypatch.setitem(sys.modules, "cellpose", package)
+    monkeypatch.setitem(sys.modules, "cellpose.models", models)
+    digest = hashlib.sha256(BYTES).hexdigest()
+    monkeypatch.setitem(cw.PINS, NAME, (None, digest, len(BYTES)))
+    out = types.SimpleNamespace(
+        folder=models.MODEL_DIR, asked=[], slept=[], answers={}, ranged=[]
+    )
+
+    def urlopen(request, timeout):
+        url = request if isinstance(request, str) else request.full_url
+        host = cw._host(url)
+        out.asked.append(host)
+        out.ranged.append(not isinstance(request, str))
+        given = out.answers[host]
+        given = given.pop(0) if isinstance(given, list) else given
+        if isinstance(given, Exception):
+            raise given
+        return io.BytesIO(given)
+
+    monkeypatch.setattr(cw.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(cw.time, "sleep", out.slept.append)
+    return out
+
+
+HF, OURS = "huggingface.co", "hypha.aicell.io"
+
+
+def _http(code, reason="Too Many Requests", **headers):
+    return urllib.error.HTTPError("u", code, reason, headers, None)
+
+
+def test_the_file_comes_from_the_site_that_publishes_it(site):
+    site.answers = {HF: BYTES}
+    cw.ensure(NAME)
+    assert (site.folder / NAME).read_bytes() == BYTES
+    assert site.asked == [HF]
+
+
+def test_a_file_that_is_here_is_not_fetched(site):
+    site.folder.mkdir()
+    (site.folder / NAME).write_bytes(BYTES)
+    cw.ensure(NAME)
+    assert site.asked == [] and cw.status(NAME)["cached"] is True
+    assert site.asked == []
+
+
+def test_half_a_file_is_not_the_file(site):
+    site.folder.mkdir()
+    (site.folder / NAME).write_bytes(BYTES[:50])
+    site.answers = {HF: BYTES}
+    assert cw.here(NAME) is False
+    cw.ensure(NAME)
+    assert (site.folder / NAME).read_bytes() == BYTES
+
+
+def test_a_refused_site_gets_our_copy_after_a_second_try(site):
+    site.answers = {HF: [_http(429), _http(429)], OURS: BYTES}
+    cw.ensure(NAME)
+    assert site.asked == [HF, HF, OURS] and len(site.slept) == 1
+    assert (site.folder / NAME).read_bytes() == BYTES
+
+
+def test_WRONG_bytes_are_never_put_there(site):
+    site.answers = {HF: b"x" * len(BYTES), OURS: BYTES[:-1]}
+    with pytest.raises(cw.BaseWeightsUnavailable, match="does not match the pinned"):
+        cw.ensure(NAME)
+    # Another try gives the same bytes, so there is none.
+    assert site.asked == [HF, OURS] and list(site.folder.iterdir()) == []
+
+
+def test_the_error_says_WHO_refused_and_what_helps(site):
+    site.answers = {HF: _http(429), OURS: _http(404, "Not Found")}
+    with pytest.raises(cw.BaseWeightsUnavailable) as e:
+        cw.ensure(NAME)
+    text = str(e.value)
+    assert f"{HF} answered 429 (Too Many Requests)" in text
+    assert f"{OURS} answered 404" in text and NAME in text
+    assert "Choose another model" in text
+    assert site.asked == [HF, HF, OURS], "a 404 stays a 404"
+
+
+@pytest.mark.parametrize(
+    "asked,pause", [("7", 7.0), ("3600", cw.MAX_PAUSE_S), ("Wed, 01 Jan", 15.0)]
+)
+def test_the_pause_is_the_one_asked_for_but_not_an_hour(asked, pause):
+    assert cw._pause(_http(429, **{"Retry-After": asked})) == pause
+
+
+def test_a_name_that_is_not_Cellposes_is_left_alone(site):
+    cw.ensure("/some/checkpoint.pt")
+    assert site.asked == []
+
+
+def test_the_status_asks_for_one_byte_only(site):
+    site.answers = {HF: b"x"}
+    found = cw.status(NAME)
+    assert found["cached"] is False and found["reachable"] is True
+    assert site.ranged == [True] and not site.folder.exists()
+
+
+def test_a_site_that_gets_them_NOWHERE_is_refused_with_the_reason(site):
+    site.answers = {HF: _http(429), OURS: _http(404, "Not Found")}
+    found = {"parts": {NAME: cw.status(NAME)}}
+    refusal = training.base_checkpoint_refusal(NAME, found)
+    assert "answered 429" in refusal and "Nothing was started" in refusal
+    site.answers = {HF: _http(429), OURS: b"x"}
+    found = {"parts": {NAME: cw.status(NAME)}}
+    assert training.base_checkpoint_refusal(NAME, found) is None
+
+
+def test_every_Cellpose_model_we_offer_is_pinned():
+    for model_type in trainers.CELLPOSE.model_types:
+        assert training.cellpose_base_model(model_type) in cw.PINS
+    for _, digest, size in cw.PINS.values():
+        assert len(digest) == 64 and size > 1e8
+
+
+def test_the_pins_of_micro_SAM_do_not_let_a_Cellpose_file_through():
+    _, digest, size = cw.PINS["cpdino-vitb"]
+    bcm.check_digest("cpdino-vitb", digest, size, cw.PINS)
+    with pytest.raises(bcm.MirrorVerificationError):
+        bcm.check_digest("cpdino-vitb", digest, size)
+
+
+# --- where the app uses it ---
+
+
+class _Models:
+    def __init__(self, log):
+        self.log = log
+
+    def CellposeModel(self, gpu, pretrained_model):
+        self.log.append(("model", str(pretrained_model)))
+        raise RuntimeError("far enough")
+
+
+@pytest.fixture
+def runtime(monkeypatch, site):
+    import runtime_cellpose as rc
+
+    log = []
+    monkeypatch.setattr(cw, "ensure", lambda name: log.append(("ensure", name)))
+    models = _Models(log)
+    models.MODEL_DIR = site.folder
+    monkeypatch.setitem(sys.modules, "cellpose.models", models)
+    sys.modules["cellpose"].models = models
+    cls = getattr(rc.CellposeRuntime, "func_or_class", rc.CellposeRuntime)
+    one = cls.__new__(cls)
+    one._loaded_key, one._model, one.log = None, None, log
+    monkeypatch.setattr(cls, "_device", lambda self: "cpu")
+    return one
+
+
+def test_the_runtime_puts_them_there_BEFORE_Cellpose_looks(runtime, tmp_path):
+    for load in (
+        lambda: runtime._ensure_model(None, NAME),
+        lambda: runtime._base_state_dict(NAME),
+    ):
+        runtime.log.clear()
+        with pytest.raises(RuntimeError, match="far enough"):
+            load()
+        assert runtime.log == [("ensure", NAME), ("model", NAME)]
+    own = tmp_path / "own.pt"
+    own.write_bytes(b"w")
+    runtime.log.clear()
+    with pytest.raises(RuntimeError, match="far enough"):
+        runtime._ensure_model(str(own), NAME)
+    assert runtime.log == [("model", str(own))]
+
+
+@pytest.mark.asyncio
+async def test_the_runtime_names_the_models_it_cannot_get(runtime, monkeypatch):
+    asked = []
+
+    def status(name):
+        asked.append(name)
+        bad = name == NAME
+        return {
+            "cached": not bad,
+            "reachable": False if bad else None,
+            "url": None,
+            "reason": "huggingface.co answered 429",
+        }
+
+    monkeypatch.setattr(cw, "status", status)
+    missing = await runtime.base_weights_missing()
+    assert list(missing) == [NAME] and "answered 429" in missing[NAME]
+    assert await runtime.base_weights_missing() == missing
+    assert len(asked) == len(trainers.CELLPOSE.model_types), "remembered"
+
+
+def test_the_training_worker_puts_them_there_too():
+    from pathlib import Path
+
+    source = Path(cw.__file__).with_name("train_worker_cellpose.py").read_text()
+    put = source.index("cellpose_weights.ensure(base)")
+    assert put < source.index("pretrained_model=base)")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capable", [True, False])
+async def test_the_list_of_models_says_it_BEFORE_an_annotation(monkeypatch, capable):
+    import entry
+
+    class Runtime:
+        async def ping(self):
+            return {"capabilities": ["base_weights_missing"] if capable else []}
+
+        async def base_weights_missing(self):
+            return {NAME: "huggingface.co answered 429"}
+
+    async def gpu(self, backend):
+        return {"available": True, "total_mb": 48000, "source": "detected"}
+
+    async def store(self, backend):
+        return {"writable": True}
+
+    cls = entry.EntryApp.func_or_class
+    app = cls.__new__(cls)
+    app._enabled_backends = {"microsam", "cellpose"}
+    app.runtime = app.cellpose_runtime = None
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: Runtime())
+    monkeypatch.setattr(cls, "_gpu_view", gpu)
+    monkeypatch.setattr(cls, "_backend_store_view", store)
+    monkeypatch.setattr(cls, "_training_parameter_schema", lambda self: [])
+    said = {
+        m["model_type"]: m for m in (await app.get_training_capabilities())["models"]
+    }
+    assert said[NAME]["trainable"] is not capable
+    if capable:
+        assert said[NAME]["reason_code"] == "base_checkpoint_unavailable"
+        assert "answered 429" in said[NAME]["reason"]
+    assert said["cpsam"]["trainable"] is True and said["vit_b_lm"]["trainable"] is True

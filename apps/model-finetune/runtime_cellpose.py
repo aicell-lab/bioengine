@@ -33,7 +33,9 @@ from typing import Any, Dict, List, Optional
 
 import bioengine
 import busy
+import cellpose_weights
 import pool_links
+import trainers
 import numpy as np
 
 logger = bioengine.logger
@@ -284,6 +286,8 @@ class CellposeRuntime:
         """Internal liveness for the entry's readiness check (mirrors RuntimeApp)."""
         return {
             "status": "ok",
+            # What the entry may ask of this version, see the preflight there.
+            "capabilities": ["base_checkpoint_status", "base_weights_missing"],
             "loaded_checkpoint": self._loaded_key,
             "gpu_busy": self._gpu_lock.locked(),
             "uptime": time.time() - self.start_time,
@@ -292,6 +296,36 @@ class CellposeRuntime:
             # hung mount must not make that hang.
             "store": self._store_report(),
         }
+
+    async def base_checkpoint_status(self, model_type: str) -> Dict[str, Any]:
+        """Can this site produce the weights a training of *model_type* starts from?
+        In the form of the micro-SAM runtime, which the entry's preflight reads."""
+        import training
+
+        name = training.cellpose_base_model(model_type)
+        part = await asyncio.to_thread(cellpose_weights.status, name)
+        return {"model_type": model_type, "parts": {name: part}, "probe_error": None}
+
+    #: How long the answer below holds. The page asks it often.
+    WEIGHTS_REPORT_TTL_S = 600.0
+
+    async def base_weights_missing(self) -> Dict[str, str]:
+        """model_type -> why its starting weights cannot be had here. Empty is good."""
+        import training
+
+        at, answer = getattr(self, "_weights_report", (None, {}))
+        if at is None or time.time() - at > self.WEIGHTS_REPORT_TTL_S:
+            types = trainers.CELLPOSE.model_types
+            found = await asyncio.gather(
+                *(self.base_checkpoint_status(m) for m in types)
+            )
+            answer = {
+                m: refusal
+                for m, status in zip(types, found)
+                if (refusal := training.base_checkpoint_refusal(m, status))
+            }
+            self._weights_report = (time.time(), answer)
+        return answer
 
     async def soup_memory_budget(self) -> Dict[str, Any]:
         """What this replica promised Ray, and what it is using — the two numbers
@@ -391,7 +425,11 @@ class CellposeRuntime:
             base = training.cellpose_base_model(model_type)
             label = f"finetuned: {checkpoint}" if checkpoint else f"base {base}"
             logger.info(f"🔄 Loading Cellpose model ({label}) gpu={gpu}...")
-            pretrained = training.require_checkpoint(checkpoint) if checkpoint else base
+            if checkpoint:
+                pretrained = training.require_checkpoint(checkpoint)
+            else:
+                cellpose_weights.ensure(base)
+                pretrained = base
             self._model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=pretrained)
             self._loaded_key = key
             logger.info(f"✅ Cellpose model ({label}) loaded.")
@@ -442,9 +480,9 @@ class CellposeRuntime:
         import training
         from cellpose import models as cpmodels
 
-        model = cpmodels.CellposeModel(
-            gpu=False, pretrained_model=training.cellpose_base_model(model_type)
-        )
+        base = training.cellpose_base_model(model_type)
+        cellpose_weights.ensure(base)
+        model = cpmodels.CellposeModel(gpu=False, pretrained_model=base)
         return {
             key: value.detach().cpu() for key, value in model.net.state_dict().items()
         }
@@ -463,8 +501,6 @@ class CellposeRuntime:
 
     def _segment(self, image, generate_kwargs, checkpoint, model_type="cpsam"):
         """Cellpose instance segmentation → int32 [H,W] mask. Blocking."""
-        import trainers
-
         model = self._ensure_model(checkpoint, model_type)
         img = self._to_hwc3(image)
         eval_kwargs = dict(

@@ -3442,6 +3442,24 @@ class EntryApp:
                     f"{str(exc)[:160]}); the next pass retries"
                 )
 
+    async def _base_weights_missing(self, asked: bool) -> Dict[str, str]:
+        """model_type -> why Cellpose's starting weights cannot be had at this site, so
+        the page can say it BEFORE an annotation. Empty if nobody can tell: this is a
+        courtesy, the refusal is made by the preflight of start_training."""
+        if not asked:
+            return {}
+        try:
+            runtime = self._runtime_for("cpsam")
+            pong = await asyncio.wait_for(runtime.ping(), timeout=2.0)
+            if "base_weights_missing" not in ((pong or {}).get("capabilities") or []):
+                return {}  # a runtime from before this method
+            return dict(
+                await asyncio.wait_for(runtime.base_weights_missing(), timeout=8.0)
+            )
+        except Exception as exc:
+            logger.warning(f"could not ask for the Cellpose weights: {exc!r}")
+            return {}
+
     @bioengine.method
     async def get_training_capabilities(self) -> Dict[str, Any]:
         """Which models this worker's GPU(s) can fine-tune. The annotate-page
@@ -3500,7 +3518,10 @@ class EntryApp:
         views = await asyncio.gather(
             *(self._gpu_view(b) for b in probes),
             *(self._backend_store_view(b) for b in probes),
+            self._base_weights_missing("cellpose" in probes),
         )
+        weights_missing = views[-1]
+        views = views[:-1]
         gpu_by_rt = dict(zip(probe_for, views[: len(probes)]))
         store_by_rt = dict(zip(probe_for, views[len(probes) :]))
         gpus = {
@@ -3574,6 +3595,11 @@ class EntryApp:
                         f"needs ~{required} MB, GPU has {gpu['total_mb']} MB"
                     )
                     rec["reason_code"] = trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY
+                elif m in weights_missing:
+                    rec["trainable"], rec["reason"] = False, weights_missing[m]
+                    rec["reason_code"] = (
+                        trainers.RefusalCode.BASE_CHECKPOINT_UNAVAILABLE
+                    )
                 else:
                     rec["trainable"], rec["reason"] = True, "fits"
                     rec["reason_code"] = None
@@ -3963,9 +3989,7 @@ class EntryApp:
         # now -- is not waiting on micro-sam's registry, and refusing them
         # would be refusing a run this site CAN do.
         #
-        # Only for a trainer whose spec has the preflight (micro-sam): cellpose
-        # does not resolve weights through that registry, and asking the
-        # micro-sam runtime about `cpsam` would be asking the wrong backend.
+        # Only for a trainer whose spec has the preflight; its own runtime is asked.
         if not init_checkpoint and trainer_spec.has(
             trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT
         ):

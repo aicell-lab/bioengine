@@ -116,6 +116,8 @@ def runtime_cls(tmp_path, monkeypatch):
     mod = _load_runtime_module()
     monkeypatch.delitem(sys.modules, "_rtc_isolated", raising=False)
     cls = getattr(mod.CellposeRuntime, "func_or_class", mod.CellposeRuntime)
+    # No weights are fetched here; `test_cellpose_weights.py` covers that.
+    monkeypatch.setattr(mod.cellpose_weights, "ensure", lambda name: None)
 
     # `cellpose` is NOT stubbed by `_install_stubs`, and it has to be here: the
     # helper constructs a model of its own, and the real `CellposeModel` would

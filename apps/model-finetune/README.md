@@ -777,6 +777,18 @@ Every code in that last group also carries `[feature:ignore_mask]`, and so does 
 
 `trainer_lost_run`, `trainer_status_invalid`, `trainer_no_checkpoint` and `ignore_mask_not_applied` are not raised by `start_training`. They appear in a run's `message` (`get_training_status`), where the same pattern finds them.
 
+### Where Cellpose's starting weights come from
+
+Before Cellpose looks for `cpsam_v2`, `cpdino` or `cpdino-vitb`, the app puts the file into
+its model folder: from Hugging Face, where Cellpose publishes them, or, where that site
+refuses, from the public artifact `bioimage-io/cellpose-checkpoint-mirror`. Each file is
+compared with a sha256 in `cellpose_weights.py` before it gets its name. An operator can
+also put a file there by hand.
+
+If a site gets a file nowhere, `get_training_capabilities` lists the model as not trainable
+with the code `base_checkpoint_unavailable` and says which address refused, and
+`start_training` refuses before it takes a GPU.
+
 ### How the weights of a pool travel (`MODEL_FINETUNE_POOL_LINKS`)
 
 A contribution is one file of about 1.2 GB. Hypha can sign a link straight to the object
