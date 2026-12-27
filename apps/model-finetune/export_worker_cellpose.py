@@ -124,6 +124,50 @@ def _object_windows(label_hw: np.ndarray, size: int = 256, per_image: int = 2):
     return windows
 
 
+def _large_object_windows(label_hw, size: int = 256, largest: int = 1024):
+    """Crop windows for an image whose objects are all larger than ``size``.
+
+    For the object nearest to the image centre: first a ``size`` crop on its
+    edge, on the side with the most room, so that it shows object AND
+    background; then the whole object with a margin, if that is at most
+    ``largest`` on each side (larger ones would take minutes on the CPU).
+    """
+    lab = np.squeeze(np.asarray(label_hw))
+    if lab.ndim != 2:
+        return []
+    h, w = lab.shape
+    boxes = []
+    for i in (int(i) for i in np.unique(lab) if i != 0):
+        ys, xs = np.nonzero(lab == i)
+        y0, y1, x0, x1 = ys.min(), ys.max(), xs.min(), xs.max()
+        off = ((y0 + y1 - h) / 2.0) ** 2 + ((x0 + x1 - w) / 2.0) ** 2
+        boxes.append((off, i, y0, y1, x0, x1))
+    if not boxes:
+        return []
+    _, i, y0, y1, x0, x1 = min(boxes)
+    # (room outside the object, a pixel on that side of it)
+    ys, xs = np.nonzero(lab == i)
+    sides = (
+        (y0, y0, np.median(xs[ys == y0])),
+        (h - 1 - y1, y1, np.median(xs[ys == y1])),
+        (x0, np.median(ys[xs == x0]), x0),
+        (w - 1 - x1, np.median(ys[xs == x1]), x1),
+    )
+    _, cy, cx = max(sides, key=lambda side: side[0])
+    ch, cw = min(size, h), min(size, w)
+    edge = (
+        int(min(max(round(float(cy) - ch / 2.0), 0), h - ch)),
+        int(min(max(round(float(cx) - cw / 2.0), 0), w - cw)),
+        ch,
+        cw,
+    )
+    my, mx = (y1 - y0 + 1) // 8, (x1 - x0 + 1) // 8
+    top, left = int(max(y0 - my, 0)), int(max(x0 - mx, 0))
+    bottom, right = int(min(y1 + 1 + my, h)), int(min(x1 + 1 + mx, w))
+    whole = (top, left, bottom - top, right - left)
+    return [edge] + ([whole] if max(whole[2:]) <= largest else [])
+
+
 def _sample_candidates(train_images, train_labels, size: int = 256):
     """Yield ``(description, chw_crop)`` sample candidates, cheapest first.
 
@@ -135,6 +179,9 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
     all zero), and a zero output is refused by bioimageio.spec ("Output values
     are too small for reliable testing"), so the label-guided crops are what
     make such a session exportable at all.
+
+    Last come the images in which EVERY object is larger than a crop, such as
+    one organoid that fills the field (``_large_object_windows``).
     """
     images = list(train_images or [])
     labels = list(train_labels or [])
@@ -143,6 +190,7 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
     yield "centre crop of train image 0", _center_crop(
         _to_chw3(_load_array(images[0])), size
     )
+    large = []
     for k, (img_path, lab_path) in enumerate(
         zip(images[:SAMPLE_MAX_IMAGES], labels[:SAMPLE_MAX_IMAGES])
     ):
@@ -153,6 +201,7 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
             continue
         windows = _object_windows(lab, size)
         if not windows:
+            large.append((k, img_path, lab))
             continue
         chw = _to_chw3(_load_array(img_path))
         for top, left, ch, cw in windows:
@@ -160,6 +209,15 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
                 break  # image and label disagree; do not guess an alignment
             yield (
                 f"train image {k}, object crop at y={top} x={left}",
+                chw[:, top : top + ch, left : left + cw],
+            )
+    for k, img_path, lab in large:
+        chw = _to_chw3(_load_array(img_path))
+        if chw.shape[1:] != np.squeeze(lab).shape:
+            continue
+        for top, left, ch, cw in _large_object_windows(lab, size):
+            yield (
+                f"train image {k}, {ch} x {cw} crop of a large object at y={top} x={left}",
                 chw[:, top : top + ch, left : left + cw],
             )
 
