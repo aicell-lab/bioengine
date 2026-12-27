@@ -26,6 +26,7 @@ import os
 import random
 import shutil
 import time
+from time import monotonic
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 
@@ -123,6 +124,9 @@ class ModelCache:
         self.drafts: Optional["ModelCache"] = None
         if folder == "models":
             self.drafts = ModelCache(cache_size_in_gb / 2, replica_id, "models-staged")
+
+        # When each published model was last compared with the zoo, see ``fresh_copy``.
+        self._looked_at: Dict[str, float] = {}
 
         self.per_file_download_timeout = 180.0
         download_timeout = httpx.Timeout(self.per_file_download_timeout)
@@ -1195,6 +1199,23 @@ class ModelCache:
                 return max(metadata.values(), default=0.0)
         return 0.0
 
+    #: How long a published model is taken as it is after a look at the zoo. Each
+    #: look asks the one server that everybody shares, and users send many images
+    #: to the same model.
+    LOOK_AGAIN_AFTER_S = 60.0
+
+    def fresh_copy(self, model_id: str) -> Optional[Path]:
+        """The folder of a published model that was looked at a moment ago."""
+        looked = self._looked_at.get(model_id)
+        if looked is None or monotonic() - looked >= self.LOOK_AGAIN_AFTER_S:
+            return None
+        folder = self.cache_dir / model_id
+        return folder if folder.is_dir() else None
+
+    def forget(self, model_id: str) -> None:
+        """Look at the zoo again for the next call, however recent the last look."""
+        self._looked_at.pop(model_id, None)
+
     async def get_model_package(
         self,
         model_id: str,
@@ -1206,7 +1227,7 @@ class ModelCache:
 
         ``cache`` is one of ``"skip"`` (force a complete re-download),
         ``"check"`` (verify the cached files against upstream and update the
-        stale ones — the default), or ``"reuse"`` (trust an existing local
+        stale ones, at most once a minute for a published model — the default), or ``"reuse"`` (trust an existing local
         package as-is, with no freshness round-trip; download only if absent).
 
         ``stage`` asks for the author's draft, which is kept apart from the
@@ -1217,8 +1238,21 @@ class ModelCache:
                 model_id, stage, allow_unpublished, cache
             )
 
+        # Before the look: what changes while we look counts as changed after it.
+        now = monotonic()
+        if cache != "skip" and not allow_unpublished:
+            if folder := await asyncio.to_thread(self.fresh_copy, model_id):
+                return BioimageioPackage(
+                    package_path=folder,
+                    latest_remote_modified=await self._get_latest_remote_modified_time(
+                        folder
+                    ),
+                    replica_id=self.replica_id,
+                )
+
         # Check if model is published
         if not allow_unpublished:
+            self.forget(model_id)
             await self._check_model_published_status(model_id, stage=stage)
 
         package_path = self.cache_dir / model_id
@@ -1235,6 +1269,8 @@ class ModelCache:
             )
         else:
             await self._create_package(model_id, stage=stage)
+            if not allow_unpublished:  # else nobody asked whether it is published
+                self._looked_at[model_id] = now
 
         # Get latest tracked remote last-modified time from .file_metadata.json
         latest_remote_modified = await self._get_latest_remote_modified_time(

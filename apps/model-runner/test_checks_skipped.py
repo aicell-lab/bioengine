@@ -85,6 +85,9 @@ class _Stub:
         self.rdf = rdf
         self.calls = 0
 
+    async def _rdf_for_preflight(self, model_id: str) -> dict:
+        return await self.get_model_rdf(model_id=model_id)  # no copy looked at
+
     async def get_model_rdf(self, model_id: str = "", **_: Any) -> dict:
         self.calls += 1
         if self.calls <= self.raises_for:
@@ -335,6 +338,7 @@ def _infer_instance(tmp_path, rdf_behaviour: _Stub):
     inst._sweep_expired_infer_jobs = lambda: None
     inst._stage_timeline = lambda _job: {}
     inst.get_model_rdf = rdf_behaviour.get_model_rdf
+    inst._rdf_for_preflight = rdf_behaviour._rdf_for_preflight
 
     # The real ones: the whole point is that the record reaches disk.
     for name in (
