@@ -172,16 +172,30 @@ def _record_spawns(monkeypatch):
     return started
 
 
+async def _until(there, build):
+    """Wait for a sign of the build, but not for ever: it may never come."""
+    until = time.time() + 30
+    while not there():
+        assert time.time() < until and not build.done(), "the build gave no sign"
+        await asyncio.sleep(0.02)
+
+
 def test_a_cancelled_build_is_stopped_before_its_folder_goes(
     disks, monkeypatch, tmp_path
 ):
     """Real processes: a stand-in conda that starts a child of its own, as pip
-    does. Neither may still run once the folder is gone."""
+    does. Neither may still run once the folder is gone.
+
+    It writes into the environment, the one place that stays and that it may
+    write to where builds have fewer rights."""
     local, _ = disks
     _free(monkeypatch, 60)
-    pids = tmp_path / "pids"
     conda = tmp_path / "conda"
-    conda.write_text(f"#!/bin/sh\nsleep 60 &\necho $$ $! > {pids}\nwait\n")
+    conda.write_text(
+        "#!/bin/sh\nsleep 60 &\n"
+        'echo $$ $! > "$CONDA_ENVS_PATH/e/new" && '
+        'mv "$CONDA_ENVS_PATH/e/new" "$CONDA_ENVS_PATH/e/pids"\nwait\n'
+    )
     conda.chmod(0o755)
     monkeypatch.setattr(entry, "resolve_conda_binary", lambda: str(conda))
     inst = object.__new__(_ENTRY)
@@ -195,12 +209,12 @@ def test_a_cancelled_build_is_stopped_before_its_folder_goes(
             return "gone"
 
     started = _record_spawns(monkeypatch)
+    env = inst._mamba_env_vars()
+    pids = Path(env["CONDA_ENVS_PATH"]) / "e" / "pids"
 
     async def go():
-        env = inst._mamba_env_vars()
         task = asyncio.create_task(inst._mamba_env_create("e", b"", env))
-        while not (started and pids.exists() and pids.read_text().strip()):
-            await asyncio.sleep(0.02)
+        await _until(lambda: started and pids.exists(), task)
         assert len(list(local.iterdir())) == 1
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -239,8 +253,7 @@ def test_only_a_finished_build_is_taken_as_complete(disks, monkeypatch, tmp_path
 
     async def go():
         task = asyncio.create_task(inst._mamba_env_create("e", b"", env))
-        while not (started and inside.exists()):
-            await asyncio.sleep(0.02)
+        await _until(lambda: started and inside.exists(), task)
         if end == "cancelled":
             task.cancel()
         if end != "killed":  # there, none of the replica's code runs any more
@@ -471,6 +484,9 @@ def _conda_on_a_fast_clock(tmp_path, monkeypatch, name="mamba"):
     )
     conda.chmod(0o755)
     monkeypatch.setattr(entry, "resolve_conda_binary", lambda: str(conda))
+    # It has to write notes outside and to set dates, which a program with fewer
+    # rights cannot. Those rights are not what these tests are about.
+    monkeypatch.setattr(entry, "limited_build", lambda conda, write: [])
     inst = object.__new__(_ENTRY)
     return inst, lambda: (tmp_path / "calls").read_text().splitlines()
 
