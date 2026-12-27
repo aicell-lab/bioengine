@@ -302,6 +302,11 @@ def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, 
             aid = str(axis.get("id") or axis.get("type") or "?")
             aspace = axis.get("type") == "space"
             size = axis.get("size")
+            channels = axis.get("channel_names")
+            if size is None and axis.get("type") == "channel" and channels:
+                if isinstance(channels, list):
+                    out.append({"id": aid, "fixed": len(channels), "named": True})
+                    continue
             if isinstance(size, bool):
                 return None
             if isinstance(size, int):
@@ -368,6 +373,25 @@ def _declared_axis_sizes(input_spec: Dict[str, Any]) -> Optional[List[Dict[str, 
     return None
 
 
+def _error_of(job: dict) -> Optional[str]:
+    """The error of a job that has failed or was cancelled, else ``None``. Beside
+    ``result``, where ``{"error": ...}`` looks like an output of that name."""
+    if job["state"] not in ("failed", "cancelled"):
+        return None
+    return str((job["result"] or {}).get("error") or job["state"])
+
+
+def _cause_of(exc: BaseException) -> str:
+    """An error for the caller: what went wrong first, without the frames of the
+    program that Ray wraps around it. The log has those."""
+    while type(exc).__name__.startswith("RayTaskError"):
+        cause = getattr(exc, "cause", None)
+        if not isinstance(cause, Exception) or cause is exc:
+            break
+        exc = cause
+    return str(exc) or type(exc).__name__
+
+
 def _nearest_valid_sizes(lo: int, step: int, n: int) -> List[int]:
     """The valid sizes either side of ``n`` on the ``lo + k*step`` grid."""
     if n <= lo:
@@ -398,6 +422,204 @@ def _rdf_is_cellpose(model_rdf):
     return False
 
 
+_AXIS_NAMES = {"b": "batch", "c": "channel", "i": "index", "t": "time"}
+
+
+def _axis_problem(extent: int, axis: Dict[str, Any], label: str) -> Optional[str]:
+    """What is wrong with one axis of an input, or ``None``."""
+    if axis.get("any"):
+        return None
+    if "fixed" in axis:
+        # A fixed SPACE axis is only a problem when the input is too
+        # SMALL: core tiles a LARGER one correctly, which is why
+        # runtime.py's fixed-extent branch refuses only `too_small`.
+        # Round-1 review: refusing any mismatch here would reject every
+        # Cellpose-SAM image over 256 px — a regression that already has
+        # an arm named after it in test_halo_skip_path.py. Whether a
+        # larger input is nonetheless unreturnable is the OUTPUT's
+        # question, and is the output-representability check's, not
+        # this one's.
+        wanted = int(axis["fixed"])
+        if extent == wanted or (axis.get("space") and extent > wanted):
+            return None
+        return (
+            f"Input {label!r} axis {axis['id']!r} is {extent}, but the model "
+            f"declares a fixed {wanted}. Valid size: {wanted}."
+        )
+    lo, step = int(axis["min"]), int(axis["step"])
+    if extent >= lo and (extent - lo) % step == 0:
+        return None
+    nearest = " or ".join(str(o) for o in _nearest_valid_sizes(lo, step, extent))
+    return (
+        f"Input {label!r} axis {axis['id']!r} is {extent}, which is not on the "
+        f"model's grid (min {lo}, step {step}). Nearest valid size: {nearest}."
+    )
+
+
+def _axes_in_words(declared: List[Dict[str, Any]]) -> str:
+    """'batch, channel = 1, y = 64 + n*16, x = 64 + n*16'"""
+    words = []
+    for axis in declared:
+        name = _AXIS_NAMES.get(axis["id"], axis["id"])
+        if "fixed" in axis:
+            more = " or larger" if axis.get("space") else ""
+            name += f" = {axis['fixed']}{more}"
+        elif "min" in axis:
+            name += f" = {axis['min']} + n*{axis['step']}"
+        words.append(name)
+    return ", ".join(words)
+
+
+def _order_that_fits(shape, declared: List[Dict[str, Any]]) -> Optional[List[int]]:
+    """Which axis of ``shape`` is which declared one, if only the channel axis is
+    in another place. ``None`` when it is not, or when that cannot be said."""
+    places = [i for i, a in enumerate(declared) if a["id"] in ("c", "channel")]
+    if len(places) != 1 or "fixed" not in declared[places[0]]:
+        return None
+    wanted, channels = places[0], int(declared[places[0]]["fixed"])
+    if shape[wanted] == channels:
+        return None
+    others = [i for i in range(len(declared)) if i != wanted]
+    first = next((n for n, i in enumerate(others) if declared[i].get("space")), None)
+    if first is None:
+        return None
+    for place in {first, len(others)} - {wanted}:  # before the image, or at the end
+        rest = [i for i in range(len(shape)) if i != place]
+        small = [i for i, d in zip(rest, others) if declared[d].get("space")]
+        if shape[place] == channels and all(shape[i] > channels for i in small):
+            order = dict(zip(others, rest)) | {wanted: place}
+            return [order[i] for i in range(len(declared))]
+    return None
+
+
+def _how_to_correct(shape, declared: List[Dict[str, Any]]) -> str:
+    """What was sent, what the model wants, and how to get from one to the other."""
+    text = (
+        f" You sent shape {tuple(int(n) for n in shape)}. The model wants "
+        f"{len(declared)} axes in this order: {_axes_in_words(declared)}."
+    )
+    if len(shape) != len(declared):
+        return text
+    order = _order_that_fits(shape, declared)
+    if order:
+        text += (
+            f" The channel axis seems to be in the wrong place: "
+            f"numpy.transpose(image, {tuple(order)}) puts it right."
+        )
+        shape = [shape[i] for i in order]
+    pads = []
+    for extent, axis in zip(shape, declared):
+        if not _axis_problem(int(extent), axis, ""):
+            continue
+        if axis.get("named") and axis["fixed"] == 1:
+            continue  # taken as several images
+        if not axis.get("space"):
+            name = _AXIS_NAMES.get(axis["id"], axis["id"])
+            wanted = axis["fixed"] if "fixed" in axis else axis["min"]
+            text += f" The {name} axis has to be {wanted} long, not {int(extent)}."
+        else:
+            size = (
+                axis.get("fixed")
+                or _nearest_valid_sizes(
+                    int(axis["min"]), int(axis["step"]), int(extent)
+                )[-1]
+            )
+            pads.append(f"{axis['id']} from {int(extent)} to {int(size)}")
+    if pads:
+        text += (
+            f" {'Then pad' if order else 'Pad'} {', '.join(pads)}, and crop the "
+            "output back."
+        )
+    return text
+
+
+def _axes(tensor: Dict[str, Any]) -> list:
+    """The axes of an input or output: objects in format 0.5, letters in 0.4."""
+    return list(tensor.get("axes") or [])
+
+
+def _kind_of_output(manifest: Dict[str, Any]) -> str:
+    """What a model returns, as far as its description says it: ``"labels"`` (one
+    number for each object), ``"maps"`` (values for each pixel, for example a
+    probability or a restored image) or ``"unknown"``."""
+    outputs = [o for o in manifest.get("outputs") or [] if isinstance(o, dict)]
+    steps = " ".join(
+        str(op.get("id") or op.get("name")) if isinstance(op, dict) else str(op)
+        for o in outputs
+        for op in o.get("postprocessing") or []
+    )
+    if "cellpose_flow_dynamics" in steps or "stardist_postprocessing" in steps:
+        return "labels"
+    names = [str(o.get("id") or o.get("name") or "").lower() for o in outputs]
+    if len(names) == 1:
+        if re.search(r"(^|_)labels$", names[0]):
+            return "labels"
+        # Some call the raw values of a network "masks". Those have channels.
+        axes = [a.get("type") if isinstance(a, dict) else a for a in _axes(outputs[0])]
+        if names[0] == "masks" and axes and not {"c", "channel"} & set(axes):
+            return "labels"
+    if not names or any(re.search(r"label|mask", name) for name in names):
+        return "unknown"
+    for o in outputs:
+        kinds = [a.get("type") if isinstance(a, dict) else a for a in _axes(o)]
+        data = o.get("data") if isinstance(o.get("data"), dict) else {}
+        kind = str(o.get("data_type") or data.get("type") or "float32")
+        binary = "binarize" in steps
+        if sum(k in ("space", "x", "y", "z") for k in kinds) < 2:
+            return "unknown"
+        if not (kind.startswith("float") or binary):
+            return "unknown"  # whole numbers may be labels, or may not
+    return "maps"
+
+
+def _declared_inputs(model_rdf: Dict[str, Any], arrays: Dict[str, "np.ndarray"]):
+    """The name, the shape and the declared axes of every array that can be
+    matched to an input of the model. The others are left alone."""
+    inputs = model_rdf.get("inputs")
+    if not isinstance(inputs, list) or not inputs:
+        return
+
+    # One unnamed array against a single-input model is the common case; match
+    # by position. Anything else matches by the input's declared id/name, and a
+    # key this cannot place is left alone.
+    def _spec_for(key: str) -> Optional[Dict[str, Any]]:
+        if len(inputs) == 1 and (len(arrays) == 1 or key == SINGLE_INPUT_KEY):
+            return inputs[0] if isinstance(inputs[0], dict) else None
+        for spec in inputs:
+            if not isinstance(spec, dict):
+                continue
+            if key in (spec.get("id"), spec.get("name")):
+                return spec
+        return None
+
+    for key, array in arrays.items():
+        shape, spec = getattr(array, "shape", None), _spec_for(key)
+        declared = _declared_axis_sizes(spec) if spec and shape is not None else None
+        if declared is not None:
+            yield spec.get("id") or spec.get("name") or key, shape, declared
+
+
+def _missing_channels_error(
+    model_rdf: Dict[str, Any], arrays: Dict[str, "np.ndarray"]
+) -> Optional[str]:
+    """Refuse an image that has no axis as long as the model has channels.
+
+    bioimageio.core looks for the declared axes in every order, and adds missing
+    ones of length 1. So an image fails for its channels, whatever its order and
+    however it is cut into blocks, if there are several and none of its axes has
+    that length. With one channel, (1, 3, y, x) is taken as three images."""
+    for label, shape, declared in _declared_inputs(model_rdf, arrays):
+        for axis in declared:
+            if axis["id"] not in ("c", "channel") or axis.get("fixed", 1) == 1:
+                continue
+            if int(axis["fixed"]) not in [int(n) for n in shape]:
+                return (
+                    f"Input {label!r} has no axis with the {axis['fixed']} channels "
+                    f"that the model declares." + _how_to_correct(shape, declared)
+                )
+    return None
+
+
 def _input_fit_error(
     model_rdf: Dict[str, Any], arrays: Dict[str, "np.ndarray"]
 ) -> Optional[str]:
@@ -417,36 +639,7 @@ def _input_fit_error(
     work the model would in fact have accepted, which is strictly worse than the
     slow failure it replaces. The only refusals are ones this can show.
     """
-    inputs = model_rdf.get("inputs")
-    if not isinstance(inputs, list) or not inputs:
-        return None
-
-    # One unnamed array against a single-input model is the common case; match
-    # by position. Anything else matches by the input's declared id/name, and a
-    # key this cannot place is left alone.
-    def _spec_for(key: str, index: int) -> Optional[Dict[str, Any]]:
-        if len(inputs) == 1 and (len(arrays) == 1 or key == SINGLE_INPUT_KEY):
-            return inputs[0] if isinstance(inputs[0], dict) else None
-        for spec in inputs:
-            if not isinstance(spec, dict):
-                continue
-            if key in (spec.get("id"), spec.get("name")):
-                return spec
-        return None
-
-    for index, (key, array) in enumerate(arrays.items()):
-        shape = getattr(array, "shape", None)
-        if shape is None:
-            continue
-        spec = _spec_for(key, index)
-        if spec is None:
-            continue
-        declared = _declared_axis_sizes(spec)
-        if declared is None:
-            continue
-
-        label = spec.get("id") or spec.get("name") or key
-
+    for label, shape, declared in _declared_inputs(model_rdf, arrays):
         if len(shape) != len(declared):
             axis_ids = ",".join(str(a["id"]) for a in declared)
             return (
@@ -454,39 +647,14 @@ def _input_fit_error(
                 f"model declares {len(declared)} ({axis_ids}). Reshape the array "
                 f"to {len(declared)} axes before submitting — a singleton batch "
                 f"or channel axis is usually what is missing."
-            )
+            ) + _how_to_correct(shape, declared)
 
         for extent, axis in zip(shape, declared):
-            if axis.get("any"):
+            if axis.get("named"):  # see _missing_channels_error
                 continue
-            if "fixed" in axis:
-                # A fixed SPACE axis is only a problem when the input is too
-                # SMALL: core tiles a LARGER one correctly, which is why
-                # runtime.py's fixed-extent branch refuses only `too_small`.
-                # Round-1 review: refusing any mismatch here would reject every
-                # Cellpose-SAM image over 256 px — a regression that already has
-                # an arm named after it in test_halo_skip_path.py. Whether a
-                # larger input is nonetheless unreturnable is the OUTPUT's
-                # question, and is the output-representability check's, not
-                # this one's.
-                if axis.get("space") and int(extent) > int(axis["fixed"]):
-                    continue
-                if int(extent) != int(axis["fixed"]):
-                    return (
-                        f"Input {label!r} axis {axis['id']!r} is {int(extent)}, but "
-                        f"the model declares a fixed {int(axis['fixed'])}. Valid "
-                        f"size: {int(axis['fixed'])}."
-                    )
-                continue
-            lo, step = int(axis["min"]), int(axis["step"])
-            if int(extent) < lo or (int(extent) - lo) % step != 0:
-                options = _nearest_valid_sizes(lo, step, int(extent))
-                nearest = " or ".join(str(o) for o in options)
-                return (
-                    f"Input {label!r} axis {axis['id']!r} is {int(extent)}, which is "
-                    f"not on the model's grid (min {lo}, step {step}). Nearest "
-                    f"valid size: {nearest}."
-                )
+            problem = _axis_problem(int(extent), axis, label)
+            if problem:
+                return problem + _how_to_correct(shape, declared)
     return None
 
 
@@ -1785,6 +1953,7 @@ class EntryDeployment:
             "submitted_at": job["started_at"],
             "completed_at": job["completed_at"],
             "result": job["result"],
+            "error": _error_of(job),
             "stages": self._stage_timeline(job),
         }
 
@@ -2133,6 +2302,7 @@ class EntryDeployment:
             "submitted_at": job["started_at"],
             "completed_at": job["completed_at"],
             "result": job["result"],
+            "error": _error_of(job),
             "stages": self._stage_timeline(job),
         }
         # TOP LEVEL, and only when something actually WAS skipped.
@@ -2641,7 +2811,10 @@ class EntryDeployment:
     # ``_prebuild_conda_envs``: EntryDeployment prepares artifacts on the shared
     # PVC-backed HOME, the RuntimeDeployment subprocess consumes them.
     _HF_WEIGHTS_DIRNAME = ".hf_weights"
+    # For one model, all such files together. The published ones name one file of
+    # at most 1.2 GB.
     _LARGEST_DOWNLOAD = 20 * 1024**3
+    _MOST_DOWNLOADS = 100
 
     @staticmethod
     def _sha256_file(path: Path) -> str:
@@ -2654,19 +2827,61 @@ class EntryDeployment:
         return h.hexdigest()
 
     @staticmethod
-    async def _refuse_inner_address(url: "httpx.URL") -> None:
-        """Only https, and only a public address. The description of a model is
-        its author's text, and this process stands inside the server's network."""
+    async def _public_addresses(url: "httpx.URL") -> List[str]:
+        """The numbers behind the name in ``url``. Only https, and only a public
+        address: the description of a model is its author's text, and this process
+        stands inside the server's network."""
         if url.scheme != "https":
             raise ValueError("only https addresses are fetched")
         found = await asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443)
-        for *_, address in found:
-            ip = ipaddress.ip_address(address[0].partition("%")[0])
-            if not (getattr(ip, "ipv4_mapped", None) or ip).is_global:
+        numbers = [address[0] for *_, address in found]
+        for number in numbers:
+            ip = ipaddress.ip_address(number.partition("%")[0])
+            if ip.version == 6:
+                if ip in ipaddress.ip_network("64:ff9b::/96"):  # a NAT64 gateway
+                    ip = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+                else:
+                    ip = ip.ipv4_mapped or ip
+            if not ip.is_global:
                 raise ValueError("this is not a public address")
+        return list(dict.fromkeys(numbers))
 
-    async def _stream_download(self, url: str, dest: Path) -> None:
-        """Stream a (potentially multi-GB) file to ``dest`` off the loop.
+    async def _ask(
+        self, client: "httpx.AsyncClient", url: "httpx.URL", headers: Dict[str, str]
+    ) -> "httpx.Response":
+        """Ask the address that was checked. With the name, the connection would
+        look it up again, and its owner could answer with an inner one then. The
+        server still gets the name, and its certificate has to be for it."""
+        from urllib.request import getproxies, proxy_bypass
+
+        proxies = getproxies()
+        if (proxies.get("https") or proxies.get("all")) and not proxy_bypass(url.host):
+            raise ValueError(
+                "this server reaches the internet only through a proxy, which would "
+                "look the name up again. Put the file into the model itself"
+            )
+        problem: Exception = ValueError("the name has no address")
+        for number in await self._public_addresses(url):
+            request = client.build_request(
+                "GET",
+                url.copy_with(host=number),
+                headers={**headers, "Host": url.netloc.decode()},
+                extensions={"sni_hostname": url.raw_host.decode()},
+            )
+            try:
+                return await client.send(request, stream=True)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                problem = e
+        raise problem
+
+    def _too_large(self) -> str:
+        most = self._LARGEST_DOWNLOAD
+        most = f"{most / 1024**3:.0f} GB" if most >= 1024**3 else f"{most} bytes"
+        return f"the files this model names by address have more than {most} together"
+
+    async def _stream_download(self, url: str, dest: Path, left: int) -> None:
+        """Stream a (potentially multi-GB) file to ``dest`` off the loop, unless it
+        has more than ``left`` bytes.
 
         Never holds the whole body in memory — chunks are written through
         ``aiofiles`` so the event loop stays responsive during the download.
@@ -2674,33 +2889,45 @@ class EntryDeployment:
         import aiofiles
 
         token = os.getenv("HF_READ_TOKEN")
-        timeout = httpx.Timeout(60.0, read=300.0)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        timeout = httpx.Timeout(60.0, connect=20.0, read=300.0)
+        # With a transport of its own, the client uses no proxy.
+        async with httpx.AsyncClient(
+            timeout=timeout, transport=httpx.AsyncHTTPTransport()
+        ) as client:
             next_url = httpx.URL(url)
             for _ in range(10):
-                await self._refuse_inner_address(next_url)
                 headers = {}
                 if token and next_url.host == "huggingface.co":
                     headers["Authorization"] = f"Bearer {token}"
-                async with client.stream("GET", next_url, headers=headers) as resp:
+                resp = await self._ask(client, next_url, headers)
+                try:
                     if resp.is_redirect:
                         next_url = next_url.join(resp.headers["location"])
                         continue
                     resp.raise_for_status()
-                    left = self._LARGEST_DOWNLOAD
+                    if int(resp.headers.get("content-length", 0)) > left:
+                        raise ValueError(self._too_large())
                     async with aiofiles.open(dest, "wb") as f:
                         async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
                             left -= len(chunk)
                             if left < 0:
-                                raise ValueError("the file is larger than 20 GB")
+                                raise ValueError(self._too_large())
                             await f.write(chunk)
                     return
+                finally:
+                    await resp.aclose()
             raise ValueError("too many redirects")
 
     async def _ensure_file(
-        self, url: str, local_path: Path, expected_sha: Optional[str], model_id: str
-    ) -> None:
-        """``url`` at ``local_path``, with the sha256 that the description gives."""
+        self,
+        url: str,
+        local_path: Path,
+        expected_sha: Optional[str],
+        model_id: str,
+        left: int,
+    ) -> int:
+        """``url`` at ``local_path``, with the sha256 that the description gives and
+        at most ``left`` bytes. Returns its size."""
         if await asyncio.to_thread(local_path.exists):
             if (
                 not expected_sha
@@ -2708,7 +2935,7 @@ class EntryDeployment:
                 == expected_sha
             ):
                 logger.info(f"✅ Reusing {local_path.name} for '{model_id}'")
-                return
+                return local_path.stat().st_size
             await asyncio.to_thread(local_path.unlink, True)
 
         await asyncio.to_thread(
@@ -2718,7 +2945,7 @@ class EntryDeployment:
         host = httpx.URL(url).host
         logger.info(f"📥 Downloading {local_path.name} for '{model_id}' from {host}")
         try:
-            await asyncio.wait_for(self._stream_download(url, tmp), 3600)
+            await asyncio.wait_for(self._stream_download(url, tmp, left), 3600)
             if expected_sha:
                 actual = await asyncio.to_thread(self._sha256_file, tmp)
                 if actual != expected_sha:
@@ -2726,6 +2953,7 @@ class EntryDeployment:
                         f"its sha256 is {actual}, the description says {expected_sha}"
                     )
             await asyncio.to_thread(tmp.rename, local_path)
+            return local_path.stat().st_size
         except Exception as e:
             why = str(e) or type(e).__name__
             if isinstance(e, httpx.HTTPStatusError):
@@ -2764,6 +2992,21 @@ class EntryDeployment:
                     found.append((names, i, None))
         return found
 
+    @staticmethod
+    def _remove_files_not_in(folder: Path, names: Set[str]) -> None:
+        """An update of a model keeps the folder, so without this the files of all
+        its versions would add up. An unfinished file may belong to another
+        replica that fetches it now; that takes an hour at most."""
+        for file in folder.glob("*") if folder.is_dir() else ():
+            with contextlib.suppress(FileNotFoundError):
+                unfinished = file.name.endswith(".partial")
+                if unfinished and time.time() - file.stat().st_mtime < 7200:
+                    continue
+                if file.is_dir() and not file.is_symlink():
+                    shutil.rmtree(file, ignore_errors=True)
+                elif file.name not in names:
+                    file.unlink()
+
     async def _localize_files(self, package, model_id: str) -> None:
         """Fetch the files that the cached RDF names by address, and point it at
         the copies (see the section comment above). Raises when one is missing.
@@ -2785,24 +3028,49 @@ class EntryDeployment:
         if not isinstance(rdf, dict):
             return
 
-        names: Dict[str, str] = {}  # of the file: its address
         places = self._files_elsewhere(rdf)
-        for container, key, sha256 in places:
+        if not places:
+            return
+        folder = package.package_path / self._HF_WEIGHTS_DIRNAME
+        names: Dict[str, str] = {}  # of an address: the file
+        for container, key, _ in places:
             url = container[key]
             name = url.split("?")[0].split("#")[0].rstrip("/").rsplit("/", 1)[-1]
             name = re.sub(r"[^\w.\-]", "_", name).lstrip(".") or "file"
-            if names.setdefault(name, url) != url:  # two files of the same name
-                name = f"{len(names)}-{name}"
-                names[name] = url
-            local_path = package.package_path / self._HF_WEIGHTS_DIRNAME / name
-            await self._ensure_file(url, local_path, sha256, model_id)
-            container[key] = f"{self._HF_WEIGHTS_DIRNAME}/{name}"
+            name = re.sub(r"\.partial$", "_partial", name)  # ours, while fetching
+            if url not in names:
+                while name in names.values():  # two files may have the same name
+                    name = f"{len(names)}-{name}"
+                names[url] = name
+        if len(names) > self._MOST_DOWNLOADS:
+            raise RuntimeError(
+                f"Model '{model_id}' names {len(names)} files by address, and at most "
+                f"{self._MOST_DOWNLOADS} are fetched. Put them into the model itself."
+            )
+        await asyncio.to_thread(self._remove_files_not_in, folder, set(names.values()))
+        # What is there already counts first: the author chooses the order.
+        sizes = await asyncio.to_thread(
+            lambda: {
+                name: (folder / name).stat().st_size
+                for name in names.values()
+                if (folder / name).exists()
+            }
+        )
+        for container, key, sha256 in places:
+            url = container[key]
+            path = folder / names[url]
+            others = sum(size for name, size in sizes.items() if name != path.name)
+            left = self._LARGEST_DOWNLOAD - others
+            if left < 0:
+                raise RuntimeError(f"Model '{model_id}': {self._too_large()}.")
+            size = await self._ensure_file(url, path, sha256, model_id, left)
+            sizes[path.name] = size
+            container[key] = f"{self._HF_WEIGHTS_DIRNAME}/{path.name}"
 
-        if places:
-            rewritten = await asyncio.to_thread(yaml.safe_dump, rdf, sort_keys=False)
-            async with aiofiles.open(rdf_path, "w") as f:
-                await f.write(rewritten)
-            logger.info(f"📥 {len(places)} file(s) of '{model_id}' are local now.")
+        rewritten = await asyncio.to_thread(yaml.safe_dump, rdf, sort_keys=False)
+        async with aiofiles.open(rdf_path, "w") as f:
+            await f.write(rewritten)
+        logger.info(f"📥 {len(names)} file(s) of '{model_id}' are local now.")
 
     async def _get_download_url(self, file_path: str) -> str:
         # Temporary S3 file path — resolve to a presigned download URL
@@ -3235,10 +3503,13 @@ class EntryDeployment:
         self,
         keywords: Optional[List[str]] = Field(
             None,
-            description="List of keywords to filter models by (e.g., ['cell', 'nuclei', 'segmentation']",
+            description="Keywords a model must ALL match, e.g. ['nuclei', 'fluorescence']. Every "
+            "further keyword narrows the result, and an empty list means that no model matched all "
+            "of them. Use one or two single words; try synonyms ('nuclei', 'nucleus') in separate calls.",
         ),
         limit: Optional[int] = Field(
-            10, description="Maximum number of models to return in the search results"
+            10,
+            description="Largest number of models to return. Use e.g. 200 to see all matches.",
         ),
         ignore_checks: Optional[bool] = Field(
             False,
@@ -3248,16 +3519,23 @@ class EntryDeployment:
         """
         Search for models in the bioimage.io collection.
 
-        Returns a list of model identifiers with their descriptions that match the search query.
+        Returns a list of ``{model_id, name, description, tags, output,
+        gpu_memory, fits_here, fits_here_reason}``. The order is not a ranking by
+        quality or by fit to your images. ``description`` is the author's one line,
+        and several models share the same one; ``name`` and ``tags`` tell them
+        apart. ``output`` is ``"labels"`` (one number for each object), ``"maps"``
+        (values for each pixel, for example a probability or a restored image) or
+        ``"unknown"``, as far as the model's description says it.
+        ``get_model_rdf(model_id)`` gives the input axes; read it before ``infer``.
 
         Results span every Cellpose generation, and all of them are served by
         THIS runner: the Cellpose-4 family (Cellpose-SAM, Cellpose-DINO) in the
         default environment, and Cellpose models older than Cellpose 4 in a
-        second venv built from ``requirements-cellpose3.txt``. Pass any id
-        listed here straight to ``infer`` — there is no separate service to
-        query and no second step.
+        second venv built from ``requirements-cellpose3.txt``. Any id
+        returned here works with ``infer`` of this service, except that
+        ``ignore_checks=True`` adds models that failed the check.
 
-        Each result also carries two GPU-memory fields, both advisory:
+        The GPU-memory fields are advisory:
 
         ``gpu_memory``
             What the model's last test measured, or ``None`` if it has not
@@ -3265,9 +3543,10 @@ class EntryDeployment:
             not "needs nothing". Shape: ``mode`` (``"cuda"`` or ``"cpu"``),
             ``peak_mb`` (null on a CPU-only run — never 0), ``device_name``,
             ``device_total_mb``, ``measured_at``, ``framework``, ``method``,
-            ``sample_interval_ms`` and ``exclusive``. ``peak_mb`` is a LOWER
-            BOUND: it is sampled every ``sample_interval_ms`` and a shorter
-            spike is invisible. It measures the model running its OWN declared
+            ``sample_interval_ms``, ``exclusive`` and ``upper_bound``. ``peak_mb``
+            includes anything else that used the GPU during the test
+            (``upper_bound: true``), and misses a spike shorter than
+            ``sample_interval_ms``. It measures the model running its OWN declared
             test input, so it answers "can this model load and run its test
             case here", not "can it run MY image".
 
@@ -3276,7 +3555,8 @@ class EntryDeployment:
             peak fits the largest SINGLE GPU on the worker serving this call
             (never the cluster total: a model runs on one device). Unknown
             covers an unmeasured model, a CPU-only measurement, and a worker
-            whose free memory could not be read.
+            whose free memory could not be read. ``fits_here_reason`` says which,
+            in words.
 
         Nothing is ever hidden on these grounds. A model that does not fit is
         flagged and still returned, because a removed row carries no reason.
@@ -3338,7 +3618,7 @@ class EntryDeployment:
                 parent_id=collection_id,
                 filters={"type": "model"},
                 keywords=keywords,
-                limit=limit,
+                limit=1000,  # ``limit`` counts what is returned, see below
                 stage=False,
             )
 
@@ -3361,11 +3641,16 @@ class EntryDeployment:
                 alias = artifact["alias"]
                 if not ignore_checks and alias not in runnable_models:
                     continue
+                if limit is not None and len(models) >= limit:
+                    break
                 gpu_memory = (report_manifests.get(alias) or {}).get("gpu_memory")
                 models.append(
                     {
                         "model_id": alias,
+                        "name": manifest.get("name", ""),
                         "description": manifest.get("description", ""),
+                        "tags": list(manifest.get("tags") or []),
+                        "output": _kind_of_output(manifest),
                         "gpu_memory": (
                             gpu_memory if isinstance(gpu_memory, dict) else None
                         ),
@@ -3397,6 +3682,12 @@ class EntryDeployment:
     ) -> Dict[str, Union[str, int, float, List, Dict]]:
         """
         Retrieve the Resource Description Framework (RDF) metadata for a bioimage.io model.
+
+        Read it before ``infer``. ``inputs[].axes`` gives the axis order, and the
+        allowed sizes: an integer ``size`` is fixed, ``{min, step}`` allows
+        min + n*step. In format 0.4, ``axes`` is a string such as ``"bcyx"`` and the
+        sizes are in ``shape``. ``outputs[]`` gives the output channels and the
+        postprocessing, which tell whether the model returns labels or maps.
 
         Returns:
             Dictionary containing the complete RDF metadata structure with nested
@@ -3727,10 +4018,9 @@ class EntryDeployment:
                 logger.error(
                     f"❌ Test run {job['job_id']} for '{model_id}' failed: {exc}"
                 )
-                # Failure surfaces via ``result = {"error": ...}`` so the
-                # progress dict shape stays uniform across success and
-                # failure (no separate ``error`` field).
-                self._update_test_job(job, state="failed", result={"error": str(exc)})
+                # The status answer repeats it in ``error``, see ``_error_of``.
+                error = {"error": _cause_of(exc)}
+                self._update_test_job(job, state="failed", result=error)
 
         job["_task"] = asyncio.create_task(_bg_execute())
         return job["job_id"]
@@ -4548,6 +4838,7 @@ class EntryDeployment:
               "completed_at":   float | None, # ts when finished, None until then
               "result":         dict | None,  # test report on success,
                                               # {"error": str} on failure
+              "error":          str | None,   # the same error, or None
               "stages": {                     # per-stage timeline + queue position
                 "model_download": {"start": float|None, "end": float|None},
                 "env_setup": {"start": float|None, "end": float|None,
@@ -4568,6 +4859,11 @@ class EntryDeployment:
         """
         job = self._test_jobs.get(test_run_id)
         if job is None:
+            if test_run_id.startswith("ij-"):
+                raise KeyError(
+                    f"{test_run_id!r} is the id of an inference. Use "
+                    f"get_infer_status(request_id={test_run_id!r})."
+                )
             raise KeyError(
                 f"Unknown test_run_id {test_run_id!r}. Runs live in-memory per "
                 f"Entry replica and expire 24 hours after completion. Start a "
@@ -4611,8 +4907,9 @@ class EntryDeployment:
         job = registry.get(request_id)
         if job is None:
             raise KeyError(
-                f"Unknown request_id {request_id!r}. Requests live in-memory per "
-                f"Entry replica and expire after completion. Start a fresh run."
+                f"Unknown request_id {request_id!r}. An inference is kept for "
+                f"{self._INFER_JOBS_TTL_SEC // 60} minutes after completion, a test "
+                f"for 24 hours or until the service restarts."
             )
 
         if job["state"] in ("completed", "failed", "cancelled"):
@@ -4647,7 +4944,7 @@ class EntryDeployment:
         self,
         file_type: SUPPORTED_FILES_TYPES = Field(
             ...,
-            description='File type for the upload. Supported types: ".npy" (NumPy array), ".png" (PNG image), ".tiff"/".tif" (TIFF image), ",jpeg"/".jpg" (JPEG image)',
+            description='File type for the upload. Supported types: ".npy" (NumPy array), ".png" (PNG image), ".tiff"/".tif" (TIFF image), ".jpeg"/".jpg" (JPEG image)',
         ),
     ) -> Dict[str, str]:
         """
@@ -4670,7 +4967,10 @@ class EntryDeployment:
             iio.imwrite(buf, image, extension=".png")
             async with httpx.AsyncClient() as client:
                 await client.put(result["upload_url"], content=buf.getvalue())
-            output = await model_runner_service.infer(model_id="...", inputs=result["file_path"])
+            request_id = await model_runner_service.infer(
+                model_id="...", inputs=result["file_path"]
+            )
+            # infer returns an id, not the output: poll get_infer_status(request_id)
         """
         if self._is_anonymous:
             raise RuntimeError(
@@ -5012,7 +5312,12 @@ class EntryDeployment:
             description="Input data as numpy array, dictionary mapping input names to arrays/strings, or a single string. "
             "Accepted string formats: a direct HTTP/HTTPS URL (fetched as-is) or a temporary file path returned by "
             "``get_upload_url`` (resolved via S3 storage). "
-            "Must match the model's input specification for shape and data type. "
+            "The array must have every axis the model declares, in the declared order, and an allowed size on each: "
+            "read ``inputs[].axes`` (and ``shape``) of ``get_model_rdf`` first. No axis is added and nothing is resized, so a "
+            "2-D image usually needs a batch and a channel axis. The order differs between models: (batch, channel, y, x) "
+            "for many, (batch, y, x, channel) for StarDist. Pad the image to an allowed size and crop the output back. "
+            "Models with a cellpose_* postprocessing step tile a larger image themselves, so send it whole. "
+            "The model's declared preprocessing is applied here, so do not repeat it. "
             "For single-input models, provide a np.ndarray or a string. "
             "For multi-input models, provide a dict with input names as keys; each value may be a np.ndarray or a string.",
         ),
@@ -5065,41 +5370,32 @@ class EntryDeployment:
         """
         Submit an inference request and return a ``request_id`` immediately.
 
-        Every Cellpose generation runs here. Cellpose-4 (Cellpose-SAM /
-        Cellpose-DINO) models run in this runner's default environment.
-        Cellpose models older than Cellpose 4 — the aliases in
-        ``CELLPOSE3_MODELS`` — run in a second venv built from
-        ``requirements-cellpose3.txt``, because the default runtime ships
-        Cellpose 4, whose API those architectures do not survive. The choice is
-        automatic and per model id (``_python_env_for``); callers pass the same
-        arguments either way and need no separate service.
+        The return value is the id, a string such as ``"ij-…"``, and never the
+        output. Poll ``get_infer_status(request_id)`` until ``state`` is
+        ``completed``, ``failed`` or ``cancelled``. On ``completed``, ``result`` is
+        ``{output_key: array or download URL}``; on ``failed`` it is
+        ``{"error": message}``. Submit one request per image; several may be
+        submitted before the first has finished.
 
-        The call resolves URL / S3-path inputs to numpy arrays, spills
-        them to disk under ``$HOME/.model-runner-inference/<request_id>/input/``
-        so large images don't sit in RAM during the queue+download
-        wait, then schedules the model download + GPU work as a
-        background job and returns::
+        The output is what the model's RDF declares, and that is not always a
+        label mask. Some models return labels, 0 for background: their output is
+        named ``labels`` or ``masks``, or declares ``cellpose_flow_dynamics``.
+        Others return probability, boundary, distance or flow maps, and the caller
+        turns those into objects; ``get_model_documentation`` often says how.
 
-            "ij-…"  # the returned request_id
+        Every Cellpose generation runs here, with the same arguments. Models
+        older than Cellpose 4 run in a second environment, built from
+        ``requirements-cellpose3.txt`` and chosen automatically by model id.
 
-        Poll ``get_infer_status(request_id)`` for the shared
-        progress dict::
-
-            {"state": "queued", "submitted_at": 1735689590.0,
-             "completed_at": None, "result": None, "stages": {...}}
-
-        Once ``result`` is populated, the outputs are read off disk on
-        that first poll; subsequent polls return the cached result.
-        Requests are held for 1 hour after completion, then swept —
-        including across a replica replacement, so scaling the app to
-        zero between submit and collect does not lose the result.
+        A request is kept for 1 hour after completion, also across a restart of
+        the service.
 
         **How array outputs come back depends on their size.** A result that
-        fits in ONE RPC message is returned INLINE as ``{output_key: np.ndarray}``
-        -- unchanged behaviour. A larger one is returned as
+        fits in ONE RPC message is returned INLINE as ``{output_key: np.ndarray}``.
+        That is about one 256x256 float32 plane. A larger one is returned as
         ``{output_key: presigned download URL}``, because an inline result that
         large does not come back over the RPC transport at all. The size is the
-        result's real msgpack encoding, not a guess, and it is measured against
+        result's real msgpack encoding, measured against
         hypha_rpc's whole-message limit of 263,168 bytes less the frame the
         transport wraps around it.
 
@@ -5192,6 +5488,11 @@ class EntryDeployment:
             # without this, a Cellpose-DINO image of 1000x1000 - tiled at 384
             # today - was refused with "Nearest valid size: 496 or 512".
             fit_error = _input_fit_error(model_rdf, inputs)
+        else:
+            fit_error = None
+        if isinstance(model_rdf, dict):
+            # No kind of run can make up channels that were not sent.
+            fit_error = fit_error or _missing_channels_error(model_rdf, inputs)
             if fit_error:
                 logger.info(
                     f"⛔ Refusing inference for '{model_id}' before queueing: "
@@ -5462,7 +5763,6 @@ class EntryDeployment:
         * → ``failed`` on any exception; the on-disk request dir is
           cleaned up so we don't leak files.
         """
-        from ray.exceptions import RayTaskError
 
         request_id = job["job_id"]
         # Captured as the package becomes known so the ``except`` below can key
@@ -5517,12 +5817,6 @@ class EntryDeployment:
             await self._persist_infer_job(job)
             logger.info(f"✅ Inference completed for request {request_id!r}.")
         except Exception as exc:
-            # Wrap RayTaskError so the caller sees a plain RuntimeError
-            # (matches the sync-path error surface of the previous API).
-            if isinstance(exc, RayTaskError):
-                exc = RuntimeError(
-                    f"Runtime call failed for request {request_id!r}: {exc}"
-                )
             logger.error(f"❌ Infer run {request_id!r} for '{model_id}' failed: {exc}")
             # Learn from this one, if there is anything to learn: a model that
             # declares its own environment and died on a missing dependency in
@@ -5547,7 +5841,9 @@ class EntryDeployment:
                     str(self._inference_dir / request_id),
                     ignore_errors=True,
                 )
-            self._update_infer_job(job, state="failed", result={"error": str(exc)})
+            self._update_infer_job(
+                job, state="failed", result={"error": _cause_of(exc)}
+            )
             # Re-creates the request dir holding nothing but ``job.json``,
             # so the caller still gets the error after a replica swap
             # instead of a bare "unknown request_id".
@@ -5744,6 +6040,7 @@ class EntryDeployment:
               "completed_at":   float | None, # ts when finished, None until then
               "result":         dict | None,  # inference dict on success,
                                               # {"error": str} on failure
+              "error":          str | None,   # the same error, or None
               "stages": {                     # per-stage timeline + queue position
                 "model_download": {"start": float|None, "end": float|None},
                 "env_setup": {"start": None, "end": None,
@@ -5761,31 +6058,27 @@ class EntryDeployment:
               },
             }
 
+        Stop polling when ``state`` is ``completed``, ``failed`` or ``cancelled``.
+        The key is ``state``; there is no ``status`` key. After a failure or a
+        cancellation ``error`` is the message, and otherwise it is ``None``.
+        ``result`` is ``{"error": message}`` then, which has the form of an output.
+
         ``checks_skipped`` is **absent** on the normal path and is never nested
-        inside ``result``. ``infer`` pre-checks two things before queueing — that
-        the input FITS the model, and that the model can RETURN a result for an
-        input that size — and both read one RDF. That read fails OPEN by design:
-        a pre-check that refused on a guess would reject work the model would
-        have accepted. It is retried once (5.0 s then 1.5 s); only when BOTH
-        attempts fail is the job queued unchecked, and this key is then the
-        record of it.
+        inside ``result``. ``infer`` checks before queueing that the input fits
+        the model and that the model can return a result for an input of that
+        size. Both checks read the model's RDF. If it cannot be read, in two
+        attempts, the job is queued unchecked and this key records that.
 
-        **What its presence means for a caller:** the result was not verified
-        against the model's declared extents, so an output smaller than the input
-        is possible and will not have been flagged. Measured on a fixed-output
-        model at (1,1,768,768), an unchecked oversized input comes back silently
-        cropped to (1,2,256,256). Assert the returned shape when this key is
-        present.
+        **When it is present**, an output smaller than the input is possible and
+        is not flagged: an oversized input to a fixed-output model comes back
+        cropped, e.g. (1,1,768,768) as (1,2,256,256). Compare the returned shape
+        with the input's.
 
-        **What its absence means is narrower, and the difference matters:** the
-        RDF was READ. It is not a promise that both checks ran. Round-1 review
-        was right that the stronger sentence is false — each pre-check also
-        declines, quietly and by design, on shapes it cannot judge: ``input_fit``
-        is not run at all when the request routes through blocked prediction
-        (an explicit ``default_blocksize_parameter``, or a Cellpose model), and
-        the output check returns a pass for any model that does not have exactly
-        one input. Widening the key to cover those deliberate skips is a
-        separate decision, not this change.
+        **When it is absent**, the RDF was read. That does not promise that both
+        checks ran: the image size is not checked for blocked prediction (an
+        explicit ``default_blocksize_parameter``, or a Cellpose model; the channels
+        are), and the output check passes any model that does not have exactly one
+        input.
 
         On the FIRST poll after ``result`` becomes available the
         outputs are read off ``<request_id>/output/*.npy`` and cached.
@@ -5795,9 +6088,10 @@ class EntryDeployment:
         * **small enough to be sent in one RPC message** (its real msgpack
           encoding, plus the frame the transport adds, fits in 263,168 bytes)
           -- the arrays are
-          returned inline, as ``{output_key: np.ndarray}``. This is unchanged
-          behaviour and what the app's own frontend and the tutorial decode.
-        * **too large for one RPC message** -- ``{output_key: presigned download URL}``.
+          returned inline, as ``{output_key: np.ndarray}``.
+        * **too large for one RPC message** -- ``{output_key: presigned download URL}``,
+          one ``.npy`` file per output (HTTP GET, then ``np.load``). Most
+          microscopy images give a result of this kind.
           Not a preference: an inline result that large does not come back over
           the RPC transport at all. Measured through this method, an RPC
           response of 262,467 bytes returns in 0.04 s and one of 263,486 bytes
@@ -5822,6 +6116,11 @@ class EntryDeployment:
         """
         job = self._infer_jobs.get(request_id)
         if job is None:
+            if request_id.startswith("tj-"):
+                raise KeyError(
+                    f"{request_id!r} is the id of a test. Use "
+                    f"get_test_status(test_run_id={request_id!r})."
+                )
             raise KeyError(
                 f"Unknown request_id {request_id!r}. Requests expire "
                 f"{self._INFER_JOBS_TTL_SEC // 60} minutes after completion. "
