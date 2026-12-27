@@ -273,6 +273,9 @@ class TrainerSpec:
     #: Training parameter -> generate kwarg, applied when serving a session, so
     #: live masks match what the exported package does.
     session_generate_kwargs: Mapping[str, str] = field(default_factory=dict)
+    #: The keys of ``infer``'s ``postprocessing`` this trainer uses. Built-ins
+    #: only: an external trainer gets the dict as the caller sent it.
+    postprocessing_keys: Tuple[str, ...] = ()
     #: Books a whole local GPU (composed runtime). External trainers do not.
     local_gpu: bool = False
     #: External trainers only.
@@ -366,6 +369,7 @@ CELLPOSE = TrainerSpec(
     checkpoint_relpath="models/model",
     serve_session_model_type=True,
     session_generate_kwargs={"diam_mean": "diameter"},
+    postprocessing_keys=("flow_threshold", "cellprob_threshold", "niter"),
     local_gpu=True,
 )
 

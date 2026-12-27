@@ -365,6 +365,44 @@ def _spec_for(app, model_type: Optional[str]) -> "trainers.TrainerSpec":
     return _trainer_registry(app).for_model_type(model_type).spec
 
 
+def _take_postprocessing(spec, postprocessing, generate_kwargs) -> Optional[str]:
+    """Put the part of *postprocessing* that *spec*'s trainer uses into
+    *generate_kwargs*; return what to tell the caller about the rest, or None.
+
+    A key without an effect must not pass in silence: the caller would take the
+    masks for the result of a setting that was never applied.
+    """
+    if not postprocessing:
+        return None
+    if not spec.builtin:
+        generate_kwargs["postprocessing"] = postprocessing
+        return None
+    known = spec.postprocessing_keys
+    used = {k: v for k, v in postprocessing.items() if k in known}
+    if used:
+        generate_kwargs["postprocessing"] = used
+    unknown = [k for k in postprocessing if k not in known]
+    if not unknown:
+        return None
+    if not known:
+        return (
+            f"postprocessing had no effect: the '{spec.name}' models do not use it. "
+            "The smallest object size is the separate parameter min_size."
+        )
+    return (
+        f"postprocessing: {', '.join(repr(k) for k in unknown)} had no effect. "
+        f"The keys are {', '.join(known)}, at the top level of the dict. "
+        "The smallest object size is the separate parameter min_size."
+    )
+
+
+def _with_warning(results, warning: Optional[str]):
+    """*results* with ``warning`` beside each ``output``, if there is one."""
+    if warning is None:
+        return results
+    return [{**item, "warning": warning} for item in results]
+
+
 def _prepared_extras(data: Dict[str, Any]) -> Dict[str, Any]:
     """The keys of a ``prepare_data`` return beyond the five the app always
     records, for the run record. Only JSON values: the record is JSON, and a
@@ -1463,30 +1501,19 @@ class EntryApp:
     ) -> Dict[str, str]:
         """Presigned S3 PUT URL for staging an input image or embedding.
 
-        TWO THINGS EXPIRE AN HOUR AFTER THIS CALL, and the clock starts HERE
-        rather than when the PUT lands:
+        Returns ``{upload_url, file_path}``. PUT the file's bytes to
+        ``upload_url``, then pass ``file_path`` as an image, label or embedding
+        source.
 
-        * the OBJECT. ``ttl`` below is the storage service's deletion schedule --
-          it arranges for the staged file to be removed about an hour later.
-        * the URL. The signature has its own lifetime, ``expires_in``, which this
-          call does not pass and which defaults to the same hour. So the handout
-          is also an upload deadline.
-
-        An earlier version of this docstring said ``ttl`` was "not only a
-        signature lifetime" and that raising it "raises the window". Both were
-        wrong: ``ttl`` is ONLY the deletion schedule, and raising it alone widens
-        nothing a caller can use, because the signature still dies on the hour.
-        Widening the real window means raising ``expires_in`` as well -- on
-        ``get_file`` too, since ``preflight_training_dataset`` hands back download
-        URLs minted with its default.
-
-        The distinction is what costs time. Staging a dataset by minting many URLs
-        up front and uploading them in a long sequential loop spends the window on
-        the loop: the files staged first are near the end of their life when the
-        last one lands. Mint each URL next to its own upload, and anything that
-        stages and then WAITS -- a run queued behind another, a second evaluation
-        pass after a long training -- must re-stage first.
+        Both expire one hour after THIS CALL, not after the upload: the URL stops
+        accepting the upload, and the stored file is deleted at about that time.
+        Request each URL right before its own upload. Upload again before any later
+        use, e.g. for a second evaluation after a long training.
         """
+        # ``ttl`` is only the storage service's deletion schedule. The signature has
+        # its own lifetime, ``expires_in``, not passed here, which defaults to the
+        # same hour. Widening the window means raising both, on ``get_file`` too:
+        # ``preflight_training_dataset`` hands back URLs minted with its default.
         file_path = f"temp/{uuid.uuid4()}{file_type}"
         upload_url = await self._s3.put_file(file_path=file_path, ttl=3600)
         return {"upload_url": upload_url, "file_path": file_path}
@@ -1989,16 +2016,20 @@ class EntryApp:
         postprocessing: Optional[Dict[str, Any]] = Field(
             None,
             description="Cellpose-SAM mask-generation tuning (cpsam / cpdino only): a "
-            "dict of flow_threshold (default 0.4), cellprob_threshold (default 0.0) and "
-            "niter. Omit a key to keep its default. Lower cellprob_threshold to pick up "
-            "faint cells; raise flow_threshold to admit noisier masks. Ignored by the "
-            "micro-sam (vit_*) path.",
+            "flat dict of flow_threshold (default 0.4), cellprob_threshold (default 0.0) "
+            "and niter. Any other key has no effect, also the nested form "
+            "{'cellpose_flow_dynamics': {...}} that Model Runner takes, and the reply then "
+            "says so in 'warning'; the smallest object size is the separate parameter "
+            "min_size. Omit a key to keep its default. Lower cellprob_threshold to pick up "
+            "faint cells; raise flow_threshold to admit noisier masks. The micro-sam "
+            "(vit_*) models do not use it.",
         ),
     ) -> List[Dict[str, Any]]:
         """Automatic instance segmentation (μSAM AIS, or Cellpose when
         ``model_type`` is a cellpose type — cpsam / cpdino / cpdino-vitb — or a
         cellpose session/model). Returns a bare list, one
-        item per input, each ``{"output": <int32 [H,W] instance label mask>}``.
+        item per input, each ``{"output": <int32 [H,W] instance label mask>}``,
+        with a ``warning`` beside it when a setting had no effect.
         Pass ``input_arrays`` (images) OR ``embeddings`` (micro-sam only —
         precomputed, runs the AIS decoder without re-encoding). Pass ``model_id``
         to run an exported BioImage.IO package instead of a built-in/finetuned model.
@@ -2008,8 +2039,6 @@ class EntryApp:
         generate_kwargs: Dict[str, Any] = {}
         if min_size is not None:
             generate_kwargs["min_size"] = min_size
-        if postprocessing:
-            generate_kwargs["postprocessing"] = postprocessing
         if model_id is not None:
             if input_arrays is None:
                 raise ValueError(
@@ -2018,12 +2047,16 @@ class EntryApp:
             pkg = await self._fetch_model_package(model_id, model_token)
             await self._check_runtime_available(pkg["model_type"])
             images = [await self._resolve_image(src) for src in input_arrays]
-            return await self._runtime_for(pkg["model_type"]).evaluate(
+            warning = _take_postprocessing(
+                _spec_for(self, pkg["model_type"]), postprocessing, generate_kwargs
+            )
+            masks = await self._runtime_for(pkg["model_type"]).evaluate(
                 images=images,
                 model_type=pkg["model_type"],
                 checkpoint=pkg["weights_path"],
                 generate_kwargs=generate_kwargs,
             )
+            return _with_warning(masks, warning)
         if (input_arrays is None) == (embeddings is None):
             raise ValueError("Provide exactly one of 'input_arrays' or 'embeddings'.")
         # Before the checkpoint is looked up: an interactive-only session has
@@ -2049,12 +2082,18 @@ class EntryApp:
                 emb_model or model_type,
             )
             await self._check_runtime_available(emb_model or model_type)
-            return await trainer.auto_segment_from_embedding(
+            warning = _take_postprocessing(
+                _spec_for(self, emb_model or model_type),
+                postprocessing,
+                generate_kwargs,
+            )
+            masks = await trainer.auto_segment_from_embedding(
                 embeddings=embs,
                 model_type=emb_model or model_type,
                 generate_kwargs=generate_kwargs,
                 checkpoint=checkpoint,
             )
+            return _with_warning(masks, warning)
         # A fine-tuned session's trainer fixes what is served; otherwise route
         # by model_type. What the trainer serves a session AS is its spec's
         # answer, not a test on its name.
@@ -2081,12 +2120,16 @@ class EntryApp:
         )
         await self._check_runtime_available(served_type)
         images = [await self._resolve_image(src) for src in input_arrays]
-        return await self._runtime_for(served_type).evaluate(
+        warning = _take_postprocessing(
+            _spec_for(self, served_type), postprocessing, generate_kwargs
+        )
+        masks = await self._runtime_for(served_type).evaluate(
             images=images,
             model_type=served_type,
             generate_kwargs=generate_kwargs,
             checkpoint=checkpoint,
         )
+        return _with_warning(masks, warning)
 
     @bioengine.method
     async def compute_embedding(
@@ -2163,19 +2206,14 @@ class EntryApp:
         interactive annotation then come from one model: without it the embedding is
         fine-tuned and the decoder is the base model's, and the browser builds every
         mask from two models at once with nothing reporting it. Omitted, the base
-        decoder is returned exactly as before.
+        decoder is returned.
 
-        WHO MAY ASK IS A FUNCTION OF THE ARGUMENTS, which is why this method sits
-        in its own category in ``test_run_id_capability.py`` rather than in one of
-        the four fixed sets. With a ``session_id`` the answer is derived from that
-        run's fine-tuned weights, so only its owner or a workspace administrator
-        may have it. Without one the answer is the published base model, which is
-        what every caller could already fetch, and the classification is unchanged.
-
-        ``context=True`` is load-bearing: without it the proxy forwards no context,
-        the gate sees no identity, and it refuses everybody -- the safe direction,
-        but a silent outage. A test asserts the decorator.
+        With a ``session_id``, only the run's owner or a workspace administrator
+        may call this. Without one, anyone may.
         """
+        # Who may ask depends on the arguments, so this method has its own category
+        # in ``test_run_id_capability.py``. ``context=True`` is load-bearing: without
+        # it the gate sees no identity and refuses everybody. A test asserts it.
         # The trainer-interface feature gate REPLACES this method's own
         # micro-sam-only check, which refused the Cellpose model types by name
         # -- the same statement, narrowed to the trainers that existed when it
@@ -3549,7 +3587,7 @@ class EntryApp:
         patch_size: int = Field(
             512,
             ge=16,
-            description="micro-sam only: square training patch side (clamped to the smallest image).",
+            description="micro-sam only: square training patch side (at most the smallest training image).",
         ),
         diam_mean: float = Field(
             30.0,
@@ -3638,11 +3676,20 @@ class EntryApp:
         ),
         context=None,
     ) -> Dict[str, Any]:
-        """Start a μSAM fine-tuning session (AIS decoder) and return immediately
-        with the status incl. ``session_id``. Data prep runs on this CPU entry;
-        the training itself runs in a subprocess on a GPU runtime replica. Poll
-        ``get_training_status`` and, once ``checkpoint_available``, serve via
-        ``infer(session_id=...)``.
+        """Start fine-tuning a segmentation model on annotated images and return
+        immediately with the status incl. ``session_id``. ``model_type`` selects
+        the model: micro-sam (``vit_*``, AIS decoder), Cellpose-SAM (``cpsam``) or
+        Cellpose-DINO (``cpdino``, ``cpdino-vitb``).
+
+        ``train_images`` and ``train_labels`` are enough to start. Set
+        ``model_type`` too: the default, ``vit_l_lm``, needs a 24 GB GPU and is
+        refused where the GPU is smaller; ``get_training_capabilities`` lists what
+        this worker can train. ``preflight_training_dataset`` checks the image and
+        label pairs first.
+
+        Poll ``get_training_status`` and, once ``checkpoint_available``, run the
+        result with ``infer(session_id=...)`` of this service, or package it with
+        ``export_model``.
 
         Refused with ``TrainingDisabled`` on a serve-only deployment — one whose
         worker sets ``MODEL_FINETUNE_TRAINING=disabled`` or that was deployed with
@@ -4057,7 +4104,10 @@ class EntryApp:
         session_id: str = Field(..., description="Session id from start_training."),
     ) -> Dict[str, Any]:
         """Fine-tuning session status (PREPARING/QUEUED/TRAINING/COMPLETED/FAILED/
-        STOPPED), elapsed time, and whether the checkpoint is servable. QUEUED
+        STOPPED), elapsed time, and whether the checkpoint is servable. The last
+        three are final. An unknown ``session_id`` is not an error: it returns
+        status UNKNOWN, so end a polling loop on UNKNOWN too. ``message`` gives
+        the reason of a failure. QUEUED
         means every training slot is held by another fine-tuning (one slot by
         default; MODEL_FINETUNE_MAX_CONCURRENT_TRAINING raises it).
 
@@ -4871,21 +4921,13 @@ class EntryApp:
         A run with no recorded owner is administrator-only: it cannot be
         attributed to anybody, and guessing is worse than admitting that.
 
-        Refuses a session that does not exist, and creates nothing when it does
-        so. `write_status` below calls `mkdir(parents=True)`, which is how a real
-        session's directory comes into being on its first write -- so without
-        that check, stopping a run that never existed MANUFACTURES it, complete
-        with a status record that then appears in the run listing.
-
-        THE ORDER OF THE TWO IS LOAD-BEARING. The ownership gate runs FIRST, so a
-        caller who does not own the run is refused without learning whether it
-        exists; only a caller already entitled to act on it reaches the
-        existence check and can tell the two apart.
-
-        `context=True` is load-bearing too. Without it the proxy forwards no
-        context, the check sees no identity, and it then refuses EVERYBODY -- the
-        safe direction, but a silent outage, so a test asserts the decorator.
+        A session that does not exist is refused.
         """
+        # The existence check is needed because `write_status` below calls
+        # `mkdir(parents=True)`: without it, stopping a run that never existed would
+        # create it. The ownership gate runs FIRST, so a caller who does not own the
+        # run is refused without learning whether it exists. `context=True` is
+        # load-bearing: without it the check sees no identity and refuses everybody.
         import training
 
         training.require_caller_may_mutate(session_id, context)

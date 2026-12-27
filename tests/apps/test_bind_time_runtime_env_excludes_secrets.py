@@ -118,3 +118,31 @@ def test_the_prefix_the_split_keys_on_is_still_the_one_the_fix_documents() -> No
         "then key on something the worker never sets, and every secret would travel in the clear "
         "while the wiring assertions above still pass."
     )
+
+
+def test_the_token_of_the_proxy_is_no_argument_of_its_deployment():
+    """``build()`` stores it with the secrets of the app. An argument would be too
+    old for a replica that starts later."""
+    build = next(
+        node
+        for node in ast.walk(ast.parse(BUILDER.read_text()))
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "build"
+    )
+    assigned = {
+        ast.unparse(target): node.value
+        for node in ast.walk(build)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+    }
+    for arguments in ("proxy_args", "app_data", "metadata"):
+        names = {n.id for n in ast.walk(assigned[arguments]) if isinstance(n, ast.Name)}
+        assert "proxy_service_token" not in names, arguments
+    # And nothing puts it there afterwards: it is made once and stored once.
+    uses = [
+        n
+        for n in ast.walk(build)
+        if isinstance(n, ast.Name) and n.id == "proxy_service_token"
+    ]
+    assert len(uses) == 2
+    stored = assigned["replica_secret_env_vars[PROXY_TOKEN_KEY]"]
+    assert ast.unparse(stored) == "proxy_service_token"

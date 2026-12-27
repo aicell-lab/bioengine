@@ -35,6 +35,7 @@ every case reads the same on an image that has mamba and on one that does not.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -113,6 +114,32 @@ async def test_the_re_run_before_a_zero_score_uses_the_same_venv(tmp_path, monke
 
     assert len(harness.runtime.calls) == 2
     assert [c["python_env"] for c in harness.runtime.calls] == ["cellpose3"] * 2
+
+
+# --- where the model's code cannot be limited ---------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _rights_can_be_limited(monkeypatch):
+    monkeypatch.setattr(runtime, "why_rights_stay", lambda build=False: None)
+
+
+@pytest.mark.asyncio
+async def test_no_environment_is_built_where_a_build_cannot_be_limited(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
+    monkeypatch.setattr(
+        runtime, "why_rights_stay", lambda build=False: "old kernel" if build else None
+    )
+    harness = _Harness(_write_rdf(tmp_path, declares_env=True), report=_PASSING_REPORT)
+    _, coro = _run(harness, custom_environment=True, model_id="bioimage-io/a")
+    try:
+        said = json.dumps(await coro)
+    except RuntimeError as e:
+        said = str(e)
+    assert "old kernel" in said and "MODELS_WITHOUT_LIMITS" in said
+    assert harness.prebuild_calls == [] and harness.runtime.calls == []
 
 
 # --- fixtures: an RDF that declares a custom env, and one that does not ---
@@ -222,7 +249,7 @@ class _Harness:
 
     # --- stubbed I/O ---
 
-    async def _localize_hf_weights(self, package, model_id: str) -> None:
+    async def _localize_files(self, package, model_id: str) -> None:
         return None
 
     async def _prebuild_conda_envs(self, **kwargs) -> List[str]:

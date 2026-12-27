@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import json
 import logging
 import os
 import threading
@@ -12,10 +14,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import ray
 from pydantic import Field
-from ray.exceptions import RayTaskError
+from ray.exceptions import GetTimeoutError, RayActorError, RayTaskError
 from ray.serve import deployment, get_replica_context
 from ray.serve.handle import DeploymentHandle
 
+from bioengine._app.mixin import PROXY_TOKEN_KEY
 from bioengine.apps.usage_ledger import (
     UsageLedger,
     classify_caller,
@@ -103,6 +106,9 @@ _VERIFY_TIMEOUTS_BEFORE_REBUILD = 6
 # doesn't answer, so 'Client already exists and is active' means the old client
 # is genuinely still alive and no amount of backoff will clear it.
 _REREGISTER_BACKOFF_S = 30
+
+#: How long a new replica waits until the worker has made a token for it.
+_PROXY_TOKEN_WAIT_S = 60
 # Ceiling on a usage-shard write. The maintenance loop flushes before it does
 # anything else, so a wedged PVC must cost it two tick periods, not the rest of
 # the replica's life.
@@ -141,6 +147,51 @@ class _PermanentRegistrationError(RuntimeError):
 # state a scaled-to-zero deployment enters when a request wakes it; deregistering
 # there would remove the service during the very wake-up it is meant to allow.
 _SERVICEABLE_AT_ZERO_REPLICAS = ("HEALTHY", "UPSCALING", "DOWNSCALING")
+
+
+def _fetch_proxy_token(proxy_actor_handle: Any, application_id: str) -> str:
+    """The token with which this proxy connects to Hypha.
+
+    From the BioEngineProxyActor, so that a replica which starts later gets a valid one.
+    If Ray has restarted that actor, it has no token until the worker has put a new one
+    there, which it does while it monitors its applications.
+    """
+    if proxy_actor_handle is None:
+        raise RuntimeError(
+            f"The proxy of '{application_id}' cannot get its token for Hypha: there is "
+            "no BioEngineProxyActor."
+        )
+    deadline = time.monotonic() + _PROXY_TOKEN_WAIT_S
+    while True:
+        why = None
+        try:
+            stored = ray.get(
+                proxy_actor_handle.get_app_secret_env_vars.remote(
+                    application_id=application_id
+                ),
+                timeout=30,
+            )
+            if stored.get(PROXY_TOKEN_KEY):
+                return stored[PROXY_TOKEN_KEY]
+        except (RayActorError, GetTimeoutError) as exc:
+            why = exc  # Ray may be restarting the actor.
+        if time.monotonic() > deadline:
+            raise RuntimeError(
+                f"The BioEngineProxyActor has no token for the proxy of "
+                f"'{application_id}'. A worker that knows this application makes a new "
+                "one within a minute. If no such worker runs, deploy it again."
+            ) from why
+        time.sleep(2)
+
+
+def _issued_at(token: str, otherwise: float) -> float:
+    """When a token says it was issued, read without checking its signature."""
+    try:
+        payload = token.split(".")[1]
+        claims = base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        return float(json.loads(claims)["iat"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        return otherwise
 
 
 def _is_serviceable(running: int, status: str) -> bool:
@@ -232,10 +283,9 @@ class ProxyDeployment:
         max_ongoing_requests: int,
         server_url: str,
         workspace: str,
-        proxy_service_token: str,
         # Required, not defaulted. A default would have to be a zero TTL, which
         # disables renewal — so a caller that forgot to pass these would get a
-        # proxy that looks fine and expires in 30 days, which is the bug.
+        # proxy that looks fine and expires unseen, which is the bug.
         proxy_service_token_issued_at: float,
         proxy_service_token_ttl_seconds: float,
         worker_client_id: str,
@@ -274,9 +324,6 @@ class ProxyDeployment:
 
             workspace: Hypha workspace identifier for service organization. Can be None
                       for default workspace. Used for multi-tenancy.
-
-            proxy_service_token: Authentication token for Hypha server access. Required for service
-                  registration with appropriate permissions.
 
             worker_client_id: Client ID of the worker that created this deployment.
 
@@ -371,8 +418,13 @@ class ProxyDeployment:
         # Hypha server connection parameters
         self.server_url = server_url
         self.workspace = workspace
-        self.proxy_service_token = proxy_service_token
-        self._token_issued_at = float(proxy_service_token_issued_at)
+        self.proxy_service_token = _fetch_proxy_token(
+            proxy_actor_handle, application_id
+        )
+        # The token may be newer than the deployment.
+        self._token_issued_at = _issued_at(
+            self.proxy_service_token, float(proxy_service_token_issued_at)
+        )
         self._token_ttl_seconds = float(proxy_service_token_ttl_seconds)
 
         # Deterministic client_id derived from the application_id — stable across
@@ -1845,14 +1897,18 @@ class ProxyDeployment:
         self.proxy_service_token = pending["token"]
         self._token_issued_at = pending["issued_at"]
         self._token_ttl_seconds = pending["ttl_seconds"]
-        # The live client still holds the OLD token. Nothing re-authenticates an
-        # established connection, so the new one only takes effect on a rebuild
-        # — without this the renewal is recorded and never used.
-        self._connection_lost = True
+        # For the next connection. The open one is left alone, since Hypha asks for the
+        # token only when a client connects, and closing it would take the answer away
+        # from everybody who waits for one. If there is none, connect without waiting.
+        if self.server is None or self._connection_lost:
+            self._next_register_at = 0.0
+        else:
+            # Now, not at the next probe: until the worker reads this, it takes the token
+            # for the old one and makes another.
+            self._report_service_registration(not self._registration_absent)
         logger.info(
             f"🔑 Collected a renewed Hypha token for '{self.application_id}' "
-            f"(TTL {self._token_ttl_seconds / 86400:.0f} days); rebuilding the "
-            f"client so the new one is used."
+            f"({self._token_ttl_seconds / 3600:.0f} h) for its next connection."
         )
 
     async def _apply_sibling_gate(self) -> None:
@@ -2591,9 +2647,8 @@ if __name__ == "__main__":
             max_ongoing_requests=10,
             server_url=server_url,
             workspace=workspace,
-            proxy_service_token=token,
             proxy_service_token_issued_at=time.time(),
-            proxy_service_token_ttl_seconds=3600 * 24 * 30,
+            proxy_service_token_ttl_seconds=3600 * 12,
             worker_client_id=worker_client_id,
             authorized_users=["*"],
             proxy_actor_name="mock_actor",

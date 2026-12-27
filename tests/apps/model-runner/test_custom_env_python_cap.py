@@ -41,7 +41,7 @@ def _deps(result):
 
 
 def _pin(ns, deps):
-    return ns["pin_bioimageio_conda_env"](_FakeEnv(deps), "0.11.0", "0.5.12.0")
+    return ns["pin_bioimageio_conda_env"](_FakeEnv(deps), "0.11.0", "0.5.12.0", "m")
 
 
 def test_the_cap_is_the_measured_supported_minor(ns):

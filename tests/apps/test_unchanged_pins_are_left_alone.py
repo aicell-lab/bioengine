@@ -139,6 +139,7 @@ def test_the_secrets_are_those_that_the_replicas_would_have():
             "HF": "h",
             "HYPHA_TOKEN": "t",
             "BIOENGINE_ARTIFACT_DOWNLOAD_TOKEN": "new with each build",
+            "BIOENGINE_PROXY_SERVICE_TOKEN": "new with each build",
         },
     )
     expected = {"HF": "h", "api_key": "k", "HOME_TOKEN": "of BioEngine"}
@@ -189,34 +190,27 @@ def test_the_framework_is_the_version_the_code_and_ray(monkeypatch):
 
 @pytest.mark.parametrize("token", [None, "", "abc", "a.b.c", "a.e30.c"])
 def test_a_token_without_dates_is_due(token):
-    assert token_dates(token, 5.0) is None
-    assert token_renewal_is_due(token_dates(token, 5.0))
+    assert token_dates(token) is None
+    assert token_renewal_is_due(token_dates(token))
 
 
 def test_tokens_are_renewed_after_two_thirds_of_their_life(monkeypatch):
     now = 1000 * DAY
     monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: now))
-    dates = token_dates(_token(now, now + 30 * DAY), now + 30 * DAY)
+    dates = token_dates(_token(now, now + 30 * DAY))
     assert dates == (now + 20 * DAY, now + 30 * DAY)
     assert not token_renewal_is_due(dates, now=now + 20 * DAY - 1)
     assert token_renewal_is_due(dates, now=now + 20 * DAY)
 
 
-@pytest.mark.parametrize(
-    "issued, ends, renewal, end",
-    [
-        (-61, 304, 20, 30),  # a year, long since issued: the other token is first
-        (-10, 20, 10, 20),  # older than the deployment
-        (0, 3, 2, 3),
-    ],
-)
-def test_the_first_of_two_tokens_decides(monkeypatch, issued, ends, renewal, end):
+def test_only_the_token_that_nobody_renews_counts():
+    """The two that the worker renews last a few hours. If they counted, every restart of
+    the worker would deploy its pinned apps again."""
     now = 1000 * DAY
-    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: now))
-    token = _token(now + issued * DAY, now + ends * DAY)
-    renew_at, ends_at = token_dates(token, now + 30 * DAY)
-    assert renew_at == pytest.approx(now + renewal * DAY)
-    assert ends_at == now + end * DAY
+    renew_at, ends_at = token_dates(_token(now - 10 * DAY, now + 20 * DAY))
+    assert renew_at == pytest.approx(now + 10 * DAY)
+    assert ends_at == now + 20 * DAY
+    assert module.RENEWED_TOKEN_LIFE_S < DAY
 
 
 def _made_of(**changes):

@@ -5,7 +5,7 @@ the filesystem. The worker only handles:
 
 * manifest loading + ``format_version`` / ``authorized_users`` gate
 * runtime_env composition (base pip + env_vars for the introspect task)
-* mint a read-only Hypha download token (30-day; public artifacts need none)
+* mint a read-only Hypha download token (public artifacts need none)
 * submit :func:`bioengine._app.bootstrap.introspect_app_in_ray_task` —
   that Ray task syncs source from Hypha and walks the type-hint composition
   graph, returning ``{spec}``
@@ -48,8 +48,10 @@ from bioengine._app.bootstrap import (
     validate_kwargs_against_spec,
 )
 from bioengine._app.errors import BioEngineUserError
+from bioengine._app.mixin import PROXY_TOKEN_KEY
 from bioengine.apps.proxy_deployment import ProxyDeployment
 from bioengine.apps.unchanged import (
+    RENEWED_TOKEN_LIFE_S,
     framework_id,
     settings_fingerprint,
     token_dates,
@@ -95,16 +97,7 @@ from bioengine.utils import (
 #: dist-info — and must warn, never refuse.
 _USER_REPLICA_FRAMEWORK_PACKAGES = ["httpx", "hypha-rpc"]
 
-#: TTL of the read-only token the worker mints per deploy and hands replicas
-#: for their per-file Hypha source sync. Unlike the old ~10 min introspect-only
-#: token, replicas now pull source at *every* start (autoscale, crash-restart,
-#: head-restart re-submit), so it must span the deployment lifetime; 30 days
-#: matches the proxy service token. Refreshed on every redeploy, with
-#: auto_redeploy as the backstop for the 30-day edge. Public artifacts need no
-#: token (anonymous read).
-_DOWNLOAD_TOKEN_TTL_SECONDS = 3600 * 24 * 30
-
-#: Env-var name carrying that token. Named rather than spelled inline because
+#: Env-var name carrying the read-only token for the source of an app. Named rather than spelled inline because
 #: it has to be *excluded* from one composed ``runtime_env`` while staying in
 #: the dicts handed to Ray tasks as arguments — see
 #: :meth:`AppBuilder._build_submit_runtime_env`. It is deliberately NOT
@@ -451,7 +444,7 @@ class AppBuilder:
         actor. A task argument travels through the
         object store; only ``runtime_env`` is materialised by Ray's
         ``runtime_env_agent``, which writes what it materialises into a
-        plaintext per-node log. So dropping the key here removes a 30-day
+        plaintext per-node log. So dropping the key here removes a
         workspace-read credential from that log without removing it from any
         process that reads it.
 
@@ -636,6 +629,52 @@ class AppBuilder:
         sizing = dict(sizing)
         sizing["elastic_gpu_cluster"] = self.elastic_gpu_cluster
         return sizing
+
+    async def make_download_token(
+        self, artifact_id: str, or_raise: bool = False
+    ) -> Optional[str]:
+        """A read-only token for the source of an app. None if the worker may not make
+        one; then the artifact is read anonymously, which works if it is public. After
+        any other error too, unless ``or_raise``."""
+        artifact_workspace = artifact_id.split("/", 1)[0]
+        try:
+            return await self.server.generate_token(
+                {
+                    "workspace": artifact_workspace,
+                    "permission": "read",
+                    "expires_in": RENEWED_TOKEN_LIFE_S,
+                }
+            )
+        except Exception as exc:
+            # The common expected case: this worker's token has no permission
+            # on the artifact's workspace (e.g. a personal-workspace worker
+            # deploying a public artifact from a shared collection). Hypha
+            # wraps the server-side PermissionError in a RemoteException, so
+            # we match on the message text — it's stable across recent Hypha
+            # versions and the alternative (matching on RemoteError attrs) is
+            # more fragile. Public artifacts still work via anonymous read.
+            # A worker with some right there, but not that of an admin, gets the second.
+            if any(
+                answer in str(exc)
+                for answer in (
+                    "any permission for workspace",
+                    "Only admin can generate token",
+                )
+            ):
+                self.logger.info(
+                    f"No cross-workspace grant on '{artifact_workspace}'; "
+                    f"downloading '{artifact_id}' anonymously "
+                    f"(works for public artifacts)."
+                )
+            elif or_raise:
+                raise
+            else:
+                self.logger.warning(
+                    f"generate_token for '{artifact_workspace}' failed ({exc}); "
+                    "proceeding without a download token (works for public "
+                    "artifacts)."
+                )
+            return None
 
     async def _store_replica_secrets(
         self, application_id: str, secret_env_vars: Dict[str, str]
@@ -869,40 +908,8 @@ class AppBuilder:
         application_env_vars = dict(application_env_vars or {})
 
         # 1. Mint a read-only token for the introspect task AND every replica's
-        # per-file Hypha source sync (it rides in replica_env_vars). 30-day TTL
-        # so replicas starting later (autoscale, crash-restart) can still pull;
-        # refreshed on each redeploy. On a public artifact the mint raises a
-        # permission error and we fall through to anonymous read (below).
-        download_token: Optional[str] = None
-        artifact_workspace = artifact_id.split("/", 1)[0]
-        try:
-            download_token = await self.server.generate_token(
-                {
-                    "workspace": artifact_workspace,
-                    "permission": "read",
-                    "expires_in": _DOWNLOAD_TOKEN_TTL_SECONDS,
-                }
-            )
-        except Exception as exc:
-            # The common expected case: this worker's token has no permission
-            # on the artifact's workspace (e.g. a personal-workspace worker
-            # deploying a public artifact from a shared collection). Hypha
-            # wraps the server-side PermissionError in a RemoteException, so
-            # we match on the message text — it's stable across recent Hypha
-            # versions and the alternative (matching on RemoteError attrs) is
-            # more fragile. Public artifacts still work via anonymous read.
-            if "any permission for workspace" in str(exc):
-                self.logger.info(
-                    f"No cross-workspace grant on '{artifact_workspace}'; "
-                    f"downloading '{artifact_id}' anonymously "
-                    f"(works for public artifacts)."
-                )
-            else:
-                self.logger.warning(
-                    f"generate_token for '{artifact_workspace}' failed ({exc}); "
-                    "proceeding without a download token (works for public "
-                    "artifacts)."
-                )
+        # per-file Hypha source sync.
+        download_token = await self.make_download_token(artifact_id)
 
         # 2. Compose env_vars + the introspect-task runtime_env.
         flat_env_vars: Dict[str, str] = {}
@@ -957,7 +964,7 @@ class AppBuilder:
         required_resources = self._sum_resources(spec, proxy_memory_in_gb)
 
         # 6. Generate the proxy service token.
-        proxy_service_token_ttl_seconds = 3600 * 24 * 30
+        proxy_service_token_ttl_seconds = RENEWED_TOKEN_LIFE_S
         proxy_service_token_issued_at = time.time()
         proxy_service_token = await self.server.generate_token(
             {
@@ -984,8 +991,7 @@ class AppBuilder:
         ).hexdigest()
 
         # What the next worker compares, see ``unchanged.py``. Not under the name of a
-        # token, since only the dates are kept. The token for the source ends after
-        # 30 days, whatever the other one does.
+        # token, since only the dates are kept.
         bioengine_uri = self._bioengine_gcs_uri()
         framework = framework_id(bioengine_uri)
         fingerprint = settings_fingerprint(
@@ -1007,9 +1013,7 @@ class AppBuilder:
             data_server=self.data_server_url,
             runs_as=runs_as,
         )
-        dates_of_tokens = token_dates(
-            hypha_token, time.time() + _DOWNLOAD_TOKEN_TTL_SECONDS
-        )
+        dates_of_tokens = token_dates(hypha_token)
 
         # worker_workspace stamps the app with the Hypha workspace of the
         # worker that deployed it. On recovery after a worker restart,
@@ -1021,6 +1025,11 @@ class AppBuilder:
             "format_version": SPEC_FORMAT_VERSION,
             "worker_workspace": self.server.config.workspace,
             "deployed_by_worker_client_id": self.server.config.client_id,
+            # The actor an app's proxy fetches its token from is named with the
+            # version that deployed it (ray_cluster.py). Carried in the blob so a
+            # newer worker that ADOPTS the app refills that same actor, not its own
+            # -- see AppsManager._proxy_actor_for.
+            "proxy_actor_name": self.proxy_actor_name,
             "proxy_service_token_issued_at": proxy_service_token_issued_at,
             "proxy_service_token_ttl_seconds": proxy_service_token_ttl_seconds,
             "entry": entry_id,
@@ -1069,10 +1078,9 @@ class AppBuilder:
             "server_url": self.server_url,
             "workspace": self.server.config.workspace,
             "worker_client_id": self.server.config.client_id,
-            "proxy_service_token": proxy_service_token,
             # The proxy renews its own token before this TTL runs out. Without
             # these it has no way to know when that is: a deploy is the only
-            # thing that mints one, so an adopted app would 401 at 30 days.
+            # thing that mints one, so an adopted app would 401 at its end.
             "proxy_service_token_issued_at": proxy_service_token_issued_at,
             "proxy_service_token_ttl_seconds": proxy_service_token_ttl_seconds,
             "authorized_users": effective_authorized_users,
@@ -1097,6 +1105,11 @@ class AppBuilder:
             "application_env_vars": application_env_vars,
             "frontend_entry": manifest.get("frontend_entry"),
             "deployed_by_worker_client_id": self.server.config.client_id,
+            # The actor an app's proxy fetches its token from is named with the
+            # version that deployed it (ray_cluster.py). Carried here so a newer
+            # worker that ADOPTS the app refills that same actor, not its own --
+            # see AppsManager._proxy_actor_for.
+            "proxy_actor_name": self.proxy_actor_name,
             "proxy_service_token_issued_at": proxy_service_token_issued_at,
             "proxy_service_token_ttl_seconds": proxy_service_token_ttl_seconds,
         }
@@ -1143,6 +1156,7 @@ class AppBuilder:
         # The secrets deliberately do NOT travel this way — see
         # ``split_secret_env_vars``.
         replica_env_vars, replica_secret_env_vars = split_secret_env_vars(env_vars)
+        replica_secret_env_vars[PROXY_TOKEN_KEY] = proxy_service_token
 
         return BuiltApp(
             metadata=metadata,

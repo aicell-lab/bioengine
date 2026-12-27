@@ -17,6 +17,7 @@ import ray
 from ray import serve
 
 import bioengine
+from bioengine._app.mixin import PROXY_ACTOR_NAME_PREFIX
 from bioengine.cluster._ray_compat import RAY_PROCESSES, psutil
 from bioengine.cluster.head_preference import HEAD_LABEL_ARG
 from bioengine.cluster.job_memory import ray_memory_of_job
@@ -371,7 +372,7 @@ class RayCluster:
         _safe_version = re.sub(
             r"[^a-zA-Z0-9_]", "_", bioengine.__version__ or "unknown"
         )
-        self.proxy_actor_name = f"BIOENGINE_PROXY_ACTOR_{_safe_version}"
+        self.proxy_actor_name = f"{PROXY_ACTOR_NAME_PREFIX}{_safe_version}"
         self.cluster_status_history = OrderedDict()
         self.max_status_history_length = 100
         self.is_ready = asyncio.Event()
@@ -2010,8 +2011,17 @@ class RayCluster:
         try:
             # Refresh first: an unrefreshed advertisement ages out and this
             # worker's claim silently stops counting for its co-tenants.
-            self._publish_host_census(self.census_stale_after_seconds)
-            self._co_tenancy_warnings = self._check_host_co_tenancy()
+            try:
+                self._publish_host_census(self.census_stale_after_seconds)
+                self._co_tenancy_warnings = self._check_host_co_tenancy()
+                self._census_failure = None
+            except Exception as e:
+                # Not a reason to leave out the rest, scaling among it. Said once.
+                if getattr(self, "_census_failure", None) != repr(e):
+                    self._census_failure = repr(e)
+                    self.logger.warning(
+                        f"Failed to look for other workers on this computer: {e!r}"
+                    )
 
             # Get the current status of the cluster from the BioEngineProxy
             cluster_status = await self._get_cluster_state_with_reconnect()
