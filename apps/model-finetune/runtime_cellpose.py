@@ -462,6 +462,8 @@ class CellposeRuntime:
 
     def _segment(self, image, generate_kwargs, checkpoint, model_type="cpsam"):
         """Cellpose instance segmentation → int32 [H,W] mask. Blocking."""
+        import trainers
+
         model = self._ensure_model(checkpoint, model_type)
         img = self._to_hwc3(image)
         eval_kwargs = dict(
@@ -480,7 +482,7 @@ class CellposeRuntime:
         if generate_kwargs.get("diameter") is not None:
             eval_kwargs["diameter"] = generate_kwargs["diameter"]
         post = generate_kwargs.get("postprocessing") or {}
-        for _k in ("flow_threshold", "cellprob_threshold", "niter"):
+        for _k in trainers.CELLPOSE.postprocessing_keys:
             if post.get(_k) is not None:
                 eval_kwargs[_k] = post[_k]
         masks, _flows, _styles = model.eval([img], **eval_kwargs)
