@@ -5200,7 +5200,7 @@ class EntryApp:
         from ``download_url`` or calls ``push_export`` to stream the package files
         straight into the draft. ``license`` applies to micro-sam packages only
         (cellpose packages carry Cellpose's BSD-3-Clause, and those trained from
-        Cellpose-DINO a file with the DINOv3 License beside it).
+        Cellpose-DINO the DINOv3 License beside it, as an attachment).
         """
         import training
 

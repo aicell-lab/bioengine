@@ -31,7 +31,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
-from typing import Dict, Union
+from typing import Dict, List
 
 import numpy as np
 import yaml
@@ -407,18 +407,20 @@ def _check_outside_the_app(rdf: Path, timeout: float = 1800.0) -> str:
 DINO_MODEL_TYPES = ("cpdino", "cpdino-vitb")
 
 
-def _license(model_type: str, pkg_dir: Path) -> Union[str, Dict[str, str]]:
-    """What the package states as its licence. It follows the weights the training
-    started from; the entry's default (CC-BY-4.0, for micro-SAM) does not apply here.
+def _license_files(model_type: str, pkg_dir: Path) -> List[Dict[str, str]]:
+    """The attachments a package needs beside its licence. They follow the weights the
+    training started from.
 
-    Cellpose is BSD-3-Clause. Cellpose-DINO is derived from DINOv3 as well, whose licence
-    has to travel with every copy. The format takes ONE SPDX name or a file, and DINOv3 has
-    no such name, so these packages carry a file with both texts.
+    Every Cellpose package states BSD-3-Clause, the licence of Cellpose. Cellpose-DINO is
+    derived from DINOv3 as well, whose licence has to travel with every copy. The format
+    of the library this app pins (bioimageio.spec 0.5.10) takes only SPDX names as a
+    licence, and DINOv3 has none, so its text is attached and named in the documentation.
+    From 0.5.12 on ``license`` may be a file itself; these packages can say it there then.
     """
     if model_type not in DINO_MODEL_TYPES:
-        return "BSD-3-Clause"
+        return []
     shutil.copy(str(HERE / "LICENSE-cellpose-dino.txt"), pkg_dir / "LICENSE.txt")
-    return {"source": "LICENSE.txt"}
+    return [{"source": "LICENSE.txt"}]
 
 
 def _build_rdf(
@@ -611,7 +613,7 @@ def main(session_id: str, export_dir: str) -> None:
     if pkg_dir.exists():
         shutil.rmtree(pkg_dir)
     pkg_dir.mkdir(parents=True)
-    license_id = _license(model_type, pkg_dir)
+    license_files = _license_files(model_type, pkg_dir)
 
     shutil.copy(str(ckpt), pkg_dir / "model_weights.pth")
     shutil.copy(str(HERE / "cellpose_model.py"), pkg_dir / "model.py")
@@ -656,12 +658,14 @@ def main(session_id: str, export_dir: str) -> None:
         name,
         request.get("description", ""),
         request.get("authors"),
-        license_id,
+        "BSD-3-Clause",
         diam_mean,
         provenance,
         model_type=model_type,
         cell_diameters=cell_diameters,
     )
+    if license_files:
+        rdf["attachments"] = license_files
     (pkg_dir / "rdf.yaml").write_text(yaml.safe_dump(rdf, sort_keys=False))
     (pkg_dir / "documentation.md").write_text(
         _doc(name, session_id, diam_mean, model_type)

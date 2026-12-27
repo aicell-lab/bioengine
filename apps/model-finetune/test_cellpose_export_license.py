@@ -17,7 +17,7 @@ HERE = Path(ewc.__file__).parent
 
 
 def test_a_model_from_Cellpose_SAM_keeps_the_name(tmp_path):
-    assert ewc._license("cpsam", tmp_path) == "BSD-3-Clause"
+    assert ewc._license_files("cpsam", tmp_path) == []
     assert list(tmp_path.iterdir()) == []
     text = ewc._doc("m", "s", 30.0, "cpsam")
     assert "BSD-3-Clause" in text and "DINO" not in text
@@ -25,7 +25,7 @@ def test_a_model_from_Cellpose_SAM_keeps_the_name(tmp_path):
 
 @pytest.mark.parametrize("model_type", ["cpdino", "cpdino-vitb"])
 def test_a_model_from_Cellpose_DINO_carries_both_texts(tmp_path, model_type):
-    assert ewc._license(model_type, tmp_path) == {"source": "LICENSE.txt"}
+    assert ewc._license_files(model_type, tmp_path) == [{"source": "LICENSE.txt"}]
     text = (tmp_path / "LICENSE.txt").read_text()
     assert "Redistribution and use in source and binary forms" in text
     assert "you shall provide a copy of this Agreement" in text
@@ -41,5 +41,6 @@ def test_every_model_type_is_thought_of():
 
 def test_the_package_states_what_was_found():
     source = Path(ewc.__file__).read_text()
-    assert "license_id = _license(model_type, pkg_dir)" in source
+    assert "license_files = _license_files(model_type, pkg_dir)" in source
+    assert 'rdf["attachments"] = license_files' in source
     assert "_doc(name, session_id, diam_mean, model_type)" in source

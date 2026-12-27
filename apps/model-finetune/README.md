@@ -320,8 +320,8 @@ launch instead of OOMing mid-train.
     256 px crop of a training image; where every object is larger than that, a
     crop on the edge of one, or the whole object up to 1024 px. `provenance` →
     `config.cellpose_provenance`; the license is Cellpose's `BSD-3-Clause`. A model
-    trained from cpdino or cpdino-vitb carries a file `LICENSE.txt` instead, with the
-    DINOv3 License beside it, because those weights are derived from DINOv3.
+    trained from cpdino or cpdino-vitb also carries `LICENSE.txt` as an attachment, with
+    the DINOv3 License beside it, because those weights are derived from DINOv3.
 
   **Draft-only.** The package is staged on temporary storage; `export_model`
   **publishes nothing**. The frontend creates the draft artifact with the user's
