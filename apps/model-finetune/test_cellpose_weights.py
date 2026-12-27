@@ -11,6 +11,7 @@ import io
 import os
 import subprocess
 import sys
+import threading
 import types
 import urllib.error
 from pathlib import Path
@@ -98,7 +99,7 @@ def test_a_site_that_is_busy_is_asked_a_second_time(site):
 @pytest.mark.parametrize("wrong", [b"x" * len(BYTES), BYTES + b"x"])
 def test_WRONG_bytes_are_never_put_there(site, wrong):
     site.answers = {HF: wrong}
-    with pytest.raises(cw.BaseWeightsUnavailable, match="pinned"):
+    with pytest.raises(cw.BaseWeightsUnavailable, match="other bytes than expected"):
         cw.ensure(NAME)
     # Another try gives the same bytes, so there is none.
     assert site.asked == [HF] and list(site.folder.iterdir()) == []
@@ -179,10 +180,6 @@ def test_one_bad_moment_does_not_refuse_a_training(site):
     site.answers = {HF: [_http(429, **{"Retry-After": "60"}), b"x"]}
     assert cw.status(NAME)["reachable"] is True
     assert site.slept == [cw.PROBE_PAUSE_S], "not the minute it asked for"
-    longest = cw.TRIES * cw.PROBE_TIMEOUT_S + cw.PROBE_PAUSE_S
-    import entry
-
-    assert longest < entry.BASE_CHECKPOINT_PREFLIGHT_TIMEOUT_S
 
 
 def test_the_status_asks_for_one_byte_only(site):
@@ -259,6 +256,22 @@ def test_the_runtime_puts_them_there_BEFORE_Cellpose_looks(runtime, tmp_path):
     with pytest.raises(RuntimeError, match="far enough"):
         runtime._ensure_model(str(own), NAME)
     assert runtime.log == [("model", str(own))]
+
+
+@pytest.mark.asyncio
+async def test_a_network_that_says_NOTHING_is_named_in_time(runtime, monkeypatch):
+    import time
+
+    import entry
+
+    assert cw.STATUS_BUDGET_S < entry.BASE_CHECKPOINT_PREFLIGHT_TIMEOUT_S
+    monkeypatch.setattr(cw, "STATUS_BUDGET_S", 0.05)
+    monkeypatch.setattr(cw, "status", lambda name: threading.Event().wait(0.5))
+    begin = time.monotonic()
+    found = await runtime.base_checkpoint_status(NAME)
+    assert time.monotonic() - begin < 0.4
+    refusal = training.base_checkpoint_refusal(NAME, found)
+    assert f"{HF} gave no answer" in refusal
 
 
 @pytest.mark.asyncio

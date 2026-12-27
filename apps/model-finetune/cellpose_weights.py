@@ -49,8 +49,11 @@ TRIES = 2
 #: The longest pause between two tries, whatever the server asks for.
 MAX_PAUSE_S = 15.0
 PROBE_TIMEOUT_S = 3.0
-#: The question before a training has 12 seconds: two probes and this pause fit in.
 PROBE_PAUSE_S = 3.0
+#: The question before a training has 12 seconds. The time of a probe counts for EACH
+#: address of a host, so a network that drops packets in silence can take a minute: the
+#: caller stops waiting after this, and `no_answer` names the site.
+STATUS_BUDGET_S = 10.0
 
 
 class BaseWeightsUnavailable(RuntimeError):
@@ -75,6 +78,8 @@ def _host(url: str) -> str:
 
 
 def _why(url: str, error: BaseException) -> str:
+    if isinstance(error, bcm.MirrorVerificationError):
+        return f"{_host(url)} gave other bytes than expected, so they were not used"
     if isinstance(error, urllib.error.HTTPError):
         return f"{_host(url)} answered {error.code} ({error.reason})"
     reason = getattr(error, "reason", None) or error
@@ -152,6 +157,13 @@ def _refuses(url: str) -> Optional[str]:
         if attempt < TRIES - 1:
             time.sleep(min(pause, PROBE_PAUSE_S))
     return why
+
+
+def no_answer(name: str) -> Dict[str, Any]:
+    """The status of *name* when `status` itself takes too long."""
+    url = ORIGIN.format(name=name)
+    reason = f"{_host(url)} gave no answer within {STATUS_BUDGET_S:.0f} seconds"
+    return {"cached": False, "reachable": False, "url": url, "reason": reason}
 
 
 def status(name: str) -> Dict[str, Any]:

@@ -305,7 +305,13 @@ class CellposeRuntime:
         import training
 
         name = training.cellpose_base_model(model_type)
-        part = await asyncio.to_thread(cellpose_weights.status, name)
+        try:
+            part = await asyncio.wait_for(
+                asyncio.to_thread(cellpose_weights.status, name),
+                timeout=cellpose_weights.STATUS_BUDGET_S,
+            )
+        except asyncio.TimeoutError:
+            part = cellpose_weights.no_answer(name)
         return {"model_type": model_type, "parts": {name: part}, "probe_error": None}
 
     #: How long the answer below holds. The page asks for it often. A bad answer holds
