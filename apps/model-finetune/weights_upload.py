@@ -101,7 +101,7 @@ def put_parts(
     *,
     attempts: int = PART_ATTEMPTS,
     backoff_s: float = PART_BACKOFF_S,
-    pause_s: float = PART_PAUSE_S,
+    pause_s: Optional[float] = None,
     timeout: float = PART_TIMEOUT_S,
     put: Callable[[str, bytes, float], Optional[str]] = _put,
     sleep: Callable[[float], None] = time.sleep,
@@ -115,6 +115,7 @@ def put_parts(
     file. Between two parts it pauses. Blocks; callers run it in a thread.
     """
     path = Path(path)
+    pause_s = PART_PAUSE_S if pause_s is None else pause_s
     size = path.stat().st_size
     part_bytes = int(target["part_bytes"])
     needed = part_count(size, part_bytes)

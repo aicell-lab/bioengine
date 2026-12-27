@@ -236,7 +236,8 @@ class _Gateway:
 
 
 @pytest.fixture
-def gateway():
+def gateway(monkeypatch):
+    monkeypatch.setattr(weights_upload, "PART_PAUSE_S", 0.0)  # it really waits
     g = _Gateway(limit=int(1.5 * MIB))
     yield g
     g.close()
