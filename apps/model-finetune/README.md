@@ -298,8 +298,11 @@ launch instead of OOMing mid-train.
     prompt head *and* the AIS decoder in one `{model_state, decoder_state}`
     checkpoint (run without prompts for AIS), via
     `micro_sam.bioimageio.export_sam_model`. `provenance` → `config.microsam_provenance`;
-    `license` is **ignored** (`export_sam_model` hard-codes `CC-BY-4.0`). Needs a
-    training label with **≥ 2 instances** (test data uses label ids 1 & 2).
+    `license` is **ignored** (`export_sam_model` hard-codes `CC-BY-4.0`). The
+    package carries a test example made from a training image. One labelled
+    object is enough. A model with a decoder is tried on up to 5 of the images
+    until it finds something; if it finds nothing in any, the export is refused
+    and says so.
   - **cpsam / cpdino / cpdino-vitb** — a `pytorch_state_dict` package wrapping the
     fine-tuned Cellpose net (`CellposeSAMWrapper` bundled as `model.py`, which
     rebuilds the SAM or DINOv3 backbone from the session's `model_type`, with
