@@ -156,7 +156,9 @@ def _pip_of(result):
 
 
 def _pin(ns, dependencies):
-    return ns["pin_bioimageio_conda_env"](_FakeEnv(dependencies), "0.11.0", "0.5.12.0", "m")
+    return ns["pin_bioimageio_conda_env"](
+        _FakeEnv(dependencies), "0.11.0", "0.5.12.0", "m"
+    )
 
 
 # --------------------------------------------------------------------------- the fix
