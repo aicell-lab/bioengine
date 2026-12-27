@@ -883,6 +883,9 @@ async def _server_target(
         part_count=count,
         **where,
         **({} if ttl is None else {"expires_in": ttl}),
+        # ``expires_in`` is the life of the LINKS. Only ``ttl`` makes the storage
+        # service delete the file; the artifact manager has no such parameter.
+        **({} if ttl is None or artifact_id is not None else {"ttl": ttl}),
     )
     return weights_upload.multipart_target(started)
 
@@ -1726,7 +1729,9 @@ class EntryApp:
                 weights_upload.put_parts,
                 fpath,
                 target,
-                log=lambda m: logger.warning(f"⚠️ Upload {file_path} {m}"),
+                log=lambda m: logger.warning(
+                    f"⚠️ Upload {file_path} {pool_links.redact(m)}"
+                ),
             )
             await _complete_weights(store, target, sent)
         else:
@@ -5701,10 +5706,12 @@ class EntryApp:
         worker: straight to the store behind Hypha, or through the Hypha server.
 
         Call it BEFORE a training whose model is meant for a pool: contributing comes
-        after the training, and its file is about 1.2 GB. Returns ``way`` ('direct' or
-        'server'), ``store`` (its host), ``store_answers`` for the app and for the
-        replica that trains, and ``note``, which says what to do if something is in the
-        way, else None. Moves no weights and needs no pool.
+        after the training, and its file is about 1.2 GB. Returns ``ways``, 'direct' or
+        'server' for ``contribute`` (also merging) and for ``start_from_pool`` (also
+        scoring), ``store`` (its host), ``store_answers`` for the replica that trains and
+        for the app, which move the weights of the one and of the other, and ``note``,
+        which says what to do if something is in the way, else None. Moves no weights
+        and needs no pool.
         """
         am = await self._hypha.get_service("public/artifact-manager")
         # Any public file: only the host of its direct link is used.

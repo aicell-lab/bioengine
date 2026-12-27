@@ -43,7 +43,7 @@ def parse(raw: Optional[str]) -> Tuple[str, Optional[str]]:
             f"{ENV_VAR} must be '{AUTO}', '{SERVER}', '{DIRECT}' or '{DIRECT}:<host of "
             f"the store>', got {raw!r}"
         )
-    return way, host or None
+    return way, host.rstrip(".") or None
 
 
 LINKS, STORE = parse(os.getenv(ENV_VAR))
@@ -82,8 +82,13 @@ def failed(url: str, error: BaseException, doing: str) -> PoolLinkFailed:
 
 
 def _host(link: str) -> str:
-    """Where *link* goes. A final dot is the same host, written in full."""
-    return urlsplit(link).netloc.lower().rstrip(".")
+    """Where *link* goes, in ONE spelling: without a name before "@", without a final dot
+    and without the usual port. Two spellings of the same host would else count as two.
+    """
+    parts = urlsplit(link)
+    host = (parts.hostname or "").rstrip(".")
+    usual = {"https": 443, "http": 80}.get(parts.scheme)
+    return host if parts.port in (None, usual) else f"{host}:{parts.port}"
 
 
 def way_of(link: str) -> str:
@@ -209,29 +214,37 @@ async def put(am, artifact_id: str, path: str, near=None, through_server=None) -
 
 
 async def describe(link: str, near) -> Dict[str, Any]:
-    """Which way the weights would take, tried now: from here and from *near*. *link* is
-    any direct link; only its host is used, and it is not in the answer."""
+    """Which way the weights would take, tried now. *near* moves those of a contribution
+    and of a merge, this process those a run starts from. *link* is any direct link; only
+    its host is used, and it is not in the answer."""
     host = _host(link)
     _ANSWERS.clear()  # an answer of some minutes ago is not a try
-    tried = {
-        "app": await _reason_against(host, "here", _here),
-        "training": await _reason_against(host, "runtime", near.store_unreachable),
+    against = {
+        "contribute": await _reason_against(host, "runtime", near.store_unreachable),
+        "start_from_pool": await _reason_against(host, "here", _here),
     }
-    reasons = sorted({r for r in tried.values() if r})
-    way = LINKS if LINKS != AUTO else (SERVER if reasons else DIRECT)
+    ways = {
+        what: LINKS if LINKS != AUTO else (SERVER if reason else DIRECT)
+        for what, reason in against.items()
+    }
+    reasons = "; ".join(sorted({r for r in against.values() if r}))
     note = None
-    if way == DIRECT and reasons:
+    if reasons and LINKS == DIRECT:
         note = (
             f"{ENV_VAR}={DIRECT} is set, but the store {host} cannot be reached "
-            f"({'; '.join(reasons)}). Contributing and merging will fail"
+            f"({reasons}). This will fail: "
+            f"{', '.join(what for what, r in against.items() if r)}"
         )
-    elif way == SERVER and reasons:
-        note = SERVER_NOTE.format(reason="; ".join(reasons), host=host)
+    elif reasons:
+        note = SERVER_NOTE.format(reason=reasons, host=host)
     return {
-        "way": way,
+        "ways": ways,
         "setting": LINKS,
         "store": host,
-        "store_answers": {k: r is None for k, r in tried.items()},
+        "store_answers": {
+            "training": against["contribute"] is None,
+            "app": against["start_from_pool"] is None,
+        },
         "note": note,
     }
 

@@ -1,8 +1,9 @@
-"""The weights of a shared pool travel by signed link, through the Hypha server or
-straight to its store. Two promises are tested here.
+"""The weights of a shared pool travel by signed link, straight to Hypha's store or
+through its server. What is tested here:
 
-* The setting decides the way, for every weights file and for nothing else, and nothing
-  falls back to the other way by itself.
+* The setting decides the way, for every weights file and for nothing else. By default
+  the process that moves a file tries the store first and takes the way that works; with
+  ``direct`` and ``server`` nothing changes the way by itself.
 * A signed link is the access to the file: it is in no record, no log and no error.
 
 The links carry a marker, and the real code paths are driven with them.
@@ -105,6 +106,11 @@ def test_the_server_is_the_one_the_app_connects_to():
         ("direct", HOST, HOST, True),
         ("direct", HOST, HOST + ".", True),
         ("direct", None, pool_links.HYPHA + ".", False),
+        ("direct", None, pool_links.HYPHA + ":443", False),
+        ("direct", None, "me@" + pool_links.HYPHA, False),
+        ("direct", None, pool_links.HYPHA.upper(), False),
+        ("direct", "127.0.0.1:9000", "127.0.0.1:9000", True),
+        ("direct", "127.0.0.1:9000", "127.0.0.1:9001", False),
         ("direct", HOST, "other.example", False),
         ("direct", HOST, pool_links.HYPHA, False),
         ("server", None, pool_links.HYPHA, True),
@@ -129,7 +135,8 @@ async def test_a_DIRECT_link_to_another_place_is_not_used(
         return
     with pytest.raises(pool_links.PoolLinkFailed) as e:
         await getattr(pool_links, call)(Hypha(), "ws/pool", "w.pt")
-    assert host.rstrip(".") in str(e.value) and MARKER not in str(e.value)
+    assert host.lower().split("@")[-1].split(":")[0].rstrip(".") in str(e.value)
+    assert MARKER not in str(e.value)
 
 
 def test_WHICH_files_of_a_pool_do_not_use_the_setting():
@@ -810,18 +817,19 @@ def test_a_site_without_a_way_waits_only_some_seconds():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "setting,here,there,way,words",
+    "setting,here,there,contribute,start,words",
     [
-        ("auto", None, None, "direct", None),
-        ("auto", None, "timed out", "server", "about 1.2 GB"),
-        ("auto", "timed out", None, "server", "about 1.2 GB"),
-        ("direct", None, "timed out", "direct", "will fail"),
-        ("direct", None, None, "direct", None),
-        ("server", None, None, "server", None),
+        ("auto", None, None, "direct", "direct", None),
+        ("auto", None, "timed out", "server", "direct", "about 1.2 GB"),
+        ("auto", "timed out", None, "direct", "server", "about 1.2 GB"),
+        ("direct", None, "timed out", "direct", "direct", "fail: contribute"),
+        ("direct", "timed out", None, "direct", "direct", "fail: start_from_pool"),
+        ("direct", None, None, "direct", "direct", None),
+        ("server", None, None, "server", "server", None),
     ],
 )
 async def test_the_CHECK_says_the_way_before_a_training(
-    auto, monkeypatch, setting, here, there, way, words
+    auto, monkeypatch, setting, here, there, contribute, start, words
 ):
     monkeypatch.setattr(pool_links, "LINKS", setting)
     monkeypatch.setattr(pool_links, "unreachable", lambda host: here)
@@ -832,7 +840,8 @@ async def test_the_CHECK_says_the_way_before_a_training(
     runtime = _Runtime(there)
     said = await pool_links.describe(LINK, near=runtime)
     assert runtime.tried == [HOST]
-    assert said["way"] == way and said["setting"] == setting and said["store"] == HOST
+    assert said["ways"] == {"contribute": contribute, "start_from_pool": start}
+    assert said["setting"] == setting and said["store"] == HOST
     assert said["store_answers"] == {"app": here is None, "training": there is None}
     assert (said["note"] is None) if words is None else (words in said["note"])
     assert MARKER not in str(said)
@@ -858,7 +867,8 @@ async def test_the_check_of_the_app_asks_the_replica_that_trains(auto):
     cls = getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
     method = getattr(cls.check_pool_links, "__wrapped__", cls.check_pool_links)
     said = await method(App())
-    assert said["way"] == "server" and said["store"] == HOST and runtime.tried == [HOST]
+    assert said["ways"]["contribute"] == "server" and said["store"] == HOST
+    assert runtime.tried == [HOST]
 
 
 @pytest.mark.asyncio
@@ -961,3 +971,63 @@ def test_a_PART_that_fails_is_named_without_its_signature(
         runtime_cls._send_weights(object(), target, file)
     assert pool_links.HYPHA in str(e.value) and MARKER not in str(e.value)
     assert len(lines) == 1 and "attempt 1/4" in lines[0] and MARKER not in lines[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1000, 30 * 1024 * 1024], ids=["one upload", "parts"])
+async def test_an_EXPORT_that_cannot_be_uploaded_names_no_link(
+    monkeypatch, tmp_path, log, size
+):
+    """The whole export, with an upload that fails and has the link in its text: neither
+    its record, which the caller reads, nor the log may hold it."""
+    import entry
+    import weights_upload
+
+    package = tmp_path / "package.zip"
+    with package.open("wb") as f:
+        f.truncate(size)
+    link = f"https://{pool_links.HYPHA}/1?X-Amz-Signature={MARKER}"
+
+    class Trainer:
+        async def export(self, **kwargs):
+            return {
+                "zip": str(package),
+                "zip_size": size,
+                "package_dir": str(tmp_path),
+                "files": [],
+                "total_bytes": size,
+                "resume_checkpoint_file": None,
+            }
+
+    class Storage:
+        async def put_file(self, **kwargs):
+            return link
+
+        async def put_file_start_multipart(self, part_count, **kwargs):
+            parts = [{"part_number": n + 1, "url": link} for n in range(part_count)]
+            return {"upload_id": "u", "parts": parts}
+
+    def refuse(path, target, log, **kwargs):
+        log(f"part 1 attempt 1 failed (no answer from {link}); retrying")
+        raise OSError(f"no answer from {link}")
+
+    async def put_file(self, url, path, timeout):
+        raise OSError(f"no answer from {url}")
+
+    cls = getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
+    app = cls.__new__(cls)
+    app._s3 = Storage()
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: Trainer())
+    monkeypatch.setattr(cls, "_put_file", put_file)
+    monkeypatch.setattr(weights_upload, "put_parts", refuse)
+    monkeypatch.setattr(training, "read_training_params", lambda sid: {})
+    records = []
+    monkeypatch.setattr(training, "write_export", lambda eid, **k: records.append(k))
+    monkeypatch.setattr(training, "read_export", lambda eid: {}, raising=False)
+    await cls._run_export(app, "e1", SID, {"name": "m"})
+    failed = [r for r in records if r.get("status") == "FAILED"]
+    assert failed and "no answer from" in failed[-1]["error"], records
+    assert MARKER not in repr(records)
+    text = "\n".join(log)
+    assert "Export e1 failed" in text and "Traceback" in text
+    assert MARKER not in text
