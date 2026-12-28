@@ -166,6 +166,37 @@ _PREFLIGHT_RDF_TIMEOUT_S = 5.0
 _PREFLIGHT_RDF_RETRY_TIMEOUT_S = 1.5
 
 
+def _decode_image(buffer: BytesIO, ext: str) -> np.ndarray:
+    """The pixels of an image file, all of them.
+
+    imageio reads a TIFF with Pillow, which looks at the first page only: of two
+    channels or a stack in pages it returned the first, without a word, and two
+    interleaved channels were an error. tifffile reads the whole image. Channels are
+    moved last, as in every other colour image; the pages of a stack stay first.
+    """
+    if ext == ".npy":
+        return np.load(buffer)
+    if ext in (".tif", ".tiff"):
+        import tifffile
+
+        try:
+            with tifffile.TiffFile(buffer) as tif:
+                image = tif.series[0]
+                pixels, axes = image.asarray(), image.axes
+        except Exception:  # a compression that tifffile cannot decode here
+            pass
+        else:
+            # At most 8, and fewer than the image is wide and high: a stack without
+            # labels says "C" too. Older copies of the annotation page have the
+            # channels last already, whatever their label says.
+            if axes == "CYX" and pixels.shape[0] <= min(8, *pixels.shape[1:]):
+                return np.moveaxis(pixels, 0, -1)
+            return pixels
+    import imageio.v3 as iio
+
+    return iio.imread(buffer)
+
+
 class NonDictRDF(Exception):
     """The RDF read RETURNED, but not as a mapping — so nothing was read.
 
@@ -3135,12 +3166,7 @@ class EntryDeployment:
         # Parse and load based on file extension
         try:
             buffer = BytesIO(response.content)
-            if ext == ".npy":
-                array = await asyncio.to_thread(np.load, buffer)
-            else:
-                import imageio.v3 as iio
-
-                array = await asyncio.to_thread(iio.imread, buffer)
+            array = await asyncio.to_thread(_decode_image, buffer, ext)
         except Exception as e:
             raise ValueError(
                 f"Failed to parse image from source '{source}': {e}"
@@ -3163,11 +3189,21 @@ class EntryDeployment:
         file_path = upload_info["file_path"]
         buffer = BytesIO()
         np.save(buffer, array)
-        await self.model_cache.client.put(
+        response = await self.model_cache.client.put(
             upload_info["upload_url"], data=buffer.getvalue()
         )
+        response.raise_for_status()
         url = await self._get_download_url(file_path)
         return url, file_path
+
+    async def _fail_infer_result(self, job: dict, error: str) -> None:
+        """End a computed job as failed: its result cannot reach the caller, and the
+        next poll would find the same."""
+        job["state"] = "failed"
+        job["result"] = {"error": error}
+        job["_result_materialized"] = True
+        await self._persist_infer_job(job)
+        logger.error(f"❌ Request {job['job_id']!r}: {error}")
 
     async def _resign_result_urls_if_stale(self, job: dict) -> None:
         """Re-mint the result's download URLs when they are at or near expiry.
@@ -5201,7 +5237,8 @@ class EntryDeployment:
             return 0.0
 
     async def _published_inference_check(self, model_id: str) -> Optional[dict]:
-        """The published report's default-environment ``inference_check``.
+        """The published report's default-environment ``inference_check``, with the
+        version of the model that it is about as ``latest_remote_modified``.
 
         ``None`` when there is no published report, when it carries no such
         field, or when the fetch failed — all of which mean "nothing measured",
@@ -5225,7 +5262,11 @@ class EntryDeployment:
             )
             return None
         check = (report or {}).get("inference_check")
-        check = check if isinstance(check, dict) else None
+        if isinstance(check, dict):
+            about = report.get("latest_remote_modified")
+            check = {**check, "latest_remote_modified": about}
+        else:
+            check = None
         self._inference_check_memo[alias] = (
             now + self._INFERENCE_CHECK_MEMO_TTL_S,
             check,
@@ -5257,7 +5298,14 @@ class EntryDeployment:
             # like any other non-measurement and falls through to the record.
             dependency_error = _dependency_error_in((check or {}).get("error"))
             if dependency_error is not None:
-                return _unservable_environment_refusal(model_id, dependency_error)
+                about = check.get("latest_remote_modified")
+                # A report without a version is from before reports named it.
+                if about is None or about == await self._published_remote_modified(
+                    model_id
+                ):
+                    return _unservable_environment_refusal(model_id, dependency_error)
+                # The author has published another version since, or it cannot be
+                # read: this report says nothing about it.
         elif status == "passed":
             # Measured to run here. Nothing learned may override that.
             return None
@@ -5430,13 +5478,24 @@ class EntryDeployment:
         A URL lives one hour from minting. Poll again to get a fresh one: a poll
         at or near expiry re-mints without re-uploading.
 
+        A Model Runner deployed without a token (``is_anonymous`` in
+        ``get_status``) cannot give URLs: a result over the limit makes the
+        request ``failed``, and ``return_download_url=True`` is refused.
+
         Raises:
-            ValueError: if ``model_id`` is a URL, or the resolved
-                inputs are empty / not decodeable.
+            ValueError: if ``model_id`` is a URL, the resolved
+                inputs are empty / not decodeable, or URLs are asked of a Model
+                Runner without a token.
             FileNotFoundError: if a URL / temporary file path is
                 provided but the resource does not exist or has expired.
         """
         model_id = self._normalize_model_id(model_id)
+        if return_download_url and self._is_anonymous:
+            raise ValueError(
+                "return_download_url=True needs a Model Runner that was deployed with "
+                "a token, and this one was not. Leave it out: a result of up to about "
+                "260 kB comes back directly."
+            )
         logger.info(f"🤖 Queuing inference for model '{model_id}'...")
 
         # Resolve any URL or temporary file path strings to numpy
@@ -5907,6 +5966,9 @@ class EntryDeployment:
             msgpack.packb(_wire(self._infer_job_progress(job)), use_bin_type=True)
         )
 
+    #: Pause before a result is sent to the storage a second and last time.
+    _UPLOAD_AGAIN_AFTER_S = 2.0
+
     async def _materialize_infer_result(self, job: dict) -> None:
         """Read outputs off disk, apply ``return_download_url`` conversion
         if requested, and cache the result on the job. Called at most once
@@ -6024,12 +6086,35 @@ class EntryDeployment:
                 f"returned as download URLs: an inline result this large does "
                 f"not come back over the RPC transport at all."
             )
+        if self._is_anonymous:
+            await self._fail_infer_result(
+                job,
+                f"The result is too large to be sent directly ({raw_bytes} bytes, the "
+                f"limit is about {budget}), and this Model Runner cannot give a "
+                f"download link because it was deployed without a token. Send a "
+                f"smaller image, or deploy it with --hypha-token.",
+            )
+            return
         converted: Dict[str, str] = {}
         url_paths: Dict[str, str] = {}
-        for key, array in outputs.items():
-            url, file_path = await self._upload_array_for_result(array)
-            converted[key] = url
-            url_paths[key] = file_path
+        for attempt in (1, 2):
+            try:
+                for key, array in outputs.items():
+                    if key not in converted:
+                        url, file_path = await self._upload_array_for_result(array)
+                        converted[key] = url
+                        url_paths[key] = file_path
+                break
+            except Exception as e:
+                if attempt == 1:  # a moment without the storage is no failure
+                    await asyncio.sleep(self._UPLOAD_AGAIN_AFTER_S)
+                    continue
+                await self._fail_infer_result(
+                    job,
+                    f"The result was computed, but it could not be stored for "
+                    f"download: {type(e).__name__}: {e}. Please send the image again.",
+                )
+                return
         job["result"] = converted
         job["result_url_paths"] = url_paths
         job["result_urls_minted_at"] = time.time()

@@ -78,9 +78,10 @@ jobs:
         # divisions per frame). At runtime the Ray image the app is deployed into
         # provides it, but this job's image does not, and the published bundle is
         # immutable, so it is installed here rather than in the app.
+        # imageio, tifffile: model-runner's bundle declares them, like aiofiles above.
         # pytest-timeout: a test that waits for ever must fail with its name and stack,
         # not use up the 30 minutes of the job without a word.
-        run: pip install --no-cache-dir -r requirements-test.txt -r requirements-datasets.txt pillow aiofiles fsspec scipy pytest-timeout
+        run: pip install --no-cache-dir -r requirements-test.txt -r requirements-datasets.txt pillow aiofiles fsspec scipy imageio tifffile pytest-timeout
 
       - name: Install the CPU build of torch, for the app bundle suites
         # Same case as fsspec above, one step worse. model-finetune's two
