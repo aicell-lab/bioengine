@@ -245,3 +245,51 @@ async def test_a_link_through_the_server_OUTLIVES_a_merge_of_slow_downloads(
     monkeypatch.setattr(pool_links, "LINKS", pool_links.SERVER)
     assert await pool_links.get(Hypha(), "ws/pool", "w.pt") == SERVER_LINK
     assert asked == [{"expires_in": 6 * 3600}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [True, False])
+async def test_the_weights_of_a_SCORING_and_of_a_model_have_one_way(pieces, direct):
+    import entry
+
+    class App:
+        async def _get_verified(self, url, timeout):
+            return b"whole"
+
+    link = "https://store.example/w.pt" if direct else SERVER_LINK
+    assert await entry._weights_from(App(), link) == (
+        b"whole" if direct else b"in pieces"
+    )
+    assert pieces == ([] if direct else [SERVER_LINK])
+
+
+def test_there_is_NO_SECOND_WAY_for_weights_in_the_entry():
+    """Every download that waits ten minutes is one of weights, and each stands in a
+    function that asks first which way the link goes."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(pool_links.__file__).parent / "entry.py").read_text())
+    found = {}
+    for f in ast.walk(tree):
+        if not isinstance(f, ast.AsyncFunctionDef):
+            continue
+        for call in ast.walk(f):
+            if not isinstance(call, ast.Call):
+                continue
+            name = getattr(call.func, "attr", "")
+            long = any(
+                k.arg == "timeout" and ast.unparse(k.value) == "600.0"
+                for k in call.keywords
+            )
+            get = name == "_get_verified" or (
+                name == "_http_retry"
+                and call.args
+                and ast.unparse(call.args[0]) == "'GET'"
+            )
+            if get and long:
+                found[f.name] = "pool_links.way_of(url)" in ast.unparse(f)
+    # `_download` of a merge reads the manifest of a version, a small text.
+    assert found.pop("_download") is False
+    found.pop("aggregate", None)
+    assert found == {"_start_weights": True, "_weights_from": True}

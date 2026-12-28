@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 import pool_links
+import weights_download
 import training
 from test_pool_bootstrap_merge_e2e import _SESSION, _Stub, fake_training  # noqa: F401
 from test_run_owner_recorded import _capture_preparing_write, _Stop
@@ -530,6 +531,10 @@ async def test_SCORING_a_pool_names_the_store_without_the_signature(monkeypatch,
     async def refuse(url, **kwargs):
         raise _refused()
 
+    def refuse_pieces(url, **kwargs):
+        raise _refused()
+
+    monkeypatch.setattr(weights_download, "in_pieces", refuse_pieces)
     inst._pool_service, inst._read_pool_index = service, index
     inst._get_verified = refuse
     with pytest.raises(pool_links.PoolLinkFailed) as e:

@@ -528,6 +528,14 @@ async def _through_the_server(url: str) -> bytes:
         left.set()
 
 
+async def _weights_from(app, url: str) -> bytes:
+    """A published weights file from *url*. THE way for them in this process: over a link of
+    the Hypha server in pieces, from a store in one request."""
+    if pool_links.way_of(url) == pool_links.SERVER:
+        return await _through_the_server(url)
+    return await app._get_verified(url, timeout=600.0)
+
+
 def _trained_from(params: Dict[str, Any]) -> Optional[str]:
     """The model a run was trained from, as a contribution names it. A run that goes on
     from an earlier one started where that one did. None if an earlier run cannot be
@@ -2200,11 +2208,7 @@ class EntryApp:
                 am,
                 model_id,
                 ps["source"],
-                lambda url: (
-                    _through_the_server(url)
-                    if pool_links.way_of(url) == pool_links.SERVER
-                    else self._get_verified(url, timeout=600.0)
-                ),
+                lambda url: _weights_from(self, url),
             )
             cache_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(_write_file_atomic, weights_path, content)
@@ -6267,7 +6271,7 @@ class EntryApp:
                 weights_rel = cc["path"]
             w_url = await pool_links.get(am, pool_artifact_id, weights_rel)
             try:
-                content = await self._get_verified(w_url, timeout=600.0)
+                content = await _weights_from(self, w_url)
             except Exception as e:
                 raise pool_links.failed(
                     w_url, e, f"Fetching the weights of pool '{pool_artifact_id}'"
