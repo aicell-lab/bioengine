@@ -37,6 +37,10 @@ from .package import BioimageioPackage
 
 logger = logging.getLogger("ray.serve")
 
+#: Files are asked for as they are. httpx offers gzip by itself, and the server then
+#: compresses every file on its only core, although weights and images hardly shrink.
+AS_IT_IS = {"Accept-Encoding": "identity"}
+
 #: How often a request that waits for another one's download looks again.
 DOWNLOAD_POLL_S = 2.0
 
@@ -130,7 +134,9 @@ class ModelCache:
 
         self.per_file_download_timeout = 180.0
         download_timeout = httpx.Timeout(self.per_file_download_timeout)
-        self.client = httpx.AsyncClient(timeout=download_timeout, follow_redirects=True)
+        self.client = httpx.AsyncClient(
+            timeout=download_timeout, follow_redirects=True, headers=AS_IT_IS
+        )
 
         # A download that has not GROWN for this long is taken for dead. Longer
         # than one silent read may last. An attempt that is silent while it

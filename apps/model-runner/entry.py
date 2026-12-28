@@ -49,7 +49,7 @@ from pydantic import Field
 from bioengine import __version__
 
 from model_cache import BioimageioPackage, ModelCache
-from model_cache.cache import is_artifact_absent, unknown_model_error
+from model_cache.cache import AS_IT_IS, is_artifact_absent, unknown_model_error
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     LONGEST_RUN_S,
@@ -2936,7 +2936,7 @@ class EntryDeployment:
         timeout = httpx.Timeout(60.0, connect=20.0, read=300.0)
         # With a transport of its own, the client uses no proxy.
         async with httpx.AsyncClient(
-            timeout=timeout, transport=httpx.AsyncHTTPTransport()
+            timeout=timeout, transport=httpx.AsyncHTTPTransport(), headers=AS_IT_IS
         ) as client:
             next_url = httpx.URL(url)
             for _ in range(10):
