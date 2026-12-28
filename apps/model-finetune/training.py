@@ -304,7 +304,7 @@ def base_checkpoint_refusal(model_type: Any, status: Any) -> Optional[str]:
         if isinstance(reason, str) and reason:
             where = reason
         elif not info.get("url"):
-            where = "not cached here and micro-sam publishes no URL for it"
+            where = "not cached here and no address is published for it"
         else:
             where = "not cached here and not reachable from here"
         missing.append(f"{name} ({where})")

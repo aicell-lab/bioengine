@@ -33,6 +33,9 @@ from typing import Any, Dict, List, Optional
 
 import bioengine
 import busy
+import cellpose_weights
+import pool_links
+import trainers
 import numpy as np
 
 logger = bioengine.logger
@@ -141,6 +144,7 @@ class CellposeRuntime:
     @bioengine.async_init
     async def _start_busy_log(self) -> None:
         self._busy.start()
+        self.base_weights_missing()  # so that the first page already gets an answer
         # The store verdict is established ONCE here, so the first caller gets
         # an answer rather than "not probed yet". It shares this hook because
         # an app may declare only one `@bioengine.async_init` -- adding a
@@ -283,6 +287,9 @@ class CellposeRuntime:
         """Internal liveness for the entry's readiness check (mirrors RuntimeApp)."""
         return {
             "status": "ok",
+            # What the entry may ask of this version, see the preflight there.
+            "capabilities": ["base_checkpoint_status"],
+            "base_weights_missing": self.base_weights_missing(),
             "loaded_checkpoint": self._loaded_key,
             "gpu_busy": self._gpu_lock.locked(),
             "uptime": time.time() - self.start_time,
@@ -291,6 +298,51 @@ class CellposeRuntime:
             # hung mount must not make that hang.
             "store": self._store_report(),
         }
+
+    async def base_checkpoint_status(self, model_type: str) -> Dict[str, Any]:
+        """Can this site produce the weights a training of *model_type* starts from?
+        In the form of the micro-SAM runtime, which the entry's preflight reads."""
+        import training
+
+        name = training.cellpose_base_model(model_type)
+        try:
+            part = await asyncio.wait_for(
+                asyncio.to_thread(cellpose_weights.status, name),
+                timeout=cellpose_weights.STATUS_BUDGET_S,
+            )
+        except asyncio.TimeoutError:
+            part = cellpose_weights.no_answer(name)
+        return {"model_type": model_type, "parts": {name: part}, "probe_error": None}
+
+    #: How long the answer below holds. The page asks for it often. A bad answer holds
+    #: shorter: it can come from one bad minute, or the operator has put the file there.
+    WEIGHTS_REPORT_TTL_S = 600.0
+    WEIGHTS_MISSING_TTL_S = 60.0
+
+    async def _look_for_weights(self) -> None:
+        import training
+
+        types = trainers.CELLPOSE.model_types
+        found = await asyncio.gather(*(self.base_checkpoint_status(m) for m in types))
+        self._weights_missing = {
+            m: refusal
+            for m, status in zip(types, found)
+            if (refusal := training.base_checkpoint_refusal(m, status))
+        }
+
+    def base_weights_missing(self) -> Dict[str, str]:
+        """model_type -> why its starting weights cannot be had here, as last seen.
+
+        Part of ``ping``, so it never waits: an old answer is given and a new look
+        starts beside it. Empty is good, and also what is said before the first look."""
+        now = time.time()
+        missing = getattr(self, "_weights_missing", {})
+        holds = self.WEIGHTS_MISSING_TTL_S if missing else self.WEIGHTS_REPORT_TTL_S
+        if now - getattr(self, "_weights_looked_at", 0.0) > holds:
+            self._weights_looked_at = now
+            # The reference keeps the task alive.
+            self._weights_look = asyncio.ensure_future(self._look_for_weights())
+        return dict(missing)
 
     async def soup_memory_budget(self) -> Dict[str, Any]:
         """What this replica promised Ray, and what it is using — the two numbers
@@ -390,11 +442,21 @@ class CellposeRuntime:
             base = training.cellpose_base_model(model_type)
             label = f"finetuned: {checkpoint}" if checkpoint else f"base {base}"
             logger.info(f"🔄 Loading Cellpose model ({label}) gpu={gpu}...")
-            pretrained = training.require_checkpoint(checkpoint) if checkpoint else base
+            if checkpoint:
+                pretrained = training.require_checkpoint(checkpoint)
+            else:
+                self._put_weights_there(base)
+                pretrained = base
             self._model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=pretrained)
             self._loaded_key = key
             logger.info(f"✅ Cellpose model ({label}) loaded.")
         return self._model
+
+    @staticmethod
+    def _put_weights_there(name: str) -> None:
+        fetched = cellpose_weights.ensure(name)
+        if fetched:
+            logger.info(fetched)
 
     def _base_state_dict(self, model_type: str = "cpsam") -> Dict[str, Any]:
         """The stock base's state dict for ``model_type``, as CPU tensors.
@@ -441,9 +503,9 @@ class CellposeRuntime:
         import training
         from cellpose import models as cpmodels
 
-        model = cpmodels.CellposeModel(
-            gpu=False, pretrained_model=training.cellpose_base_model(model_type)
-        )
+        base = training.cellpose_base_model(model_type)
+        self._put_weights_there(base)
+        model = cpmodels.CellposeModel(gpu=False, pretrained_model=base)
         return {
             key: value.detach().cpu() for key, value in model.net.state_dict().items()
         }
@@ -462,8 +524,6 @@ class CellposeRuntime:
 
     def _segment(self, image, generate_kwargs, checkpoint, model_type="cpsam"):
         """Cellpose instance segmentation → int32 [H,W] mask. Blocking."""
-        import trainers
-
         model = self._ensure_model(checkpoint, model_type)
         img = self._to_hwc3(image)
         eval_kwargs = dict(
@@ -603,7 +663,8 @@ class CellposeRuntime:
                     raise
                 logger.warning(
                     f"⚠️ Member download attempt {attempt + 1}/"
-                    f"{_MEMBER_DOWNLOAD_ATTEMPTS} failed ({type(e).__name__}: {e}); "
+                    f"{_MEMBER_DOWNLOAD_ATTEMPTS} failed ({type(e).__name__}: "
+                    f"{pool_links.redact(e)}); "
                     f"retrying..."
                 )
                 time.sleep(_MEMBER_DOWNLOAD_BACKOFF_S * 2**attempt)
@@ -635,12 +696,44 @@ class CellposeRuntime:
             except (URLError, OSError) as e:
                 if attempt == _WEIGHTS_PUT_ATTEMPTS - 1:
                     raise
-                reason = f"{type(e).__name__}: {e}"
+                reason = f"{type(e).__name__}: {pool_links.redact(e)}"
             logger.warning(
                 f"⚠️ Weights upload attempt {attempt + 1}/{_WEIGHTS_PUT_ATTEMPTS} "
                 f"failed ({reason}); retrying..."
             )
             time.sleep(_WEIGHTS_PUT_BACKOFF_S * 2**attempt)
+
+    async def store_unreachable(self, host: str) -> Optional[str]:
+        """Why the store of the pools does not answer THIS replica, or None. It is the
+        one that moves the weights, and it can be on another node than the app."""
+        return await asyncio.to_thread(pool_links.unreachable, host)
+
+    def _send_weights(self, target: Any, path: Path) -> Optional[Dict[str, Any]]:
+        """Send ``path`` to ``target``: a signed link for one upload, or a multipart
+        target the entry minted (see ``weights_upload``).
+
+        Returns ``None`` for one upload. For a multipart target it returns the
+        ``{"upload_id", "parts"}`` the entry passes to ``put_file_complete_multipart``;
+        the runtime holds no Hypha connection to the pool, so it cannot complete the
+        upload itself. Blocks; callers run it in a thread.
+        """
+        import weights_upload
+
+        path.stat()  # a missing file is no fault of the store
+        parts = weights_upload.is_multipart(target)
+        try:
+            if not parts:
+                return self._upload_weights(target, path)
+            return weights_upload.put_parts(
+                path,
+                target,
+                log=lambda m: logger.warning(
+                    f"⚠️ Weights upload {pool_links.redact(m)}"
+                ),
+            )
+        except Exception as e:
+            url = target["parts"][0]["url"] if parts else target
+            raise pool_links.failed(url, e, "Sending the weights") from None
 
     def _member_cache_path(self, key: str) -> Path:
         """Where this replica caches the member at pool path ``key``."""
@@ -681,7 +774,10 @@ class CellposeRuntime:
         if cached.exists():
             os.utime(cached)  # mark as most-recently-used for _evict_members
             return cached
-        content = self._download_member(url)
+        try:
+            content = self._download_member(url)
+        except Exception as e:
+            raise pool_links.failed(url, e, f"Fetching member '{key}'") from None
         if expected_sha256 is not None:
             got = hashlib.sha256(content).hexdigest()
             if got.lower() != str(expected_sha256).lower():
@@ -851,7 +947,7 @@ class CellposeRuntime:
     async def materialize_soup(
         self,
         members: List[Dict[str, str]],
-        put_url: str,
+        put_url: Any,
         base_commitment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build the uniform soup of ``members``, PUT it to the pool's presigned URL,
@@ -913,12 +1009,13 @@ class CellposeRuntime:
             n_bytes = path.stat().st_size
 
             try:
-                await asyncio.to_thread(self._upload_weights, put_url, path)
+                sent = await asyncio.to_thread(self._send_weights, put_url, path)
             finally:
                 path.unlink()
             return {
                 "sha256": sha,
                 "n_bytes": n_bytes,
+                "weights_upload": sent,
                 "replica": self._replica_id(),
                 "soup_dl_bytes": self._soup_dl_bytes - dl_before,
                 "non_learned_inherited": inherited,
@@ -927,7 +1024,7 @@ class CellposeRuntime:
             }
 
     async def prepare_contribution(
-        self, session_id: str, weights_put_url: str, model_type: str = "cpsam"
+        self, session_id: str, weights_put_url: Any, model_type: str = "cpsam"
     ) -> Dict[str, Any]:
         """Inspect a finished session's local cpsam checkpoint (architecture
         signature + L2 drift from the base it started from), PUT its weights to the
@@ -1067,7 +1164,7 @@ class CellposeRuntime:
         weights_sha256 = await asyncio.to_thread(pool.sha256_file, ckpt)
         n_bytes = Path(ckpt).stat().st_size
 
-        await asyncio.to_thread(self._upload_weights, weights_put_url, Path(ckpt))
+        sent = await asyncio.to_thread(self._send_weights, weights_put_url, Path(ckpt))
 
         try:
             import importlib.metadata as _im
@@ -1081,6 +1178,7 @@ class CellposeRuntime:
             "weights_sha256": weights_sha256,
             "n_bytes": int(n_bytes),
             "cellpose_version": cellpose_version,
+            "weights_upload": sent,
         }
 
     def _subprocess_env(self) -> Dict[str, str]:

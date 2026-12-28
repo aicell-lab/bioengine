@@ -22,6 +22,7 @@ This exporter **publishes nothing** — the entry streams the package into a dra
 artifact the caller owns.
 """
 
+import itertools
 import json
 import os
 import shutil
@@ -31,6 +32,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from typing import Dict, List
 
 import numpy as np
 import yaml
@@ -77,13 +79,19 @@ def _center_crop(chw: np.ndarray, size: int = 256) -> np.ndarray:
     return chw[:, top : top + ch, left : left + cw]
 
 
-# How many forward passes the sample search may spend before giving up. Each is
-# a CPU cellpose pass over one crop (seconds to tens of seconds), so this bounds
-# the extra build time a hard session can cost.
-SAMPLE_MAX_TRIES = 6
+# How many forward passes the sample search may spend on crops, and below on whole
+# images, before giving up. Each is a CPU cellpose pass (seconds to tens of seconds), so
+# this bounds the extra build time a hard session can cost.
+SAMPLE_MAX_CROPS = 6
+# Tries kept for whole images. Without them, the crops of four large images used up
+# every try, and the whole image, which a network can need, was never looked at.
+SAMPLE_MAX_WHOLE = 2
+SAMPLE_MAX_TRIES = SAMPLE_MAX_CROPS + SAMPLE_MAX_WHOLE
 # How many training images the search reads labels from. Labels are read only to
 # place crops; the search stops at the first crop whose mask is non-empty.
 SAMPLE_MAX_IMAGES = 20
+# The longest side of a crop, or of a whole image, that a CPU pass may be given.
+SAMPLE_MAX_SIDE = 1024
 
 
 def _object_windows(label_hw: np.ndarray, size: int = 256, per_image: int = 2):
@@ -124,7 +132,7 @@ def _object_windows(label_hw: np.ndarray, size: int = 256, per_image: int = 2):
     return windows
 
 
-def _large_object_windows(label_hw, size: int = 256, largest: int = 1024):
+def _large_object_windows(label_hw, size: int = 256, largest: int = SAMPLE_MAX_SIDE):
     """Crop windows for an image whose objects are all larger than ``size``.
 
     For the object nearest to the image centre: first a ``size`` crop on its
@@ -168,7 +176,7 @@ def _large_object_windows(label_hw, size: int = 256, largest: int = 1024):
     return [edge] + ([whole] if max(whole[2:]) <= largest else [])
 
 
-def _sample_candidates(train_images, train_labels, size: int = 256):
+def _crop_candidates(train_images, train_labels, size, large, given):
     """Yield ``(description, chw_crop)`` sample candidates, cheapest first.
 
     The first candidate is the historical one -- the centre crop of the first
@@ -180,8 +188,10 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
     are too small for reliable testing"), so the label-guided crops are what
     make such a session exportable at all.
 
-    Last come the images in which EVERY object is larger than a crop, such as
+    Then come the images in which EVERY object is larger than a crop, such as
     one organoid that fills the field (``_large_object_windows``).
+
+    *large* gets those images, and *given* the windows of them that were yielded.
     """
     images = list(train_images or [])
     labels = list(train_labels or [])
@@ -190,7 +200,6 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
     yield "centre crop of train image 0", _center_crop(
         _to_chw3(_load_array(images[0])), size
     )
-    large = []
     for k, (img_path, lab_path) in enumerate(
         zip(images[:SAMPLE_MAX_IMAGES], labels[:SAMPLE_MAX_IMAGES])
     ):
@@ -216,10 +225,33 @@ def _sample_candidates(train_images, train_labels, size: int = 256):
         if chw.shape[1:] != np.squeeze(lab).shape:
             continue
         for top, left, ch, cw in _large_object_windows(lab, size):
+            given.add((k, (top, left, ch, cw)))
             yield (
                 f"train image {k}, {ch} x {cw} crop of a large object at y={top} x={left}",
                 chw[:, top : top + ch, left : left + cw],
             )
+
+
+def _sample_candidates(train_images, train_labels, size: int = 256):
+    """The crops of ``_crop_candidates``, SAMPLE_MAX_CROPS at most, and then up to
+    SAMPLE_MAX_WHOLE whole images in which every object is larger than a crop."""
+    large, given = [], set()
+    yield from itertools.islice(
+        _crop_candidates(train_images, train_labels, size, large, given),
+        SAMPLE_MAX_CROPS,
+    )
+    whole_images = 0
+    for k, img_path, lab in large:
+        whole = (0, 0) + np.squeeze(lab).shape
+        if max(whole) > SAMPLE_MAX_SIDE or (k, whole) in given:
+            continue
+        chw = _to_chw3(_load_array(img_path))
+        if chw.shape[1:] != whole[2:]:
+            continue
+        yield f"the whole train image {k}", chw
+        whole_images += 1
+        if whole_images == SAMPLE_MAX_WHOLE:
+            return
 
 
 def _pick_sample(candidates, forward, max_tries: int = SAMPLE_MAX_TRIES):
@@ -392,6 +424,26 @@ def _check_outside_the_app(rdf: Path, timeout: float = 1800.0) -> str:
     return done.stdout.strip().splitlines()[-1]
 
 
+#: The model types whose published weights are derived from DINOv3.
+DINO_MODEL_TYPES = ("cpdino", "cpdino-vitb")
+
+
+def _license_files(model_type: str, pkg_dir: Path) -> List[Dict[str, str]]:
+    """The attachments a package needs beside its licence. They follow the weights the
+    training started from.
+
+    Every Cellpose package states BSD-3-Clause, the licence of Cellpose. Cellpose-DINO is
+    derived from DINOv3 as well, whose licence has to travel with every copy. The format
+    of the library this app pins (bioimageio.spec 0.5.10) takes only SPDX names as a
+    licence, and DINOv3 has none, so its text is attached and named in the documentation.
+    From 0.5.12 on ``license`` may be a file itself; these packages can say it there then.
+    """
+    if model_type not in DINO_MODEL_TYPES:
+        return []
+    shutil.copy(str(HERE / "LICENSE-cellpose-dino.txt"), pkg_dir / "LICENSE.txt")
+    return [{"source": "LICENSE.txt"}]
+
+
 def _build_rdf(
     name,
     description,
@@ -404,9 +456,7 @@ def _build_rdf(
 ):
     import torch
 
-    family = (
-        "Cellpose-DINO" if model_type in ("cpdino", "cpdino-vitb") else "Cellpose-SAM"
-    )
+    family = _family(model_type)
     desc = (
         f"Fine-tuned {family} model. {description}".strip()
         if description
@@ -498,13 +548,26 @@ def _build_rdf(
     return rdf
 
 
-def _doc(name: str, session_id: str, diam_mean: float) -> str:
+def _family(model_type: str) -> str:
+    return "Cellpose-DINO" if model_type in DINO_MODEL_TYPES else "Cellpose-SAM"
+
+
+def _doc(
+    name: str, session_id: str, diam_mean: float, model_type: str = "cpsam"
+) -> str:
+    license_text = "BSD-3-Clause (Cellpose license)."
+    if model_type in DINO_MODEL_TYPES:
+        license_text = (
+            "BSD-3-Clause for Cellpose, and the DINOv3 License of Meta, because the "
+            "starting weights are derived from DINOv3. Both texts are in `LICENSE.txt` "
+            "and have to be passed on with the model."
+        )
     return f"""# {name}
 
-Cellpose-SAM model fine-tuned in BioEngine (session `{session_id}`).
+{_family(model_type)} model fine-tuned in BioEngine (session `{session_id}`).
 
 ## Model
-- Architecture: Cellpose-SAM (Transformer), wrapped as `CellposeSAMWrapper`
+- Architecture: {_family(model_type)} (Transformer), wrapped as `CellposeSAMWrapper`
 - Mean diameter: {diam_mean} pixels
 - Flow threshold: 0.4 · Cell-probability threshold: 0.0
 
@@ -520,7 +583,7 @@ masks = model(input_tensor)  # (B, 3, H, W) -> (B, H, W) instance labels
 ```
 
 ## License
-BSD-3-Clause (Cellpose license).
+{license_text}
 """
 
 
@@ -558,10 +621,6 @@ def main(session_id: str, export_dir: str) -> None:
     request = json.loads((export_path / "request.json").read_text())
     name = request["name"]
     provenance = request.get("provenance")
-    # cpsam-derived weights inherit Cellpose's BSD-3-Clause; the entry's SPDX
-    # default (CC-BY-4.0, for micro-sam) does not apply to this backend.
-    license_id = "BSD-3-Clause"
-
     params = training.read_training_params(session_id)
     model_type = params.get("model_type", "cpsam")
     ckpt = training.checkpoint_path(session_id)
@@ -575,6 +634,7 @@ def main(session_id: str, export_dir: str) -> None:
     if pkg_dir.exists():
         shutil.rmtree(pkg_dir)
     pkg_dir.mkdir(parents=True)
+    license_files = _license_files(model_type, pkg_dir)
 
     shutil.copy(str(ckpt), pkg_dir / "model_weights.pth")
     shutil.copy(str(HERE / "cellpose_model.py"), pkg_dir / "model.py")
@@ -619,14 +679,18 @@ def main(session_id: str, export_dir: str) -> None:
         name,
         request.get("description", ""),
         request.get("authors"),
-        license_id,
+        "BSD-3-Clause",
         diam_mean,
         provenance,
         model_type=model_type,
         cell_diameters=cell_diameters,
     )
+    if license_files:
+        rdf["attachments"] = license_files
     (pkg_dir / "rdf.yaml").write_text(yaml.safe_dump(rdf, sort_keys=False))
-    (pkg_dir / "documentation.md").write_text(_doc(name, session_id, diam_mean))
+    (pkg_dir / "documentation.md").write_text(
+        _doc(name, session_id, diam_mean, model_type)
+    )
     try:
         _cover(pkg_dir, input_chw, output_sample[0])
     except Exception as e:  # cover is best-effort
