@@ -1526,6 +1526,8 @@ def build_contribution_metadata(
         "batch_size": training_params.get("batch_size"),
         "learning_rate": training_params.get("learning_rate"),
         "diam_mean": training_params.get("diam_mean"),
+        # 0: not seeded. None: an app that knew no seed trained it.
+        "seed": training_params.get("seed"),
         "l2_from_base": l2_from_base,
         # Written UNCONDITIONALLY, null included, for the same reason
         # ``app_version`` is: a label that is absent when unknown cannot be told
@@ -1583,6 +1585,43 @@ def append_merge(index: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]
     merge records are immutable."""
     index.setdefault("merges", []).append(entry)
     return index
+
+
+#: How ``aggregate()`` can merge. "gated", the default: contributions join a group that
+#: grows from merge to merge, each only if it does not lower the score on split A.
+#: "round_average": the equal mean of the contributions of ONE round, without a gate.
+MERGE_RULES = ("gated", "round_average")
+
+
+def model_name(pool_artifact_id: Optional[str], version: Optional[str]) -> str:
+    """How a contribution names the model it was trained from (``base_checkpoint_id``)."""
+    return f"{pool_artifact_id}@{version}" if version else "stock-cpsam"
+
+
+def of_this_round(
+    pending: List[Dict[str, Any]], pool_artifact_id: str, version: Optional[str]
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """*pending* apart: those trained from the current shared model (*version*, None
+    before the first merge), and all others. A contribution that comes late was trained
+    from an older model; averaged into this round it would pull the model back. The
+    others stay undecided and are named with the model they say they come from, None
+    where an older app did not record it."""
+
+    def short(name: Optional[str]) -> Optional[str]:
+        # A pool may be named with or without its workspace.
+        return name.rsplit("/", 1)[-1] if name else None
+
+    want = short(model_name(pool_artifact_id, version))
+    now = [c for c in pending if short(c.get("base_checkpoint_id")) == want]
+    others = [
+        {
+            "contribution_id": c.get("contribution_id"),
+            "trained_from": c.get("base_checkpoint_id"),
+        }
+        for c in pending
+        if short(c.get("base_checkpoint_id")) != want
+    ]
+    return now, others
 
 
 def undecided_contributions(index: Dict[str, Any]) -> List[Dict[str, Any]]:

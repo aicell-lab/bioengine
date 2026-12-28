@@ -3487,6 +3487,7 @@ RUN_CONFIG_FIELDS = (
     "metrics",
     "resume_session_id",
     "pool_provenance",
+    "seed",
 )
 
 

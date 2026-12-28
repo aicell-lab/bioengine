@@ -97,6 +97,9 @@ FEATURE_AUTOMATIC_SEGMENTATION = "automatic_segmentation"
 # resolve it, which is what makes an ignore-mask refusal readable by the same
 # parser as every other refusal.
 FEATURE_IGNORE_MASK = "ignore_mask"
+# start_training(seed=k): a nonzero seed changes the trainer's random stream
+# (image order, augmentation, stochastic depth) and nothing else.
+FEATURE_TRAINING_SEED = "training_seed"
 FEATURES: Tuple[str, ...] = (
     FEATURE_EMBEDDING,
     FEATURE_ONNX_DECODER,
@@ -104,6 +107,7 @@ FEATURES: Tuple[str, ...] = (
     FEATURE_POOL_CONTRIBUTION,
     FEATURE_AUTOMATIC_SEGMENTATION,
     FEATURE_IGNORE_MASK,
+    FEATURE_TRAINING_SEED,
 )
 
 
@@ -369,6 +373,7 @@ CELLPOSE = TrainerSpec(
             FEATURE_POOL_CONTRIBUTION,
             FEATURE_AUTOMATIC_SEGMENTATION,
             FEATURE_BASE_CHECKPOINT_PREFLIGHT,
+            FEATURE_TRAINING_SEED,
         }
     ),
     training_params=_COMMON_PARAMS + ("diam_mean", "train_tile_size"),

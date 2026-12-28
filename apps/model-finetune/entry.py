@@ -476,6 +476,7 @@ _FEATURE_NEEDS = {
     trainers.FEATURE_AUTOMATIC_SEGMENTATION: (
         "automatic segmentation (a segmentation decoder)"
     ),
+    trainers.FEATURE_TRAINING_SEED: "a seedable training stream",
 }
 
 
@@ -3909,6 +3910,17 @@ class EntryApp:
         label: str = Field(
             "", description="Optional human-readable tag for this session."
         ),
+        seed: int = Field(
+            0,
+            ge=0,
+            le=2**32 - 1,
+            description="cellpose only: training seed, for replicate runs of one "
+            "configuration. Two runs with the same data, settings and seed draw "
+            "the same images, augmentations and stochastic-depth masks; a "
+            "different seed draws different ones. 0, the default, is the "
+            "unseeded behaviour of earlier versions exactly. Recorded in the "
+            "run's config. A nonzero seed is refused for micro-sam.",
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Start fine-tuning a segmentation model on annotated images and return
@@ -4009,6 +4021,13 @@ class EntryApp:
         # Before the session dir exists, so a bad name fails the call outright
         # rather than leaving a PREPARING session behind.
         selected_metrics = training.validate_metrics(metrics)
+
+        # Refused rather than ignored: a seed that changes nothing would make
+        # three "replicates" one run three times, with nothing to say so.
+        if seed:
+            _require_feature(
+                trainer_spec, trainers.FEATURE_TRAINING_SEED, "seed", model_type
+            )
 
         if init_from_pool_version and not init_from_pool:
             raise ValueError(
@@ -4167,6 +4186,7 @@ class EntryApp:
             patch_shape=(patch_size, patch_size),
             num_workers=0,
             metrics=selected_metrics,
+            seed=seed,
         )
         task = asyncio.create_task(
             self._run_training(
@@ -5894,7 +5914,9 @@ class EntryApp:
 
         provenance = params.get("pool_provenance")
         if provenance:
-            base_checkpoint_id = f"{provenance.get('pool_artifact_id')}@{provenance.get('community_version')}"
+            base_checkpoint_id = pool.model_name(
+                provenance.get("pool_artifact_id"), provenance.get("community_version")
+            )
         elif params.get("init_checkpoint"):
             base_checkpoint_id = str(params["init_checkpoint"])
         else:
@@ -6023,6 +6045,9 @@ class EntryApp:
                         "n_train_images": int(n_inputs),
                         "n_bytes": int(info["n_bytes"]),
                         "uploaded_at": uploaded_at,
+                        # Here too, because a merge of one round reads the index only.
+                        "base_checkpoint_id": base_checkpoint_id,
+                        "seed": params.get("seed"),
                     },
                 )
                 i_url = await am.put_file(pool_artifact_id, file_path=pool.POOL_INDEX)
@@ -6303,6 +6328,15 @@ class EntryApp:
             gt=0,
             description="Mean object diameter in pixels for auto-segmentation.",
         ),
+        rule: Literal["gated", "round_average"] = Field(
+            "gated",
+            description="How to merge. 'gated': contributions join a group that grows "
+            "from merge to merge, each only if it does not lower the score on split A. "
+            "'round_average': the equal mean of the contributions of one round, that is "
+            "of those trained from the current shared model, without a gate; eps is not "
+            "used. Contributions trained from another model are left out and named in "
+            "not_this_round.",
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Coordinator-only greedy merge — grow the community soup by full-weight
@@ -6534,7 +6568,10 @@ class EntryApp:
             cc = pool.current_community(index)
             cur_member_ids: List[str] = []
             by_id = {c["contribution_id"]: c for c in index.get("contributions", [])}
-            if cc and cc.get("path"):
+            one_round = rule == "round_average"
+            # The head is what this round's contributions were trained FROM; its own
+            # members do not carry on into the average.
+            if cc and cc.get("path") and not one_round:
                 cur_manifest = json.loads(
                     (
                         await _download(pool.community_paths(cc["version"])["manifest"])
@@ -6544,6 +6581,19 @@ class EntryApp:
             cur_member_paths = [by_id[cid]["weights_path"] for cid in cur_member_ids]
 
             pending = pool.undecided_contributions(index)
+            not_this_round: List[Dict[str, Any]] = []
+            if one_round:
+                head_version = cc["version"] if (cc and cc.get("path")) else None
+                pending, not_this_round = pool.of_this_round(
+                    pending, pool_artifact_id, head_version
+                )
+                if not pending:
+                    raise ValueError(
+                        "aggregate() refused this merge: no undecided contribution was "
+                        "trained from the current shared model "
+                        f"({pool.model_name(pool_artifact_id, head_version)}); "
+                        f"{len(not_this_round)} were trained from another one"
+                    )
             batch = pending[:max_batch]
             deferred_ids = [c["contribution_id"] for c in pending[max_batch:]]
             cand_path = {c["contribution_id"]: c["weights_path"] for c in batch}
@@ -6667,6 +6717,7 @@ class EntryApp:
                     "created_at": time.time(),
                 }
 
+            # For the average of a round this is not a bar, and nothing is scored here.
             cur = (
                 await _score(cur_member_paths, gate_id)
                 if cur_member_paths
@@ -6678,13 +6729,15 @@ class EntryApp:
             # current soup, on A. Re-scored against the CURRENT head (a stale solo
             # score misorders once the soup has grown).
             marg = {}
-            for c in batch:
+            for c in [] if one_round else batch:
                 cid = c["contribution_id"]
                 marg[cid] = (
                     await _score(cur_member_paths + [cand_path[cid]], gate_id)
                 )["f1"]
             ordered = sorted(
-                batch, key=lambda c: marg[c["contribution_id"]], reverse=True
+                [] if one_round else batch,
+                key=lambda c: marg[c["contribution_id"]],
+                reverse=True,
             )
 
             s_paths = list(cur_member_paths)
@@ -6717,6 +6770,33 @@ class EntryApp:
                     s_pass = trial
                     admitted.append(cid)
 
+            if one_round and batch:
+                # Every contribution of the round whose bytes are what it deposited.
+                admitted = s_ids = [c["contribution_id"] for c in batch]
+                s_paths = [cand_path[cid] for cid in s_ids]
+                members_record = [
+                    {
+                        "contribution_id": cid,
+                        "marginal_score": None,
+                        "gate_score": None,
+                        "included": True,
+                    }
+                    for cid in s_ids
+                ]
+                s_pass = await _score(s_paths, gate_id)
+                s_a = s_pass["f1"]
+            how = {
+                "rule": rule,
+                "trained_from": (
+                    pool.model_name(
+                        pool_artifact_id,
+                        cc["version"] if (cc and cc.get("path")) else None,
+                    )
+                    if one_round
+                    else None
+                ),
+                "not_this_round": not_this_round,
+            }
             changed = bool(admitted)
             baseline_version = (
                 cc["version"] if (cc and cc.get("path")) else "stock-cpsam"
@@ -6821,6 +6901,7 @@ class EntryApp:
                         non_learned=non_learned_block,
                         member_non_learned=member_nl,
                     )
+                    manifest.update(how)
                     m_url = await am.put_file(
                         pool_artifact_id, file_path=paths["manifest"]
                     )
@@ -6894,6 +6975,7 @@ class EntryApp:
                 {
                     "published_version": new_version,
                     "baseline_version": baseline_version,
+                    **how,
                     "members": members_record,
                     # Kept out of "members": a members row reads "evaluated, not
                     # included" and carries the gate scores that decision rests on. A
@@ -6937,6 +7019,7 @@ class EntryApp:
         return {
             "schema_version": pool.SCHEMA_VERSION,
             "published_version": new_version,
+            **how,
             "admitted": admitted,
             "rejected": [
                 m["contribution_id"] for m in members_record if not m["included"]

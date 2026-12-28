@@ -211,7 +211,7 @@ launch instead of OOMing mid-train.
   cellpose, or both). `start_training` **hard-rejects** a model whose backend GPU
   can't fit it (a clear `ValueError` up front, instead of a mid-training CUDA
   OOM). See *Hardware requirements* below.
-- **`start_training(train_images, train_labels, val_images=None, val_labels=None, model_type="vit_l_lm", n_epochs=None, n_objects_per_batch=8, patch_size=512, diam_mean=30.0, batch_size=1, learning_rate=1e-5, val_fraction=None, n_samples=None, resume_session_id=None, init_checkpoint=None, metrics=None, label="")`**
+- **`start_training(train_images, train_labels, val_images=None, val_labels=None, model_type="vit_l_lm", n_epochs=None, n_objects_per_batch=8, patch_size=512, diam_mean=30.0, batch_size=1, learning_rate=1e-5, val_fraction=None, n_samples=None, resume_session_id=None, init_checkpoint=None, metrics=None, label="", seed=0)`**
   Starts a background fine-tuning session and returns immediately with the
   status (incl. `session_id`). `train_images` are arrays / URLs / `get_upload_url`
   paths; `train_labels` are dense instance masks (`.tif`/`.png`/`.npy`) or a
@@ -255,6 +255,11 @@ launch instead of OOMing mid-train.
   or volumes. Where the untouched model already does well (F1 above about 0.65) training
   brought little, and single runs came back worse: compare the result with the untouched
   model on images that were not trained on.
+  **Seed.** With `seed` above 0 (Cellpose only) two runs with the same images and settings
+  draw the same images, augmentations and network masks, so an experiment can be repeated.
+  On the same kind of GPU the curves were identical; on another kind they are not. 0, the
+  default, trains as before. A micro-sam run with a seed is refused. The seed is in the
+  run's configuration and in the record of a contribution to a pool.
   micro-sam trains on crops of `patch_size`, or of the smallest TRAINING image if that is
   smaller; a smaller validation image is padded. Every crop holds an object of at least 25
   connected pixels with some background: where chance finds none, it is cut around an
@@ -963,6 +968,24 @@ The value is parsed when the replica imports the app, so a malformed entry — a
 **Why unset means nobody.** The permissive reading — "unconfigured means unrestricted" — leaves precisely the hole above on every deployment that has not yet been told about the setting, and leaves it silently. A refusal is visible, names the variable, and is undone by one environment variable. A workspace administrator is *not* implicitly a coordinator either: a minted workspace token carries the whole workspace's reach, and the contributors this excludes may well be inside it. An administrator who should merge is listed like anyone else.
 
 **What this does not close.** It governs the path through `aggregate` and nothing else. A contributor's pool token still carries Hypha write permission on the pool artifact — that is what makes depositing possible — so a determined contributor can still write `pool_index.json` and the community prefix directly. Closing that needs a permission boundary in Hypha, which token scope narrowing cannot currently express. What this removes is the supported path.
+
+### How a merge combines contributions (`rule`)
+
+`aggregate(rule=...)` knows two ways:
+
+- **`gated`, the default.** The contributions join a group that grows from merge to merge.
+  Each joins only if the average does not lose on the images of split A.
+- **`round_average`.** One round of training together: every laboratory starts from the
+  same shared model, trains on its own images and contributes, and the next shared model is
+  the plain average of exactly these contributions, each with the same weight. There is no
+  gate, so a bad contribution counts as much as a good one; splits A and B only measure the
+  result. A contribution that was trained from another model, for example one that came too
+  late, is left out, stays undecided and is named in `not_this_round` with the model it was
+  trained from. If none of the current round has arrived, the merge is refused. Pass
+  `min_members` to wait for a certain number.
+
+The reply, the merge record and the manifest of the shared model name the rule and, for a
+round, the model its members were trained from (`trained_from`).
 
 ### A replica whose `runtime_env` did not install now names the missing modules in its logs
 
