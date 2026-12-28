@@ -2,11 +2,11 @@
 
 from hypha_rpc.utils import callable_doc
 
-import bioengine.apps.proxy_deployment as pd_module
+from tests.apps._proxy_double import ProxyDouble
 
 
 def _method(description):
-    proxy = object.__new__(pd_module.ProxyDeployment.func_or_class)
+    proxy = object.__new__(ProxyDouble)
     return proxy._create_deployment_function(
         {
             "name": "infer",
