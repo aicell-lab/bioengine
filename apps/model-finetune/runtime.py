@@ -660,16 +660,15 @@ class RuntimeApp:
         from hypha_rpc import connect_to_server
 
         import base_checkpoint_mirror as bcm
+        import pool_links
 
         server = await connect_to_server({"server_url": _HYPHA_SERVER_URL})
         try:
             am = await server.get_service("public/artifact-manager")
             out = {}
             for name in names:
-                out[name] = await am.get_file(
-                    artifact_id=bcm.MIRROR_ARTIFACT_ID,
-                    file_path=name,
-                    version=bcm.MIRROR_VERSION,
+                out[name] = await pool_links.model_file(
+                    am, bcm.MIRROR_ARTIFACT_ID, name, version=bcm.MIRROR_VERSION
                 )
             return out
         finally:

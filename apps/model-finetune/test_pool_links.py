@@ -746,6 +746,66 @@ async def test_AUTO_with_a_host_uses_no_other_store(auto, said, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_the_weights_of_a_MODEL_come_straight_from_whatever_store_holds_them(
+    auto, said, monkeypatch
+):
+    hypha = _Asked("another.store.org")
+    monkeypatch.setattr(pool_links, "STORE", HOST)  # is about the pools only
+    link = await pool_links.model_file(hypha, "zoo/m", "w.pt", version="v2")
+    assert link.startswith("https://another.store.org/")
+    assert hypha.asked == [{"use_proxy": False, "version": "v2"}] and not said
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["silent", "no link", "its own", "setting"])
+async def test_the_weights_of_a_MODEL_come_through_the_server_when_the_store_cannot(
+    auto, said, monkeypatch, case
+):
+    hypha = _Asked(pool_links.HYPHA if case == "its own" else HOST)
+    if case == "silent":
+        monkeypatch.setattr(pool_links, "unreachable", lambda host: "TimeoutError")
+    if case == "setting":
+        monkeypatch.setattr(pool_links, "LINKS", pool_links.SERVER)
+    if case == "no link":
+        ask = hypha.get_file
+
+        async def refuse(*args, **kwargs):
+            if "use_proxy" in kwargs:
+                raise TypeError(f"no https://{HOST}/w?X-Amz-Signature={MARKER}")
+            return await ask(*args, **kwargs)
+
+        hypha.get_file = refuse
+    link = await pool_links.model_file(hypha, "zoo/m", "w.pt", version="v2")
+    assert link.startswith(f"https://{pool_links.HYPHA}/")
+    assert hypha.asked[-1] == {"version": "v2"}
+    assert ("w.pt comes through" in "".join(said)) == (case != "setting")
+    assert f"Signature={MARKER}" not in "".join(said)
+
+
+@pytest.mark.asyncio
+async def test_NO_DOWNLOAD_asks_for_a_packed_body(monkeypatch):
+    """The client of the app, and the one for the package of an external trainer."""
+    import ast
+    from pathlib import Path
+
+    here, asked = Path(pool_links.__file__).parent, 0
+    for file in ("entry.py", "trainers.py"):
+        for node in ast.walk(ast.parse((here / file).read_text())):
+            if (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "attr", "") == "AsyncClient"
+            ):
+                given = {k.arg: ast.unparse(k.value) for k in node.keywords}
+                assert given.get("headers") == "pool_links.NOT_PACKED", file
+                asked += 1
+    assert asked == 2
+    import httpx
+
+    seen = httpx.AsyncClient(headers=pool_links.NOT_PACKED).headers
+    assert seen["accept-encoding"] == "identity"
+
+
+@pytest.mark.asyncio
 async def test_a_Hypha_without_a_store_of_its_own_is_not_tried(auto, said):
     hypha, runtime = _Asked(host=pool_links.HYPHA), _Runtime()
     link = await pool_links.get(hypha, "ws/pool", "w.pt", near=runtime)

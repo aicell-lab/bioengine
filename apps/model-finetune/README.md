@@ -925,6 +925,9 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
 - A signed link is the access to the file, so none is written down: a run that starts
   from a pool records `pool:<artifact>@<version>`. A link that a caller gives as `init_checkpoint`
   is recorded without its signature.
+- The weights of a published model that a run or an `infer` starts from take the same way:
+  straight from the store that holds them if it answers, else through the server. Only the
+  value `server` changes that; a named host is about the pools.
 
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 

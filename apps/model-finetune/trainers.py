@@ -1022,7 +1022,11 @@ class RemoteTrainer(Trainer):
         elif res.get("download_url"):
             import httpx
 
-            async with httpx.AsyncClient(timeout=600.0) as http:
+            import pool_links
+
+            async with httpx.AsyncClient(
+                timeout=600.0, headers=pool_links.NOT_PACKED
+            ) as http:
                 resp = await http.get(res["download_url"])
                 resp.raise_for_status()
                 content = resp.content

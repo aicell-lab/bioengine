@@ -1166,7 +1166,7 @@ class EntryApp:
             repeatable=("put_file", "get_file"),
             logger=logger,
         )
-        self._http = httpx.AsyncClient(timeout=60.0)
+        self._http = httpx.AsyncClient(timeout=60.0, headers=pool_links.NOT_PACKED)
         self._busy.start()
         # Started here rather than in __init__ because it needs the connection
         # and the HTTP client this method builds. A restart re-runs _connect, so
@@ -2142,8 +2142,13 @@ class EntryApp:
             ps = rdf["weights"]["pytorch_state_dict"]
             model_type = ps["architecture"]["kwargs"]["model_type"]
 
-            w_url = await am.get_file(model_id, file_path=ps["source"])
-            content = await self._get_verified(w_url, timeout=600.0)
+            w_url = await pool_links.model_file(am, model_id, ps["source"])
+            try:
+                content = await self._get_verified(w_url, timeout=600.0)
+            except Exception as e:
+                raise pool_links.failed(
+                    w_url, e, f"Fetching the weights of {model_id}"
+                ) from None
             cache_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(_write_file_atomic, weights_path, content)
             meta = {"model_type": model_type}
