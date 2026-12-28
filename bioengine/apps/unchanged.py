@@ -162,7 +162,9 @@ def what_differs_in_the_secrets(
     """Ask running replicas whether they have these secrets. None if all of them do.
 
     A replica answers with an HMAC of a random number, for which its value is the key. So
-    no value leaves it, and nothing is stored. The question goes to its process and not
+    no value leaves it. It is the value that the replica started with, since the app may
+    have removed the variable from its environment. A replica of an older version has not
+    noted it and answers with what is there now. The question goes to its process and not
     through Ray Serve, where it would wait behind the jobs that run.
 
     Args:
@@ -183,14 +185,21 @@ def what_differs_in_the_secrets(
             import hashlib
             import hmac
             import os
+            import sys
 
-            return {
-                name: hmac.new(
-                    os.environ[name].encode(), nonce, hashlib.sha256
-                ).hexdigest()
+            mixin = sys.modules.get("bioengine._app.mixin")
+            now = {
+                name: (
+                    nonce,
+                    hmac.new(
+                        os.environ[name].encode(), nonce, hashlib.sha256
+                    ).hexdigest(),
+                )
                 for name in names
                 if name in os.environ
             }
+            at_start = getattr(mixin, "ENVIRONMENT_AT_START", None) or now
+            return {name: at_start[name] for name in names if name in at_start}
 
         actors = [ray.get_actor(name, namespace="serve") for name in replicas]
         return ray.get(
@@ -201,7 +210,9 @@ def what_differs_in_the_secrets(
     question = ray.remote(num_cpus=0, max_retries=0)(ask)
     answers = ray.get(question.remote(replicas, sorted(wanted), nonce), timeout=60)
     for name, value in sorted(wanted.items()):
-        right = hmac.new(value.encode(), nonce, hashlib.sha256).hexdigest()
-        if not all(hmac.compare_digest(a.get(name, ""), right) for a in answers):
-            return f"it differs in its variable {name}"
+        for answer in answers:
+            number, mac = answer.get(name, (nonce, ""))
+            right = hmac.new(value.encode(), number, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(mac, right):
+                return f"it differs in its variable {name}"
     return None

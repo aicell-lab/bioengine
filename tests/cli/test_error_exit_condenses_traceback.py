@@ -50,6 +50,43 @@ def test_a_multi_line_cause_is_kept_whole():
     assert out.endswith("first line\nsecond line")
 
 
+FRAMES = "".join(f'  File "/x/export.py", line {n}, in f\n    g()\n' for n in range(9))
+RAY_HEADER = """ray.exceptions.RayTaskError(RuntimeError): \x1b[36mray::Runtime.export()
+  File "/x/runtime.py", line 1310, in export
+    raise RuntimeError(
+"""
+
+
+# As a deployed app sends it: Ray leaves out the first "File" line, not its code.
+RAY_LIVE = """ray.exceptions.RayTaskError(TypeError): ray::ServeReplica:app:Entry.handle() \
+(pid=1, ip=10.0.0.1, actor_id=cbf7, repr=<ray.serve.ServeReplica:app:Entry object>)
+    async for result in self._replica_impl.handle(
+  File "/x/replica.py", line 1640, in handle
+    raise self._maybe_wrap(e) from e
+"""
+
+
+@pytest.mark.parametrize(
+    "ray", ["", RAY_HEADER, RAY_LIVE], ids=["plain", "through_ray", "live"]
+)
+@pytest.mark.parametrize(
+    "message",
+    [
+        f"BioImage.IO export failed (rc=1): xport.py\n{FRAMES}KeyError: 'decoder_state'",
+        "App 'demo' failed to load:\n"
+        '  File "/x/demo.py", line 3\n    def f(:\n          ^\n'
+        "SyntaxError: invalid syntax\nFix the file and deploy again.",
+        f"The app stopped here:\n{FRAMES}".rstrip(),
+        "The task ray::work() failed.",
+    ],
+    ids=["output_of_a_process", "syntax_error", "ends_in_a_frame", "names_a_task"],
+)
+def test_a_cause_that_quotes_frames_is_kept_whole(message, ray):
+    text = f"{MARKER}\n{FRAMES}{ray}RuntimeError: {message}"
+    out = condense_traceback(f"Call failed: RemoteError:{text}\n{text}")
+    assert out == f"Call failed: RuntimeError: {message}"
+
+
 def test_a_message_without_a_traceback_is_untouched():
     msg = "Invalid manifest at /x/manifest.yaml:\n\nmissing required field 'entry'"
     assert condense_traceback(msg) == msg

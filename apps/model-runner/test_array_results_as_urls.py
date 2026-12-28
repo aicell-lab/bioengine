@@ -89,6 +89,8 @@ class _Entry:
         _ENTRY_CLS, "_INLINE_RESULT_MAX_BYTES", 128 * 1024
     )
 
+    _is_anonymous = False
+
     def __init__(self, tmp):
         self._inference_dir = tmp
         self.uploads = 0  # how many arrays were PUT to storage

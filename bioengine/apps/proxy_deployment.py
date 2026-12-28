@@ -983,6 +983,11 @@ class ProxyDeployment:
                     logger.error(f"❌ Error in proxy function '{method_name}': {e}")
                     raise
 
+        # What a client finds in ``method.__doc__``, apart from the schema.
+        deployment_function.__doc__ = (
+            f"{(method_schema['description'] or '').strip()}\n\n"
+            "Parameters, types and defaults: see .__schema__"
+        ).strip()
         return schema_function(
             func=deployment_function,
             arbitrary_types_allowed=True,  # to support type Callable
