@@ -312,13 +312,23 @@ def test_the_published_parameter_has_NO_default_and_names_the_rule():
 def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
     """Through train_worker_cellpose.main with Cellpose replaced."""
     import sys
-    import types
+    from pathlib import Path
+
+    import numpy as np
 
     asked = {}
 
     def train_seg(net, **kwargs):
         asked.update(kwargs)
-        raise RuntimeError("enough seen")
+        out = Path(kwargs["save_path"]) / "models" / "model"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"weights")
+        losses = np.ones(kwargs["n_epochs"])
+        return str(out), losses, losses
+
+    def evaluate(*args, on_training_images=False, **kwargs):
+        asked["scored"] = not on_training_images
+        return None, None
 
     torch = types.ModuleType("torch")
     torch.cuda = types.SimpleNamespace(is_available=lambda: False)
@@ -336,10 +346,11 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
     monkeypatch.setitem(sys.modules, "cellpose.train", train)
     monkeypatch.setattr(twc, "_measure_diameters", lambda files: {}, raising=False)
     monkeypatch.setattr("cellpose_weights.ensure", lambda name: None)
+    monkeypatch.setattr(twc, "_evaluate_validation", evaluate)
     k, drawn, most = tl.cellpose_plan(5, 2, 1, N)
     for least, epochs, images, steps in ((N, 5 * k, drawn, most), (None, 10, 1, 10)):
         sid = training.new_session_id()
-        training.write_status(sid, status="PREPARING")
+        training.write_status(sid, status="PREPARING", backend="cellpose")
         training.write_training_params(
             sid,
             {
@@ -352,10 +363,11 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
                 "train_labels": ["a", "b"],
                 "val_images": ["c"],
                 "val_labels": ["c"],
+                "val_reused_train": least is None,
             },
         )
-        with pytest.raises(BaseException):
-            twc.main(sid)
+        twc.main(sid)
+        assert asked.pop("scored") == (least is not None)
         assert (asked["n_epochs"], asked["nimg_per_epoch"]) == (epochs, images)
         status = training.get_status(sid)
         assert status["n_steps"] == steps
