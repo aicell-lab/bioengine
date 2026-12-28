@@ -888,7 +888,9 @@ Every code in that last group also carries `[feature:ignore_mask]`, and so does 
 
 A training reads its starting weights in 32 bits, exactly as they are stored: the published
 ones, those of an earlier training and those of a shared model. Before 0.30.94 they were
-rounded to 16 bits at each start, so results differ slightly from earlier versions.
+rounded to 16 bits at each start, so results differ slightly from earlier versions. A run
+trained with an earlier version and contributed with this one shows a larger `l2_from_base`,
+because that distance then holds the old rounding too. Nothing decides by it.
 
 Before Cellpose looks for `cpsam_v2`, `cpdino` or `cpdino-vitb`, the app puts the file into
 its model folder, from Hugging Face, where Cellpose publishes them. Each file is compared
