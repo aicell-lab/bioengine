@@ -300,6 +300,31 @@ class ModelCache:
     #: After a failure the store is left alone for so long.
     _STORE_RESTS_S = 600.0
 
+    #: How often a file that waits for its turn shows that it is not given up.
+    _SIGN_OF_LIFE_S = 30.0
+
+    async def _fetch_piece(
+        self, link: httpx.URL, file: int, start: int, end: int, size: int, versions: set
+    ) -> None:
+        """Write the bytes from ``start`` to ``end`` into ``file`` as they arrive."""
+        ask = self.client.stream(
+            "GET",
+            link,
+            headers={"Range": f"bytes={start}-{end - 1}"},
+            follow_redirects=False,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        async with ask as answer:
+            if not answer.headers.get("content-range", "").endswith(f"/{size}"):
+                raise ValueError(f"answer {answer.status_code} for a piece")
+            versions.add(answer.headers.get("etag"))
+            async for data in answer.aiter_bytes():
+                while data:  # a disk that is nearly full may take only a part
+                    written = await asyncio.to_thread(os.pwrite, file, data, start)
+                    start, data = start + written, data[written:]
+        if start != end:
+            raise ValueError("a piece is not whole")
+
     async def _fetch_from_store(
         self, url: str, params: Dict[str, str], to_file: Path, size: int
     ) -> bool:
@@ -320,37 +345,37 @@ class ModelCache:
                 link = answer.url.join(answer.headers["location"])
             host = link.host
             await public_addresses(link)
-            versions = set()
+            versions, at_work = set(), []
 
             async def piece(file, start: int) -> None:
                 end = min(start + self._PIECE, size)
                 for attempt in (1, 2, 3):
-                    try:
-                        async with self._pieces:
-                            got = await self.client.get(
-                                link,
-                                headers={"Range": f"bytes={start}-{end - 1}"},
-                                follow_redirects=False,
-                                timeout=httpx.Timeout(60.0, connect=10.0),
+                    async with self._pieces:
+                        at_work.append(start)
+                        try:
+                            await self._fetch_piece(
+                                link, file, start, end, size, versions
                             )
-                        whole = got.headers.get("content-range", "").endswith(
-                            f"/{size}"
-                        )
-                        if not whole:
-                            raise ValueError(f"answer {got.status_code} for a piece")
-                        if len(got.content) != end - start:
-                            raise ValueError("a piece is not whole")
-                        versions.add(got.headers.get("etag"))
-                        await asyncio.to_thread(os.pwrite, file, got.content, start)
-                        return
-                    except httpx.TransportError:
-                        if attempt == 3:
-                            raise
-                        await asyncio.sleep(attempt)
+                            return
+                        except httpx.TransportError:
+                            if attempt == 3:
+                                raise
+                        finally:
+                            at_work.remove(start)
+                    await asyncio.sleep(attempt)
+
+            async def sign_of_life() -> None:
+                # Other requests take a file that does not grow for dead. While all
+                # places are taken by other files, this one only waits.
+                while True:
+                    await asyncio.sleep(self._SIGN_OF_LIFE_S)
+                    if not at_work:
+                        await asyncio.to_thread(os.utime, to_file)
 
             file = await asyncio.to_thread(
                 os.open, to_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
             )
+            waiting = asyncio.ensure_future(sign_of_life())
             pieces = [
                 asyncio.ensure_future(piece(file, start))
                 for start in range(0, size, self._PIECE)
@@ -358,9 +383,9 @@ class ModelCache:
             try:
                 await asyncio.gather(*pieces)
             finally:
-                for other in pieces:
-                    other.cancel()
-                await asyncio.gather(*pieces, return_exceptions=True)
+                for task in (waiting, *pieces):
+                    task.cancel()
+                await asyncio.gather(waiting, *pieces, return_exceptions=True)
                 await asyncio.to_thread(os.close, file)
             if len(versions) != 1:
                 raise ValueError("the file changed on the way")

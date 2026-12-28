@@ -3,7 +3,9 @@ through the zoo's one server. When the store does not give them, the server does
 
 import asyncio
 import logging
+import os
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -91,7 +93,7 @@ def net(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(ModelCache, "_PIECE", 100_000)
     monkeypatch.setattr(cache_module, "monotonic", lambda: net.now)
-    sleep = asyncio.sleep
+    sleep = net.sleep = asyncio.sleep
     monkeypatch.setattr(cache_module.asyncio, "sleep", lambda s: sleep(min(s, 0.01)))
     return net
 
@@ -146,6 +148,14 @@ def _other_version(good, n):
     return good
 
 
+def _too_long(good, n):
+    return httpx.Response(206, content=good.content + b"x", headers=good.headers)
+
+
+def _elsewhere(good, n):
+    return httpx.Response(302, headers={"location": "https://hypha.aicell.io/x"})
+
+
 def _another_size(good, n):
     good.headers["content-range"] = "bytes 0-1/2"
     return good
@@ -159,13 +169,15 @@ def _another_size(good, n):
         {"store_answers": _raise(httpx.ConnectError)},
         {"store_answers": _raise(httpx.ReadTimeout)},
         {"store_answers": _cut},
+        {"store_answers": _too_long},
+        {"store_answers": _elsewhere},
         {"store_answers": _other_version},
         {"store_answers": _another_size},
         {"number": "10.0.0.7"},
         {"link": f"http://store.example.org/{{}}?{_SECRET}"},
         {"link": None},
     ],
-    ids="403 whole unreachable silent cut version size inside http none".split(),
+    ids="403 whole unreachable silent cut long redirect version size inside http none".split(),
 )
 def test_when_the_store_fails_the_server_gives_the_file(net, caplog, change):
     vars(net).update(change)
@@ -223,3 +235,123 @@ def test_a_new_and_shorter_file_replaces_the_old_one(net):
         assert (await _fetch(cache))["weights.pt"] == _BIG[500:]
 
     _play(net, steps)
+
+
+def test_a_disk_that_takes_only_a_part_gets_the_rest_too(net, monkeypatch):
+    pwrite = os.pwrite
+    monkeypatch.setattr(
+        cache_module.os, "pwrite", lambda f, data, at: pwrite(f, data[:7001], at)
+    )
+
+    async def steps(cache):
+        assert await _fetch(cache) == _FILES
+
+    _play(net, steps)
+    assert _through(net, "file") == ["rdf.yaml"]
+
+
+def test_a_full_disk_is_an_error_and_no_file(net, monkeypatch):
+    def full(f, data, at):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(cache_module.os, "pwrite", full)
+
+    async def steps(cache):
+        assert await _fetch(cache) == _FILES, "the server's way writes by itself"
+
+    _play(net, steps)
+
+
+class _Drops(httpx.AsyncByteStream):
+    """A slow line: the data of a piece come in ten parts."""
+
+    def __init__(self, content, seen):
+        self.content, self.seen = content, seen
+
+    async def __aiter__(self):
+        part = len(self.content) // 10 + 1
+        for i in range(0, len(self.content), part):
+            yield self.content[i : i + part]
+            await self.seen()
+
+
+def test_what_arrives_is_on_the_disk_at_once(net, tmp_path):
+    """Another request takes a file for dead that does not grow."""
+    grown = []
+
+    async def seen():
+        await asyncio.sleep(0.005)
+        for f in (tmp_path / "models").glob(".temp_*/weights.pt"):
+            grown.append(sum(b != 0 for b in f.read_bytes()[::1000]))
+
+    def slowly(good, n):
+        return httpx.Response(
+            206, stream=_Drops(good.content, seen), headers=good.headers
+        )
+
+    net.store_answers = slowly
+
+    async def steps(cache):
+        assert await _fetch(cache) == _FILES
+
+    _play(net, steps)
+    assert len(set(grown)) > 2 * 13, "not only when a piece is whole"
+
+
+def test_a_file_that_waits_for_its_turn_shows_that_it_lives(net, tmp_path, monkeypatch):
+    monkeypatch.setattr(ModelCache, "_SIGN_OF_LIFE_S", 0.01)
+
+    async def steps(cache):
+        for _ in range(cache._PIECES_AT_ONCE):
+            await cache._pieces.acquire()  # by another model
+        job = asyncio.ensure_future(_fetch(cache))
+        while not (files := list((tmp_path / "models").glob(".temp_*/weights.pt"))):
+            await asyncio.sleep(0.01)
+        long_ago = time.time() - 9999
+        os.utime(files[0], (long_ago, long_ago))
+        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.01)
+        for _ in range(100):
+            if files[0].stat().st_mtime > long_ago + 1:
+                break
+            await asyncio.sleep(0.01)
+        assert files[0].stat().st_mtime > long_ago + 1
+        for _ in range(cache._PIECES_AT_ONCE):
+            cache._pieces.release()
+        assert await job == _FILES
+
+    _play(net, steps)
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["slow line", "long queue"])
+def test_a_slow_download_is_not_taken_over(net, monkeypatch, caplog, busy):
+    """Two replicas want one model, and it takes much longer than a request waits
+    for a file that does not grow."""
+    monkeypatch.setattr(cache_module, "DOWNLOAD_POLL_S", 0.05)
+    monkeypatch.setattr(ModelCache, "_SIGN_OF_LIFE_S", 0.01)
+
+    def slowly(good, n):
+        drops = _Drops(good.content, lambda: net.sleep(0.05))
+        return httpx.Response(206, stream=drops, headers=good.headers)
+
+    if not busy:
+        net.store_answers = slowly
+
+    async def steps(first):
+        second = ModelCache(cache_size_in_gb=1, replica_id="b")
+        first.timeout_threshold = second.timeout_threshold = 0.4
+        if busy:  # by another model, for some time
+            for _ in range(first._PIECES_AT_ONCE):
+                await first._pieces.acquire()
+        jobs = [asyncio.ensure_future(_fetch(first))]
+        await net.sleep(0.1)
+        jobs.append(asyncio.ensure_future(_fetch(second)))
+        if busy:
+            await net.sleep(1.5)
+            for _ in range(first._PIECES_AT_ONCE):
+                first._pieces.release()
+        assert await asyncio.gather(*jobs) == [_FILES, _FILES]
+
+    _play(net, steps)
+    assert "taking over" not in caplog.text
+    assert len(net.store) == 2 * 13, "every piece was fetched once"
