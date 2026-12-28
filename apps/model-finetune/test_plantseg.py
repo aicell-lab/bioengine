@@ -266,7 +266,14 @@ def web(monkeypatch):
 
     def handler(request):
         asked.append(request.url.host)
-        status, body = answers[request.url.host]
+        assert request.headers["accept-encoding"] == "identity"
+        direct = request.url.params.get("use_proxy") == "false"
+        status, body = (
+            answers.get((request.url.host, "direct") if direct else request.url.host)
+            or answers[request.url.host]
+        )
+        if status == 307:
+            return httpx.Response(307, headers={"location": body})
         return httpx.Response(status, content=body)
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
@@ -289,12 +296,35 @@ def test_the_weights_come_from_the_ZOO_once(web, tmp_path):
     assert asked == [ZOO]
 
 
+def test_the_file_itself_comes_from_the_STORE_and_not_through_the_server(web, tmp_path):
+    answers, asked = web
+    answers[ZOO, "direct"] = (307, "https://store.example/f?X-Amz-Signature=SECRET")
+    answers["store.example"] = (200, b"good")
+    path = plantseg3d.published_weights("plantseg-confocal-3d", tmp_path)
+    assert Path(path).read_bytes() == b"good" and asked == [ZOO, "store.example"]
+
+
+def test_a_store_that_REFUSES_is_named_without_its_link_and_the_server_helps(
+    web, tmp_path
+):
+    answers, asked = web
+    answers[ZOO, "direct"] = (307, "https://store.example/f?X-Amz-Signature=SECRET")
+    answers["store.example"] = (403, b"no")
+    answers[ZOO] = (200, b"good")
+    assert plantseg3d.published_weights("plantseg-confocal-3d", tmp_path)
+    assert asked == [ZOO, "store.example", ZOO]
+    answers.update({ZOO: (500, b"no"), ZENODO: (500, b"no")})
+    with pytest.raises(RuntimeError) as told:
+        plantseg3d.published_weights("plantseg-confocal-3d", tmp_path / "again")
+    assert "HTTP 403" in str(told.value) and "SECRET" not in str(told.value)
+
+
 @pytest.mark.parametrize("first", [(403, b"no"), (200, b"other")])
 def test_the_SECOND_source_is_asked_when_the_first_fails(web, tmp_path, first):
     answers, asked = web
     answers.update({ZOO: first, ZENODO: (200, b"good")})
     path = plantseg3d.published_weights("plantseg-confocal-3d", tmp_path)
-    assert Path(path).read_bytes() == b"good" and asked == [ZOO, ZENODO]
+    assert Path(path).read_bytes() == b"good" and asked == [ZOO, ZOO, ZENODO]
 
 
 def test_a_WRONG_file_is_never_kept_and_every_reason_is_named(web, tmp_path):

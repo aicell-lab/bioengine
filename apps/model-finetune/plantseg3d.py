@@ -130,19 +130,38 @@ def published_weights(model_type: str, folder: Optional[Path] = None) -> Optiona
     folder.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(f"{path.name}.{os.getpid()}.partial")
     problems = []
+    urls = []
+    for url in spec["urls"]:
+        # The zoo's server points straight to its store when asked to, and then does not
+        # carry the file itself. Not every site reaches that store.
+        urls += [f"{url}?use_proxy=false", url] if url.startswith(_ZOO) else [url]
     try:
-        for url in spec["urls"]:
+        for url in urls:
             host = url.split("/")[2]
             try:
                 with httpx.stream(
-                    "GET", url, follow_redirects=True, timeout=120.0
+                    "GET",
+                    url,
+                    follow_redirects=True,
+                    timeout=120.0,
+                    # Else the server packs the file, for nothing.
+                    headers={"Accept-Encoding": "identity"},
                 ) as response:
                     response.raise_for_status()
                     with open(partial, "wb") as f:
                         for chunk in response.iter_bytes(1 << 20):
                             f.write(chunk)
             except httpx.HTTPError as e:
-                problems.append(f"{host}: {str(e).splitlines()[0]}")
+                # Not the text of the error: it can hold a signed link to the store.
+                answer = getattr(e, "response", None)
+                problems.append(
+                    f"{host}: "
+                    + (
+                        f"HTTP {answer.status_code}"
+                        if answer is not None
+                        else type(e).__name__
+                    )
+                )
                 continue
             if good(partial):
                 partial.replace(path)
