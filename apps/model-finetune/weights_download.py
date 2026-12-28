@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional, Tuple
 
 from weights_upload import (
     PART_ATTEMPTS,
@@ -57,7 +57,11 @@ def _piece(opened: Callable[[], Any], first: int, last: int):
         return body, size, answer.headers.get("ETag")
 
 
-def in_pieces(
+class Stopped(RuntimeError):
+    """Nobody waits for the file any more."""
+
+
+def pieces(
     url: str,
     *,
     part_bytes: int = PART_BYTES,
@@ -68,22 +72,25 @@ def in_pieces(
     opener: Callable[[str, dict, float], Any] = _open,
     sleep: Callable[[float], None] = time.sleep,
     log: Optional[Callable[[str], None]] = None,
-) -> bytes:
-    """The whole file at *url*, one piece after the other. Blocks; run it in a thread.
+    stopped: Callable[[], bool] = lambda: False,
+) -> Iterator[Tuple[bytes, Optional[int]]]:
+    """The file at *url*, one piece after the other, each with the size of the whole.
 
     403 and 404 are tried again as well: a store can need some seconds to show a file that
     was just written. A server that does not know ranges sends the whole file, and that is
-    taken as it is."""
+    taken as it is, with None as its size. *stopped* is asked before every request: a
+    download that nobody waits for must not run beside the next one."""
     from http.client import HTTPException
 
     pause_s = PART_PAUSE_S if pause_s is None else pause_s
-    whole: Optional[bytearray] = None
     size = etag = None
     first = 0
     while size is None or first < size:
         last = first + part_bytes - 1
         headers = {"Range": f"bytes={first}-{last}", "Accept-Encoding": "identity"}
         for attempt in range(attempts):
+            if stopped():
+                raise Stopped(f"stopped after {first} bytes")
             try:
                 body, total, tag = _piece(
                     lambda: opener(url, headers, timeout), first, last
@@ -106,13 +113,43 @@ def in_pieces(
         if total is None:
             if first:
                 raise Incomplete("the server stopped answering with pieces")
-            return body
-        if whole is None:
-            whole, size, etag = bytearray(total), total, tag
+            yield body, None
+            return
+        if size is None:
+            size, etag = total, tag
         elif (total, tag) != (size, etag):
             raise Incomplete("the file changed while it was fetched")
-        whole[first : first + len(body)] = body
         first += len(body)
+        yield body, size
         if first < size:
             sleep(pause_s)
-    return bytes(whole)
+
+
+def in_pieces(url: str, **how: Any) -> bytes:
+    """The whole file at *url*. Blocks; run it in a thread. *how*: see :func:`pieces`."""
+    whole: Optional[bytearray] = None
+    first = 0
+    for body, size in pieces(url, **how):
+        if size is None:
+            return body
+        if whole is None:
+            whole = bytearray(size)
+        whole[first : first + len(body)] = body
+        first += len(body)
+    return bytes(whole or b"")
+
+
+class Stream:
+    """The file at *url* to ``read(n)`` from, with one piece in memory at a time."""
+
+    def __init__(self, url: str, **how: Any):
+        self._pieces, self._now = pieces(url, **how), memoryview(b"")
+
+    def read(self, n: int) -> bytes:
+        if not self._now:
+            self._now = memoryview(next(self._pieces, (b"", None))[0])
+        out, self._now = self._now[:n], self._now[n:]
+        return bytes(out)
+
+    def close(self) -> None:
+        self._pieces.close()

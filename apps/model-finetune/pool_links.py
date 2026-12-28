@@ -263,8 +263,23 @@ async def fetch_model_file(am, artifact_id: str, path: str, fetch) -> Any:
     raise PoolLinkFailed(said)
 
 
+#: How long a link through the server lives. A merge makes the links of all its members
+#: before it fetches the first, and through the server each member takes minutes.
+SERVER_LINK_S = 21600
+
+
 async def get(am, artifact_id: str, path: str, near=None) -> str:
-    return await _link(partial(am.get_file, artifact_id, file_path=path), near)
+    ask = partial(am.get_file, artifact_id, file_path=path)
+
+    async def through_server() -> str:
+        try:
+            return await ask(expires_in=SERVER_LINK_S)
+        except Exception:
+            # A server that knows no such option still gives its usual link. If the
+            # reason is another one, this second request says so.
+            return await ask()
+
+    return await _link(ask, near, through_server)
 
 
 async def put(am, artifact_id: str, path: str, near=None, through_server=None) -> Any:

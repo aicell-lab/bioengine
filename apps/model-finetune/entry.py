@@ -510,14 +510,22 @@ async def _start_weights(app, session_id: str, init_checkpoint: str) -> bytes:
 
 
 async def _through_the_server(url: str) -> bytes:
-    """A weights file over a link of the Hypha server, in pieces."""
+    """A weights file over a link of the Hypha server, in pieces. A caller that stops
+    waiting ends the download after the piece under way."""
+    import threading
+
     import weights_download
 
-    return await asyncio.to_thread(
-        weights_download.in_pieces,
-        url,
-        log=lambda m: logger.warning(f"⚠️ Weights through the Hypha server: {m}"),
-    )
+    left = threading.Event()
+    try:
+        return await asyncio.to_thread(
+            weights_download.in_pieces,
+            url,
+            log=lambda m: logger.warning(f"⚠️ Weights through the Hypha server: {m}"),
+            stopped=left.is_set,
+        )
+    finally:
+        left.set()
 
 
 def _trained_from(params: Dict[str, Any]) -> Optional[str]:

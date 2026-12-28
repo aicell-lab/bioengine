@@ -124,10 +124,17 @@ def _open_url_stream(url: str, timeout_s: float = 300.0):
 
     `urlopen`'s object already has `.read(n)`, which is all the fence needs, so
     the bytes are never collected into memory: a 375 MB encoder would otherwise
-    be held whole inside a Serve replica.
+    be held whole inside a Serve replica. The Hypha server ends a request after 60
+    seconds, so through it the file comes in pieces, one in memory at a time.
     """
     import urllib.request
 
+    import pool_links
+
+    if pool_links.way_of(url) == pool_links.SERVER:
+        import weights_download
+
+        return weights_download.Stream(url)
     return urllib.request.urlopen(url, timeout=timeout_s)
 
 

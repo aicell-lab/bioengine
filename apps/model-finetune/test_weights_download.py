@@ -106,7 +106,7 @@ def test_a_file_that_CHANGES_meanwhile_is_no_file():
 def pieces(monkeypatch):
     asked = []
 
-    def in_pieces(url, log):
+    def in_pieces(url, log, stopped=None):
         asked.append(url)
         return b"in pieces"
 
@@ -163,7 +163,7 @@ async def test_a_link_of_the_server_that_is_REFUSED_is_named_without_it(monkeypa
 
     import entry
 
-    def refuse(url, log):
+    def refuse(url, log, stopped=None):
         raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
 
     monkeypatch.setattr(weights_download, "in_pieces", refuse)
@@ -172,3 +172,76 @@ async def test_a_link_of_the_server_that_is_REFUSED_is_named_without_it(monkeypa
         await entry._start_weights(None, "s", "pool:w/p@v1")
     assert "403" in str(told.value) and "pool:w/p@v1" in str(told.value)
     assert "SECRET" not in str(told.value) and told.value.__cause__ is None
+
+
+def test_a_download_that_nobody_waits_for_ENDS_after_the_piece_under_way():
+    server = _Server()
+    with pytest.raises(weights_download.Stopped):
+        server.get(stopped=lambda: len(server.asked) >= 2)
+    assert len(server.asked) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_is_STOPPED_ends_its_download(monkeypatch):
+    import asyncio
+    import threading
+
+    import entry
+
+    began, ended = threading.Event(), threading.Event()
+
+    def in_pieces(url, log, stopped):
+        began.set()
+        for _ in range(1000):
+            if stopped():
+                ended.set()
+                return b""
+            threading.Event().wait(0.005)
+
+    monkeypatch.setattr(weights_download, "in_pieces", in_pieces)
+    run = asyncio.create_task(entry._through_the_server(SERVER_LINK))
+    assert await asyncio.to_thread(began.wait, 5)
+    run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert await asyncio.to_thread(ended.wait, 3)
+
+
+@pytest.mark.parametrize("ranges", [True, False])
+def test_a_STREAM_gives_the_same_bytes_piece_by_piece(ranges):
+    server = _Server(ranges=ranges)
+    stream = weights_download.Stream(server.url, part_bytes=PART, sleep=lambda s: None)
+    got = [stream.read(7000)]
+    assert len(server.asked) == 1 and len(got[0]) == 7000
+    while got[-1]:
+        got.append(stream.read(7000))
+    assert b"".join(got) == FILE and stream.read(7000) == b""
+    stream.close()
+
+
+def test_the_MIRROR_of_a_base_model_comes_in_pieces_only_through_the_server(
+    monkeypatch,
+):
+    import urllib.request
+
+    import runtime
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: "whole")
+    assert runtime._open_url_stream("https://store.example/w.pt") == "whole"
+    assert isinstance(runtime._open_url_stream(SERVER_LINK), weights_download.Stream)
+
+
+@pytest.mark.asyncio
+async def test_a_link_through_the_server_OUTLIVES_a_merge_of_slow_downloads(
+    monkeypatch,
+):
+    asked = []
+
+    class Hypha:
+        async def get_file(self, artifact_id, file_path, **more):
+            asked.append(more)
+            return SERVER_LINK
+
+    monkeypatch.setattr(pool_links, "LINKS", pool_links.SERVER)
+    assert await pool_links.get(Hypha(), "ws/pool", "w.pt") == SERVER_LINK
+    assert asked == [{"expires_in": 6 * 3600}]

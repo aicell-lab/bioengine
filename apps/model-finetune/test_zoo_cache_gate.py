@@ -127,7 +127,7 @@ def store_answers(monkeypatch):
     import pool_links
     import weights_download
 
-    def in_pieces(url, log):
+    def in_pieces(url, log, stopped):
         return asyncio.run(_Hypha.now._get_verified(url))
 
     monkeypatch.setattr(weights_download, "in_pieces", in_pieces)
