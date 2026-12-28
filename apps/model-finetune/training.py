@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import trainers
+import training_length
 
 _log = logging.getLogger(__name__)
 
@@ -3308,7 +3309,7 @@ def materialize_pairs(
     session_id: str,
     train: List[Tuple[np.ndarray, np.ndarray]],
     val: Optional[List[Tuple[np.ndarray, np.ndarray]]],
-    val_fraction: float,
+    val_fraction: Optional[float],
     patch_shape: Tuple[int, int],
     one_or_three_channels: bool = False,
 ) -> Dict[str, Any]:
@@ -3317,6 +3318,10 @@ def materialize_pairs(
     the smallest TRAINING image so training never requests a crop larger than one. A
     validation image has no say: one of 100 x 100 made a whole training use crops of
     that size. Where it is smaller than the patch, the loader pads it.
+
+    With few images and no word of the caller (*val_fraction* None) none is held back
+    (:func:`training_length.held_back`). The validation then runs on the training images,
+    ``val_reused_train`` says so, and it measures no quality.
 
     IGNORE MASKS. A label that carries one (:func:`ignore_mask_of`, set by
     `rasterize_geojson` for a payload with regions) puts the whole run in ignore
@@ -3360,11 +3365,11 @@ def materialize_pairs(
         raise ValueError("No training pairs with foreground labels after ingestion.")
     val_reused_train = False
     if not val:
-        n_val = max(1, int(round(len(train) * val_fraction))) if len(train) > 1 else 0
+        n_val = training_length.held_back(len(train), val_fraction)
         if n_val:
             val = train[:n_val]
             train = train[n_val:]
-        if not val:  # single-image (or otherwise empty) split: reuse train as val
+        if not val:  # nothing held back: reuse train as val
             val = list(train)
             val_reused_train = True
 
@@ -3496,7 +3501,10 @@ def config_for_display(params: Any) -> Dict[str, Any]:
     """
     if not isinstance(params, dict):
         return {}
-    return {k: params[k] for k in RUN_CONFIG_FIELDS if k in params}
+    said = {k: params[k] for k in RUN_CONFIG_FIELDS if k in params}
+    if said.get("val_fraction", 0) is None:  # the caller named no share
+        del said["val_fraction"]
+    return said
 
 
 def run_config(session_id: str) -> Dict[str, Any]:

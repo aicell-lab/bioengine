@@ -417,14 +417,22 @@ async def test_the_message_reaches_the_record_the_user_polls(monkeypatch, tmp_pa
     app = _App()
 
     async def _prepared(*args):
-        return {"channels_message": "2 image(s) ...", "patch_shape": (64, 64)}
+        return {
+            "channels_message": "2 image(s) ...",
+            "patch_shape": (64, 64),
+            "val_reused_train": True,
+            "n_train": 3,
+        }
 
     app._prepare_training_data = _prepared
     app._training_sem = asyncio.Semaphore(1)
     app._training_tasks = {}
     training.write_status(SID, status="PREPARING", model_type="vit_t_lm")
     await app._run_training(SID, "vit_t_lm", [], [], None, None, {})
-    assert training.get_status(SID)["channels_message"] == "2 image(s) ..."
+    status = training.get_status(SID)
+    assert status["channels_message"] == "2 image(s) ..."
+    assert status["val_reused_train"]
+    assert status["quality_note"].startswith("All 3 images are used for training")
 
 
 # ── the bound between channels and slices ────────────────────────────────────

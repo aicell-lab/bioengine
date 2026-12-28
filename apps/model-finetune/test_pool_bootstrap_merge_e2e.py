@@ -294,6 +294,22 @@ async def test_a_pool_bootstrapped_BY_CONTRIBUTE_can_merge(
 # === the merge contract itself ======================================================
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_epoch,seen", [(100, 200), (None, 10)])
+async def test_a_contribution_says_how_many_images_were_DRAWN(
+    monkeypatch, fake_training: List[str], per_epoch, seen
+) -> None:
+    """With few images they are drawn many times an epoch; the pool weighs by that."""
+    mod = sys.modules["training"]
+    status = {**mod.get_status(_SESSION), "images_per_epoch": per_epoch}
+    monkeypatch.setattr(mod, "get_status", lambda sid: status)
+    stub = _Stub()
+    await _deposit(stub)
+    (body,) = [json.loads(c) for url, c in stub.puts if url == _METADATA_URL]
+    assert body["samples_seen"] == seen
+    assert _written_index(stub)["contributions"][0]["samples_seen"] == seen
+
+
 def test_a_pool_bootstrapped_the_old_way_cannot_merge() -> None:
     """`empty_index(model_type, signature)` — the two-argument call `entry.py` used to make.
 

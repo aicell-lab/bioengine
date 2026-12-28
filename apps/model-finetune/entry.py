@@ -36,6 +36,7 @@ import numpy as np
 import pool_authority
 import pool_links
 import trainers
+import training_length
 import training_switch
 import yaml
 from hypha_rpc import connect_to_server
@@ -2677,7 +2678,11 @@ class EntryApp:
                 session_id, train_images, train_labels, val_images, val_labels, params
             )
             if data.get("val_reused_train"):
-                training.write_status(session_id, val_reused_train=True)
+                training.write_status(
+                    session_id,
+                    val_reused_train=True,
+                    quality_note=training_length.quality_note(data["n_train"]),
+                )
             if data.get("channels_message"):
                 # Channels the model cannot take were left out: say so on the
                 # record the user polls, not only in a log.
@@ -3791,7 +3796,16 @@ class EntryApp:
             "register further trainers; get_training_capabilities lists every "
             "model type and whether its trainer is allow-listed to train here.",
         ),
-        n_epochs: int = Field(5, ge=1, description="Number of training epochs."),
+        n_epochs: Optional[int] = Field(
+            None,
+            ge=1,
+            description="Number of training epochs, one pass over the training images "
+            f"each. Leave it out and the app decides: {training_length.DEFAULT_EPOCHS} "
+            f"epochs, but at least {training_length.MIN_STEPS} training steps, however "
+            "few the images are (built-in trainers, and not where n_samples sets the "
+            "length). The status names the steps (n_steps) and says so when they are "
+            "few (length_warning).",
+        ),
         n_objects_per_batch: int = Field(
             8,
             ge=1,
@@ -3822,8 +3836,15 @@ class EntryApp:
         ),
         batch_size: int = Field(1, ge=1, description="Training batch size."),
         learning_rate: float = Field(1e-5, gt=0, description="AdamW learning rate."),
-        val_fraction: float = Field(
-            0.2, ge=0.0, le=0.9, description="Val split fraction when val is omitted."
+        val_fraction: Optional[float] = Field(
+            None,
+            ge=0.0,
+            le=0.9,
+            description="Share of the training images held back for validation when "
+            "val_images is omitted; at least one image. Leave it out and the app "
+            f"decides: a fifth from {training_length.HOLD_BACK_FROM} images on, and none "
+            "with fewer, where every image is used for training and no quality is "
+            "measured (quality_note).",
         ),
         n_samples: Optional[int] = Field(
             None, ge=1, description="Patches sampled per epoch (auto if omitted)."
@@ -4074,6 +4095,9 @@ class EntryApp:
             )
 
         backend = trainer_spec.name
+        n_training = training_length.training_images(
+            len(train_images), len(val_images or []), val_fraction
+        )
         session_id = training.new_session_id()
         training.write_status(
             session_id,
@@ -4102,18 +4126,39 @@ class EntryApp:
             # A link given by the caller can be signed as well.
             init_checkpoint=init_checkpoint and pool_links.redact(init_checkpoint),
             pool_provenance=pool_provenance,
+            **training_length.at_the_start(
+                trainer_spec.epoch_is_every_image_once,
+                n_epochs,
+                n_samples,
+                batch_size,
+                n_training,
+                model_type,
+                # An external trainer divides its images itself.
+                trainer_spec.builtin
+                and not val_images
+                and n_training == len(train_images),
+            ),
         )
         if pool_weights:
             pool_links.keep(session_id, pool_weights)
         params = dict(
             # Which trainer's stages run this; `_prepare_training_data` routes on it.
             model_type=model_type,
-            n_epochs=n_epochs,
+            n_epochs=n_epochs or training_length.DEFAULT_EPOCHS,
+            # Only where the caller said nothing about the length.
+            min_steps=training_length.least_steps(
+                trainer_spec.epoch_is_every_image_once, n_epochs, n_samples
+            ),
             n_objects_per_batch=n_objects_per_batch,
             batch_size=batch_size,
             learning_rate=learning_rate,
             diam_mean=diam_mean,
-            val_fraction=val_fraction,
+            # An external trainer always got a number here.
+            val_fraction=(
+                training_length.HELD_BACK_SHARE
+                if val_fraction is None and not trainer_spec.builtin
+                else val_fraction
+            ),
             n_samples=n_samples,
             resume_session_id=resume_session_id,
             init_checkpoint=init_checkpoint,
@@ -5859,7 +5904,9 @@ class EntryApp:
         runtime = self._runtime_for(model_type)
 
         epochs = st.get("n_epochs_completed") or params.get("n_epochs") or 0
-        n_inputs = st.get("n_train_inputs") or 0
+        # What the trainer drew in an epoch, where it says so: with few images they are
+        # drawn many times. Older runs saw each image once an epoch.
+        n_inputs = st.get("images_per_epoch") or st.get("n_train_inputs") or 0
         samples_seen = int(n_inputs) * int(epochs)
 
         cid = uuid.uuid4().hex

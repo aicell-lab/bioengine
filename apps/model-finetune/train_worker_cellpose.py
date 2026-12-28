@@ -23,6 +23,13 @@ import traceback
 
 import epoch_progress
 import training
+import training_length
+from training_length import (  # noqa: F401  (this file's own names for them)
+    CELLPOSE_MAX_SPLIT_EPOCHS,
+    CELLPOSE_WARMUP_EPOCHS,
+    CELLPOSE_WORK_TOLERANCE,
+    cellpose_schedule,
+)
 
 
 def _measure_diameters(label_files):
@@ -115,7 +122,12 @@ def _instance_scores(gts, preds, thresholds):
 
 
 def _evaluate_validation(
-    model, val_image_files, val_label_files, want_pixel, want_instance
+    model,
+    val_image_files,
+    val_label_files,
+    want_pixel,
+    want_instance,
+    on_training_images=False,
 ):
     """Score the fine-tuned net on the validation split, returning
     ``(pixel_metrics, instance_metrics)`` — each None when not requested and
@@ -123,17 +135,17 @@ def _evaluate_validation(
     both families, so asking for both costs the same forward passes as either
     alone. Best-effort throughout: a run that produced a checkpoint must not be
     reported FAILED because a metric could not be scored."""
-    import numpy as np
-    from cellpose import io as cpio
-
     if not (want_pixel or want_instance):
         return None, None
 
     def both(value):
         return (value if want_pixel else None), (value if want_instance else None)
 
-    if not val_image_files or not val_label_files:
+    if on_training_images or not val_image_files or not val_label_files:
         return both({"error": "needs validation data (val_images/val_labels)"})
+    import numpy as np
+    from cellpose import io as cpio
+
     try:
         imgs = [np.asarray(cpio.imread(f)) for f in val_image_files]
         gts = [
@@ -166,78 +178,6 @@ def _evaluate_validation(
         except Exception as exc:
             instance = {"error": str(exc)[:300]}
     return pixel, instance
-
-
-# --- How a requested epoch maps onto cellpose epochs ------------------------
-#
-# train_seg warms the learning rate up over its first TEN EPOCHS,
-# ``LR = np.linspace(0, learning_rate, 10)`` (cellpose/train.py:412 at 4.2.1.1),
-# whatever an epoch's size. Passing a small requested n_epochs straight through
-# therefore spends the whole run in warm-up: at the default 5, epoch 0 trains at
-# lr 0, the last at 4/9 of the requested rate, and the requested rate is never
-# reached. The requested work is instead re-expressed as MORE, SHORTER cellpose
-# epochs (``nimg_per_epoch``), so the warm-up is a bounded fraction of the run,
-# while the total number of images trained on stays as close as possible to
-# n_epochs x n_train. The per-epoch curve is folded back afterwards, so callers
-# still see exactly n_epochs epochs.
-#
-# A split epoch is no longer one pass over the data. Once nimg_per_epoch differs
-# from n_train, train_seg draws each cellpose epoch's images WITH replacement
-# (``np.random.choice``, cellpose/train.py:444), so in one requested epoch of
-# about n_train draws roughly 1/e (~37%) of the training images go unseen, and
-# others are seen twice. Over the whole run every image is still drawn about
-# n_epochs times on average.
-CELLPOSE_WARMUP_EPOCHS = 10
-# At least this many cellpose epochs, so the warm-up is at most 10/50 = 20%.
-CELLPOSE_MIN_EPOCHS = 50
-# Never more than this when the run had to be split. Above 99 epochs train_seg
-# switches on an end-of-run learning-rate decay (``elif n_epochs > 99``), and
-# from 100 it writes intermediate checkpoints (``save_every=100``), which would
-# break "a truncated run never checkpoints". A caller who asks for that many
-# epochs gets it unsplit, as before.
-CELLPOSE_MAX_SPLIT_EPOCHS = 99
-# How far the images per requested epoch may drift from n_train when splitting.
-CELLPOSE_WORK_TOLERANCE = 0.25
-
-
-def cellpose_schedule(n_epochs, n_train):
-    """``(k, nimg_per_epoch)``: run ``n_epochs * k`` cellpose epochs of
-    ``nimg_per_epoch`` images each. ``(1, None)`` means unchanged — cellpose's
-    own one-pass-over-the-data epoch.
-
-    An epoch holds a whole number of images, so ``k * nimg_per_epoch`` (images
-    per requested epoch) can only approximate n_train. The choice, in order:
-
-    1. stay within CELLPOSE_WORK_TOLERANCE of n_train images per requested
-       epoch — ``k == 1`` is always exact, so there is always a candidate;
-    2. reach CELLPOSE_MIN_EPOCHS cellpose epochs, or get as close as the data
-       allows: an epoch cannot hold less than one image, so a dataset smaller
-       than ``CELLPOSE_MIN_EPOCHS / n_epochs`` is split into one-image epochs
-       and the warm-up takes a larger share (the requested rate is still reached
-       whenever ``n_epochs * n_train >= CELLPOSE_WARMUP_EPOCHS``);
-    3. the fewest images missed, then the smaller k.
-
-    Never more than CELLPOSE_MAX_SPLIT_EPOCHS cellpose epochs.
-    """
-    n_epochs, n_train = int(n_epochs), int(n_train)
-    if n_epochs <= 0 or n_train <= 0 or n_epochs >= CELLPOSE_MIN_EPOCHS:
-        return 1, None
-    k_lo = -(-CELLPOSE_MIN_EPOCHS // n_epochs)
-    k_hi = min(CELLPOSE_MAX_SPLIT_EPOCHS // n_epochs, n_train)
-    best = None
-    for k in range(1, k_hi + 1):
-        per_epoch = max(1, round(n_train / k))
-        miss = abs(k * per_epoch - n_train)
-        score = (
-            miss > CELLPOSE_WORK_TOLERANCE * n_train,
-            max(0, k_lo - k),
-            miss,
-            k,
-        )
-        if best is None or score < best[0]:
-            best = (score, k, per_epoch)
-    _score, k, per_epoch = best
-    return (1, None) if k == 1 else (k, per_epoch)
 
 
 def fold_epochs(losses, k, how):
@@ -423,7 +363,10 @@ def main(session_id: str) -> None:
     # k * cp_nimg_per_epoch images and the boundary no longer rests on the
     # unfiltered count; the tracker then counts requested epochs directly.
     n_train = len(p.get("train_images") or [])
-    k, cp_nimg_per_epoch = cellpose_schedule(p["n_epochs"], n_train)
+    batch_size = p.get("batch_size") or 1
+    k, cp_nimg_per_epoch, n_steps = training_length.cellpose_plan(
+        p["n_epochs"], n_train, batch_size, p.get("min_steps")
+    )
     cp_n_epochs = p["n_epochs"] * k
     print(
         f"cellpose schedule: requested n_epochs={p['n_epochs']}, n_train={n_train}"
@@ -457,6 +400,10 @@ def main(session_id: str) -> None:
         # log (whose epoch numbers are cellpose epochs) can map it back.
         cellpose_n_epochs=cp_n_epochs,
         cellpose_nimg_per_epoch=cp_nimg_per_epoch,
+        n_steps=n_steps,
+        # What a contribution to a pool is weighed by: not every image once any more.
+        images_per_epoch=k * (cp_nimg_per_epoch or n_train),
+        length_warning=training_length.warning(n_steps, n_train),
     )
     stop = threading.Event()
     heartbeat = threading.Thread(
@@ -554,6 +501,8 @@ def main(session_id: str) -> None:
                 p.get("val_labels"),
                 want_pixel="pixel" in metrics_requested,
                 want_instance="instance" in metrics_requested,
+                # A score on images that were trained on would read as a quality.
+                on_training_images=bool(p.get("val_reused_train")),
             )
         # train_seg has no early stopping and only checkpoints after the full
         # range(n_epochs) loop, so a COMPLETED cellpose run ran exactly the
