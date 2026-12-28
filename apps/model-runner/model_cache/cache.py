@@ -20,6 +20,7 @@ doesn't talk to directly.
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -41,8 +42,31 @@ logger = logging.getLogger("ray.serve")
 #: compresses every file on its only core, although weights and images hardly shrink.
 AS_IT_IS = {"Accept-Encoding": "identity"}
 
+# httpx writes the whole address of each request, and those of the store are signed.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 #: How often a request that waits for another one's download looks again.
 DOWNLOAD_POLL_S = 2.0
+
+
+async def public_addresses(url: httpx.URL) -> List[str]:
+    """The numbers behind the name in ``url``. Only https, and only a public
+    address: the description of a model is its author's text, and this process
+    stands inside the server's network."""
+    if url.scheme != "https":
+        raise ValueError("only https addresses are fetched")
+    found = await asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443)
+    numbers = [address[0] for *_, address in found]
+    for number in numbers:
+        ip = ipaddress.ip_address(number.partition("%")[0])
+        if ip.version == 6:
+            if ip in ipaddress.ip_network("64:ff9b::/96"):  # a NAT64 gateway
+                ip = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+            else:
+                ip = ip.ipv4_mapped or ip
+        if not ip.is_global:
+            raise ValueError("this is not a public address")
+    return list(dict.fromkeys(numbers))
 
 
 def is_artifact_absent(response) -> bool:
@@ -134,6 +158,8 @@ class ModelCache:
 
         self.per_file_download_timeout = 180.0
         download_timeout = httpx.Timeout(self.per_file_download_timeout)
+        self._store_rests_until = 0.0
+        self._pieces = asyncio.Semaphore(self._PIECES_AT_ONCE)
         self.client = httpx.AsyncClient(
             timeout=download_timeout, follow_redirects=True, headers=AS_IT_IS
         )
@@ -264,6 +290,87 @@ class ModelCache:
                 async for chunk in response.aiter_bytes():
                     await f.write(chunk)
         return response
+
+    #: Files from this size on come from the store behind the zoo, in pieces of
+    #: ``_PIECE`` bytes, ``_PIECES_AT_ONCE`` at a time. Measured at KTH with 116 MB:
+    #: 28 s through the zoo's server, 25 s from the store at once, 4 s in pieces.
+    _FROM_THE_STORE = 1_000_000
+    _PIECE = 8 * 1024 * 1024
+    _PIECES_AT_ONCE = 8
+    #: After a failure the store is left alone for so long.
+    _STORE_RESTS_S = 600.0
+
+    async def _fetch_from_store(
+        self, url: str, params: Dict[str, str], to_file: Path, size: int
+    ) -> bool:
+        """Fetch a file past the zoo's server. False if it has to come through it."""
+        if monotonic() < self._store_rests_until:
+            return False
+        host = "the store"
+        try:
+            ask = self.client.stream(
+                "GET",
+                url,
+                params={**params, "use_proxy": "false"},
+                follow_redirects=False,
+            )
+            async with ask as answer:
+                if not answer.is_redirect:
+                    return False
+                link = answer.url.join(answer.headers["location"])
+            host = link.host
+            await public_addresses(link)
+            versions = set()
+
+            async def piece(file, start: int) -> None:
+                end = min(start + self._PIECE, size)
+                for attempt in (1, 2, 3):
+                    try:
+                        async with self._pieces:
+                            got = await self.client.get(
+                                link,
+                                headers={"Range": f"bytes={start}-{end - 1}"},
+                                follow_redirects=False,
+                                timeout=httpx.Timeout(60.0, connect=10.0),
+                            )
+                        whole = got.headers.get("content-range", "").endswith(
+                            f"/{size}"
+                        )
+                        if not whole:
+                            raise ValueError(f"answer {got.status_code} for a piece")
+                        if len(got.content) != end - start:
+                            raise ValueError("a piece is not whole")
+                        versions.add(got.headers.get("etag"))
+                        await asyncio.to_thread(os.pwrite, file, got.content, start)
+                        return
+                    except httpx.TransportError:
+                        if attempt == 3:
+                            raise
+                        await asyncio.sleep(attempt)
+
+            file = await asyncio.to_thread(
+                os.open, to_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            )
+            pieces = [
+                asyncio.ensure_future(piece(file, start))
+                for start in range(0, size, self._PIECE)
+            ]
+            try:
+                await asyncio.gather(*pieces)
+            finally:
+                for other in pieces:
+                    other.cancel()
+                await asyncio.gather(*pieces, return_exceptions=True)
+                await asyncio.to_thread(os.close, file)
+            if len(versions) != 1:
+                raise ValueError("the file changed on the way")
+            return True
+        except Exception as e:
+            self._store_rests_until = monotonic() + self._STORE_RESTS_S
+            # Not the error of httpx itself: it may name the signed address.
+            why = str(e) if isinstance(e, ValueError) else type(e).__name__
+            logger.warning(f"⚠️ {host} gave no file ({why}); the zoo's server does.")
+            return False
 
     async def _get_url_with_retry(
         self, url: str, params: Dict[str, str], to_file: Optional[Path] = None
@@ -801,8 +908,14 @@ class ModelCache:
         # Create parent directories if needed
         await asyncio.to_thread(file_path.parent.mkdir, parents=True, exist_ok=True)
 
+        params = {"stage": str(stage).lower()}
+        size = int(file_meta.get("size") or 0)
+        if size >= self._FROM_THE_STORE:
+            if await self._fetch_from_store(file_url, params, file_path, size):
+                return file_meta["name"], file_meta["last_modified"]
+
         response = await self._get_url_with_retry(
-            url=file_url, params={"stage": str(stage).lower()}, to_file=file_path
+            url=file_url, params=params, to_file=file_path
         )
 
         if response.status_code == 404 and stage:

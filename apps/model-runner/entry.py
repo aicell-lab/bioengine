@@ -21,7 +21,6 @@ Heavier helper modules:
 
 import asyncio
 import contextlib
-import ipaddress
 import json
 import logging
 import os
@@ -49,7 +48,12 @@ from pydantic import Field
 from bioengine import __version__
 
 from model_cache import BioimageioPackage, ModelCache
-from model_cache.cache import AS_IT_IS, is_artifact_absent, unknown_model_error
+from model_cache.cache import (
+    AS_IT_IS,
+    is_artifact_absent,
+    public_addresses,
+    unknown_model_error,
+)
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     LONGEST_RUN_S,
@@ -2872,23 +2876,7 @@ class EntryDeployment:
 
     @staticmethod
     async def _public_addresses(url: "httpx.URL") -> List[str]:
-        """The numbers behind the name in ``url``. Only https, and only a public
-        address: the description of a model is its author's text, and this process
-        stands inside the server's network."""
-        if url.scheme != "https":
-            raise ValueError("only https addresses are fetched")
-        found = await asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443)
-        numbers = [address[0] for *_, address in found]
-        for number in numbers:
-            ip = ipaddress.ip_address(number.partition("%")[0])
-            if ip.version == 6:
-                if ip in ipaddress.ip_network("64:ff9b::/96"):  # a NAT64 gateway
-                    ip = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
-                else:
-                    ip = ip.ipv4_mapped or ip
-            if not ip.is_global:
-                raise ValueError("this is not a public address")
-        return list(dict.fromkeys(numbers))
+        return await public_addresses(url)
 
     async def _ask(
         self, client: "httpx.AsyncClient", url: "httpx.URL", headers: Dict[str, str]
