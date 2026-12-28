@@ -467,12 +467,17 @@ def main(session_id: str) -> None:
 
     try:
         refuse_ignore_mask(session_id)
+        # The weights are read in float32. Cellpose reads them in bfloat16 unless told
+        # otherwise, and widening them afterwards does not bring back what was rounded
+        # away: on cpsam the rounding is three quarters as large as what a short training
+        # changes, and a run that goes on from an earlier one would lose part of it.
+        exact = {"gpu": gpu, "use_bfloat16": False}
         resume = p.get("checkpoint_path")
         if resume:
             # A fine-tuned checkpoint carries its architecture — cellpose
             # auto-detects the backbone (cpsam or cpdino) from it.
             model = cpmodels.CellposeModel(
-                gpu=gpu, pretrained_model=training.require_checkpoint(resume)
+                pretrained_model=training.require_checkpoint(resume), **exact
             )
         else:
             import cellpose_weights
@@ -481,7 +486,7 @@ def main(session_id: str) -> None:
             fetched = cellpose_weights.ensure(base)
             if fetched:
                 print(fetched, flush=True)
-            model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=base)
+            model = cpmodels.CellposeModel(pretrained_model=base, **exact)
         net = model.net
         # bf16 precision is insufficient for weight updates at lr<=1e-4; train and
         # save in float32 (matches cellpose-finetuning's train_seg_with_callbacks).

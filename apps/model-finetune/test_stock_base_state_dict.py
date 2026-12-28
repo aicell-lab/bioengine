@@ -230,6 +230,8 @@ async def test_a_stock_initialised_deposit_runs_to_completion(runtime_cls):
     built = runtime_cls._test_constructed
     assert len(built) == 1, f"expected one stock-base construction, got {built}"
     assert built[0].get("pretrained_model") == "cpsam_v2", built[0]
+    # As a training starts from it: the distance must not hold a rounding.
+    assert built[0].get("use_bfloat16") is False, built[0]
 
 
 @pytest.mark.asyncio

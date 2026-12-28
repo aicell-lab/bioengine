@@ -505,7 +505,11 @@ class CellposeRuntime:
 
         base = training.cellpose_base_model(model_type)
         self._put_weights_there(base)
-        model = cpmodels.CellposeModel(gpu=False, pretrained_model=base)
+        # In float32, as a training starts from them: else the distance of a contribution
+        # from its base would hold the rounding to bfloat16 as well.
+        model = cpmodels.CellposeModel(
+            gpu=False, pretrained_model=base, use_bfloat16=False
+        )
         return {
             key: value.detach().cpu() for key, value in model.net.state_dict().items()
         }
