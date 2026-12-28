@@ -12,7 +12,8 @@ from typing import Any, Dict, Optional, Tuple
 #: Used when the caller gives no ``n_epochs``.
 DEFAULT_EPOCHS = 5
 #: Training steps a run makes at least when the caller gives no length. ONE number, for
-#: every trainer and every text.
+#: every trainer and every text. Measured for Cellpose-SAM on 2D images of one channel with
+#: 1, 3 and 10 images that train: a safe default, not a sharp optimum.
 MIN_STEPS = 500
 # --- How a requested epoch maps onto cellpose epochs ------------------------
 #

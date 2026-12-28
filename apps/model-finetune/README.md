@@ -238,8 +238,12 @@ launch instead of OOMing mid-train.
   this matters only with a `batch_size` above 1. A number you give is used as it is, and
   `n_samples` counts as one for micro-sam. External trainers get 5 epochs. The status names
   the steps (`n_steps`) and says in `length_warning` when they are few, or when there is
-  only one training image. More steps do not help on every kind of image: compare the
-  result with the untouched model.
+  only one training image. 500 steps are a safe default, not the best length: they were
+  measured for Cellpose-SAM on 2D images with one channel, with 1, 3 and 10 training
+  images, about a minute on a fast GPU. They were not measured for Cellpose-DINO, micro-SAM
+  or volumes. Where the untouched model already does well (F1 above about 0.65) training
+  brought little, and single runs came back worse: compare the result with the untouched
+  model on images that were not trained on.
   micro-sam trains on crops of `patch_size`, or of the smallest TRAINING image if that is
   smaller; a smaller validation image is padded. Every crop holds an object of at least 25
   connected pixels with some background: where chance finds none, it is cut around an

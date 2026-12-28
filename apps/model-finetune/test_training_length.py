@@ -9,7 +9,7 @@ import training_length as tl
 import train_worker_cellpose as twc
 
 
-N = tl.MIN_STEPS  # every expectation follows the number, which is not final
+N = tl.MIN_STEPS  # every expectation follows the number
 
 
 @pytest.mark.parametrize("batch", [1, 2, 3, 4])
@@ -32,6 +32,28 @@ def test_CELLPOSE_makes_at_least_the_minimum_and_nothing_changes_where_it_was_en
         assert steps == 5 * k * images // batch
         raised += 1
     assert raised > 20 and kept
+
+
+@pytest.mark.parametrize("held_back", [True, False])
+@pytest.mark.parametrize("given", [3, 10])
+def test_the_steps_count_on_the_images_that_TRAIN(given, held_back):
+    """Whether or not some are held back for the check, it is the full number, in the
+    reply and in the worker."""
+    trained = tl.training_images(given, 0, 0.2) if held_back else given
+    assert trained == ({3: 2, 10: 8}[given] if held_back else given)
+    assert tl.at_the_start(True, None, None, 1, trained)["n_steps"] == N
+    k, images, steps = tl.cellpose_plan(tl.DEFAULT_EPOCHS, trained, 1, N)
+    assert steps == N == tl.DEFAULT_EPOCHS * k * images
+
+
+@pytest.mark.parametrize("batch", [1, 2, 3, 4])
+def test_MANY_images_get_the_steps_AND_five_passes(batch):
+    for n in range(11, 6 * N // 5):
+        k, images, steps = tl.cellpose_plan(tl.DEFAULT_EPOCHS, n, batch, N)
+        drawn = tl.DEFAULT_EPOCHS * k * (images or n)
+        assert steps >= N
+        # Short epochs hold whole images, so five passes can miss a few of them.
+        assert drawn >= 0.98 * 5 * n
 
 
 def test_the_recipe_that_the_paper_tests():
