@@ -18,6 +18,10 @@ import training
 #: that has been released leaves every record already shared as it is.
 CONTENT = {2: "6a4a550d756284ae"}
 
+#: Fields that came later and that no run of an older app has, so no shared record is
+#: wrong without them and the version stays.
+ONLY_ON_NEW_RUNS = {"seed"}
+
 
 def test_a_changed_record_comes_with_a_new_version(tmp_path, monkeypatch):
     monkeypatch.setattr(training, "session_dir", lambda sid: tmp_path / sid)
@@ -25,7 +29,12 @@ def test_a_changed_record_comes_with_a_new_version(tmp_path, monkeypatch):
     (tmp_path / sid).mkdir()
     url = "https://data.example/a.tif?X-Amz-Signature=secret"
     # Every field a record may show, and one it may not.
-    params = {name: f"value of {name}" for name in training.RUN_CONFIG_FIELDS}
+    assert ONLY_ON_NEW_RUNS < set(training.RUN_CONFIG_FIELDS)
+    params = {
+        name: f"value of {name}"
+        for name in training.RUN_CONFIG_FIELDS
+        if name not in ONLY_ON_NEW_RUNS
+    }
     params.update(train_images=[url], not_a_known_field="must not appear")
     (tmp_path / sid / "training_params.json").write_text(json.dumps(params))
     # The status goes into the record as the trainers write it, so this is where

@@ -172,6 +172,8 @@ def test_the_seed_is_shown_in_the_runs_config() -> None:
     assert "seed" in training.RUN_CONFIG_FIELDS
     shown = training.config_for_display({"seed": 3, "train_images": ["/x"]})
     assert shown == {"seed": 3}
+    # Without one the run looks as it always did, and so does its shared record.
+    assert training.config_for_display({"seed": 0, "n_epochs": 5}) == {"n_epochs": 5}
 
 
 BASE_KWARGS = dict(

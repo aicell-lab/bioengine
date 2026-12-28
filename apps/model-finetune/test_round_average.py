@@ -60,11 +60,13 @@ async def test_the_FIRST_round_averages_all_without_a_gate():
 
 @pytest.mark.asyncio
 async def test_the_NEXT_round_leaves_out_the_last_ones_members_and_names_the_LATE_one():
-    contributions = [_from("a", STOCK), _from("late", STOCK)]
+    # Three made the last round, two came to this one: a laboratory may stay away.
+    last = ["a", "b", "x"]
+    contributions = [_from(c, STOCK) for c in [*last, "late"]]
     contributions += [_from("c", V1), _from("d", "cpsam-soup-demo-pool@v1")]
     contributions += [_from("elsewhere", "bioimage-io/other-pool@v1")]
     contributions += [q._contrib("old", q.SHA_GOOD)]  # an app that did not say it
-    index, manifests = q._with_head(["a"], contributions)
+    index, manifests = q._with_head(last, contributions)
     stub = q._Merging(index, _Runtime(), manifests)
     out = await q._merge(stub, rule="round_average")
     assert stub._runtime.averaged == _weights("c", "d") and out["trained_from"] == V1
@@ -74,8 +76,9 @@ async def test_the_NEXT_round_leaves_out_the_last_ones_members_and_names_the_LAT
         "old": None,
     }
     written = stub.put["pool_index.json"]
-    assert set(written["decided_contribution_ids"]) == {"a", "c", "d"}
-    assert not set(_weights("late", "old")) & set(stub._runtime.verified)
+    assert set(written["decided_contribution_ids"]) == {*last, "c", "d"}
+    assert stub._runtime.verified == _weights("c", "d")
+    assert stub._runtime.passes == [_weights("c", "d")] * 2
 
 
 @pytest.mark.asyncio
