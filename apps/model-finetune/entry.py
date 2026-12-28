@@ -501,6 +501,33 @@ async def _start_weights(app, session_id: str, init_checkpoint: str) -> bytes:
     return response.content
 
 
+def _trained_from(params: Dict[str, Any]) -> Optional[str]:
+    """The model a run was trained from, as a contribution names it. A run that goes on
+    from an earlier one started where that one did. None if an earlier run cannot be
+    read here: then nobody knows, and "stock" would be a claim."""
+    import pool
+    import training
+
+    seen = set()
+    while params.get("resume_session_id"):
+        earlier = params["resume_session_id"]
+        if earlier in seen:
+            return None
+        seen.add(earlier)
+        try:
+            params = training.read_training_params(earlier)
+        except Exception:
+            return None
+    provenance = params.get("pool_provenance")
+    if provenance:
+        return pool.model_name(
+            provenance.get("pool_artifact_id"), provenance.get("community_version")
+        )
+    if params.get("init_checkpoint"):
+        return str(params["init_checkpoint"])
+    return pool.model_name(None, None)
+
+
 def _require_feature(spec, feature: str, what: str, model_type) -> None:
     """Refuse *what* unless *spec*'s trainer offers *feature*. The refusal
     names the feature as well as the trainer."""
@@ -2142,13 +2169,12 @@ class EntryApp:
             ps = rdf["weights"]["pytorch_state_dict"]
             model_type = ps["architecture"]["kwargs"]["model_type"]
 
-            w_url = await pool_links.model_file(am, model_id, ps["source"])
-            try:
-                content = await self._get_verified(w_url, timeout=600.0)
-            except Exception as e:
-                raise pool_links.failed(
-                    w_url, e, f"Fetching the weights of {model_id}"
-                ) from None
+            content = await pool_links.fetch_model_file(
+                am,
+                model_id,
+                ps["source"],
+                lambda url: self._get_verified(url, timeout=600.0),
+            )
             cache_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(_write_file_atomic, weights_path, content)
             meta = {"model_type": model_type}
@@ -5917,15 +5943,7 @@ class EntryApp:
         if model_type != "cpsam":
             raise ValueError(f"contribute is cpsam-only for now, not '{model_type}'.")
 
-        provenance = params.get("pool_provenance")
-        if provenance:
-            base_checkpoint_id = pool.model_name(
-                provenance.get("pool_artifact_id"), provenance.get("community_version")
-            )
-        elif params.get("init_checkpoint"):
-            base_checkpoint_id = str(params["init_checkpoint"])
-        else:
-            base_checkpoint_id = "stock-cpsam"
+        base_checkpoint_id = _trained_from(params)
 
         await self._check_runtime_available(model_type)
         runtime = self._runtime_for(model_type)
@@ -6598,6 +6616,14 @@ class EntryApp:
                         "trained from the current shared model "
                         f"({pool.model_name(pool_artifact_id, head_version)}); "
                         f"{len(not_this_round)} were trained from another one"
+                    )
+                if len(pending) > max_batch:
+                    # What is put off would come from an older model at the next merge
+                    # and never count.
+                    raise ValueError(
+                        f"aggregate() refused this merge: {len(pending)} contributions "
+                        f"belong to this round and max_batch is {max_batch}; a round is "
+                        "averaged as a whole"
                     )
             batch = pending[:max_batch]
             deferred_ids = [c["contribution_id"] for c in pending[max_batch:]]

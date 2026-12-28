@@ -30,6 +30,14 @@ import pytest
 
 MODEL_ID = "bioimage-io/affable-shark"
 WEIGHTS = b"a whole micro-sam checkpoint" * 32
+RDF = {
+    "weights": {
+        "pytorch_state_dict": {
+            "source": "weights.pt",
+            "architecture": {"kwargs": {"model_type": "vit_b_lm"}},
+        }
+    }
+}
 
 
 class _FellThrough(Exception):
@@ -78,6 +86,71 @@ class _Caller:
     async def _get_verified(self, url, timeout=None):
         self.downloaded = True
         return self._content
+
+
+class _Hypha:
+    """The store answers *direct*, the server *server*; both links are signed."""
+
+    def __init__(self, direct, server=b"w" * 9):
+        self.answers = {"store.example": direct, "hypha.aicell.io": server}
+        self.links, self.fetched, self._rdf = [], [], RDF
+
+    async def get_service(self, name):
+        return self
+
+    @property
+    def _hypha(self):
+        return self
+
+    async def get_file(self, artifact_id, file_path, use_proxy=True):
+        self.links.append((file_path, use_proxy))
+        host = "hypha.aicell.io" if use_proxy else "store.example"
+        return f"https://{host}/{file_path}?X-Amz-Signature=SECRET"
+
+    _http_retry = _Caller._http_retry
+
+    async def _get_verified(self, url, timeout=None):
+        host = url.split("/")[2]
+        self.fetched.append(host)
+        if isinstance(self.answers[host], Exception):
+            raise type(self.answers[host])(f"broken at {url}")
+        return self.answers[host]
+
+
+@pytest.fixture
+def store_answers(monkeypatch):
+    import pool_links
+
+    monkeypatch.setattr(pool_links, "LINKS", pool_links.AUTO)
+    monkeypatch.setattr(pool_links, "_ANSWERS", {})
+    monkeypatch.setattr(pool_links, "unreachable", lambda host: None)
+
+
+def test_the_weights_come_straight_from_the_STORE(store_answers, tmp_path, monkeypatch):
+    hypha = _Hypha(b"w" * 9)
+    assert _fetch(hypha, tmp_path, monkeypatch)["weights_path"]
+    assert hypha.fetched == ["store.example"]
+    assert hypha.links[-1][1] is False
+
+
+def test_a_store_that_fails_HALFWAY_is_replaced_by_the_server(
+    store_answers, tmp_path, monkeypatch
+):
+    hypha = _Hypha(OSError())
+    out = _fetch(hypha, tmp_path, monkeypatch)
+    assert Path(out["weights_path"]).read_bytes() == b"w" * 9
+    assert hypha.fetched == ["store.example", "hypha.aicell.io"]
+
+
+def test_when_BOTH_ways_fail_no_link_is_in_the_error(
+    store_answers, tmp_path, monkeypatch
+):
+    hypha = _Hypha(OSError(), OSError())
+    with pytest.raises(Exception) as told:
+        _fetch(hypha, tmp_path, monkeypatch)
+    said = str(told.value)
+    assert "hypha.aicell.io" in said and MODEL_ID in said and "SECRET" not in said
+    assert told.value.__cause__ is None
 
 
 def _cache_dir(home: Path) -> Path:

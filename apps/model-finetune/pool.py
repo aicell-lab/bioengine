@@ -1598,6 +1598,14 @@ def model_name(pool_artifact_id: Optional[str], version: Optional[str]) -> str:
     return f"{pool_artifact_id}@{version}" if version else "stock-cpsam"
 
 
+def _same_model(a: Optional[str], b: Optional[str]) -> bool:
+    """Two such names, where a pool may be named without its workspace."""
+    if not a or not b:
+        return False
+    (*wa, na), (*wb, nb) = a.rsplit("/", 1), b.rsplit("/", 1)
+    return na == nb and (not wa or not wb or wa == wb)
+
+
 def of_this_round(
     pending: List[Dict[str, Any]], pool_artifact_id: str, version: Optional[str]
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -1606,20 +1614,15 @@ def of_this_round(
     from an older model; averaged into this round it would pull the model back. The
     others stay undecided and are named with the model they say they come from, None
     where an older app did not record it."""
-
-    def short(name: Optional[str]) -> Optional[str]:
-        # A pool may be named with or without its workspace.
-        return name.rsplit("/", 1)[-1] if name else None
-
-    want = short(model_name(pool_artifact_id, version))
-    now = [c for c in pending if short(c.get("base_checkpoint_id")) == want]
+    want = model_name(pool_artifact_id, version)
+    now = [c for c in pending if _same_model(c.get("base_checkpoint_id"), want)]
     others = [
         {
             "contribution_id": c.get("contribution_id"),
             "trained_from": c.get("base_checkpoint_id"),
         }
         for c in pending
-        if short(c.get("base_checkpoint_id")) != want
+        if not _same_model(c.get("base_checkpoint_id"), want)
     ]
     return now, others
 

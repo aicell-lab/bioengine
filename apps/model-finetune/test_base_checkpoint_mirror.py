@@ -366,3 +366,48 @@ def test_a_failed_URL_RESOLVE_NAMES_the_parts_it_could_not_get(monkeypatch, tmp_
     assert out["unavailable"] == ["vit_t_lm", "vit_t_lm_decoder"], out["unavailable"]
     assert out["installed"] == [], out
     assert opened.get("opened") is None, "nothing should have been downloaded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [True, False])
+async def test_the_mirror_is_asked_for_its_FIXED_version_and_for_a_direct_link(
+    monkeypatch, answers
+):
+    """Through the real ``_mirror_urls``: which links it asks for, with no credential."""
+    import hypha_rpc
+
+    import pool_links
+    import runtime
+
+    asked, settings = [], []
+
+    class Hypha:
+        async def get_service(self, name):
+            return self
+
+        async def get_file(self, artifact_id, file_path, version=None, use_proxy=True):
+            asked.append((artifact_id, file_path, version, use_proxy))
+            host = "hypha.aicell.io" if use_proxy else "store.example"
+            return f"https://{host}/{file_path}"
+
+        async def disconnect(self):
+            return None
+
+    async def connect(config):
+        settings.append(config)
+        return Hypha()
+
+    monkeypatch.setattr(hypha_rpc, "connect_to_server", connect)
+    monkeypatch.setattr(pool_links, "LINKS", pool_links.AUTO)
+    monkeypatch.setattr(pool_links, "_ANSWERS", {})
+    monkeypatch.setattr(
+        pool_links, "unreachable", lambda host: None if answers else "TimeoutError"
+    )
+    urls = await runtime.RuntimeApp.func_or_class._mirror_urls(object(), ["enc", "dec"])
+    host = "store.example" if answers else "hypha.aicell.io"
+    assert urls == {n: f"https://{host}/{n}" for n in ("enc", "dec")}
+    assert {a[:1] + a[2:3] for a in asked} == {
+        ("bioimage-io/micro-sam-checkpoint-mirror", "v0")
+    }
+    assert [a[1] for a in asked if a[3] is False] == ["enc", "dec"]
+    assert "token" not in settings[0]

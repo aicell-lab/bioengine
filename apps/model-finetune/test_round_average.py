@@ -91,6 +91,70 @@ async def test_a_round_that_nobody_reached_publishes_NOTHING():
 
 
 @pytest.mark.asyncio
+async def test_a_round_is_averaged_as_a_WHOLE_or_not_at_all():
+    index = q._index([_from(c, STOCK) for c in "abcd"])
+    stub = q._Merging(index, _Runtime())
+    with pytest.raises(ValueError, match="4 contributions belong to this round"):
+        await q._merge(stub, rule="round_average", max_batch=3)
+    assert stub.commits == 0 and not stub.put
+    out = await q._merge(stub, rule="round_average", max_batch=4)
+    assert len(out["admitted"]) == 4
+
+
+@pytest.mark.parametrize(
+    "a, b, same",
+    [
+        ("w/p@v1", "w/p@v1", True),
+        ("p@v1", "w/p@v1", True),
+        ("w/p@v1", "p@v1", True),
+        ("other/p@v1", "w/p@v1", False),  # a pool of the same name somewhere else
+        ("w/p@v2", "w/p@v1", False),
+        ("w/q@v1", "w/p@v1", False),
+        (STOCK, "w/p@v1", False),
+        (STOCK, STOCK, True),
+        (None, STOCK, False),
+        (None, None, False),
+    ],
+)
+def test_when_two_names_mean_the_SAME_model(a, b, same):
+    assert pool._same_model(a, b) is same
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first, named",
+    [
+        (
+            {"pool_provenance": {"pool_artifact_id": "w/p", "community_version": "v2"}},
+            "w/p@v2",
+        ),
+        ({"init_checkpoint": "mine.pt"}, "mine.pt"),
+        ({}, STOCK),
+        (None, None),  # on another worker, so nobody can say
+        ({"resume_session_id": "second"}, None),  # a circle
+    ],
+)
+async def test_a_RESUMED_run_was_trained_from_what_the_first_one_started_from(
+    monkeypatch, fake_training, first, named  # noqa: F811
+):
+    runs = {
+        e2e._SESSION: {"model_type": "cpsam", "resume_session_id": "second"},
+        "second": {"model_type": "cpsam", "resume_session_id": "first"},
+    }
+    if first is not None:
+        runs["first"] = {"model_type": "cpsam", **first}
+    monkeypatch.setattr(
+        sys.modules["training"], "read_training_params", lambda sid: runs[sid]
+    )
+    stub = e2e._Stub()
+    await e2e._deposit(stub)
+    (entry,) = e2e._written_index(stub)["contributions"]
+    assert entry["base_checkpoint_id"] == named
+    assert bool(pool.of_this_round([entry], "w/p", "v2")[0]) == (named == "w/p@v2")
+    assert bool(pool.of_this_round([entry], "w/p", None)[0]) == (named == STOCK)
+
+
+@pytest.mark.asyncio
 async def test_a_contribution_with_other_BYTES_is_left_out_and_the_floor_holds():
     def stub():
         bad = {_weights("b")[0]: q.WRONG}

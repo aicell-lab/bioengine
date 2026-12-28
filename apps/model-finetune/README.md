@@ -985,7 +985,11 @@ The value is parsed when the replica imports the app, so a malformed entry — a
   result. A contribution that was trained from another model, for example one that came too
   late, is left out, stays undecided and is named in `not_this_round` with the model it was
   trained from. If none of the current round has arrived, the merge is refused. Pass
-  `min_members` to wait for a certain number.
+  `min_members` to wait for a certain number. A run that resumes an earlier one counts as
+  trained from the model the first of them started from. Every contribution counts once,
+  so a laboratory that contributes twice in a round has twice the weight: contribute once.
+  A round is averaged as a whole; with more contributions than `max_batch` the merge is
+  refused.
 
 The reply, the merge record and the manifest of the shared model name the rule and, for a
 round, the model its members were trained from (`trained_from`).

@@ -235,6 +235,28 @@ async def model_file(am, artifact_id: str, path: str, **which: Any) -> str:
     return await ask()
 
 
+async def fetch_model_file(am, artifact_id: str, path: str, fetch) -> Any:
+    """What *fetch* makes of the link of :func:`model_file`. A store that answers the try
+    can still fail in the middle of a large file; then once more through the server,
+    which always worked. No link gets into the error or the log."""
+    import bioengine
+
+    url = await model_file(am, artifact_id, path)
+    try:
+        return await fetch(url)
+    except Exception as e:
+        first = failed(url, e, f"Fetching {path} of {artifact_id}")
+    if way_of(url) == SERVER:
+        raise first
+    bioengine.logger.warning(f"{first} It is fetched through the server now.")
+    url = await am.get_file(artifact_id, file_path=path)
+    try:
+        return await fetch(url)
+    except Exception as e:
+        again = failed(url, e, f"Fetching {path} of {artifact_id}")
+    raise again
+
+
 async def get(am, artifact_id: str, path: str, near=None) -> str:
     return await _link(partial(am.get_file, artifact_id, file_path=path), near)
 
