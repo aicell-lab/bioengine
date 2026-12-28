@@ -122,7 +122,12 @@ def _instance_scores(gts, preds, thresholds):
 
 
 def _evaluate_validation(
-    model, val_image_files, val_label_files, want_pixel, want_instance
+    model,
+    val_image_files,
+    val_label_files,
+    want_pixel,
+    want_instance,
+    on_training_images=False,
 ):
     """Score the fine-tuned net on the validation split, returning
     ``(pixel_metrics, instance_metrics)`` — each None when not requested and
@@ -130,17 +135,17 @@ def _evaluate_validation(
     both families, so asking for both costs the same forward passes as either
     alone. Best-effort throughout: a run that produced a checkpoint must not be
     reported FAILED because a metric could not be scored."""
-    import numpy as np
-    from cellpose import io as cpio
-
     if not (want_pixel or want_instance):
         return None, None
 
     def both(value):
         return (value if want_pixel else None), (value if want_instance else None)
 
-    if not val_image_files or not val_label_files:
+    if on_training_images or not val_image_files or not val_label_files:
         return both({"error": "needs validation data (val_images/val_labels)"})
+    import numpy as np
+    from cellpose import io as cpio
+
     try:
         imgs = [np.asarray(cpio.imread(f)) for f in val_image_files]
         gts = [
@@ -496,6 +501,8 @@ def main(session_id: str) -> None:
                 p.get("val_labels"),
                 want_pixel="pixel" in metrics_requested,
                 want_instance="instance" in metrics_requested,
+                # A score on images that were trained on would read as a quality.
+                on_training_images=bool(p.get("val_reused_train")),
             )
         # train_seg has no early stopping and only checkpoints after the full
         # range(n_epochs) loop, so a COMPLETED cellpose run ran exactly the

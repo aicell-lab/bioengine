@@ -15,6 +15,13 @@ DEFAULT_EPOCHS = 5
 #: every trainer and every text. Measured for Cellpose-SAM on 2D images of one channel with
 #: 1, 3 and 10 images that train: a safe default, not a sharp optimum.
 MIN_STEPS = 500
+#: From this number of annotated images on, a fifth is held back for validation when the
+#: caller names no validation images and no share. Below it every image is worth more in
+#: the training than in a check on one or two.
+HOLD_BACK_FROM = 10
+HELD_BACK_SHARE = 0.2
+#: Seconds for one Cellpose-SAM step at batch size 1: an A100, and a card of 16 GB.
+STEP_SECONDS = (0.11, 0.9)
 # --- How a requested epoch maps onto cellpose epochs ------------------------
 #
 # train_seg warms the learning rate up over its first TEN EPOCHS,
@@ -87,12 +94,53 @@ def cellpose_schedule(n_epochs, n_train):
     return (1, None) if k == 1 else (k, per_epoch)
 
 
-def training_images(n_train: int, n_val: int, val_fraction: float) -> int:
+def held_back(n_train: int, val_fraction: Optional[float]) -> int:
+    """How many of the *n_train* images are taken out of the training for validation when
+    the caller gave no validation images. *val_fraction* is the caller's word, or None.
+    """
+    if n_train < 2 or (val_fraction is None and n_train < HOLD_BACK_FROM):
+        return 0
+    share = HELD_BACK_SHARE if val_fraction is None else val_fraction
+    return max(1, int(round(n_train * share)))
+
+
+def training_images(n_train: int, n_val: int, val_fraction: Optional[float]) -> int:
     """How many of the images are trained on: those that are left when the app takes its
     own validation images out (``training.materialize_pairs``)."""
-    if n_val or n_train < 2:
-        return n_train
-    return n_train - max(1, int(round(n_train * val_fraction)))
+    return n_train if n_val else n_train - held_back(n_train, val_fraction)
+
+
+def quality_note(n_train: int) -> str:
+    """For a run without an image that was not trained on."""
+    images = "The one image is" if n_train == 1 else f"All {n_train} images are"
+    return (
+        f"{images} used for training and none is held back, so no quality is measured: "
+        "the validation curve is computed on the training images. Before you use the "
+        "model, compare it with the untouched model on a few more annotated images."
+    )
+
+
+def expected_time(
+    model_type: str, n_steps: Optional[int], batch_size: int
+) -> Dict[str, Any]:
+    """How long the training itself takes, as far as it was ever measured. A range,
+    because the app does not know how fast an unknown card is."""
+    if model_type != "cpsam" or n_steps is None:
+        return {
+            "expected_minutes": None,
+            "expected_time": f"The time is not known beforehand: training {model_type} "
+            "was not measured by steps. The status shows the progress.",
+        }
+    # A step of a larger batch takes at most as many times longer.
+    low, high = (n_steps * s / 60 for s in STEP_SECONDS)
+    low, high = max(1, round(low)), max(1, math.ceil(high * batch_size))
+    span = f"{low}" if low == high else f"{low} to {high}"
+    return {
+        "expected_minutes": [low, high],
+        "expected_time": f"{n_steps} training steps take about {span} "
+        f"minute{'' if high == 1 else 's'}, depending on the GPU, once the training "
+        "has started.",
+    }
 
 
 def cellpose_plan(
@@ -164,9 +212,11 @@ def at_the_start(
     n_samples: Optional[int],
     batch_size: int,
     n_train: int,
+    model_type: str = "",
+    nothing_held_back: bool = False,
 ) -> Dict[str, Any]:
-    """The steps of a run as far as they are known before its images are read, for the
-    reply of start_training. The trainer writes the exact number later."""
+    """The steps and the time of a run as far as they are known before its images are
+    read, for the reply of start_training. The trainer writes the exact number later."""
     steps, epochs = None, n_epochs or DEFAULT_EPOCHS
     if epoch_is_every_image_once:
         least = least_steps(True, n_epochs, n_samples)
@@ -174,4 +224,10 @@ def at_the_start(
     elif n_samples:
         steps = epochs * math.ceil(n_samples / batch_size)
     known = {} if steps is None else {"n_steps": steps}
-    return {**known, "length_warning": warning(steps, n_train)}
+    if nothing_held_back:
+        known["quality_note"] = quality_note(n_train)
+    return {
+        **known,
+        "length_warning": warning(steps, n_train),
+        **expected_time(model_type, steps, batch_size),
+    }

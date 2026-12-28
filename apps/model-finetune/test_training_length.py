@@ -1,6 +1,8 @@
 """How long a run is when the caller does not say, and what the caller is told."""
 
+import dataclasses
 import math
+import types
 
 import pytest
 
@@ -32,18 +34,6 @@ def test_CELLPOSE_makes_at_least_the_minimum_and_nothing_changes_where_it_was_en
         assert steps == 5 * k * images // batch
         raised += 1
     assert raised > 20 and kept
-
-
-@pytest.mark.parametrize("held_back", [True, False])
-@pytest.mark.parametrize("given", [3, 10])
-def test_the_steps_count_on_the_images_that_TRAIN(given, held_back):
-    """Whether or not some are held back for the check, it is the full number, in the
-    reply and in the worker."""
-    trained = tl.training_images(given, 0, 0.2) if held_back else given
-    assert trained == ({3: 2, 10: 8}[given] if held_back else given)
-    assert tl.at_the_start(True, None, None, 1, trained)["n_steps"] == N
-    k, images, steps = tl.cellpose_plan(tl.DEFAULT_EPOCHS, trained, 1, N)
-    assert steps == N == tl.DEFAULT_EPOCHS * k * images
 
 
 @pytest.mark.parametrize("batch", [1, 2, 3, 4])
@@ -117,7 +107,13 @@ def test_the_README_names_the_number():
 
 @pytest.mark.parametrize(
     "given,val,fraction,left",
-    [(1, 0, 0.2, 1), (2, 0, 0.2, 1), (3, 0, 0.2, 2), (10, 0, 0.2, 8), (10, 3, 0.2, 10)],
+    [
+        *[(n, 0, None, n) for n in (1, 2, 3, 5, 9)],  # few images: none held back
+        *[(10, 0, None, 8), (20, 0, None, 16), (10, 3, None, 10)],
+        # What the caller says always holds.
+        *[(1, 0, 0.2, 1), (2, 0, 0.2, 1), (3, 0, 0.2, 2), (9, 0, 0.5, 5)],
+        *[(3, 0, 0.0, 2), (10, 0, 0.2, 8), (10, 3, 0.2, 10)],
+    ],
 )
 def test_the_images_TRAINED_ON_are_counted_as_the_app_splits_them(
     monkeypatch, tmp_path, given, val, fraction, left
@@ -133,6 +129,8 @@ def test_the_images_TRAINED_ON_are_counted_as_the_app_splits_them(
         sid, [pair] * given, [pair] * val or None, fraction, (32, 32)
     )
     assert tl.training_images(given, val, fraction) == left == made["n_train"]
+    assert made["val_reused_train"] == (not val and left == given)
+    assert made["n_val"] == (val or given - left or given)
 
 
 def test_the_WARNING_names_the_steps_and_promises_nothing():
@@ -186,8 +184,8 @@ def _home(monkeypatch, tmp_path):
     [
         ("cpsam", {}, 5, N, tl.cellpose_plan(5, 2, 1, N)[2], False),
         ("cpsam", {"n_samples": 30}, 5, N, tl.cellpose_plan(5, 2, 1, N)[2], False),
-        ("cpsam", {"n_epochs": 5}, 5, None, 10, True),
-        ("cpsam", {"n_epochs": N}, N, None, 2 * N, False),
+        ("cpsam", {"n_epochs": 5}, 5, None, 15, True),
+        ("cpsam", {"n_epochs": N}, N, None, 3 * N, False),
         ("vit_b_lm", {}, 5, N, None, False),
         ("vit_b_lm", {"n_epochs": 2, "n_samples": 30}, 2, None, 60, True),
         ("vit_b_lm", {"n_samples": 30}, 5, None, 150, True),
@@ -201,6 +199,99 @@ async def test_the_REPLY_names_the_steps_and_the_run_gets_the_rule(
     assert (params["n_epochs"], params["min_steps"]) == (epochs, least)
     assert reply.get("n_steps") == steps
     assert bool(reply["length_warning"]) == warned
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("given", [3, 5, 9, 10])
+@pytest.mark.parametrize("how", ["nothing said", "own validation", "a share"])
+async def test_FEW_images_all_train_and_the_reply_says_what_was_not_measured(
+    monkeypatch, tmp_path, given, how
+):
+    """start_training, then the images it would write, then the steps of the worker."""
+    import numpy as np
+
+    said = {
+        "nothing said": {},
+        "own validation": dict(val_images=["v.tif"], val_labels=["v.tif"]),
+        "a share": dict(val_fraction=0.2),
+    }[how]
+    reply, params = await _start(
+        monkeypatch, n_images=given, model_type="cpsam", **said
+    )
+    all_train = how == "own validation" or (how == "nothing said" and given < 10)
+    trained = given if all_train else {3: 2, 5: 4, 9: 7, 10: 8}[given]
+    label = np.zeros((32, 32), "uint16")
+    label[4:20, 4:20] = 1
+    pair = (label.astype("uint8"), label)
+    made = training.materialize_pairs(
+        reply["session_id"],
+        [pair] * given,
+        [pair] if how == "own validation" else None,
+        params["val_fraction"],
+        (32, 32),
+    )
+    assert made["n_train"] == trained
+    steps = tl.cellpose_plan(params["n_epochs"], trained, 1, params["min_steps"])[2]
+    assert reply["n_steps"] == N == steps, "in the reply and in the worker"
+    if how == "nothing said" and given < 10:
+        assert made["val_reused_train"]
+        assert f"All {given} images" in reply["quality_note"]
+        assert "no quality is measured" in reply["quality_note"]
+    else:
+        assert not made["val_reused_train"] and "quality_note" not in reply
+
+
+@pytest.mark.asyncio
+async def test_the_REPLY_names_the_time_or_says_that_nobody_knows_it(monkeypatch):
+    reply, _ = await _start(monkeypatch, model_type="cpsam")
+    assert reply["expected_minutes"] == [1, 8]
+    assert f"{N} training steps take about 1 to 8 minutes" in reply["expected_time"]
+    assert "depending on the GPU" in reply["expected_time"]
+    for model in ("cpdino", "vit_b_lm"):
+        reply, _ = await _start(monkeypatch, model_type=model)
+        assert reply["expected_minutes"] is None
+        assert model in reply["expected_time"] and "not known" in reply["expected_time"]
+
+
+def test_the_TIME_grows_with_the_steps_and_the_batch():
+    t = lambda *a: tl.expected_time("cpsam", *a)["expected_minutes"]
+    assert t(10, 1) == [1, 1] and t(5000, 1) == [9, 75] and t(500, 4) == [1, 30]
+    assert "about 1 minute," in tl.expected_time("cpsam", 10, 1)["expected_time"]
+
+
+@pytest.mark.asyncio
+async def test_an_EXTERNAL_trainer_still_gets_a_number_and_no_word_on_its_images(
+    monkeypatch,
+):
+    import trainers
+
+    cellpose = trainers.builtin_spec("cellpose")
+    monkeypatch.setattr(
+        trainers.TrainerRegistry,
+        "for_model_type",
+        lambda self, m: types.SimpleNamespace(
+            spec=dataclasses.replace(cellpose, builtin=False),
+            min_training_vram_mb=lambda m: 0,
+        ),
+    )
+    reply, params = await _start(monkeypatch, model_type="cpsam")
+    assert params["val_fraction"] == 0.2 and "quality_note" not in reply
+
+
+def test_NO_SCORE_is_made_on_images_that_were_trained_on():
+    class Model:
+        def eval(self, *a, **k):
+            raise AssertionError("the model was scored on its training images")
+
+    pixel, instance = twc._evaluate_validation(
+        Model(), ["a"], ["a"], True, True, on_training_images=True
+    )
+    assert "needs validation data" in pixel["error"] and instance == pixel
+
+
+def test_the_run_configuration_names_no_share_that_nobody_chose():
+    assert "val_fraction" not in training.config_for_display({"val_fraction": None})
+    assert training.config_for_display({"val_fraction": 0.2}) == {"val_fraction": 0.2}
 
 
 @pytest.mark.asyncio

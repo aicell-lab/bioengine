@@ -2678,7 +2678,11 @@ class EntryApp:
                 session_id, train_images, train_labels, val_images, val_labels, params
             )
             if data.get("val_reused_train"):
-                training.write_status(session_id, val_reused_train=True)
+                training.write_status(
+                    session_id,
+                    val_reused_train=True,
+                    quality_note=training_length.quality_note(data["n_train"]),
+                )
             if data.get("channels_message"):
                 # Channels the model cannot take were left out: say so on the
                 # record the user polls, not only in a log.
@@ -3832,8 +3836,15 @@ class EntryApp:
         ),
         batch_size: int = Field(1, ge=1, description="Training batch size."),
         learning_rate: float = Field(1e-5, gt=0, description="AdamW learning rate."),
-        val_fraction: float = Field(
-            0.2, ge=0.0, le=0.9, description="Val split fraction when val is omitted."
+        val_fraction: Optional[float] = Field(
+            None,
+            ge=0.0,
+            le=0.9,
+            description="Share of the training images held back for validation when "
+            "val_images is omitted; at least one image. Leave it out and the app "
+            f"decides: a fifth from {training_length.HOLD_BACK_FROM} images on, and none "
+            "with fewer, where every image is used for training and no quality is "
+            "measured (quality_note).",
         ),
         n_samples: Optional[int] = Field(
             None, ge=1, description="Patches sampled per epoch (auto if omitted)."
@@ -4121,6 +4132,11 @@ class EntryApp:
                 n_samples,
                 batch_size,
                 n_training,
+                model_type,
+                # An external trainer divides its images itself.
+                trainer_spec.builtin
+                and not val_images
+                and n_training == len(train_images),
             ),
         )
         if pool_weights:
@@ -4137,7 +4153,12 @@ class EntryApp:
             batch_size=batch_size,
             learning_rate=learning_rate,
             diam_mean=diam_mean,
-            val_fraction=val_fraction,
+            # An external trainer always got a number here.
+            val_fraction=(
+                training_length.HELD_BACK_SHARE
+                if val_fraction is None and not trainer_spec.builtin
+                else val_fraction
+            ),
             n_samples=n_samples,
             resume_session_id=resume_session_id,
             init_checkpoint=init_checkpoint,

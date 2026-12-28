@@ -211,7 +211,7 @@ launch instead of OOMing mid-train.
   cellpose, or both). `start_training` **hard-rejects** a model whose backend GPU
   can't fit it (a clear `ValueError` up front, instead of a mid-training CUDA
   OOM). See *Hardware requirements* below.
-- **`start_training(train_images, train_labels, val_images=None, val_labels=None, model_type="vit_l_lm", n_epochs=None, n_objects_per_batch=8, patch_size=512, diam_mean=30.0, batch_size=1, learning_rate=1e-5, val_fraction=0.2, n_samples=None, resume_session_id=None, init_checkpoint=None, metrics=None, label="")`**
+- **`start_training(train_images, train_labels, val_images=None, val_labels=None, model_type="vit_l_lm", n_epochs=None, n_objects_per_batch=8, patch_size=512, diam_mean=30.0, batch_size=1, learning_rate=1e-5, val_fraction=None, n_samples=None, resume_session_id=None, init_checkpoint=None, metrics=None, label="")`**
   Starts a background fine-tuning session and returns immediately with the
   status (incl. `session_id`). `train_images` are arrays / URLs / `get_upload_url`
   paths; `train_labels` are dense instance masks (`.tif`/`.png`/`.npy`) or a
@@ -234,13 +234,22 @@ launch instead of OOMing mid-train.
   `n_objects_per_batch`/`patch_size` are micro-sam knobs; `diam_mean` (mean object
   diameter, px) is the cellpose knob (cpsam and cpdino alike). Only one session
   trains at a time across both backends (`QUEUED` while another holds the slot).
+  **Images held back.** Without `val_images` the app holds back a fifth of the images from
+  10 images on. With fewer, every image is used for training: the validation then runs on
+  the training images (`val_reused_train`), no `pixel` or `instance` score is made, and the
+  reply and the status say in `quality_note` that no quality was measured. Compare the
+  model with the untouched one on a few more annotated images before you use it. A
+  `val_fraction` you give always holds. Cellpose keeps the weights of the end of the
+  training in either case; micro-sam keeps the epoch with the lowest validation loss, here
+  on the training images.
   **Length.** Leave `n_epochs` out and the app decides: 5 epochs, but at least 500 training
   steps, however few the images are. Cellpose then draws the images again and again; before,
   3 images were 10 steps. micro-sam draws at least 100 crops an epoch by itself, so for it
   this matters only with a `batch_size` above 1. A number you give is used as it is, and
   `n_samples` counts as one for micro-sam. External trainers get 5 epochs. The status names
-  the steps (`n_steps`) and says in `length_warning` when they are few, or when there is
-  only one training image. 500 steps are a safe default, not the best length: they were
+  the steps (`n_steps`), the minutes to expect (`expected_minutes`, a range over the GPUs it
+  was measured on, for Cellpose-SAM only) and says in `length_warning` when they are few,
+  or when there is only one training image. 500 steps are a safe default, not the best length: they were
   measured for Cellpose-SAM on 2D images with one channel, with 1, 3 and 10 training
   images, about a minute on a fast GPU. They were not measured for Cellpose-DINO, micro-SAM
   or volumes. Where the untouched model already does well (F1 above about 0.65) training
