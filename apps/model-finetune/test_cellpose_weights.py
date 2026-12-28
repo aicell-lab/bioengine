@@ -219,7 +219,7 @@ class _Models:
     def __init__(self, log):
         self.log = log
 
-    def CellposeModel(self, gpu, pretrained_model):
+    def CellposeModel(self, gpu, pretrained_model, use_bfloat16=True):
         self.log.append(("model", str(pretrained_model)))
         raise RuntimeError("far enough")
 
@@ -312,7 +312,7 @@ async def test_the_runtime_names_the_models_it_cannot_get(runtime, monkeypatch):
 def test_the_training_worker_puts_them_there_too():
     source = Path(cw.__file__).with_name("train_worker_cellpose.py").read_text()
     put = source.index("= cellpose_weights.ensure(base)")
-    assert put < source.index("pretrained_model=base)")
+    assert put < source.index("pretrained_model=base")
 
 
 @pytest.mark.asyncio

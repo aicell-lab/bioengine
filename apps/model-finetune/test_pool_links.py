@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 import pool_links
+import weights_download
 import training
 from test_pool_bootstrap_merge_e2e import _SESSION, _Stub, fake_training  # noqa: F401
 from test_run_owner_recorded import _capture_preparing_write, _Stop
@@ -26,6 +27,8 @@ from test_stock_base_state_dict import _runtime as _contributing
 from test_stock_base_state_dict import runtime_cls  # noqa: F401
 
 MARKER = "SIGNATURE-MARKER-7f3a"
+#: What a link through the server for a download is asked with.
+LONG = {"expires_in": pool_links.SERVER_LINK_S}
 HOST = "store.example"
 LINK = f"https://{HOST}/bucket/weights.pt?X-Amz-Credential=me&X-Amz-Signature={MARKER}"
 SID = "2026-12-26-120000-0000000a"
@@ -263,7 +266,7 @@ async def _start(monkeypatch, way):
             init_from_pool="ws/pool",
             init_from_pool_version=None,
         )
-    assert store.asked == [("get", "c/v3.pt", way)]
+    assert store.asked == [("get", "c/v3.pt", way or LONG)]
     return seen
 
 
@@ -514,6 +517,13 @@ async def test_SCORING_a_pool_names_the_store_without_the_signature(monkeypatch,
     monkeypatch.setattr(pool, "current_community", lambda i: {"path": "c/v3.pt"})
     cls = entry.EntryApp.func_or_class
     inst, store = object.__new__(cls), _Store()
+    host = HOST if way else pool_links.HYPHA
+    ask = store.get_file
+
+    async def get_file(*args, **kwargs):
+        return (await ask(*args, **kwargs)).replace(HOST, host)
+
+    store.get_file = get_file
 
     class Client:
         async def disconnect(self):
@@ -525,9 +535,17 @@ async def test_SCORING_a_pool_names_the_store_without_the_signature(monkeypatch,
     async def index(am, artifact):
         return {"model_type": "cpsam"}
 
+    used = []
+
     async def refuse(url, **kwargs):
+        used.append("whole")
         raise _refused()
 
+    def refuse_pieces(url, **kwargs):
+        used.append("in pieces")
+        raise _refused()
+
+    monkeypatch.setattr(weights_download, "in_pieces", refuse_pieces)
     inst._pool_service, inst._read_pool_index = service, index
     inst._get_verified = refuse
     with pytest.raises(pool_links.PoolLinkFailed) as e:
@@ -539,8 +557,9 @@ async def test_SCORING_a_pool_names_the_store_without_the_signature(monkeypatch,
             community_version=None,
             diam_mean=30.0,
         )
-    assert store.asked == [("get", "c/v3.pt", way)]
-    assert HOST in str(e.value) and MARKER not in str(e.value)
+    assert store.asked == [("get", "c/v3.pt", way or LONG)]
+    assert host in str(e.value) and MARKER not in str(e.value)
+    assert used == ["whole" if way else "in pieces"]
 
 
 def _no_route(url, path):
@@ -715,7 +734,7 @@ async def test_AUTO_goes_through_the_server_when_the_store_does_not_answer(
     hypha, runtime = _Asked(), _Runtime(answer)
     link = await getattr(pool_links, call)(hypha, "ws/pool", "w.pt", near=runtime)
     assert pool_links.way_of(link) == "server"
-    assert hypha.asked == [{"use_proxy": False}, {}]
+    assert hypha.asked == [{"use_proxy": False}, LONG if call == "get" else {}]
     assert len(said) == 1 and said[0].startswith("warning")
     assert str(answer) in said[0] and HOST in said[0] and MARKER not in said[0]
 

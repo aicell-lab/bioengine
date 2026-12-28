@@ -20,6 +20,7 @@ import os
 import re
 import time
 import traceback
+import urllib.error
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -488,17 +489,51 @@ async def _start_weights(app, session_id: str, init_checkpoint: str) -> bytes:
     if not url.startswith(("http://", "https://")):
         url = await app._get_download_url(url)
     try:
+        if pool_links.way_of(url) == pool_links.SERVER:
+            return await _through_the_server(url)
         response = await app._http_retry("GET", url, timeout=600.0)
         if response.status_code != 200:
             raise FileNotFoundError(
                 f"init_checkpoint download failed ({response.status_code}) for "
                 f"{pool_links.redact(init_checkpoint)}"
             )
+    except urllib.error.HTTPError as e:
+        raise FileNotFoundError(
+            f"init_checkpoint download failed ({e.code}) for "
+            f"{pool_links.redact(init_checkpoint)}"
+        ) from None
     except Exception as e:
         if link is None:
             raise
         raise pool_links.failed(link, e, f"Fetching {init_checkpoint}") from None
     return response.content
+
+
+async def _through_the_server(url: str) -> bytes:
+    """A weights file over a link of the Hypha server, in pieces. A caller that stops
+    waiting ends the download after the piece under way."""
+    import threading
+
+    import weights_download
+
+    left = threading.Event()
+    try:
+        return await asyncio.to_thread(
+            weights_download.in_pieces,
+            url,
+            log=lambda m: logger.warning(f"⚠️ Weights through the Hypha server: {m}"),
+            stopped=left.is_set,
+        )
+    finally:
+        left.set()
+
+
+async def _weights_from(app, url: str) -> bytes:
+    """A published weights file from *url*. THE way for them in this process: over a link of
+    the Hypha server in pieces, from a store in one request."""
+    if pool_links.way_of(url) == pool_links.SERVER:
+        return await _through_the_server(url)
+    return await app._get_verified(url, timeout=600.0)
 
 
 def _trained_from(params: Dict[str, Any]) -> Optional[str]:
@@ -2173,7 +2208,7 @@ class EntryApp:
                 am,
                 model_id,
                 ps["source"],
-                lambda url: self._get_verified(url, timeout=600.0),
+                lambda url: _weights_from(self, url),
             )
             cache_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(_write_file_atomic, weights_path, content)
@@ -6236,7 +6271,7 @@ class EntryApp:
                 weights_rel = cc["path"]
             w_url = await pool_links.get(am, pool_artifact_id, weights_rel)
             try:
-                content = await self._get_verified(w_url, timeout=600.0)
+                content = await _weights_from(self, w_url)
             except Exception as e:
                 raise pool_links.failed(
                     w_url, e, f"Fetching the weights of pool '{pool_artifact_id}'"

@@ -886,6 +886,12 @@ Every code in that last group also carries `[feature:ignore_mask]`, and so does 
 
 ### Where Cellpose's starting weights come from
 
+A training reads its starting weights in 32 bits, exactly as they are stored: the published
+ones, those of an earlier training and those of a shared model. Before 0.30.94 they were
+rounded to 16 bits at each start, so results differ slightly from earlier versions. A run
+trained with an earlier version and contributed with this one shows a larger `l2_from_base`,
+because that distance then holds the old rounding too. Nothing decides by it.
+
 Before Cellpose looks for `cpsam_v2`, `cpdino` or `cpdino-vitb`, the app puts the file into
 its model folder, from Hugging Face, where Cellpose publishes them. Each file is compared
 with a sha256 in `cellpose_weights.py` before it gets its name. Hugging Face refuses some
@@ -914,9 +920,10 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
 - **Before a training whose model is meant for a pool, call `check_pool_links()`.** It tries
   the store from the app and from the replica that trains, in a few seconds, and says which
   way the weights will take and what is in the way.
-- Straight to the store a file goes as one upload. Through the Hypha server it goes in parts
-  of 20 MiB, because its gateway ends a request after about 90 seconds, with a pause of
-  3 seconds after each part, because they pass the one CPU of the server.
+- Straight to the store or from it a file goes in one piece. Through the Hypha server it
+  goes in parts of 20 MiB, both ways, because the server ends a request after 60 to 90
+  seconds, with a pause of 3 seconds after each part, so that other calls get their turn. A file
+  of 1.2 GB so takes at least 3 minutes more, at any speed of the network.
 - It concerns the weights only: contributing, starting a run from a pool, scoring and
   merging. The small index and metadata files always go through the server.
 - The replica that moves a file is the one that tries. An answer holds for ten minutes.

@@ -178,7 +178,7 @@ def test_part_count():
 
 
 def test_it_pauses_BETWEEN_the_parts_and_not_after_the_last(tmp_path):
-    """Without a pause a large file took the one CPU of the server from everybody."""
+    """So that other calls get their turn."""
     f = tmp_path / "w.pt"
     f.write_bytes(b"x" * (3 * MIB + 5))
     order = []

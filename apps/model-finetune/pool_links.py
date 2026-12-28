@@ -1,9 +1,9 @@
 """Links to the weights of a shared pool: through the Hypha server, or straight to its
 object store.
 
-A contribution is one file of about 1.2 GB. Through the server it passes the server's
-memory, and one upload of that size has ended at its gateway with a timeout. Hypha can
-sign a link to the store behind it instead (``use_proxy=False``). The files stay where
+A contribution is one file of about 1.2 GB. Through the server it takes longer than the
+time one request may last, so it goes in parts there. Hypha can sign a link to the store
+behind it instead (``use_proxy=False``), which is faster. The files stay where
 they are; only their way changes. Not every site reaches the store, so by default the
 app tries it for a few seconds first and takes the way that works. The small index and
 metadata files always go through the server.
@@ -25,9 +25,8 @@ ENV_VAR = "MODEL_FINETUNE_POOL_LINKS"
 AUTO, SERVER, DIRECT = "auto", "server", "direct"
 #: Its links can point to itself, whatever was asked for.
 HYPHA = "hypha.aicell.io"
-#: For every download. httpx asks for gzip by itself; the Hypha server then packs a file
-#: of weights, which costs it many seconds of CPU and saves next to nothing. A packed
-#: body also has no length that a cut one could be told by.
+#: For every download. httpx asks for gzip by itself. Weights do not get smaller by
+#: packing, and a packed body has no length that a cut one could be told by.
 NOT_PACKED = {"Accept-Encoding": "identity"}
 
 
@@ -204,7 +203,7 @@ async def _link(ask, near=None, through_server=None) -> Any:
 
 def _checked(link: str) -> str:
     """*link*, if it goes where the setting says. A direct link to the Hypha server would
-    send the weights through its memory, which is what the setting is there to avoid."""
+    send the weights through the server, which is what the setting is there to avoid."""
     host = _host(link)
     if host != STORE if STORE else host == HYPHA:
         raise PoolLinkFailed(
@@ -263,8 +262,23 @@ async def fetch_model_file(am, artifact_id: str, path: str, fetch) -> Any:
     raise PoolLinkFailed(said)
 
 
+#: How long a link through the server lives. A merge makes the links of all its members
+#: before it fetches the first, and through the server each member takes minutes.
+SERVER_LINK_S = 21600
+
+
 async def get(am, artifact_id: str, path: str, near=None) -> str:
-    return await _link(partial(am.get_file, artifact_id, file_path=path), near)
+    ask = partial(am.get_file, artifact_id, file_path=path)
+
+    async def through_server() -> str:
+        try:
+            return await ask(expires_in=SERVER_LINK_S)
+        except Exception:
+            # A server that knows no such option still gives its usual link. If the
+            # reason is another one, this second request says so.
+            return await ask()
+
+    return await _link(ask, near, through_server)
 
 
 async def put(am, artifact_id: str, path: str, near=None, through_server=None) -> Any:

@@ -43,8 +43,7 @@ MAX_UNSIZED_BYTES = 4 * 1024**3
 PART_ATTEMPTS = 4
 PART_BACKOFF_S = 2.0
 PART_TIMEOUT_S = 120.0
-# Seconds between two parts. The parts pass the one CPU of the Hypha server: 1.2 GB without
-# a pause kept it busy for four minutes, and calls of others timed out.
+# Seconds between two parts, so that other calls get their turn.
 PART_PAUSE_S = 3.0
 
 Target = Union[str, Dict[str, Any]]
