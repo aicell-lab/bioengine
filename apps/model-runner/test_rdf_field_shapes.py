@@ -530,6 +530,8 @@ def _cache_for_package(response: _Response, cache_dir):
     and is a failure of the stand-in.
     """
     cache = cache_module.ModelCache.__new__(cache_module.ModelCache)
+    cache.drafts = None  # this one is asked itself, also for a draft
+    cache._looked_at = {}
     cache._get_url_with_retry = _StubCacheResponses(response)
     cache.cache_dir = cache_dir
     return cache
