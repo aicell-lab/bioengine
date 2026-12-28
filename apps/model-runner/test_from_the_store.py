@@ -30,6 +30,7 @@ def net(tmp_path, monkeypatch):
         server=[],
         store=[],
         store_answers=None,
+        silent=None,
         at_once=0,
         most=0,
         now=1000.0,
@@ -62,6 +63,8 @@ def net(tmp_path, monkeypatch):
             if direct and net.link:
                 return httpx.Response(307, headers={"location": net.link.format(name)})
             return httpx.Response(200, content=net.files[name])
+        if net.silent:
+            await net.silent(request)
         name = url.path.rsplit("/", 1)[-1]
         first, last = map(int, request.headers["range"][6:].split("-"))
         net.store.append((name, first))
@@ -355,3 +358,95 @@ def test_a_slow_download_is_not_taken_over(net, monkeypatch, caplog, busy):
     _play(net, steps)
     assert "taking over" not in caplog.text
     assert len(net.store) == 2 * 13, "every piece was fetched once"
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectTimeout, httpx.ReadTimeout, None])
+def test_a_store_that_never_answers_is_given_up_soon(net, monkeypatch, caplog, error):
+    """150 pieces, two replicas; every try of a piece ends only after some time. The
+    limits have the proportions of the real ones."""
+    monkeypatch.setattr(cache_module, "DOWNLOAD_POLL_S", 0.05)
+    monkeypatch.setattr(ModelCache, "_PIECE", len(_BIG) // 149)
+    monkeypatch.setattr(ModelCache, "_STORE_SILENT_S", 0.3)
+
+    async def silent(request):
+        await net.sleep(0.1 if error is httpx.ConnectTimeout else 0.6)
+        if error is None:
+            await net.sleep(60)
+        raise error("no answer")
+
+    net.silent = silent
+
+    async def steps(first):
+        second = ModelCache(cache_size_in_gb=1, replica_id="b")
+        first.timeout_threshold = second.timeout_threshold = 2.4
+        assert await asyncio.gather(_fetch(first), _fetch(second)) == [_FILES, _FILES]
+
+    began = time.monotonic()
+    _play(net, steps)
+    assert time.monotonic() - began < 2.4
+    assert "taking over" not in caplog.text
+    assert _through(net, "file") == sorted(_FILES)
+
+
+def test_one_silence_is_enough_for_all_files(net, monkeypatch):
+    monkeypatch.setattr(ModelCache, "_STORE_SILENT_S", 0.3)
+    net.files.update({f"part{i}.pt": _BIG for i in range(8)})
+    net.silent = lambda request: net.sleep(60)
+
+    async def steps(cache):
+        assert await _fetch(cache) == _FILES
+
+    began = time.monotonic()
+    _play(net, steps)
+    assert time.monotonic() - began < 1.5, "not 0.3 s for each file"
+
+
+def test_the_queue_is_no_silence(net, monkeypatch):
+    """Other files hold all places for longer than the store may be silent."""
+    monkeypatch.setattr(ModelCache, "_STORE_SILENT_S", 0.2)
+
+    async def steps(cache):
+        for _ in range(cache._PIECES_AT_ONCE):
+            await cache._pieces.acquire()
+        job = asyncio.ensure_future(_fetch(cache))
+        await net.sleep(0.6)
+        for _ in range(cache._PIECES_AT_ONCE):
+            cache._pieces.release()
+        assert await job == _FILES
+
+    _play(net, steps)
+    assert _through(net, "file") == ["rdf.yaml"]
+
+
+def test_nothing_is_written_after_the_file_is_closed(net, monkeypatch):
+    """Its number may belong to another file by then."""
+    is_open, late = set(), []
+    os_open, os_close, pwrite = os.open, os.close, os.pwrite
+
+    def opened(*how):
+        number = os_open(*how)
+        is_open.add(number)
+        return number
+
+    def closed(number):
+        is_open.discard(number)
+        os_close(number)
+
+    def written(number, data, at):
+        time.sleep(0.02)
+        if number not in is_open:
+            late.append(at)
+            return len(data)
+        return pwrite(number, data, at)
+
+    monkeypatch.setattr(cache_module.os, "open", opened)
+    monkeypatch.setattr(cache_module.os, "close", closed)
+    monkeypatch.setattr(cache_module.os, "pwrite", written)
+    net.store_answers = _cut
+
+    async def steps(cache):
+        assert await _fetch(cache) == _FILES
+        await net.sleep(0.2)
+
+    _play(net, steps)
+    assert late == []

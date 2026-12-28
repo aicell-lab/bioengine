@@ -27,6 +27,7 @@ import os
 import random
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from pathlib import Path
 from typing import Dict, List, Optional, Union
@@ -300,11 +301,21 @@ class ModelCache:
     #: After a failure the store is left alone for so long.
     _STORE_RESTS_S = 600.0
 
+    #: The store has failed when none of a file's bytes has come for so long.
+    _STORE_SILENT_S = 30.0
     #: How often a file that waits for its turn shows that it is not given up.
     _SIGN_OF_LIFE_S = 30.0
 
     async def _fetch_piece(
-        self, link: httpx.URL, file: int, start: int, end: int, size: int, versions: set
+        self,
+        link: httpx.URL,
+        file: int,
+        start: int,
+        end: int,
+        size: int,
+        versions: set,
+        came: List[float],
+        writers: ThreadPoolExecutor,
     ) -> None:
         """Write the bytes from ``start`` to ``end`` into ``file`` as they arrive."""
         ask = self.client.stream(
@@ -319,8 +330,11 @@ class ModelCache:
                 raise ValueError(f"answer {answer.status_code} for a piece")
             versions.add(answer.headers.get("etag"))
             async for data in answer.aiter_bytes():
+                came[0] = time.monotonic()
                 while data:  # a disk that is nearly full may take only a part
-                    written = await asyncio.to_thread(os.pwrite, file, data, start)
+                    written = await asyncio.get_running_loop().run_in_executor(
+                        writers, os.pwrite, file, data, start
+                    )
                     start, data = start + written, data[written:]
         if start != end:
             raise ValueError("a piece is not whole")
@@ -345,16 +359,18 @@ class ModelCache:
                 link = answer.url.join(answer.headers["location"])
             host = link.host
             await public_addresses(link)
-            versions, at_work = set(), []
+            versions, at_work, came = set(), [], [time.monotonic()]
 
             async def piece(file, start: int) -> None:
                 end = min(start + self._PIECE, size)
                 for attempt in (1, 2, 3):
                     async with self._pieces:
+                        if monotonic() < self._store_rests_until:
+                            raise ValueError("it failed for another file")
                         at_work.append(start)
                         try:
                             await self._fetch_piece(
-                                link, file, start, end, size, versions
+                                link, file, start, end, size, versions, came, writers
                             )
                             return
                         except httpx.TransportError:
@@ -364,28 +380,45 @@ class ModelCache:
                             at_work.remove(start)
                     await asyncio.sleep(attempt)
 
-            async def sign_of_life() -> None:
-                # Other requests take a file that does not grow for dead. While all
-                # places are taken by other files, this one only waits.
+            async def watch() -> None:
+                # Ends when the store is silent. Other requests take a file that does
+                # not grow for dead: this one shows a sign of life while all places
+                # are taken by other files.
+                shown = time.monotonic()
                 while True:
-                    await asyncio.sleep(self._SIGN_OF_LIFE_S)
+                    await asyncio.sleep(1)
+                    now = time.monotonic()
                     if not at_work:
-                        await asyncio.to_thread(os.utime, to_file)
+                        came[0] = now
+                        if now - shown > self._SIGN_OF_LIFE_S:
+                            shown = now
+                            await asyncio.to_thread(os.utime, to_file)
+                    elif now - came[0] > self._STORE_SILENT_S:
+                        raise ValueError("it is silent")
 
             file = await asyncio.to_thread(
                 os.open, to_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
             )
-            waiting = asyncio.ensure_future(sign_of_life())
+            writers = ThreadPoolExecutor(self._PIECES_AT_ONCE)
+            watching = asyncio.ensure_future(watch())
             pieces = [
                 asyncio.ensure_future(piece(file, start))
                 for start in range(0, size, self._PIECE)
             ]
+            whole = asyncio.gather(*pieces)
             try:
-                await asyncio.gather(*pieces)
+                await asyncio.wait(
+                    {watching, whole}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not whole.done():
+                    await watching  # raises
+                await whole
             finally:
-                for task in (waiting, *pieces):
+                for task in (watching, *pieces):
                     task.cancel()
-                await asyncio.gather(waiting, *pieces, return_exceptions=True)
+                await asyncio.gather(watching, whole, *pieces, return_exceptions=True)
+                # A piece that was cancelled is over at once, but not its writing.
+                await asyncio.to_thread(writers.shutdown)
                 await asyncio.to_thread(os.close, file)
             if len(versions) != 1:
                 raise ValueError("the file changed on the way")
