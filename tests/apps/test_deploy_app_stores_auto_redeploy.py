@@ -136,7 +136,9 @@ def _stored(manager, app_id=APP_ID):
 @pytest.mark.asyncio
 async def test_a_NEW_application_with_the_argument_OMITTED_stores_TRUE():
     manager = _manager()
+    manager._stopped_here = frozenset({APP_ID, "other"})
     await _deploy(manager)
+    assert manager._stopped_here == {"other"}  # An earlier stop no longer counts.
     stored = _stored(manager)
     assert stored is True, (
         f"a new application deployed with auto_redeploy omitted stored {stored!r}; the monitor "

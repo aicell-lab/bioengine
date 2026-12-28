@@ -223,6 +223,9 @@ class _CapturingReplica:
         # stub's job is to model the app rather than to be forgiving.
         return None
 
+    async def _refuse_unavailable_base_checkpoint(self, model_type) -> None:
+        return None
+
     async def _runtime_gpu_memory(self, model_type=None) -> dict:
         return {"available": False}
 

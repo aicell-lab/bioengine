@@ -45,11 +45,11 @@ _G_PLUS_PLUS = (
 class _Builder:
     def __init__(self, envs_dir: Path) -> None:
         self.envs_dir = envs_dir
-        self._ENV_COMPLETE_MARKER = _ENTRY_CLS._ENV_COMPLETE_MARKER
         for name in (
             "_mamba_env_create",
             "_explain_env_create_failure",
             "_mark_env_complete",
+            "_finished_mark",
             "_building_mark",
             "_prebuild_conda_envs",
             "_env_python_version",
@@ -58,6 +58,7 @@ class _Builder:
             setattr(self, name, _method_of(_ENTRY_CLS, name, self))
         self._split_pip = _ENTRY_CLS._split_pip
         self._run_build = _ENTRY_CLS._run_build
+        envs_dir.mkdir(parents=True, exist_ok=True)
         self._env_build_lock = asyncio.Lock()
         self.exists = True
 
@@ -88,7 +89,7 @@ class _Builder:
     def _acquire_inuse_envs(self, names) -> None:
         return None
 
-    def _compute_conda_env_name(self, wf):
+    def _compute_conda_env_name(self, wf, model):
         return "env456e555a", b"dependencies: []\n"
 
 
@@ -107,7 +108,6 @@ async def test_a_failing_env_build_raises_env_build_error_from_the_real_create(
     """Mutant A goes RED here."""
     monkeypatch.setattr(entry, "resolve_conda_binary", lambda: _failing_conda(tmp_path))
     b = _Builder(tmp_path / "envs")
-    (tmp_path / "envs").mkdir()
     with pytest.raises(entry.EnvBuildError) as info:
         await b._mamba_env_create(
             "env456e555a",

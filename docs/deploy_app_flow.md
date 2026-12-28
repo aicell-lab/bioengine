@@ -108,9 +108,9 @@ total resource requirements, and gates against
 `AppsManager._check_resources` (on SLURM clusters, this may queue or
 reject the deploy if the cluster is saturated).
 
-## 9. Mint the long-lived proxy service token
+## 9. Mint the proxy service token
 
-The worker calls `server.generate_token({workspace, permission: "read_write", expires_in: 30 days})`. This is the credential the
+The worker calls `server.generate_token({workspace, permission: "read_write", expires_in: 12 hours})`. The worker renews it. This is the credential the
 per-app `ProxyDeployment` actor uses to register `workspace/<application_id>`
 as a Hypha service and to keep that registration alive across replica
 restarts.
@@ -138,7 +138,6 @@ proxy_args = {
     "application_id": …,
     "app_data": app_data,
     "server_url": …, "workspace": …,
-    "proxy_service_token": <30-day token from step 9>,
     "authorized_users": …,
     ...
 }
@@ -230,7 +229,7 @@ imports use the populated `sys.path` directly.
 ## 14. ProxyDeployment registers the Hypha service
 
 The per-app `ProxyDeployment` replica calls
-`server.register_service` using the 30-day proxy service token. From
+`server.register_service` using the proxy service token. From
 here, all client RPCs to `workspace/<application_id>` route through
 this proxy. Per-replica WebSocket service IDs are derived under it.
 

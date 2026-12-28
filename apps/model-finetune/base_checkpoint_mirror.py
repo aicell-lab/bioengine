@@ -142,8 +142,11 @@ def missing_parts(cache_root: str, model_type: str) -> list:
     ]
 
 
-def check_digest(name: str, got_sha: str, got_size: int) -> None:
+def check_digest(
+    name: str, got_sha: str, got_size: int, pins: Optional[Dict[str, tuple]] = None
+) -> None:
     """THE fence. Raises `MirrorVerificationError` unless *name* matches its pin.
+    *pins* are micro-SAM's unless another set is given (``cellpose_weights``).
 
     One function, called from every path that installs a mirrored file. An
     earlier draft of this module had the comparison written out twice -- once
@@ -152,12 +155,13 @@ def check_digest(name: str, got_sha: str, got_size: int) -> None:
     other is worse than one fence, because the passing copy is the one you
     will read.
     """
-    if name not in MIRROR_CHECKPOINTS:
+    pins = MIRROR_CHECKPOINTS if pins is None else pins
+    if name not in pins:
         raise MirrorVerificationError(
             f"{name!r} is not a mirrored checkpoint, so there is no pinned "
             f"digest to verify it against; refusing to install it"
         )
-    _, want_sha, want_size = MIRROR_CHECKPOINTS[name]
+    _, want_sha, want_size = pins[name]
     if got_size != want_size:
         raise MirrorVerificationError(
             f"{name}: mirrored file is {got_size} bytes, pinned size is "
@@ -183,7 +187,9 @@ def hash_stream(fh) -> Tuple[str, int]:
     return h.hexdigest(), size
 
 
-def install_verified(cache_root: str, name: str, body) -> Dict[str, object]:
+def install_verified(
+    cache_root: str, name: str, body, pins: Optional[Dict[str, tuple]] = None
+) -> Dict[str, object]:
     """Write *body* into *cache_root* as *name*, but ONLY if it verifies.
 
     *body* is any object with ``.read(n)``.
@@ -214,7 +220,7 @@ def install_verified(cache_root: str, name: str, body) -> Dict[str, object]:
                 size += len(chunk)
         got = h.hexdigest()
         # The one fence, before the file becomes visible at its real name.
-        check_digest(name, got, size)
+        check_digest(name, got, size, pins)
         dest = os.path.join(cache_root, name)
         os.replace(tmp, dest)
         tmp = None
@@ -222,7 +228,9 @@ def install_verified(cache_root: str, name: str, body) -> Dict[str, object]:
             "name": name,
             "sha256": got,
             "bytes": size,
-            "xxh128_provenance": MIRROR_CHECKPOINTS[name][0],
+            "xxh128_provenance": (MIRROR_CHECKPOINTS if pins is None else pins)[name][
+                0
+            ],
             "path": dest,
         }
     finally:

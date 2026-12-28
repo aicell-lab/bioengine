@@ -15,9 +15,11 @@ ndarrays.
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import time
+import traceback
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -32,6 +34,7 @@ import httpx
 import ngff_region
 import numpy as np
 import pool_authority
+import pool_links
 import trainers
 import training_length
 import training_switch
@@ -40,23 +43,64 @@ from hypha_rpc import connect_to_server
 from pydantic import Field
 
 
+# The documented value meaning "compose no built-in runtime at all": an
+# external-trainer-only worker, which then reserves no GPU for a built-in it
+# never uses. It is spelled out rather than left to a value that merely happens
+# to parse to nothing, because the previous state of this file offered no such
+# value and the README said so — and a deployment paid for a GPU reservation it
+# did not need as a result.
+NO_BUILTIN_RUNTIME = "none"
+
+
 def _parse_backends(raw: Optional[str]) -> set:
-    """Built-in trainers this worker composes, from ``MODEL_FINETUNE_BACKENDS``
-    (comma list over ``trainers.BUILTIN_NAMES``); unset or empty → all of them. A disabled backend's
+    """Built-in GPU runtimes this worker composes, from ``MODEL_FINETUNE_BACKENDS``
+    (comma list over ``trainers.BUILTIN_RUNTIMES``, NOT ``BUILTIN_NAMES``: the
+    names include ``microsam-interactive``, which is a TRAINER riding on the
+    microsam runtime and is refused here); unset or empty → all of them, and
+    ``"none"`` → none of them. A disabled backend's
     runtime class is left ``None`` so its ``EntryApp.__init__`` annotation resolves
     to ``None`` at introspection — the composition graph drops it, so it reserves
-    no GPU and never builds its pip env."""
+    no GPU and never builds its pip env.
+
+    The four rules, in full, because three of them are easy to get backwards:
+
+    * unset, ``""`` and whitespace-only mean **both** built-ins — NOT none;
+    * ``"none"`` means **no** built-in runtime, and is the documented spelling;
+    * any value that parses to an empty set (``","``, ``",,"``, ``" , "``) is an
+      UNDOCUMENTED equivalent of ``"none"``. It is kept working on purpose, so a
+      deployment that found this spelling before there was a documented one does
+      not break, but it is not the value to write;
+    * ``"none"`` together with a runtime name is **refused**, not silently
+      resolved to one or the other. "None, except cellpose" has no meaning here
+      and guessing which half the author meant is how a worker ends up composing
+      a runtime its operator thought they had turned off.
+    """
     # Runtimes, not trainer names: microsam-interactive rides on the microsam
     # runtime, so enabling "microsam" composes both and there is no third GPU.
     builtins = set(trainers.BUILTIN_RUNTIMES)
     if not raw or not raw.strip():
         return builtins
     picked = {b.strip().lower() for b in raw.split(",") if b.strip()}
+    if NO_BUILTIN_RUNTIME in picked:
+        also = picked - {NO_BUILTIN_RUNTIME}
+        if also:
+            raise ValueError(
+                f"MODEL_FINETUNE_BACKENDS: {NO_BUILTIN_RUNTIME!r} means no built-in "
+                f"runtime at all, so it cannot be combined with {sorted(also)}. "
+                f"Write {NO_BUILTIN_RUNTIME!r} on its own, or name only the runtimes "
+                f"you want."
+            )
+        # Checked BEFORE the unknown-name check below on purpose: "none" is not a
+        # member of BUILTIN_RUNTIMES, so reaching that check would refuse it as an
+        # unknown backend.
+        return set()
     unknown = picked - builtins
     if unknown:
         raise ValueError(
             f"MODEL_FINETUNE_BACKENDS: unknown backend(s) {sorted(unknown)}; "
-            f"valid values are {' and '.join(repr(b) for b in trainers.BUILTIN_RUNTIMES)}."
+            f"valid values are "
+            f"{' and '.join(repr(b) for b in trainers.BUILTIN_RUNTIMES)}, "
+            f"or {NO_BUILTIN_RUNTIME!r} for no built-in runtime at all."
         )
     return picked
 
@@ -364,6 +408,44 @@ def _spec_for(app, model_type: Optional[str]) -> "trainers.TrainerSpec":
     return _trainer_registry(app).for_model_type(model_type).spec
 
 
+def _take_postprocessing(spec, postprocessing, generate_kwargs) -> Optional[str]:
+    """Put the part of *postprocessing* that *spec*'s trainer uses into
+    *generate_kwargs*; return what to tell the caller about the rest, or None.
+
+    A key without an effect must not pass in silence: the caller would take the
+    masks for the result of a setting that was never applied.
+    """
+    if not postprocessing:
+        return None
+    if not spec.builtin:
+        generate_kwargs["postprocessing"] = postprocessing
+        return None
+    known = spec.postprocessing_keys
+    used = {k: v for k, v in postprocessing.items() if k in known}
+    if used:
+        generate_kwargs["postprocessing"] = used
+    unknown = [k for k in postprocessing if k not in known]
+    if not unknown:
+        return None
+    if not known:
+        return (
+            f"postprocessing had no effect: the '{spec.name}' models do not use it. "
+            "The smallest object size is the separate parameter min_size."
+        )
+    return (
+        f"postprocessing: {', '.join(repr(k) for k in unknown)} had no effect. "
+        f"The keys are {', '.join(known)}, at the top level of the dict. "
+        "The smallest object size is the separate parameter min_size."
+    )
+
+
+def _with_warning(results, warning: Optional[str]):
+    """*results* with ``warning`` beside each ``output``, if there is one."""
+    if warning is None:
+        return results
+    return [{**item, "warning": warning} for item in results]
+
+
 def _prepared_extras(data: Dict[str, Any]) -> Dict[str, Any]:
     """The keys of a ``prepare_data`` return beyond the five the app always
     records, for the run record. Only JSON values: the record is JSON, and a
@@ -395,6 +477,27 @@ _FEATURE_NEEDS = {
         "automatic segmentation (a segmentation decoder)"
     ),
 }
+
+
+async def _start_weights(app, session_id: str, init_checkpoint: str) -> bytes:
+    """The weights a run starts from: a file or link the caller named, or a version of a
+    pool, whose signed link is only in memory."""
+    link = pool_links.take(session_id)
+    url = link or init_checkpoint
+    if not url.startswith(("http://", "https://")):
+        url = await app._get_download_url(url)
+    try:
+        response = await app._http_retry("GET", url, timeout=600.0)
+        if response.status_code != 200:
+            raise FileNotFoundError(
+                f"init_checkpoint download failed ({response.status_code}) for "
+                f"{pool_links.redact(init_checkpoint)}"
+            )
+    except Exception as e:
+        if link is None:
+            raise
+        raise pool_links.failed(link, e, f"Fetching {init_checkpoint}") from None
+    return response.content
 
 
 def _require_feature(spec, feature: str, what: str, model_type) -> None:
@@ -752,6 +855,113 @@ def _is_staged_source(source: str) -> bool:
     return _STAGED_PATH_RE.search(source.split("?", 1)[0]) is not None
 
 
+async def _weights_target(
+    store: Any,
+    file_path: str,
+    *,
+    artifact_id: Optional[str] = None,
+    n_bytes: Optional[int] = None,
+    ttl: Optional[int] = None,
+    near: Any = None,
+) -> Any:
+    """Mint where a weights file goes: one presigned PUT URL when it fits in one
+    part, else a multipart target (see ``weights_upload``).
+
+    The weights of a POOL (``artifact_id``) go straight to the store where the
+    runtime *near* reaches it, as one upload, and only else through the server,
+    in parts (see ``pool_links``).
+
+    ``store`` is the artifact manager when ``artifact_id`` is given, else
+    ``public/s3-storage``. A single 1.2 GB PUT through the Hypha gateway got
+    HTTP 504 at about 90 s, so a file of unknown size, which is every
+    runtime-written checkpoint, gets a multipart target with room for
+    ``weights_upload.MAX_UNSIZED_BYTES``. A store that offers no multipart (an
+    older server) keeps the single PUT, and says so.
+    """
+    if artifact_id is not None:
+        return await pool_links.put(
+            store,
+            artifact_id,
+            file_path,
+            near=near,
+            through_server=lambda: _server_target(
+                store, file_path, artifact_id=artifact_id, n_bytes=n_bytes, ttl=ttl
+            ),
+        )
+    return await _server_target(store, file_path, n_bytes=n_bytes, ttl=ttl)
+
+
+async def _server_target(
+    store: Any,
+    file_path: str,
+    *,
+    artifact_id: Optional[str] = None,
+    n_bytes: Optional[int] = None,
+    ttl: Optional[int] = None,
+) -> Any:
+    """The target of an upload through the Hypha server."""
+    import weights_upload
+
+    where = {} if artifact_id is None else {"artifact_id": artifact_id}
+    single_ttl = (
+        {}
+        if ttl is None
+        else ({"ttl": ttl} if artifact_id is None else {"expires_in": ttl})
+    )
+    if n_bytes is not None and weights_upload.part_count(n_bytes) == 1:
+        return await store.put_file(file_path=file_path, **where, **single_ttl)
+    start = getattr(store, "put_file_start_multipart", None)
+    if start is None:
+        logger.warning(
+            f"⚠️ {file_path}: this storage service offers no multipart upload, so "
+            f"the weights go as one PUT, which the gateway can time out."
+        )
+        return await store.put_file(file_path=file_path, **where, **single_ttl)
+    count = weights_upload.part_count(
+        weights_upload.MAX_UNSIZED_BYTES if n_bytes is None else n_bytes
+    )
+    started = await start(
+        file_path=file_path,
+        part_count=count,
+        **where,
+        **({} if ttl is None else {"expires_in": ttl}),
+        # ``expires_in`` is the life of the LINKS. Only ``ttl`` makes the storage
+        # service delete the file; the artifact manager has no such parameter.
+        **({} if ttl is None or artifact_id is not None else {"ttl": ttl}),
+    )
+    return weights_upload.multipart_target(started)
+
+
+async def _complete_weights(
+    store: Any,
+    target: Any,
+    sent: Optional[Dict[str, Any]],
+    *,
+    artifact_id: Optional[str] = None,
+) -> None:
+    """Finish a multipart upload the sender reported; nothing for a single PUT.
+
+    A multipart target with no report means the sender did not know the
+    target (a runtime from before multipart, during a rolling update): its
+    bytes are not in the store, so this raises instead of committing a
+    manifest that names a file which does not exist.
+    """
+    import weights_upload
+
+    if not weights_upload.is_multipart(target):
+        return
+    if not sent or sent.get("upload_id") != target["upload_id"]:
+        raise RuntimeError(
+            "the weights were sent to a multipart upload, but the sender reported "
+            "no parts for it (a runtime older than this entry?), so the upload "
+            "was not completed"
+        )
+    where = {} if artifact_id is None else {"artifact_id": artifact_id}
+    await store.put_file_complete_multipart(
+        upload_id=sent["upload_id"], parts=sent["parts"], **where
+    )
+
+
 @bioengine.app(
     num_cpus=1,
     memory_mb=4 * 1024,
@@ -925,6 +1135,11 @@ class EntryApp:
 
     @bioengine.async_init
     async def _connect(self) -> None:
+        # httpx logs every request with its whole link, and a signed link is the access
+        # to the file. Set here and not in the body of the module: the worker ships the
+        # app by value, so that body does not run in a replica.
+        for name in ("httpx", "httpcore"):
+            logging.getLogger(name).setLevel(logging.WARNING)
         self._hypha = await connect_to_server(
             {"server_url": SERVER_URL, "token": self._hypha_token}
         )
@@ -1082,9 +1297,15 @@ class EntryApp:
         trainer = _trainer_registry(self).for_model_type(model_type)
         if not trainer.enabled:
             enabled = getattr(self, "_enabled_backends", None) or set()
+            # `or NO_BUILTIN_RUNTIME`: an empty set joins to the empty string, and
+            # `MODEL_FINETUNE_BACKENDS=` is the one spelling that means the
+            # OPPOSITE of what is in force here -- an unset or empty value
+            # composes BOTH built-ins. So the bare join showed the operator of a
+            # no-built-in worker exactly the misreading the README warns about.
+            shown = ",".join(sorted(enabled)) or NO_BUILTIN_RUNTIME
             raise trainers.TrainerNotDeployed(
                 f"The '{trainer.name}' backend is not deployed on this worker "
-                f"(MODEL_FINETUNE_BACKENDS={','.join(sorted(enabled))}); "
+                f"(MODEL_FINETUNE_BACKENDS={shown}); "
                 f"model_type '{model_type}' is unavailable here."
             )
         return trainer
@@ -1280,7 +1501,7 @@ class EntryApp:
 
         Asked of the runtime rather than computed here, and that distinction is
         the whole point: a runtime replica has its own HOME, so the entry's own
-        store says nothing about the one training writes. #0931 measured a
+        store says nothing about the one training writes. A measurement found a
         replica writing the share while another in the same image could not
         write anything, because the redirect pointing HOME at the share had not
         run in that process.
@@ -1319,6 +1540,14 @@ class EntryApp:
             self._store_view_unreachable_at = failures
         return failures
 
+    def _weights_missing_by_backend(self) -> Dict[str, Dict[str, str]]:
+        """backend -> model_type -> why its starting weights cannot be had at this site,
+        from the runtime's last ``ping``. A courtesy for the page, BEFORE an annotation;
+        the refusal itself is made by the preflight of start_training."""
+        if getattr(self, "_weights_missing", None) is None:
+            self._weights_missing = {}
+        return self._weights_missing
+
     async def _backend_store_view(self, backend: str) -> Dict[str, Any]:
         """A backend's store verdict for the STATUS surface, from the cache.
 
@@ -1354,6 +1583,7 @@ class EntryApp:
             )
         except Exception as exc:
             failures[backend] = time.time()
+            self._weights_missing_by_backend().pop(backend, None)
             logger.warning(
                 f"could not read the {backend} runtime's store verdict: "
                 f"{type(exc).__name__}: {str(exc)[:120]}. Not asking it again "
@@ -1363,6 +1593,11 @@ class EntryApp:
         # Cleared on success, so a runtime that comes back is asked again
         # without waiting out the window.
         failures.pop(backend, None)
+        # In the same answer, so that the page's poll costs no second call.
+        missing = (out or {}).get("base_weights_missing")
+        self._weights_missing_by_backend()[backend] = (
+            missing if isinstance(missing, dict) else {}
+        )
         store = (out or {}).get("store")
         return store if isinstance(store, dict) else {}
 
@@ -1436,30 +1671,19 @@ class EntryApp:
     ) -> Dict[str, str]:
         """Presigned S3 PUT URL for staging an input image or embedding.
 
-        TWO THINGS EXPIRE AN HOUR AFTER THIS CALL, and the clock starts HERE
-        rather than when the PUT lands:
+        Returns ``{upload_url, file_path}``. PUT the file's bytes to
+        ``upload_url``, then pass ``file_path`` as an image, label or embedding
+        source.
 
-        * the OBJECT. ``ttl`` below is the storage service's deletion schedule --
-          it arranges for the staged file to be removed about an hour later.
-        * the URL. The signature has its own lifetime, ``expires_in``, which this
-          call does not pass and which defaults to the same hour. So the handout
-          is also an upload deadline.
-
-        An earlier version of this docstring said ``ttl`` was "not only a
-        signature lifetime" and that raising it "raises the window". Both were
-        wrong: ``ttl`` is ONLY the deletion schedule, and raising it alone widens
-        nothing a caller can use, because the signature still dies on the hour.
-        Widening the real window means raising ``expires_in`` as well -- on
-        ``get_file`` too, since ``preflight_training_dataset`` hands back download
-        URLs minted with its default.
-
-        The distinction is what costs time. Staging a dataset by minting many URLs
-        up front and uploading them in a long sequential loop spends the window on
-        the loop: the files staged first are near the end of their life when the
-        last one lands. Mint each URL next to its own upload, and anything that
-        stages and then WAITS -- a run queued behind another, a second evaluation
-        pass after a long training -- must re-stage first.
+        Both expire one hour after THIS CALL, not after the upload: the URL stops
+        accepting the upload, and the stored file is deleted at about that time.
+        Request each URL right before its own upload. Upload again before any later
+        use, e.g. for a second evaluation after a long training.
         """
+        # ``ttl`` is only the storage service's deletion schedule. The signature has
+        # its own lifetime, ``expires_in``, not passed here, which defaults to the
+        # same hour. Widening the window means raising both, on ``get_file`` too:
+        # ``preflight_training_dataset`` hands back URLs minted with its default.
         file_path = f"temp/{uuid.uuid4()}{file_type}"
         upload_url = await self._s3.put_file(file_path=file_path, ttl=3600)
         return {"upload_url": upload_url, "file_path": file_path}
@@ -1538,6 +1762,29 @@ class EntryApp:
                 if not chunk:
                     break
                 yield chunk
+
+    async def _put_weights_file(
+        self, store: Any, file_path: str, fpath: Path, *, ttl: Optional[int] = None
+    ) -> None:
+        """Upload a file this entry holds to ``public/s3-storage``, in parts when it
+        is large."""
+        import weights_upload
+
+        size = await asyncio.to_thread(lambda: fpath.stat().st_size)
+        target = await _weights_target(store, file_path, n_bytes=size, ttl=ttl)
+        if weights_upload.is_multipart(target):
+            sent = await asyncio.to_thread(
+                weights_upload.put_parts,
+                fpath,
+                target,
+                log=lambda m: logger.warning(
+                    f"⚠️ Upload {file_path} {pool_links.redact(m)}"
+                ),
+            )
+            await _complete_weights(store, target, sent)
+        else:
+            resp = await self._put_file(target, fpath, timeout=600.0)
+            resp.raise_for_status()
 
     async def _put_file(
         self, url: str, fpath: Path, timeout: float = 600.0
@@ -1962,16 +2209,20 @@ class EntryApp:
         postprocessing: Optional[Dict[str, Any]] = Field(
             None,
             description="Cellpose-SAM mask-generation tuning (cpsam / cpdino only): a "
-            "dict of flow_threshold (default 0.4), cellprob_threshold (default 0.0) and "
-            "niter. Omit a key to keep its default. Lower cellprob_threshold to pick up "
-            "faint cells; raise flow_threshold to admit noisier masks. Ignored by the "
-            "micro-sam (vit_*) path.",
+            "flat dict of flow_threshold (default 0.4), cellprob_threshold (default 0.0) "
+            "and niter. Any other key has no effect, also the nested form "
+            "{'cellpose_flow_dynamics': {...}} that Model Runner takes, and the reply then "
+            "says so in 'warning'; the smallest object size is the separate parameter "
+            "min_size. Omit a key to keep its default. Lower cellprob_threshold to pick up "
+            "faint cells; raise flow_threshold to admit noisier masks. The micro-sam "
+            "(vit_*) models do not use it.",
         ),
     ) -> List[Dict[str, Any]]:
         """Automatic instance segmentation (μSAM AIS, or Cellpose when
         ``model_type`` is a cellpose type — cpsam / cpdino / cpdino-vitb — or a
         cellpose session/model). Returns a bare list, one
-        item per input, each ``{"output": <int32 [H,W] instance label mask>}``.
+        item per input, each ``{"output": <int32 [H,W] instance label mask>}``,
+        with a ``warning`` beside it when a setting had no effect.
         Pass ``input_arrays`` (images) OR ``embeddings`` (micro-sam only —
         precomputed, runs the AIS decoder without re-encoding). Pass ``model_id``
         to run an exported BioImage.IO package instead of a built-in/finetuned model.
@@ -1981,8 +2232,6 @@ class EntryApp:
         generate_kwargs: Dict[str, Any] = {}
         if min_size is not None:
             generate_kwargs["min_size"] = min_size
-        if postprocessing:
-            generate_kwargs["postprocessing"] = postprocessing
         if model_id is not None:
             if input_arrays is None:
                 raise ValueError(
@@ -1991,12 +2240,16 @@ class EntryApp:
             pkg = await self._fetch_model_package(model_id, model_token)
             await self._check_runtime_available(pkg["model_type"])
             images = [await self._resolve_image(src) for src in input_arrays]
-            return await self._runtime_for(pkg["model_type"]).evaluate(
+            warning = _take_postprocessing(
+                _spec_for(self, pkg["model_type"]), postprocessing, generate_kwargs
+            )
+            masks = await self._runtime_for(pkg["model_type"]).evaluate(
                 images=images,
                 model_type=pkg["model_type"],
                 checkpoint=pkg["weights_path"],
                 generate_kwargs=generate_kwargs,
             )
+            return _with_warning(masks, warning)
         if (input_arrays is None) == (embeddings is None):
             raise ValueError("Provide exactly one of 'input_arrays' or 'embeddings'.")
         # Before the checkpoint is looked up: an interactive-only session has
@@ -2022,12 +2275,18 @@ class EntryApp:
                 emb_model or model_type,
             )
             await self._check_runtime_available(emb_model or model_type)
-            return await trainer.auto_segment_from_embedding(
+            warning = _take_postprocessing(
+                _spec_for(self, emb_model or model_type),
+                postprocessing,
+                generate_kwargs,
+            )
+            masks = await trainer.auto_segment_from_embedding(
                 embeddings=embs,
                 model_type=emb_model or model_type,
                 generate_kwargs=generate_kwargs,
                 checkpoint=checkpoint,
             )
+            return _with_warning(masks, warning)
         # A fine-tuned session's trainer fixes what is served; otherwise route
         # by model_type. What the trainer serves a session AS is its spec's
         # answer, not a test on its name.
@@ -2054,12 +2313,16 @@ class EntryApp:
         )
         await self._check_runtime_available(served_type)
         images = [await self._resolve_image(src) for src in input_arrays]
-        return await self._runtime_for(served_type).evaluate(
+        warning = _take_postprocessing(
+            _spec_for(self, served_type), postprocessing, generate_kwargs
+        )
+        masks = await self._runtime_for(served_type).evaluate(
             images=images,
             model_type=served_type,
             generate_kwargs=generate_kwargs,
             checkpoint=checkpoint,
         )
+        return _with_warning(masks, warning)
 
     @bioengine.method
     async def compute_embedding(
@@ -2136,19 +2399,14 @@ class EntryApp:
         interactive annotation then come from one model: without it the embedding is
         fine-tuned and the decoder is the base model's, and the browser builds every
         mask from two models at once with nothing reporting it. Omitted, the base
-        decoder is returned exactly as before.
+        decoder is returned.
 
-        WHO MAY ASK IS A FUNCTION OF THE ARGUMENTS, which is why this method sits
-        in its own category in ``test_run_id_capability.py`` rather than in one of
-        the four fixed sets. With a ``session_id`` the answer is derived from that
-        run's fine-tuned weights, so only its owner or a workspace administrator
-        may have it. Without one the answer is the published base model, which is
-        what every caller could already fetch, and the classification is unchanged.
-
-        ``context=True`` is load-bearing: without it the proxy forwards no context,
-        the gate sees no identity, and it refuses everybody -- the safe direction,
-        but a silent outage. A test asserts the decorator.
+        With a ``session_id``, only the run's owner or a workspace administrator
+        may call this. Without one, anyone may.
         """
+        # Who may ask depends on the arguments, so this method has its own category
+        # in ``test_run_id_capability.py``. ``context=True`` is load-bearing: without
+        # it the gate sees no identity and refuses everybody. A test asserts it.
         # The trainer-interface feature gate REPLACES this method's own
         # micro-sam-only check, which refused the Cellpose model types by name
         # -- the same statement, narrowed to the trainers that existed when it
@@ -2439,25 +2697,16 @@ class EntryApp:
                     )
                 resolved["checkpoint_path"] = self._session_checkpoint(resume_id)
             elif init_checkpoint:
-                url = (
-                    init_checkpoint
-                    if init_checkpoint.startswith(("http://", "https://"))
-                    else await self._get_download_url(init_checkpoint)
-                )
-                resp = await self._http_retry("GET", url, timeout=600.0)
-                if resp.status_code != 200:
-                    raise FileNotFoundError(
-                        f"init_checkpoint download failed ({resp.status_code}) for {init_checkpoint}"
-                    )
+                content = await _start_weights(self, session_id, init_checkpoint)
                 dest = training.session_dir(session_id) / "init_checkpoint.pt"
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 # dest reaches a train worker as the params' checkpoint_path, so a
                 # plain write_bytes would publish the name at length zero and let
                 # that worker torch.load a prefix from another node.
-                await asyncio.to_thread(_write_file_atomic, dest, resp.content)
+                await asyncio.to_thread(_write_file_atomic, dest, content)
                 resolved["checkpoint_path"] = str(dest)
                 if params.get("pool_provenance"):
-                    self._bump_transport(bytes_down=len(resp.content))
+                    self._bump_transport(bytes_down=len(content))
             training.write_training_params(
                 session_id,
                 {
@@ -2467,6 +2716,8 @@ class EntryApp:
                     # or one the caller passed, is never overridden by it.
                     **_prepared_extras(data),
                     **params,
+                    "init_checkpoint": init_checkpoint
+                    and pool_links.redact(init_checkpoint),
                     "model_type": model_type,
                     "patch_shape": list(data["patch_shape"]),
                     "train_images": data["train_images"],
@@ -2528,7 +2779,7 @@ class EntryApp:
             # can list sessions. The region reader already refuses without
             # quoting the URL. This catches the paths nobody has thought of,
             # which is the only kind that matters for a credential.
-            safe = ngff_region.redact_store_credential(e)
+            safe = pool_links.redact(ngff_region.redact_store_credential(e))
             # THE CONTENTION IS APPENDED, NOT SUBSTITUTED. The underlying error
             # is the diagnostic and a caller needs it; what it does not say, and
             # cannot, is that this run was sharing a worker with another one.
@@ -2570,6 +2821,7 @@ class EntryApp:
         finally:
             preparing_hb.cancel()
             self._training_tasks.pop(session_id, None)
+            pool_links.take(session_id)  # still there if the preparation failed
             # NOTHING is shared from here, deliberately. The terminal state is
             # what a run history is most often asked about, so pushing it
             # immediately is tempting -- but this `finally` also runs while a
@@ -3331,6 +3583,7 @@ class EntryApp:
             spec = trainer.spec
             gpu = gpus[trainer.name]
             store = stores.get(trainer.name) or {}
+            weights_missing = self._weights_missing_by_backend().get(trainer.name, {})
             allow_refusal = registry.refusal(trainer.name)
             for m in spec.model_types:
                 required = trainer.min_training_vram_mb(m)
@@ -3341,7 +3594,10 @@ class EntryApp:
                     "allowlisted": allow_refusal is None,
                     # Optional trainer features (trainers.FEATURE_*), e.g.
                     # "embedding" for the in-browser annotation path.
-                    "features": sorted(spec.features),
+                    "features": sorted(
+                        spec.features
+                        | training.TRAINER_FEATURES.get(spec.name, frozenset())
+                    ),
                     "min_gpu_memory_mb": required,
                     "family": trainer.model_family(m),
                     "size": trainer.model_size(m),
@@ -3364,7 +3620,20 @@ class EntryApp:
                 elif not gpu:
                     rec["trainable"], rec["reason"] = None, "runtime unavailable"
                     rec["reason_code"] = trainers.RefusalCode.TRAINER_UNAVAILABLE
-                elif not gpu.get("available"):
+                elif not gpu.get("available") and required > 0:
+                    # `and required > 0`: a trainer that asks for NO video memory
+                    # does not need a GPU, so having none is not a reason to
+                    # refuse it -- and `start_training` never refused it, so
+                    # without this the page greyed out a model that trains to
+                    # COMPLETED and `reason_code`'s published contract ("the code
+                    # start_training would refuse with") was false.
+                    #
+                    # It only ever bit a trainer declaring 0 MB, and only for one
+                    # of the two `describe()` shapes the README allows: omitting
+                    # `gpu` is synthesised into `available: True` by
+                    # `RemoteTrainer.gpu_memory_info`, while honestly reporting
+                    # `gpu: {available: false}` arrived here and was refused. The
+                    # honest shape was the broken one.
                     rec["trainable"], rec["reason"] = (
                         False,
                         "no GPU detected on the runtime",
@@ -3386,6 +3655,11 @@ class EntryApp:
                         f"needs ~{required} MB, GPU has {gpu['total_mb']} MB"
                     )
                     rec["reason_code"] = trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY
+                elif m in weights_missing:
+                    rec["trainable"], rec["reason"] = False, weights_missing[m]
+                    rec["reason_code"] = (
+                        trainers.RefusalCode.BASE_CHECKPOINT_UNAVAILABLE
+                    )
                 else:
                     rec["trainable"], rec["reason"] = True, "fits"
                     rec["reason_code"] = None
@@ -3626,11 +3900,20 @@ class EntryApp:
         ),
         context=None,
     ) -> Dict[str, Any]:
-        """Start a μSAM fine-tuning session (AIS decoder) and return immediately
-        with the status incl. ``session_id``. Data prep runs on this CPU entry;
-        the training itself runs in a subprocess on a GPU runtime replica. Poll
-        ``get_training_status`` and, once ``checkpoint_available``, serve via
-        ``infer(session_id=...)``.
+        """Start fine-tuning a segmentation model on annotated images and return
+        immediately with the status incl. ``session_id``. ``model_type`` selects
+        the model: micro-sam (``vit_*``, AIS decoder), Cellpose-SAM (``cpsam``) or
+        Cellpose-DINO (``cpdino``, ``cpdino-vitb``).
+
+        ``train_images`` and ``train_labels`` are enough to start. Set
+        ``model_type`` too: the default, ``vit_l_lm``, needs a 24 GB GPU and is
+        refused where the GPU is smaller; ``get_training_capabilities`` lists what
+        this worker can train. ``preflight_training_dataset`` checks the image and
+        label pairs first.
+
+        Poll ``get_training_status`` and, once ``checkpoint_available``, run the
+        result with ``infer(session_id=...)`` of this service, or package it with
+        ``export_model``.
 
         Refused with ``TrainingDisabled`` on a serve-only deployment — one whose
         worker sets ``MODEL_FINETUNE_TRAINING=disabled`` or that was deployed with
@@ -3664,6 +3947,12 @@ class EntryApp:
             raise ValueError(
                 "Pass at most one of init_checkpoint, resume_session_id, or init_from_pool — "
                 "they select different starting checkpoints."
+            )
+        if init_checkpoint and init_checkpoint.startswith("pool:"):
+            # That form is how a record names the weights of a pool.
+            raise ValueError(
+                "init_checkpoint takes a file path or a link. To start from a pool, pass "
+                "init_from_pool, and init_from_pool_version for a certain version."
             )
 
         # A claimed dataset is VERIFIED before it is recorded. Without this a
@@ -3737,10 +4026,15 @@ class EntryApp:
                 code=trainers.RefusalCode.FIXED_TILE_SIZE,
             )
 
-        pool_provenance = None
+        pool_provenance = pool_weights = None
         if init_from_pool:
-            init_checkpoint, pool_provenance = await self._resolve_pool_init(
+            pool_weights, pool_provenance = await self._resolve_pool_init(
                 model_type, init_from_pool, pool_token, init_from_pool_version
+            )
+            # What the run record names. The link itself is the access to the weights,
+            # and anyone holding the run id can read the record.
+            init_checkpoint = (
+                f"pool:{init_from_pool}@{pool_provenance.get('community_version')}"
             )
 
         await self._check_runtime_available(model_type)
@@ -3764,9 +4058,7 @@ class EntryApp:
         # now -- is not waiting on micro-sam's registry, and refusing them
         # would be refusing a run this site CAN do.
         #
-        # Only for a trainer whose spec has the preflight (micro-sam): cellpose
-        # does not resolve weights through that registry, and asking the
-        # micro-sam runtime about `cpsam` would be asking the wrong backend.
+        # Only for a trainer whose spec has the preflight; its own runtime is asked.
         if not init_checkpoint and trainer_spec.has(
             trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT
         ):
@@ -3820,7 +4112,8 @@ class EntryApp:
             label=label,
             n_train_inputs=len(train_images),
             resume_session_id=resume_session_id,
-            init_checkpoint=init_checkpoint,
+            # A link given by the caller can be signed as well.
+            init_checkpoint=init_checkpoint and pool_links.redact(init_checkpoint),
             pool_provenance=pool_provenance,
             **training_length.at_the_start(
                 trainer_spec.epoch_is_every_image_once,
@@ -3830,6 +4123,8 @@ class EntryApp:
                 n_training,
             ),
         )
+        if pool_weights:
+            pool_links.keep(session_id, pool_weights)
         params = dict(
             # Which trainer's stages run this; `_prepare_training_data` routes on it.
             model_type=model_type,
@@ -4045,7 +4340,10 @@ class EntryApp:
         session_id: str = Field(..., description="Session id from start_training."),
     ) -> Dict[str, Any]:
         """Fine-tuning session status (PREPARING/QUEUED/TRAINING/COMPLETED/FAILED/
-        STOPPED), elapsed time, and whether the checkpoint is servable. QUEUED
+        STOPPED), elapsed time, and whether the checkpoint is servable. The last
+        three are final. An unknown ``session_id`` is not an error: it returns
+        status UNKNOWN, so end a polling loop on UNKNOWN too. ``message`` gives
+        the reason of a failure. QUEUED
         means every training slot is held by another fine-tuning (one slot by
         default; MODEL_FINETUNE_MAX_CONCURRENT_TRAINING raises it).
 
@@ -4859,21 +5157,13 @@ class EntryApp:
         A run with no recorded owner is administrator-only: it cannot be
         attributed to anybody, and guessing is worse than admitting that.
 
-        Refuses a session that does not exist, and creates nothing when it does
-        so. `write_status` below calls `mkdir(parents=True)`, which is how a real
-        session's directory comes into being on its first write -- so without
-        that check, stopping a run that never existed MANUFACTURES it, complete
-        with a status record that then appears in the run listing.
-
-        THE ORDER OF THE TWO IS LOAD-BEARING. The ownership gate runs FIRST, so a
-        caller who does not own the run is refused without learning whether it
-        exists; only a caller already entitled to act on it reaches the
-        existence check and can tell the two apart.
-
-        `context=True` is load-bearing too. Without it the proxy forwards no
-        context, the check sees no identity, and it then refuses EVERYBODY -- the
-        safe direction, but a silent outage, so a test asserts the decorator.
+        A session that does not exist is refused.
         """
+        # The existence check is needed because `write_status` below calls
+        # `mkdir(parents=True)`: without it, stopping a run that never existed would
+        # create it. The ownership gate runs FIRST, so a caller who does not own the
+        # run is refused without learning whether it exists. `context=True` is
+        # load-bearing: without it the check sees no identity and refuses everybody.
         import training
 
         training.require_caller_may_mutate(session_id, context)
@@ -4933,7 +5223,8 @@ class EntryApp:
         the draft artifact with the user's own token and either downloads the zip
         from ``download_url`` or calls ``push_export`` to stream the package files
         straight into the draft. ``license`` applies to micro-sam packages only
-        (cellpose packages carry Cellpose's BSD-3-Clause).
+        (cellpose packages carry Cellpose's BSD-3-Clause, and those trained from
+        Cellpose-DINO the DINOv3 License beside it, as an attachment).
         """
         import training
 
@@ -5038,9 +5329,7 @@ class EntryApp:
             )
             zip_path = Path(res["zip"])
             file_path = f"temp/{export_id}/{zip_path.name}"
-            upload_url = await self._s3.put_file(file_path=file_path, ttl=6 * 3600)
-            resp = await self._put_file(upload_url, zip_path, timeout=600.0)
-            resp.raise_for_status()
+            await self._put_weights_file(self._s3, file_path, zip_path, ttl=6 * 3600)
             download_url = await self._get_download_url(file_path)
             # Staged for download, and a push reads the unpacked files: the zip is
             # a second copy of over 1 GB.
@@ -5057,9 +5346,16 @@ class EntryApp:
                 resume_checkpoint_file=res.get("resume_checkpoint_file"),
             )
         except Exception as e:
-            logger.exception(f"Export {export_id} failed")
+            # The text of a failed upload can hold its whole signed link.
+            logger.error(
+                f"Export {export_id} failed\n{pool_links.redact(traceback.format_exc())}"
+            )
             training.write_export(
-                export_id, status="FAILED", progress=1.0, message="failed", error=str(e)
+                export_id,
+                status="FAILED",
+                progress=1.0,
+                message="failed",
+                error=pool_links.redact(e),
             )
             await asyncio.to_thread(training.discard_export_dir, session_id, export_id)
         finally:
@@ -5475,11 +5771,12 @@ class EntryApp:
                         f"the index pointer, name the version directly with "
                         f"init_from_pool_version='v1'."
                     )
-            url = await am.get_file(init_from_pool, file_path=cc["path"])
+            url = await pool_links.get(am, init_from_pool, cc["path"])
             provenance = {
                 "pool_artifact_id": init_from_pool,
                 "community_version": cc.get("version"),
                 "community_sha256": cc.get("sha256"),
+                "weights_way": pool_links.way_of(url),
             }
             return url, provenance
         finally:
@@ -5487,6 +5784,26 @@ class EntryApp:
                 await asyncio.wait_for(client.disconnect(), timeout=2.0)
             except Exception:
                 pass
+
+    @bioengine.method
+    async def check_pool_links(self) -> Dict[str, Any]:
+        """Try, in a few seconds, which way the weights of a shared pool take from this
+        worker: straight to the store behind Hypha, or through the Hypha server.
+
+        Call it BEFORE a training whose model is meant for a pool: contributing comes
+        after the training, and its file is about 1.2 GB. Returns ``ways``, 'direct' or
+        'server' for ``contribute`` (also merging) and for ``start_from_pool`` (also
+        scoring), ``store`` (its host), ``store_answers`` for the replica that trains and
+        for the app, which move the weights of the one and of the other, and ``note``,
+        which says what to do if something is in the way, else None. Moves no weights
+        and needs no pool.
+        """
+        am = await self._hypha.get_service("public/artifact-manager")
+        # Any public file: only the host of its direct link is used.
+        link = await am.get_file(
+            "bioimage-io/model-finetune", file_path="manifest.yaml", use_proxy=False
+        )
+        return await pool_links.describe(link, near=self._runtime_for("cpsam"))
 
     @bioengine.method(context=True)
     async def contribute(
@@ -5594,13 +5911,21 @@ class EntryApp:
             except FileNotFoundError:
                 index = None  # uninitialized pool: the first contribution bootstraps it
             async with self._staged(am, pool_artifact_id):
-                w_url = await am.put_file(pool_artifact_id, file_path=paths["weights"])
+                w_url = await _weights_target(
+                    am, paths["weights"], artifact_id=pool_artifact_id, near=runtime
+                )
                 # The checkpoint is torch + a runtime-local file, neither reachable from
                 # the torch-free CPU entry; the GPU runtime inspects it, PUTs the weights
                 # to the presigned URL, and returns the signature + hashes, so nothing
                 # large or torch-dependent crosses the entry.
                 info = await runtime.prepare_contribution(
                     session_id, w_url, model_type=model_type
+                )
+                await _complete_weights(
+                    am,
+                    w_url,
+                    info.get("weights_upload"),
+                    artifact_id=pool_artifact_id,
                 )
                 signature = info["architecture_signature"]
                 if index is None:
@@ -5840,8 +6165,13 @@ class EntryApp:
                         f"pool '{pool_artifact_id}' has no community checkpoint to evaluate."
                     )
                 weights_rel = cc["path"]
-            w_url = await am.get_file(pool_artifact_id, file_path=weights_rel)
-            content = await self._get_verified(w_url, timeout=600.0)
+            w_url = await pool_links.get(am, pool_artifact_id, weights_rel)
+            try:
+                content = await self._get_verified(w_url, timeout=600.0)
+            except Exception as e:
+                raise pool_links.failed(
+                    w_url, e, f"Fetching the weights of pool '{pool_artifact_id}'"
+                ) from None
         finally:
             try:
                 await asyncio.wait_for(client.disconnect(), timeout=2.0)
@@ -6081,7 +6411,9 @@ class EntryApp:
                 out = []
                 for p in paths:
                     if p not in url_cache:
-                        url_cache[p] = await am.get_file(pool_artifact_id, file_path=p)
+                        url_cache[p] = await pool_links.get(
+                            am, pool_artifact_id, p, near=runtime
+                        )
                     spec = {"key": p, "url": url_cache[p]}
                     recorded = sha_by_path.get(p)
                     if pool.is_usable_digest(recorded):
@@ -6394,8 +6726,8 @@ class EntryApp:
                 # builds the soup and PUTs it straight to the pool, so the head weights
                 # never traverse the CPU entry.
                 async with self._staged(am, pool_artifact_id):
-                    w_url = await am.put_file(
-                        pool_artifact_id, file_path=paths["weights"]
+                    w_url = await _weights_target(
+                        am, paths["weights"], artifact_id=pool_artifact_id, near=runtime
                     )
                     mat = _fold(
                         await runtime.materialize_soup(
@@ -6403,6 +6735,12 @@ class EntryApp:
                             w_url,
                             base_commitment=index.get("base_commitment"),
                         )
+                    )
+                    await _complete_weights(
+                        am,
+                        w_url,
+                        mat.get("weights_upload"),
+                        artifact_id=pool_artifact_id,
                     )
                     head_sha = mat["sha256"]
                     head_bytes_out = int(mat["n_bytes"])

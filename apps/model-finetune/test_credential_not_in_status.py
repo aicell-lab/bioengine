@@ -12,10 +12,10 @@ message and logged, and the endpoint that lists session status takes no caller
 context. So one ordinary failure -- a rotated credential, a moved store, a wrong
 multiscale name -- publishes a credential to anyone who can list sessions.
 
-A presigned URL going the same way is pre-existing and expires. A store credential
-does not, which is why this is guarded in two places rather than one: the region
-reader refuses without quoting the URL, and the status write redacts whatever it
-is handed. The second is not redundant. Everything in that message comes from some
+The signature of a presigned URL goes the same way; it expires, a store credential does
+not. Both are removed, the signature by ``training.redact_urls``. The credential is why
+this is guarded in two places rather than one: the region reader refuses without quoting
+the URL, and the status write redacts whatever it is handed. The second is not redundant. Everything in that message comes from some
 library's idea of a good error, and the paths nobody has thought of are the only
 ones that matter for a credential.
 
@@ -129,20 +129,9 @@ async def test_an_ordinary_failure_message_is_recorded_unchanged(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_a_presigned_signature_is_NOT_claimed_to_be_redacted(
-    monkeypatch, tmp_path
-):
-    """Stating the limit, so nobody reads this guard as broader than it is.
-
-    A presigned query-string signature in a failure message is pre-existing and
-    is NOT scrubbed here. It is a different shape, it expires, and quietly
-    half-fixing it would leave the next reader believing failure messages are
-    clean of credentials in general. If that is wanted it is its own change.
-    """
+async def test_a_SIGNED_LINK_loses_its_signature_too(monkeypatch, tmp_path):
+    """The signature is the access to the file until it expires."""
     exc = RuntimeError("GET https://s3.example/i.tif?X-Amz-Signature=abc123 failed")
     st = await _run_and_read(S_PRESIGNED, exc, monkeypatch, tmp_path)
-    assert "abc123" in st["message"], (
-        "a presigned signature is now scrubbed too; that is an improvement, but "
-        "this test and the module docstring describe the narrower guarantee and "
-        "both need updating"
-    )
+    assert "abc123" not in st["message"]
+    assert "https://s3.example/i.tif" in st["message"], "it still says which file"

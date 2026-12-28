@@ -30,7 +30,7 @@ class Actor:
 @pytest.fixture
 def replica(monkeypatch, tmp_path):
     """Environment of a replica of a private app, and what it asks Hypha for."""
-    actor = Actor({KEY: TOKEN, "MY_KEY": "x"})
+    actor = Actor({KEY: TOKEN, mixin.PROXY_TOKEN_KEY: TOKEN, "MY_KEY": "x"})
     ray = types.SimpleNamespace(
         get_actor=lambda name, namespace: {("actor", "bioengine"): actor}[
             name, namespace
@@ -147,4 +147,4 @@ def test_the_secrets_of_the_app_come_without_it(replica, monkeypatch):
     instance = types.SimpleNamespace(_bioengine_proxy_handle=replica.actor)
     mixin._install_secret_env_vars(instance, LOGGER)
     assert os.environ["MY_KEY"] == "x"
-    assert KEY not in os.environ
+    assert TOKEN not in os.environ.values()

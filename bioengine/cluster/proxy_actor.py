@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import ray
 from ray.util.state import StateApiClient, get_log
 
+from bioengine._app.mixin import PROXY_TOKEN_KEY
 from bioengine.cluster._ray_compat import (
     GcsClientOptions,
     GlobalState,
@@ -24,8 +25,14 @@ from ray.util.state.common import (
     ListApiOptions,
     StateResource,
 )
+from ray.util.state.exception import RayStateApiException, ServerUnavailable
 
 logger = logging.getLogger("ray")
+
+#: For each of the three lists of what is pending. The worker waits for the whole state of
+#: the cluster no longer than ``CLUSTER_STATE_TIMEOUT_S``, so all three have to fit into it.
+#: A list may be read twice, so do not raise this without counting. Ray takes off a second.
+_PENDING_LIST_TIMEOUT_S = 4
 
 #: How many DEAD actors one death-cause query may return. The query is filtered
 #: to dead actors and the result is intersected with this deployment's own
@@ -530,24 +537,76 @@ class BioEngineProxyActor:
                 self._cached_geo_location = geo
         return geo
 
+    # The lists that Ray could not give completely when they were last read.
+    _incomplete_lists = frozenset()
+
+    def _list_state(
+        self,
+        resource: StateResource,
+        filters: List[Tuple[str, str, Any]],
+        detail: bool,
+        timeout: int = DEFAULT_RPC_TIMEOUT,
+    ) -> Tuple[List[Any], bool]:
+        """Records from Ray's state API, and whether they are all there are.
+
+        Ray keeps a limited number of records. Once it has dropped some, it says so with
+        every answer until its head restarts, so an error here would never end.
+        """
+
+        def read(raise_on_missing_output: bool) -> List[Any]:
+            return self.state_api_client.list(
+                resource=resource,
+                options=ListApiOptions(
+                    limit=DEFAULT_LIMIT,
+                    timeout=timeout,
+                    filters=filters,
+                    detail=detail,
+                    explain=False,
+                ),
+                raise_on_missing_output=raise_on_missing_output,
+            )
+
+        try:
+            return read(raise_on_missing_output=True), True
+        except ServerUnavailable:
+            raise
+        except RayStateApiException:
+            return read(raise_on_missing_output=False), False
+
+    def _pending(
+        self, name: str, resource: StateResource, filters: List[Tuple[str, str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Pending records for the state of the cluster, as many as Ray can give.
+
+        Never raises: the monitoring of the cluster needs the rest of the state as well.
+        ``_incomplete_lists`` has the name of a list that is not complete.
+        """
+        try:
+            records, complete = self._list_state(
+                resource, filters, detail=True, timeout=_PENDING_LIST_TIMEOUT_S
+            )
+            why = "Ray has dropped some of its records"
+        except Exception as exc:
+            records, complete, why = [], False, repr(exc)
+        if complete and name in self._incomplete_lists:
+            self._incomplete_lists = self._incomplete_lists - {name}
+            logger.info(f"Ray's list of pending {name} is complete again.")
+        elif not complete and name not in self._incomplete_lists:
+            self._incomplete_lists = self._incomplete_lists | {name}
+            logger.warning(
+                f"Ray's list of pending {name} is not complete, going on with the "
+                f"{len(records)} that it has: {why}. This is not repeated until the "
+                "list is complete again."
+            )
+        return _pending_records(records)
+
     def _get_pending_jobs(self) -> List[Dict[str, Any]]:
         """Get list of jobs waiting to start in the cluster.
 
         Returns:
             List of dictionaries containing job information for pending jobs.
         """
-        pending_jobs = self.state_api_client.list(
-            resource=StateResource.JOBS,
-            options=ListApiOptions(
-                limit=DEFAULT_LIMIT,
-                timeout=DEFAULT_RPC_TIMEOUT,
-                filters=[("status", "=", "PENDING")],
-                detail=True,
-                explain=False,
-            ),
-            raise_on_missing_output=True,
-        )
-        return _pending_records(pending_jobs)
+        return self._pending("jobs", StateResource.JOBS, [("status", "=", "PENDING")])
 
     def _get_pending_actors(self) -> List[Dict[str, Any]]:
         """Get list of actors whose creation is genuinely blocked on resources.
@@ -564,19 +623,11 @@ class BioEngineProxyActor:
             List of dictionaries containing actor information for pending
             actors that need additional cluster capacity.
         """
-        pending_actors = self.state_api_client.list(
-            resource=StateResource.ACTORS,
-            options=ListApiOptions(
-                limit=DEFAULT_LIMIT,
-                timeout=DEFAULT_RPC_TIMEOUT,
-                filters=[("state", "=", "PENDING_CREATION")],
-                detail=True,
-                explain=False,
-            ),
-            raise_on_missing_output=True,
+        pending_actors = self._pending(
+            "actors", StateResource.ACTORS, [("state", "=", "PENDING_CREATION")]
         )
         filtered: List[Dict[str, Any]] = []
-        for entry in _pending_records(pending_actors):
+        for entry in pending_actors:
             req = entry.get("required_resources") or {}
             # A 0-CPU, 0-GPU, 0-memory actor never needs a new worker node;
             # it will schedule onto whatever node has any spare bytes — in
@@ -650,22 +701,15 @@ class BioEngineProxyActor:
             List of dictionaries containing task information for pending tasks.
             Excludes actor creation tasks to avoid duplicates with _get_pending_actors.
         """
-        pending_tasks = self.state_api_client.list(
-            resource=StateResource.TASKS,
-            options=ListApiOptions(
-                limit=DEFAULT_LIMIT,
-                timeout=DEFAULT_RPC_TIMEOUT,
-                filters=[
-                    ("state", "=", "PENDING_NODE_ASSIGNMENT"),
-                    # Avoid duplicates with `_get_pending_actors`
-                    ("type", "!=", "ACTOR_CREATION_TASK"),
-                ],
-                detail=True,
-                explain=False,
-            ),
-            raise_on_missing_output=True,
+        return self._pending(
+            "tasks",
+            StateResource.TASKS,
+            [
+                ("state", "=", "PENDING_NODE_ASSIGNMENT"),
+                # Avoid duplicates with `_get_pending_actors`
+                ("type", "!=", "ACTOR_CREATION_TASK"),
+            ],
         )
-        return _pending_records(pending_tasks)
 
     def _get_node_ip(self, resources: Dict[str, float]) -> Optional[str]:
         """Extract the IP address from a node's resource dictionary.
@@ -948,7 +992,12 @@ class BioEngineProxyActor:
                         "actors": List[Dict],
                         "jobs": List[Dict],
                         "tasks": List[Dict],
-                        "total": int
+                        "total": int,
+                        # Requests that no node can take, absent if not known.
+                        "demands": List[Dict],
+                        # Names of the lists above that Ray could not give
+                        # completely, so "total" is too small. Absent if none.
+                        "incomplete": List[str]
                     }
                 },
                 "nodes": {
@@ -1174,6 +1223,10 @@ class BioEngineProxyActor:
             demands = self._get_resource_demands()
             if demands is not None:
                 cluster_state["cluster"]["pending_resources"]["demands"] = demands
+            if self._incomplete_lists:
+                cluster_state["cluster"]["pending_resources"]["incomplete"] = sorted(
+                    self._incomplete_lists
+                )
 
         return cluster_state
 
@@ -1198,17 +1251,18 @@ class BioEngineProxyActor:
             currently in ALIVE state. Example: {"replica_1": "actor_abc123"}.
         """
         class_name = f"ServeReplica:{application_id}:{deployment_name}"
-        deployment_actors = self.state_api_client.list(
-            resource=StateResource.ACTORS,
-            options=ListApiOptions(
-                limit=DEFAULT_LIMIT,
-                timeout=DEFAULT_RPC_TIMEOUT,
-                filters=[("class_name", "=", class_name), ("state", "=", "ALIVE")],
-                detail=False,
-                explain=False,
-            ),
-            raise_on_missing_output=True,
+        deployment_actors, complete = self._list_state(
+            StateResource.ACTORS,
+            [("class_name", "=", class_name), ("state", "=", "ALIVE")],
+            detail=False,
         )
+        if not deployment_actors and not complete:
+            # A replica that is found is alive, whatever else is missing. But none found
+            # in an incomplete list does not mean that there is none.
+            raise RuntimeError(
+                f"Ray cannot say whether '{deployment_name}' of '{application_id}' has "
+                "a replica: it has dropped some of its records of actors."
+            )
         replica_info = {
             actor.name.split("#")[-1]: actor.actor_id for actor in deployment_actors
         }
@@ -1298,20 +1352,13 @@ class BioEngineProxyActor:
 
         # Query Ray cluster for the actor ID using the naming convention
         actor_name = f"SERVE_REPLICA::{application_id}#{deployment_name}#{replica_id}"
-        actor = self.state_api_client.list(
-            resource=StateResource.ACTORS,
-            options=ListApiOptions(
-                limit=DEFAULT_LIMIT,
-                timeout=DEFAULT_RPC_TIMEOUT,
-                filters=[("name", "=", actor_name)],
-                detail=False,
-                explain=False,
-            ),
-            raise_on_missing_output=True,
+        actor, complete = self._list_state(
+            StateResource.ACTORS, [("name", "=", actor_name)], detail=False
         )
         if len(actor) == 0:
             raise ValueError(
                 f"Actor with name '{actor_name}' not found in Ray cluster."
+                + ("" if complete else " Ray has dropped some of its records.")
             )
         if len(actor) > 1:
             raise ValueError(
@@ -1580,6 +1627,7 @@ class BioEngineProxyActor:
                 "issued_at": issued_at,
                 "ttl_seconds": ttl_seconds,
             }
+        self.keep_tokens(application_id, {PROXY_TOKEN_KEY: token})
         # No token value, here or anywhere: these logs are readable through
         # get_app_status.
         logger.info(
@@ -1587,6 +1635,25 @@ class BioEngineProxyActor:
             f"(TTL {ttl_seconds / 86400:.0f} days), awaiting collection by its "
             f"proxy replica."
         )
+
+    @_touch_on_call
+    def keep_tokens(self, application_id: str, tokens: Dict[str, str]) -> None:
+        """Hold the tokens that the new replicas of an app start with, by their names in
+        ``mixin.OF_THE_FRAMEWORK``. The secrets of the app stay as they are.
+
+        Unlike a pending token they stay there for the next replica, and a proxy that
+        runs does not collect them.
+        """
+        with self._state_lock:
+            self._app_secret_env_vars.setdefault(application_id, {}).update(tokens)
+
+    @_touch_on_call
+    @ray.method(concurrency_group="reads")
+    def has_proxy_token(self, application_id: str) -> bool:
+        """Whether a new proxy replica of an app could start. False after Ray has
+        restarted this actor, until the worker has made a new token."""
+        with self._state_lock:
+            return PROXY_TOKEN_KEY in self._app_secret_env_vars.get(application_id, {})
 
     @_touch_on_call
     @ray.method(concurrency_group="reads")

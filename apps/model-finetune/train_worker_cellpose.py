@@ -416,7 +416,12 @@ def main(session_id: str) -> None:
                 gpu=gpu, pretrained_model=training.require_checkpoint(resume)
             )
         else:
+            import cellpose_weights
+
             base = training.cellpose_base_model(p.get("model_type", "cpsam"))
+            fetched = cellpose_weights.ensure(base)
+            if fetched:
+                print(fetched, flush=True)
             model = cpmodels.CellposeModel(gpu=gpu, pretrained_model=base)
         net = model.net
         # bf16 precision is insufficient for weight updates at lr<=1e-4; train and

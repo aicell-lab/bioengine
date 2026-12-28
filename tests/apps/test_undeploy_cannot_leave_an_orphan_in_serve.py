@@ -425,6 +425,7 @@ class _ManagerStub:
     # implementations rather than a reimplementation of them that could agree
     # with a wrong one.
     app_claims = None
+    _stopped_here = frozenset()
     _serve_application_names = _real_or_missing("_serve_application_names")
     _serve_application_exists = _real_or_missing("_serve_application_exists")
     _delete_and_confirm_absent = _real_or_missing("_delete_and_confirm_absent")
@@ -733,6 +734,11 @@ class _SweepManager(_ManagerStub):
     # carrying `stop_left_behind`, so the real one finds no candidate and returns without
     # asking Serve anything. A stub would also hide it being renamed out from under this tick.
     _reconcile_stops_left_behind = _real_or_missing("_reconcile_stops_left_behind")
+    # Pinned by test_late_adoption.py; the applications of these arms never answer.
+    _adopt_late_applications = _real_or_missing("_adopt_late_applications")
+    _read_app_data = _real_or_missing("_read_app_data")
+    _next_late_adoption = 0.0
+    _not_adoptable = frozenset()
     # The tick also re-checks each running app's Hypha registration, ahead of the same
     # early return. The SHIPPED method again: these arms track nothing that is deployed,
     # so it finds no app to ask about and returns without touching Hypha.

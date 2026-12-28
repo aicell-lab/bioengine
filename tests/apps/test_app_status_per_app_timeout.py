@@ -842,6 +842,7 @@ _PROXY_ACTOR_MUTATORS = (
     "report_gpu_memory",
     "report_service_registration",
     "set_app_secret_env_vars",
+    "keep_tokens",
     "set_pending_token",
     "take_pending_token",
 )

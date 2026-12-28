@@ -22,7 +22,7 @@ from bioengine.apps import builder as builder_module
 
 
 def test_permission_branch_logs_at_info() -> None:
-    src = inspect.getsource(builder_module.AppBuilder.build)
+    src = inspect.getsource(builder_module.AppBuilder.make_download_token)
     # Match on the substring the fix uses to detect the expected case.
     assert "any permission for workspace" in src, (
         "expected the fix to detect the Hypha PermissionError message "
@@ -49,7 +49,7 @@ def test_permission_branch_logs_at_info() -> None:
 def test_non_permission_failures_still_warn() -> None:
     """Genuine failures (network, unexpected server errors) must remain at
     WARNING with the exception attached so they don't get lost in the noise."""
-    src = inspect.getsource(builder_module.AppBuilder.build)
+    src = inspect.getsource(builder_module.AppBuilder.make_download_token)
     # There must still be a logger.warning branch that includes the exc.
     assert "logger.warning" in src
     # The warning branch must still interpolate the exception — the

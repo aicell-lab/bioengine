@@ -28,7 +28,6 @@ With none of them set the worker prompts for an interactive login, which is fine
 - In `single-machine` and `slurm` mode, use `HYPHA_TOKEN`. Apps can run beside the worker there, as the same user, and can open a file given with `--token-file`; the worker warns about it.
 - If you start the worker from a script of your own inside the container, start it with `exec python -m bioengine.worker ...`, so that the script does not stay behind with the token.
 - On a SLURM site the shell from which you call `start_hpc_worker.sh` keeps the token too. An Apptainer without setuid, the default since version 1.1, separates the container from it. With a setuid installation it does not; ask your site if you are not sure.
-- After an update of the worker, deploy private apps again that are not in `--startup-applications`. The new worker does not have the token for their source, so a new replica can start only where the source is already on the disk.
 
 This protects the token of the worker. It does not make it safe to run code that you do not trust.
 
@@ -326,15 +325,17 @@ See [Supplying the token](#supplying-the-token) for why the token is mounted rat
 During a rolling update the old and the new worker run side by side on the same Ray cluster. The worker that deploys an application last looks after it. The other one neither repairs nor replaces it, and its `get_app_status` names that worker in `handed_over_to`.
 
 - An app whose pinned version changes is interrupted once.
-- A pinned app that already runs as it is pinned is not interrupted, and jobs on it go on. That needs the same version of the worker, the same settings and source, a healthy app, and tokens with more than a third of their life left. In every other case the app is deployed again, which is one interruption. The log of the worker names the reason.
+- A pinned app that already runs as it is pinned is not interrupted, and jobs on it go on. That needs the same version of the worker, the same settings and source, a healthy app, and a Hypha token with more than a third of its life left. In every other case the app is deployed again, which is one interruption. The log of the worker names the reason.
 - A secret of an app is compared too: a variable with a name like `HF_TOKEN` or `api_key`, with an underscore in front, or with a value that looks like a token, and the `hypha_token` of its pin. The worker asks the running replicas, also while they work, and stores nothing for this comparison. If one of the deployments of the app has scaled to zero, it cannot answer, and the whole app is deployed again.
 - Put an underscore in front of every secret variable. The value of any other variable is stored in clear text with the running app, also if its name is `HF_TOKEN`.
 - An app with a secret in its `application_kwargs` is deployed again at every restart. Use a variable with an underscore in front for the secret.
 - An app that is left alone keeps the `BIOENGINE_WORKER_SERVICE_ID` of the worker that deployed it, also when the new worker has another one.
-- The tokens of an app end 30 days after its deployment. From day 20 on, `get_app_status` and the log say so. Restart the worker, or deploy the app again.
+- The Hypha token that the worker makes for a pinned app ends 30 days after its deployment. From day 20 on, `get_app_status` and the log say so. Restart the worker, or deploy the app again.
+- The worker makes two more tokens for every app, one for its connection to Hypha and one for its source. They last 12 hours, and the worker renews them after 8. An app stays connected if the worker is down for longer; only a new replica then needs the worker back.
+- After a rollback to a version before 0.16.206, deploy the apps of the newer version again within 4 hours. The older worker does not renew these two tokens.
 - Once the worker that looks after an app has ended, the other one takes over and restores the version that it deployed itself. So the app ends at the version of the worker that is left, also after a rollback.
 - If a worker ends without a goodbye, the other one notices it after about two minutes and repairs the app from then on. A running app keeps its version until ten minutes have passed, because a crashed worker is usually started again. The message of `get_app_status` says so.
-- `deploy_app` and `stop_app` work on either worker. What you deploy on the worker that is about to end lasts until it ends. An app that was stopped stays stopped.
+- `deploy_app` and `stop_app` work on either worker. A new version that you deploy on the worker that is about to end lasts until it ends. An app that only that worker has deployed stays, and the other worker looks after it. An app that was stopped stays stopped.
 - Both workers need a version that knows this. In a roll from an older version, the old worker can still replace the app.
 
 ### Key parameters
@@ -521,6 +522,40 @@ an account you are not a member of fails the same way an inaccessible reservatio
 so vary one at a time.
 
 ---
+
+## What Model Runner needs from the server
+
+Model Runner runs programs that other people have written: the code of a model, and the packages it asks for. From version 2.11.36 on, these programs get only the rights they need.
+
+- **Running or testing a model:** it reads the model and its software, and writes only into a folder of its own. It has no network connection.
+- **Installing a model's packages:** it writes only into the new environment and a temporary folder. It may use https.
+- **Limits:** one hour for a test, an inference or a step of an installation, three quarters of the container's memory, and 8 GB of results for one inference. A model is also stopped when the whole container is almost full.
+
+**The server needs:**
+
+1. Linux 5.13 or newer. For models with their own software: Linux 6.7 or newer.
+2. A 64-bit x86 processor.
+3. A container that allows Landlock, a security function of Linux. Docker 29 does. An older Docker or host system may refuse it: update it, or start the container with `--security-opt seccomp=unconfined`. That option removes Docker's own filter from the whole worker, so prefer the update.
+
+Ask the running app whether the limits hold:
+
+```python
+runner = await server.get_service("<workspace>/model-runner")
+print((await runner.get_status())["limits"])
+# {'run': 'in force', 'environment build': 'in force'}
+```
+
+Where something is missing, the value is the reason, and Model Runner refuses the models it cannot limit. If you trust some models, name them when you deploy the app:
+
+```python
+application_env_vars={"*": {"MODELS_WITHOUT_LIMITS": "affable-shark,powerful-chipmunk"}}
+```
+
+These models then run with all rights of the server. `*` stands for all models: use it only where every model comes from you.
+
+**One thing remains possible:** a package that is being installed could take away the right to run the server's own conda or Python, where these belong to the same user. It cannot change what is in them. Installing conda again repairs it.
+
+**A model cannot download files while it runs.** Name each file in the model's description (`rdf.yaml`) with its https address, and its `sha256` so that a wrong file is noticed. Model Runner then fetches it before the model starts.
 
 ## After deployment
 

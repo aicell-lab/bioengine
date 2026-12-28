@@ -178,7 +178,8 @@ def test_the_preflight_is_SKIPPED_when_the_caller_brings_their_own_weights():
     )
     assert "trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT" in src
     assert trainers.MICROSAM.has(trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT)
-    assert not trainers.CELLPOSE.has(trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT)
+    # Cellpose has one of its own, see test_cellpose_weights.py.
+    assert trainers.CELLPOSE.has(trainers.FEATURE_BASE_CHECKPOINT_PREFLIGHT)
 
 
 def test_the_runtime_probe_NEVER_DOWNLOADS():
