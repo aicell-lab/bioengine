@@ -244,6 +244,7 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
     monkeypatch.setitem(sys.modules, "cellpose.models", models)
     monkeypatch.setitem(sys.modules, "cellpose.train", train)
     monkeypatch.setattr(twc, "_measure_diameters", lambda files: {}, raising=False)
+    monkeypatch.setattr("cellpose_weights.ensure", lambda name: None)
     k, drawn, most = tl.cellpose_plan(5, 2, 1, N)
     for least, epochs, images, steps in ((N, 5 * k, drawn, most), (None, 10, 1, 10)):
         sid = training.new_session_id()
