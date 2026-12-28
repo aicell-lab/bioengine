@@ -40,6 +40,9 @@ RDF = {
 }
 
 
+pool_links_setting = "MODEL_FINETUNE_POOL_LINKS"
+
+
 class _FellThrough(Exception):
     """Raised from the download path, so reaching it is observable as a miss."""
 
@@ -136,10 +139,21 @@ def test_the_weights_come_straight_from_the_STORE(store_answers, tmp_path, monke
 def test_a_store_that_fails_HALFWAY_is_replaced_by_the_server(
     store_answers, tmp_path, monkeypatch
 ):
+    import bioengine
+
+    lines = []
+
+    class Logger:
+        info = warning = staticmethod(lines.append)
+
+    monkeypatch.setitem(vars(bioengine), "logger", Logger())
     hypha = _Hypha(OSError())
     out = _fetch(hypha, tmp_path, monkeypatch)
     assert Path(out["weights_path"]).read_bytes() == b"w" * 9
     assert hypha.fetched == ["store.example", "hypha.aicell.io"]
+    (said,) = [line for line in lines if "store.example" in line]
+    assert "OSError" in said and "through the Hypha server now" in said
+    assert "SECRET" not in "".join(lines) and pool_links_setting not in said
 
 
 def test_when_BOTH_ways_fail_no_link_is_in_the_error(
@@ -150,6 +164,7 @@ def test_when_BOTH_ways_fail_no_link_is_in_the_error(
         _fetch(hypha, tmp_path, monkeypatch)
     said = str(told.value)
     assert "hypha.aicell.io" in said and MODEL_ID in said and "SECRET" not in said
+    assert pool_links_setting not in said, "it is about pools, not about this model"
     assert told.value.__cause__ is None
 
 

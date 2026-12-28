@@ -241,20 +241,26 @@ async def fetch_model_file(am, artifact_id: str, path: str, fetch) -> Any:
     which always worked. No link gets into the error or the log."""
     import bioengine
 
+    def what(url: str, error: BaseException) -> str:
+        return (
+            f"Fetching {path} of {artifact_id} failed at {urlsplit(url).netloc}: "
+            f"{type(error).__name__}: {redact(error)}"
+        )
+
     url = await model_file(am, artifact_id, path)
     try:
         return await fetch(url)
     except Exception as e:
-        first = failed(url, e, f"Fetching {path} of {artifact_id}")
+        said = what(url, e)
     if way_of(url) == SERVER:
-        raise first
-    bioengine.logger.warning(f"{first} It is fetched through the server now.")
+        raise PoolLinkFailed(said)
+    bioengine.logger.warning(f"{said}. It is fetched through the Hypha server now.")
     url = await am.get_file(artifact_id, file_path=path)
     try:
         return await fetch(url)
     except Exception as e:
-        again = failed(url, e, f"Fetching {path} of {artifact_id}")
-    raise again
+        said = what(url, e)
+    raise PoolLinkFailed(said)
 
 
 async def get(am, artifact_id: str, path: str, near=None) -> str:
