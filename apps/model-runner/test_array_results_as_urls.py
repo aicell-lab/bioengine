@@ -92,6 +92,8 @@ class _Entry:
     _is_anonymous = False
     _DIRECT_RESULT_MAX_BYTES = _ENTRY_CLS._DIRECT_RESULT_MAX_BYTES
     _read_outputs = _ENTRY_CLS._read_outputs
+    _fail_infer_result = _ENTRY_CLS._fail_infer_result
+    _NO_OUTPUTS = _ENTRY_CLS._NO_OUTPUTS
 
     def __init__(self, tmp):
         self._inference_dir = tmp

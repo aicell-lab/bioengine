@@ -4,6 +4,7 @@ array is an error."""
 
 import asyncio
 import json
+import shutil
 import sys
 import time
 import types
@@ -158,3 +159,39 @@ def test_a_new_replica_answers_the_same(runner, looked):
     assert _is_array(again, 2_000_000)
     assert np.array_equal(again["result"]["o0"], progress["result"]["o0"])
     assert runner.links == 0
+
+
+def test_a_result_that_is_gone_is_an_error_and_no_empty_success(runner):
+    runner.ask(_IMAGE)
+    shutil.rmtree(runner.inst._inference_dir / runner.id / "output")
+    for _ in range(2):
+        progress = runner.look()
+        assert progress["state"] == "failed"
+        assert "send the image again" in progress["error"]
+        assert progress["result"] == {"error": progress["error"]}
+
+
+def test_the_first_look_reads_the_files_once(runner, monkeypatch):
+    read, load = [], np.load
+    monkeypatch.setattr(entry.np, "load", lambda f: read.append(f) or load(f))
+    runner.ask(_IMAGE)
+    assert len(read) == 1
+    runner.look()
+    assert len(read) == 2
+    assert "_just_read" not in runner.inst._infer_jobs[runner.id]
+
+
+def test_the_mixed_way_is_named_where_callers_read(runner):
+    for text in (_ENTRY.infer.__doc__, _ENTRY.get_infer_status.__doc__):
+        text = " ".join(text.split())
+        assert "over plain HTTP" in text and "an array and" in text
+        assert "return_download_url=True" in text
+
+
+def test_the_log_names_the_limit_that_held(runner, caplog):
+    caplog.set_level("INFO")
+    runner.size = _LIMIT + 4
+    runner.ask(_IMAGE)
+    assert "limit of 4194304 bytes" in caplog.text
+    runner.ask("https://x/i.tif")
+    assert "limit of 262656 bytes" in caplog.text

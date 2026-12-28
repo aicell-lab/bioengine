@@ -1072,10 +1072,11 @@ class EntryDeployment:
     _RPC_OUTER_FRAME_MARGIN_BYTES = 512
 
     #: A result up to this size is in the answer itself when the image came as an
-    #: array, and not a link. An array can only come by RPC, and hypha-rpc 0.20.47
-    #: and newer take an answer in several messages (measured 2026-12-28 through the
-    #: public server: 4 MB in 0.5 s, against 0.9 s for a link and its file). A caller
-    #: by plain HTTP, who cannot be given an array, sends an address or a path.
+    #: array, and not a link. hypha-rpc 0.20.47 and newer take an answer in several
+    #: messages (measured 2026-12-28 through the public server: 4 MB in 0.5 s, against
+    #: 0.9 s for a link and its file). JSON over HTTP can neither send an array nor
+    #: receive one, so its callers send an address or a path. (HTTP with msgpack can
+    #: do both.)
     _DIRECT_RESULT_MAX_BYTES = 4 * 1024 * 1024
 
     # How long a presigned result URL lives. MEASURED 2026-12-01 against
@@ -5482,7 +5483,8 @@ class EntryDeployment:
         ``{output_key: np.ndarray}``, and a larger one as ``{output_key: presigned
         download URL}``. When it was sent as an address or a file path, the limit is
         one RPC message, about 260 kB, because a caller over plain HTTP cannot be
-        given an array. A client older than hypha-rpc 0.20.47 may wait for ever for an
+        given an array. So whoever sends an array and asks for the result over plain
+        HTTP has to pass ``return_download_url=True``. A client older than hypha-rpc 0.20.47 may wait for ever for an
         answer above 260 kB: update it, or pass ``return_download_url=True``.
 
         ``return_download_url=True`` returns URLs at ANY size, and is the
@@ -5988,6 +5990,10 @@ class EntryDeployment:
             msgpack.packb(_wire(self._infer_job_progress(job)), use_bin_type=True)
         )
 
+    _NO_OUTPUTS = (
+        "The result of this request is not there: the model wrote none, or its files "
+        "were removed. Please send the image again."
+    )
     #: Pause before a result is sent to the storage a second and last time.
     _UPLOAD_AGAIN_AFTER_S = 2.0
 
@@ -6010,19 +6016,10 @@ class EntryDeployment:
         """
         request_id = job["job_id"]
         output_dir = self._inference_dir / request_id / "output"
-
         outputs = await asyncio.to_thread(self._read_outputs, request_id)
         if not outputs:
-            # Runtime completed the RPC without writing any output —
-            # surface as an error rather than an empty success.
-            job["result"] = {
-                "error": (
-                    f"Runtime returned no outputs for request {request_id!r}. "
-                    f"Expected .npy files under {output_dir}."
-                )
-            }
-            job["_result_materialized"] = True
-            await self._persist_infer_job(job)
+            # An error rather than an empty success.
+            await self._fail_infer_result(job, self._NO_OUTPUTS)
             return
 
         # WHEN A RESULT BECOMES URLS, AND WHY THE SIZE DECIDES IT.
@@ -6091,6 +6088,7 @@ class EntryDeployment:
         if raw_bytes <= direct and not job["return_download_url"]:
             job["result"] = None
             job["_result_on_disk"] = job["_result_materialized"] = True
+            job["_just_read"] = outputs
             await self._persist_infer_job(job)
             logger.info(
                 f"📤 The result of request {request_id!r} goes into the answer "
@@ -6100,10 +6098,8 @@ class EntryDeployment:
 
         if over_threshold and not job["return_download_url"]:
             logger.info(
-                f"🔗 Result for request {request_id!r} is {size_note}, over the "
-                f"{budget}-byte budget for one whole RPC message, so it is "
-                f"returned as download URLs: an inline result this large does "
-                f"not come back over the RPC transport at all."
+                f"🔗 The result of request {request_id!r} is {size_note}, over the "
+                f"limit of {direct or budget} bytes for an answer: links instead."
             )
         if self._is_anonymous:
             await self._fail_infer_result(
@@ -6206,9 +6202,6 @@ class EntryDeployment:
         are), and the output check passes any model that does not have exactly one
         input.
 
-        On the FIRST poll after ``result`` becomes available the
-        outputs are read off ``<request_id>/output/*.npy`` and cached.
-
         ``result`` holds EITHER the arrays or download URLs, decided by size:
 
         * **up to 4 MB, when the image was sent as an array** -- the arrays, as
@@ -6221,7 +6214,9 @@ class EntryDeployment:
           ``.npy`` files are then dropped because the URLs are the durable copy.
           This is the documented path for an HTTP caller, where an inline
           ndarray cannot be JSON-encoded at all. The service cannot detect the
-          caller's transport, so it cannot choose this for you.
+          caller's transport, so it cannot choose this for you. That holds as well
+          when the image was sent as an array and only this question comes over
+          plain HTTP: without the flag it is answered with an error 500.
 
         **A Model Runner deployed without a token** (``is_anonymous`` in
         ``get_status``) cannot give URLs. There a result over the limit
@@ -6231,9 +6226,7 @@ class EntryDeployment:
         Each URL is valid for one hour from minting. A poll at or near expiry
         re-mints the URLs for the same objects, so a later poll is handed a
         working URL rather than an expired one, and no array is uploaded twice.
-        Subsequent polls
-        return the cached result until the TTL (1 hour after completion)
-        sweeps it.
+        A result can be asked for again until one hour after completion.
 
         Requests are backed by the app's shared storage, so a request
         survives the Entry replica that ran it — including the replica
@@ -6253,10 +6246,8 @@ class EntryDeployment:
                 f"Start a fresh request via infer()."
             )
 
-        # Materialise the result on the first poll after completion —
-        # reading a completed job's outputs off disk exactly once, then
-        # holding them in memory. A ``failed`` state already has the
-        # error stored via ``_execute_infer``, so nothing to materialise.
+        # The first poll after completion decides how the result is handed over. A
+        # ``failed`` state already has its error, so there is nothing to do.
         # One poll at a time: two that send the same result could end differently.
         async with job.setdefault("_handing_over", asyncio.Lock()):
             if job["state"] == "completed" and not job["_result_materialized"]:
@@ -6266,8 +6257,14 @@ class EntryDeployment:
             # lifetime. Hand out fresh ones rather than expired ones.
             await self._resign_result_urls_if_stale(job)
 
+            arrays = job.pop("_just_read", None)
+            if job["_result_on_disk"] and arrays is None:
+                arrays = await asyncio.to_thread(self._read_outputs, request_id)
+                if not arrays:
+                    job["_result_on_disk"] = False
+                    await self._fail_infer_result(job, self._NO_OUTPUTS)
+
         progress = self._infer_job_progress(job)
-        if job["_result_on_disk"]:
-            outputs = await asyncio.to_thread(self._read_outputs, request_id)
-            progress["result"] = outputs
+        if arrays:
+            progress["result"] = arrays
         return progress

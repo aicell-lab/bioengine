@@ -171,8 +171,10 @@ result = status["result"]                    # dict keyed by output id, or {"err
 ```
 
 When the image is sent as an array, a result of up to 4 MB comes back as arrays; when it is
-sent as an address or a file path, one of up to about 260 kB. A larger one comes back as download links
-(`.npy` files, valid for one hour). A Model Runner deployed without a token
+sent as an address or a file path, one of up to about 260 kB. A larger one comes back as
+download links (`.npy` files, valid for one hour). Pass `return_download_url=True` to get
+links always: over plain HTTP, and with a client older than hypha-rpc 0.20.47, which may
+wait for ever for an answer above 260 kB. A Model Runner deployed without a token
 (`is_anonymous` in `get_status`) cannot give links: there a larger result makes the
 request `failed`, `return_download_url=True` is refused, and over plain HTTP no array can
 be fetched at all.
