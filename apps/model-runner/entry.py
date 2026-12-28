@@ -183,7 +183,8 @@ def _read_whole_tiff(buffer: BytesIO) -> Optional[np.ndarray]:
             if kind not in ("MINISBLACK", "RGB"):
                 return None
             deep_colour = samples in (3, 4) and page.dtype != np.uint8
-            if len(image.pages) == 1 and samples in (1, 3, 4) and not deep_colour:
+            one = image.size == page.size  # a stack may stand under one page header
+            if one and samples in (1, 3, 4) and not deep_colour:
                 return None
             pixels, axes = image.asarray(), image.axes
     except Exception:  # a compression that tifffile cannot decode here

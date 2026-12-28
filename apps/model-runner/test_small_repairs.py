@@ -204,7 +204,14 @@ def test_two_channels_arrive_both(dtype, layout):
 def test_a_stack_arrives_whole():
     stack = np.random.default_rng(0).integers(0, 999, (12, 40, 50), "uint16")
     # A stack that nobody labelled says that it has 12 channels.
-    for how in ({}, *({"ome": True, "metadata": {"axes": a}} for a in ("ZYX", "CYX"))):
+    # Two have one page header for all slices, as ImageJ writes large ones.
+    one = {"truncate": True}
+    for how in (
+        {},
+        one,
+        {**one, "imagej": True},
+        *({"ome": True, "metadata": {"axes": a}} for a in ("ZYX", "CYX")),
+    ):
         assert np.array_equal(entry._decode_image(_tiff(stack, **how), ".tiff"), stack)
 
 
