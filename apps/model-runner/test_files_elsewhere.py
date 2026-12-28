@@ -45,6 +45,8 @@ def net(monkeypatch):
         net.reached.append(request.url.host if name else look_up(request.url.host))
         name = name or request.url.host
         assert request.headers["host"] == name
+        # Nobody may have to compress weights for us.
+        assert request.headers["accept-encoding"] == "identity"
         url = str(request.url.copy_with(host=name))
         net.asked.append((url, request.headers.get("authorization")))
         return net.answers[url]
