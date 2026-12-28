@@ -71,7 +71,7 @@ def test_the_file_arrives_WHOLE_in_small_pieces_with_a_pause_between():
     assert waits == [weights_download.PART_PAUSE_S] * 4 and waits[0] >= 3
 
 
-def test_no_range_is_LARGER_than_the_server_can_hold():
+def test_a_piece_is_20_MIB():
     assert weights_download.PART_BYTES == 20 * 1024 * 1024
 
 

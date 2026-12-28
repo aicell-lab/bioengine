@@ -916,7 +916,7 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
   way the weights will take and what is in the way.
 - Straight to the store or from it a file goes in one piece. Through the Hypha server it
   goes in parts of 20 MiB, both ways, because the server ends a request after 60 to 90
-  seconds, with a pause of 3 seconds after each part, because they pass its one CPU. A file
+  seconds, with a pause of 3 seconds after each part, so that other calls get their turn. A file
   of 1.2 GB so takes at least 3 minutes more, at any speed of the network.
 - It concerns the weights only: contributing, starting a run from a pool, scoring and
   merging. The small index and metadata files always go through the server.

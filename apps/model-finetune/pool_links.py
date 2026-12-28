@@ -1,9 +1,9 @@
 """Links to the weights of a shared pool: through the Hypha server, or straight to its
 object store.
 
-A contribution is one file of about 1.2 GB. Through the server it passes the server's
-memory, and one upload of that size has ended at its gateway with a timeout. Hypha can
-sign a link to the store behind it instead (``use_proxy=False``). The files stay where
+A contribution is one file of about 1.2 GB. Through the server it takes longer than the
+time one request may last, so it goes in parts there. Hypha can sign a link to the store
+behind it instead (``use_proxy=False``), which is faster. The files stay where
 they are; only their way changes. Not every site reaches the store, so by default the
 app tries it for a few seconds first and takes the way that works. The small index and
 metadata files always go through the server.

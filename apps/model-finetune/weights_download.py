@@ -4,8 +4,7 @@ The server ends a request on one of its links after 60 seconds in all. A shared 
 1.2 GB, so in one piece it needs more than 20 MB/s, and a site that is slower and cannot
 reach the store behind the server could never start from it. So through the server a file
 comes in pieces of ``PART_BYTES``, one at a time, each its own short request that is tried
-again by itself, with a pause between them. A range over a large part of a file is never
-asked for: the server holds about three times its size in memory for one.
+again by itself, with a pause between them, so that other calls get their turn.
 
 Straight from the store it is one request, as before. The counterpart of
 ``weights_upload``; only the standard library, for the entry and the runtime alike.
