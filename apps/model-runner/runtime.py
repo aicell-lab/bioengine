@@ -1168,7 +1168,7 @@ def _alt_venv_dirname(name: str, requirements: bytes) -> str:
     bound) changed nothing on any HOME that already held a broken venv. Keyed on
     the requirements, a changed set builds a new venv beside the old one, and a
     warm child still running from the old directory is never pulled out from
-    under itself. The old directory is left for a later cleanup.
+    under itself. ``_remove_superseded_venvs`` removes the old directory later.
 
     Only the requirement lines count: comments, blank lines and surrounding
     whitespace are dropped before hashing, so editing the file's prose does not
@@ -1183,6 +1183,33 @@ def _alt_venv_dirname(name: str, requirements: bytes) -> str:
             lines.append(line)
     digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
     return f"{name}-{digest[:12]}"
+
+
+#: How long an environment that was replaced is kept. A day, because a replica of the
+#: release before may still run from it, and the release may be taken back.
+_KEEP_OLD_VENVS_S = 86400.0
+
+
+def _remove_superseded_venvs(target: Path, name: str) -> None:
+    """Remove the environments that ``target`` has replaced, each several GB.
+
+    The day counts from when another environment is first used beside them: that
+    leaves a mark, and using the marked one again takes its mark away."""
+    try:
+        for old in target.parent.glob(f"{name}*"):
+            if old == target or not (old.name == name or old.name[len(name)] == "-"):
+                continue
+            mark = old / ".replaced"
+            if not mark.exists():
+                mark.touch()
+            elif time.time() - mark.stat().st_mtime > _KEEP_OLD_VENVS_S:
+                # Renamed first: nobody finds half an environment that says ready.
+                old.rename(old.with_name(f".old-{old.name}"))
+                logger.info(f"🧹 [{name}] Removing the old environment {old.name}")
+        for old in target.parent.glob(f".old-{name}*"):
+            shutil.rmtree(old, ignore_errors=True)
+    except OSError as e:  # the other replica does the same at the same time
+        logger.info(f"🧹 [{name}] Old environments are left for later: {e}")
 
 
 def _is_pydantic_req(dep) -> bool:
@@ -3117,6 +3144,10 @@ class RuntimeDeployment:
         target = root / _alt_venv_dirname(name, req.read_bytes())
         python = target / "bin" / "python"
         if (target / ".ready").exists():
+            (target / ".replaced").unlink(missing_ok=True)
+            threading.Thread(
+                target=_remove_superseded_venvs, args=(target, name), daemon=True
+            ).start()
             return str(python)
 
         with open(root / f".{name}.lock", "w") as lock:

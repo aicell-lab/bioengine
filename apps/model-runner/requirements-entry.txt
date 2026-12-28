@@ -7,5 +7,6 @@ bioimageio.core==0.11.0
 # core bump that changes the pairing fails loudly at install instead.
 bioimageio.spec==0.5.12.0
 imageio>=2.37.0
+tifffile>=2025.1.10
 numpy==1.26.4
 tqdm>=4.64.0
