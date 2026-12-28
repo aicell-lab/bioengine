@@ -25,6 +25,10 @@ ENV_VAR = "MODEL_FINETUNE_POOL_LINKS"
 AUTO, SERVER, DIRECT = "auto", "server", "direct"
 #: Its links can point to itself, whatever was asked for.
 HYPHA = "hypha.aicell.io"
+#: For every download. httpx asks for gzip by itself; the Hypha server then packs a file
+#: of weights, which costs it many seconds of CPU and saves next to nothing. A packed
+#: body also has no length that a cut one could be told by.
+NOT_PACKED = {"Accept-Encoding": "identity"}
 
 
 def _host(link: str) -> str:
@@ -132,12 +136,15 @@ _ANSWERS: Dict[Tuple[str, str], Tuple[float, Optional[str]]] = {}
 
 
 async def _reason_against(
-    host: str, at: str, ask: Callable[[str], Awaitable[Optional[str]]]
+    host: str,
+    at: str,
+    ask: Callable[[str], Awaitable[Optional[str]]],
+    any_store: bool = False,
 ) -> Optional[str]:
     """Why the weights cannot go straight to *host*, or None."""
     if host == HYPHA:
         return "Hypha gives no link to a store of its own"
-    if STORE and host != STORE:
+    if STORE and host != STORE and not any_store:
         return f"Hypha gave a link to {host}, and {ENV_VAR} allows only {STORE}"
     when, answer = _ANSWERS.get((at, host), (None, None))
     if when is None or time.monotonic() - when > HOLDS_S:
@@ -205,6 +212,55 @@ def _checked(link: str) -> str:
             f"to the store{' ' + STORE if STORE else ''}, and Hypha gave one to {host}"
         )
     return link
+
+
+async def model_file(am, artifact_id: str, path: str, **which: Any) -> str:
+    """Where THIS process fetches the weights of a published model from: straight from
+    the store that holds them if it answers, else through the Hypha server. Every
+    collection can have a store of its own, so the setting for the pools counts only
+    where it says ``server``."""
+    import bioengine
+
+    ask = partial(am.get_file, artifact_id, file_path=path, **which)
+    if LINKS != SERVER:
+        try:
+            link = await ask(use_proxy=False)
+        except Exception as e:
+            why = f"Hypha gave no link: {type(e).__name__}: {redact(e)}"
+        else:
+            why = await _reason_against(_host(link), "here", _here, any_store=True)
+            if why is None:
+                return link
+        bioengine.logger.info(f"{path} comes through the Hypha server ({why})")
+    return await ask()
+
+
+async def fetch_model_file(am, artifact_id: str, path: str, fetch) -> Any:
+    """What *fetch* makes of the link of :func:`model_file`. A store that answers the try
+    can still fail in the middle of a large file; then once more through the server,
+    which always worked. No link gets into the error or the log."""
+    import bioengine
+
+    def what(url: str, error: BaseException) -> str:
+        return (
+            f"Fetching {path} of {artifact_id} failed at {urlsplit(url).netloc}: "
+            f"{type(error).__name__}: {redact(error)}"
+        )
+
+    url = await model_file(am, artifact_id, path)
+    try:
+        return await fetch(url)
+    except Exception as e:
+        said = what(url, e)
+    if way_of(url) == SERVER:
+        raise PoolLinkFailed(said)
+    bioengine.logger.warning(f"{said}. It is fetched through the Hypha server now.")
+    url = await am.get_file(artifact_id, file_path=path)
+    try:
+        return await fetch(url)
+    except Exception as e:
+        said = what(url, e)
+    raise PoolLinkFailed(said)
 
 
 async def get(am, artifact_id: str, path: str, near=None) -> str:
