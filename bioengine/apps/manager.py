@@ -6856,6 +6856,10 @@ class AppsManager:
         """
         Retrieve comprehensive status information for deployed applications.
 
+        Without arguments it covers every application. To ask for some, pass a LIST
+        as ``application_ids``, also for one: ``application_ids=["model-runner"]``.
+        The result is keyed by application id.
+
         Provides detailed information about application deployments, cross-referencing
         internal state with Ray Serve status to ensure accuracy. Includes deployment
         metadata, resource usage, service endpoints, and health status.

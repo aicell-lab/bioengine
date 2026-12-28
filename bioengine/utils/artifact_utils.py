@@ -833,6 +833,87 @@ async def stage_artifact(
     return artifact, versions_before
 
 
+# Files whose upload URLs are asked for in one call, and the most bytes that are sent
+# before the next ones are asked for. A URL is valid for an hour.
+_URLS_PER_CALL = 100
+_BYTES_PER_PART = 500 * 1000 * 1000
+
+
+async def get_upload_urls(
+    artifact_manager: ObjectProxy,
+    artifact_id: str,
+    file_names: List[str],
+    logger: logging.Logger,
+) -> Dict[str, str]:
+    """
+    Ask for the upload URLs of many files in one call.
+
+    Each call costs the Hypha server about a second of CPU, however many files it names.
+    Returns ``{file_name: url}``, and nothing for a file that got no URL. The caller asks
+    for that one alone, so that an error names the file it belongs to.
+    """
+    try:
+        urls = await artifact_manager.put_file(artifact_id, file_path=file_names)
+    except Exception as e:
+        logger.warning(
+            f"Hypha gave no upload URLs for {len(file_names)} files in one call, so "
+            f"they are asked for one by one: {_error_text(e)}"
+        )
+        return {}
+    if not isinstance(urls, dict):
+        return {}
+    return {name: urls[name] for name in file_names if name in urls}
+
+
+async def _announced_files(artifact_manager: ObjectProxy, artifact_id: str) -> Set[str]:
+    """
+    The files that the open stage expects, also those that were never sent.
+
+    Hypha notes a file when it gives the upload URL, and refuses to commit while one of
+    them is missing. An upload that was killed leaves such names behind.
+    """
+    info = await artifact_manager.read(artifact_id, version="stage", silent=True)
+    return {
+        entry["path"]
+        for entry in getattr(info, "staging", None) or []
+        if "path" in entry and not entry.get("_remove")
+    }
+
+
+async def _why_not_ours_any_more(
+    artifact_manager: ObjectProxy,
+    artifact_id: str,
+    versions_at_stage: Optional[Set[str]],
+) -> Optional[str]:
+    """
+    Why nothing may be sent to the stage any more, None if it is still open.
+
+    An upload URL points into the version that is being made. It goes on working after
+    somebody else has committed that version, and would then change a published file.
+    """
+    # Without the version Hypha answers as if nothing were staged.
+    info = await artifact_manager.read(artifact_id, version="stage", silent=True)
+    versions = {str(v["version"]) for v in getattr(info, "versions", None) or []}
+    if not getattr(info, "staging", None) or (
+        versions_at_stage is not None and versions - versions_at_stage
+    ):
+        return f"not sent, because the artifact {_NO_LONGER_STAGED}"
+    return None
+
+
+def _in_parts(files: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    """Split an upload, so that no URL ends before its file has been sent."""
+    parts: List[List[Dict[str, Any]]] = [[]]
+    size = 0
+    for file in files:
+        size += len(file["content"])
+        if parts[-1] and (len(parts[-1]) >= _URLS_PER_CALL or size > _BYTES_PER_PART):
+            parts.append([])
+            size = len(file["content"])
+        parts[-1].append(file)
+    return parts
+
+
 async def upload_file_to_artifact(
     artifact_manager: ObjectProxy,
     artifact_id: str,
@@ -840,6 +921,7 @@ async def upload_file_to_artifact(
     file_content: Union[str, bytes],
     file_type: str = None,
     logger: Optional[logging.Logger] = None,
+    upload_url: Optional[str] = None,
 ) -> None:
     """
     Upload a file to an artifact.
@@ -851,6 +933,7 @@ async def upload_file_to_artifact(
         file_content: The file content (str for text, str for base64, or raw bytes)
         file_type: The file type ('text', 'base64', or None for raw binary)
         logger: Optional logger instance for debugging
+        upload_url: Where to send it, if the caller has asked for that already
 
     Raises:
         ValueError: If file type is unsupported
@@ -861,11 +944,13 @@ async def upload_file_to_artifact(
 
     logger.info(f"Uploading file '{file_name}' to artifact...")
 
-    # Get upload URL
-    try:
-        upload_url = await artifact_manager.put_file(artifact_id, file_path=file_name)
-    except Exception as e:
-        raise RuntimeError(f"Failed to get upload URL for '{file_name}': {e}")
+    if upload_url is None:
+        try:
+            upload_url = await artifact_manager.put_file(
+                artifact_id, file_path=file_name
+            )
+        except Exception as e:
+            raise RuntimeError(f"Failed to get upload URL for '{file_name}': {e}")
 
     # Prepare content for upload
     if isinstance(file_content, bytes):
@@ -986,6 +1071,9 @@ def get_static_site_url(artifact_id: str, server_url: str) -> str:
 
 
 _STAGING_ASSERTION = "must be in staging mode"
+
+# The same, found by this side.
+_NO_LONGER_STAGED = f"is no longer open for this upload ({_STAGING_ASSERTION})"
 
 
 def _collision_hint(upload_errors) -> str:
@@ -1327,7 +1415,7 @@ async def create_application_from_files(
     try:
         leftover_files = set(
             await list_version_files(artifact_manager, artifact.id, "stage")
-        )
+        ) | await _announced_files(artifact_manager, artifact.id)
         # What the newest published version holds, to prove below that it was not
         # touched.
         if versions_at_stage:
@@ -1370,24 +1458,33 @@ async def create_application_from_files(
     new_files = set()
     upload_errors = []
 
-    for file in files:
-        file_name = file["name"]
-        file_content = file["content"]
-        file_type = file["type"]
-
-        try:
-            await upload_file_to_artifact(
-                artifact_manager=artifact_manager,
-                artifact_id=artifact.id,
-                file_name=file_name,
-                file_content=file_content,
-                file_type=file_type,
-                logger=logger,
-            )
-            new_files.add(file_name)
-        except Exception as e:
-            upload_errors.append((file_name, str(e)))
-            logger.error(f"Failed to upload file '{file_name}': {e}")
+    for part in _in_parts(files):
+        urls = await get_upload_urls(
+            artifact_manager, artifact.id, [file["name"] for file in part], logger
+        )
+        for file in part:
+            file_name = file["name"]
+            try:
+                # Asking for a URL is such a check too, so this is as often as before.
+                if file_name in urls:
+                    refusal = await _why_not_ours_any_more(
+                        artifact_manager, artifact.id, versions_at_stage
+                    )
+                    if refusal:
+                        raise RuntimeError(refusal)
+                await upload_file_to_artifact(
+                    artifact_manager=artifact_manager,
+                    artifact_id=artifact.id,
+                    file_name=file_name,
+                    file_content=file["content"],
+                    file_type=file["type"],
+                    logger=logger,
+                    upload_url=urls.get(file_name),
+                )
+                new_files.add(file_name)
+            except Exception as e:
+                upload_errors.append((file_name, str(e)))
+                logger.error(f"Failed to upload file '{file_name}': {e}")
 
     # If any uploads failed, raise an error before removing old files.
     #
@@ -1464,12 +1561,24 @@ async def create_application_from_files(
 
     # Commit the artifact under the manifest version tag (always a new tag —
     # stage_artifact rejects same-or-lower versions before we reach this point).
-    await commit_artifact(
-        artifact_manager=artifact_manager,
-        artifact_id=artifact.id,
-        version=application_manifest.get("version"),
-        logger=logger,
-    )
+    try:
+        await commit_artifact(
+            artifact_manager=artifact_manager,
+            artifact_id=artifact.id,
+            version=application_manifest.get("version"),
+            logger=logger,
+        )
+    except RuntimeError as e:
+        hint = _collision_hint([("", e)])
+        if not hint:
+            raise
+        state = await describe_artifact_state(
+            artifact_manager=artifact_manager,
+            artifact_id=artifact.id,
+            versions_at_stage=versions_at_stage,
+            logger=logger,
+        )
+        raise RuntimeError(f"{e}. {state}{hint}")
 
     # A committed version is what a pinned deploy runs, so an upload that altered one
     # must not report success. The new version is already published at this point, and
