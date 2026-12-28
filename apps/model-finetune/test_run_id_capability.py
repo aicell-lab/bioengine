@@ -68,8 +68,8 @@ GATE_PREFIX = "require_caller_"
 # included because an export handle is a run key like any other: it is minted by
 # `export_model` and the methods that take it are gated in their own right.
 #
-# It used to say holding the handle "is already a granted capability", which was
-# the round-1 view and is contradicted by CREATOR_OR_ADMIN twenty lines below:
+# It used to say holding the handle "is already a granted capability", which is
+# contradicted by CREATOR_OR_ADMIN twenty lines below:
 # an export_id is bound to the identity that created it, so a holder who is not
 # that identity is refused. A comment asserting the opposite of a set defined
 # further down the same file is worse than no comment.
@@ -541,11 +541,11 @@ def test_the_WEIGHT_HANDING_methods_are_the_gated_ones():
 
 
 def test_the_README_tells_a_reader_that_sharing_the_id_shares_the_run():
-    """DONE WHEN 2. The decision is only recorded if a reader can find it.
+    """The rule is only recorded if a reader can find it.
 
-    Checked as text because that is what the clause asks for -- a reader
-    learning, from the app's own documentation, that an identifier grants this
-    and cannot be taken back.
+    Checked as text because what matters is what a reader learns -- from the
+    app's own documentation, that an identifier grants this and cannot be
+    taken back.
     """
     readme = pathlib.Path(__file__).with_name("README.md").read_text().lower()
     for phrase, why in (
@@ -556,7 +556,7 @@ def test_the_README_tells_a_reader_that_sharing_the_id_shares_the_run():
 
 
 def test_the_TUTORIAL_says_it_too_where_the_id_is_first_obtained():
-    """DONE WHEN 2, the other half.
+    """The other half: the README is not the only place the rule has to appear.
 
     The README is where somebody looks for a rule; the notebook is where
     somebody first holds an identifier and is about to paste it to a colleague.
@@ -915,10 +915,13 @@ def test_EVERY_LEG_NAMES_A_PHRASE_FOR_EVERY_STATEMENT():
 
 
 def test_NO_COMMENT_IN_THIS_FILE_CONTRADICTS_A_SET_DEFINED_BELOW_IT():
-    """The second half of this row: two comments stated the round-1-refuted view
-    while the sets twenty lines below said the opposite.
+    """No comment in this file may state a rule the sets below it contradict.
 
-    Asserted as absence of the refuted claims rather than presence of the right
+    Two did: one described an export handle as already being a granted
+    capability, and the module docstring listed resuming under owner-or-admin,
+    while the gating sets twenty lines further down said the opposite.
+
+    Asserted as absence of the retired claims rather than presence of the right
     ones, because a comment can be correct in any number of wordings and there
     is exactly one wrong one for each.
     """

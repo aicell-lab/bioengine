@@ -318,8 +318,11 @@ launch instead of OOMing mid-train.
     CPU forward pass** of the wrapper (so `test_model` reproduces it
     deterministically — the served GPU path bypasses this RDF). Its input is a
     256 px crop of a training image; where every object is larger than that, a
-    crop on the edge of one, or the whole object up to 1024 px. `provenance` →
-    `config.cellpose_provenance`; license is Cellpose's `BSD-3-Clause`.
+    crop on the edge of one, the whole object or, as the last try, the whole image,
+    each up to 1024 px. `provenance` →
+    `config.cellpose_provenance`; the license is Cellpose's `BSD-3-Clause`. A model
+    trained from cpdino or cpdino-vitb also carries `LICENSE.txt` as an attachment, with
+    the DINOv3 License beside it, because those weights are derived from DINOv3.
 
   **Draft-only.** The package is staged on temporary storage; `export_model`
   **publishes nothing**. The frontend creates the draft artifact with the user's
@@ -397,12 +400,17 @@ environment variable at deploy time to run only the backend you need:
 - unset (default) → **both** backends (`microsam` + `cellpose`) → two GPUs;
 - `cellpose` → only the Cellpose runtime (cpsam / cpdino / cpdino-vitb) → **one GPU**;
 - `microsam` → only the micro-sam runtime (all `vit_*`, and the
-  `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**.
+  `microsam-interactive` trainer's `vit_*-interactive`) → **one GPU**;
+- `none` → **no** built-in runtime → **zero GPUs**. For a worker that trains only with external trainers.
 
-There is no "no built-in" value: an empty value means both, and every value
-must name a runtime. So a worker that trains only with external trainers still
-composes, and reserves a GPU for, at least one built-in runtime it may never
-use.
+The four rules in full, because three of them are easy to get backwards:
+
+1. **Unset, empty and whitespace-only all mean both.** They do not mean "none".
+2. **`none` means no built-in runtime at all** — nothing is composed, no GPU is reserved, and no multi-GB runtime pip env is built. Every built-in model type is then reported `trainable: false` with reason "backend not deployed on this worker", exactly as a singly-disabled backend is. External trainers are unaffected: they run on their own services and book nothing here.
+3. **Any value that parses to an empty list — `,` or `,,` — does the same thing as `none`.** This is kept working deliberately, so a deployment that found that spelling before there was a documented one does not break, but it is undocumented and `none` is the value to write.
+4. **`none` combined with a runtime name is refused** and fails the deployment with a message. "None, except cellpose" has no meaning, and guessing which half was meant would either compose a runtime the operator believed was off or drop one they named — both silently.
+
+Every runtime you do name must be one of `microsam` or `cellpose` — a value naming anything else fails the deployment, and the message now also offers `none`. Note that these are RUNTIMES, not trainer names: `microsam-interactive` is a trainer that rides on the `microsam` runtime, so naming it here is refused; enable `microsam` and it comes with it.
 
 A disabled backend is dropped from the app's composition graph, so it reserves no
 GPU and never builds its (multi-GB) pip env. Its model types are reported
@@ -587,21 +595,36 @@ call reaches the runtime, where there is no decoder for it to run.
 registered trainer under `trainers`, and every model under `models` with its
 `backend` (the trainer name) and `allowlisted`.
 
-**Any other trainer is its own BioEngine app, called over Hypha RPC**, and is
-added by deployment configuration without editing this app. It cannot be a
-composed sub-deployment: BioEngine composes one named, concretely annotated
-`__init__` parameter per sub-deployment, so the composed set is fixed by this
-app's source. The trainer app registers a service exposing:
+**Any other trainer is its own Hypha service, called over RPC**, and is added by
+deployment configuration without editing this app. It cannot be a composed
+sub-deployment: BioEngine composes one named, concretely annotated `__init__`
+parameter per sub-deployment, so the composed set is fixed by this app's source.
+
+**It does not have to be a BioEngine app.** This app resolves a trainer by
+service id and never asks how that service came to be registered, so both forms
+work and the choice is yours:
+
+| form | how it registers | what `service` is |
+|---|---|---|
+| a plain script or service | `connect_to_server` + `register_service`, as in the skeleton below | `<workspace>/<the id you passed to register_service>` |
+| a BioEngine app | `@bioengine.app`, deployed with an `application_id` | `<workspace>/<application_id>` |
+
+In both cases `service` is `<workspace>/<name>` and never a full service id (see
+below). A BioEngine app buys you the worker's deployment lifecycle, autoscaling
+and pip environment; a plain service is less to operate and is enough if you
+already have somewhere to run it. The skeleton below is the plain-service form.
+
+The trainer service exposes:
 
 | method | required | returns |
 |---|---|---|
-| `describe()` | yes | `{head_address, gpu?: {available, total_mb, device_name}}` |
+| `describe()` | yes | `{head_address, gpu?: {available, total_mb, device_name}}` — omit `gpu` if the trainer needs none; see below |
 | `prepare_data(session_id, train, val, params)` | yes | a dict that may carry references in `train_images` / `train_labels` / `val_images` / `val_labels` |
 | `train(session_id, model_type, params)` | yes | returns as soon as the job has STARTED (anything); raise to refuse it. `status` must know the session by the time `train` returns: the first poll follows at once, and `UNKNOWN` then ends the run |
 | `status(session_id)` | yes | see below |
 | `stop(session_id)` | no | stops the job; without it, `stop_training` only marks the run stopped here |
 | `evaluate(images, model_type, checkpoint, generate_kwargs)` | yes | see below |
-| `export(session_id, request, checkpoint)` | yes | `{zip_bytes}` or `{download_url}` of a BioImage.IO package zip |
+| `export(session_id, request, checkpoint)` | yes, and it cannot be declined — see below | `{zip_bytes}` or `{download_url}` of a BioImage.IO package zip |
 
 **`status(session_id)`** returns a dict whose `status` is one of these words:
 
@@ -632,13 +655,34 @@ image of that image's height and width, `0` for background and `1..N` for the
 N objects. It may add other keys. This app returns the list to `infer`'s caller
 unchanged.
 
+**`checkpoint` is `None` when the caller asked for the un-tuned starting model,
+and a trainer that has none should raise.** There is no refusal code for this
+and nothing translates the error: `infer` has no `except` around the `evaluate`
+call, so whatever the trainer raises reaches the caller as that exception's own
+message. Raise something a user can read — naming the trainer and saying it has
+no base model — because that text is the entire answer they get. Do not return
+an empty list or a zero mask instead: both are indistinguishable from a
+successful segmentation that found nothing.
+
+**`export` is genuinely mandatory, and there is no way to decline it.** A
+trainer whose output is not a BioImage.IO package still has to answer. Returning
+neither `zip_bytes` nor `download_url` is not a decline — the app raises
+`RuntimeError: trainer '<name>' returned no package (expected 'zip_bytes' or
+'download_url')`, with no refusal code — and raising `NotImplementedError`
+propagates to the caller the same way `evaluate` does. So if you cannot build a
+BioImage.IO package, raise with a message saying so plainly; the run itself is
+unaffected, since `export` is only reached when a user asks to export a
+finished run. What this app does with the answer is land it locally and stage it
+exactly as it does a built-in's, so `zip_bytes` and a `download_url` it can
+fetch are equivalent.
+
 A minimal trainer app, as a skeleton (the job runner is yours):
 
 ```python
 import ray
 from hypha_rpc import connect_to_server
 
-JOBS = {}  # session_id -> status dict; persist it if jobs outlive the process
+JOBS = {}  # session_id -> status dict; SHARE IT ACROSS REPLICAS — see below
 
 async def describe():
     return {"head_address": ray.get_runtime_context().gcs_address}
@@ -670,8 +714,22 @@ await server.register_service({
 })
 ```
 
-Deployed as a BioEngine app with `application_id="stardist-trainer"`, it is
-found as `<workspace>/stardist-trainer`.
+Registered with the id `stardist-trainer` in workspace `my-workspace`, it is
+found as `my-workspace/stardist-trainer` — the same value whether it was
+registered by this script or deployed as a BioEngine app with
+`application_id="stardist-trainer"`.
+
+**With more than one replica, the job table above MUST be shared.** This is the
+one thing the skeleton gets wrong if you copy it as-is, and it is sharper than
+"persist it if jobs outlive the process". Training is start-then-poll, and the
+poll is a separate RPC that any replica may answer — so a `status` call can land
+on a replica where `train` never ran. That replica finds nothing in its own
+`JOBS` and answers `UNKNOWN`, which this app treats as the run having ended
+(`FAILED` with `trainer_lost_run`), while the job is still running happily on
+the other replica. A process-local dict is therefore only safe at exactly one
+replica. Put the table somewhere every replica reads — a Ray actor, Redis, a
+shared file, the job scheduler itself — or pin the service to one replica and
+accept that a restart loses every in-flight run.
 
 `prepare_data` receives `[image, label]` array pairs this app has already
 resolved; `train` receives the run record (`training_params.json`): the
@@ -680,6 +738,17 @@ resolved; `train` receives the run record (`training_params.json`): the
 `prepare_data`'s return, and every OTHER key `prepare_data` returned whose value
 is JSON. An extra key never overrides a key the app writes or a parameter
 the caller passed, so name yours distinctly (e.g. `stardist_stats`).
+
+**A data key `prepare_data` omits is filled in by the app, not left out.** The
+five are not "from the trainer" — they are defaulted, so `train` always receives
+all five whatever `prepare_data` returned. `patch_shape` falls back to the
+`start_training` parameter of that name, and each of the four image lists falls
+back to `[]`. So a `prepare_data` that returns only its own references still
+sees `patch_shape: [512, 512]` and `train_images: []` in `train`. That is
+deliberate: `train` can read all five without checking for their presence. It
+also means an empty `train_images` does not tell you the dataset was empty — it
+tells you `prepare_data` chose not to pass the images that way, which is the
+normal case for a trainer that saved them itself and returned paths.
 `training_params` in the registration below is what the training page offers
 for this trainer; it does not filter what is passed, so `train` receives every
 `start_training` parameter and should ignore the ones it does not use. Training is **start, then poll**: the app
@@ -698,6 +767,18 @@ compared between matching services, so any value that is the same for every
 replica on one cluster and differs between clusters works. From inside a
 BioEngine app, `ray.get_runtime_context().gcs_address` is that value. With a
 single matching service it is not consulted.
+
+**A trainer that needs no GPU: set `min_gpu_memory_mb: 0` and omit `describe()`'s
+`gpu` key.** Those are two different places and both matter.
+`min_gpu_memory_mb` is the field that makes the model report as trainable — it
+is the amount this app compares against whatever GPU the runtime has, so `0`
+means "nothing to compare" and nothing can be too small. The `gpu` key is
+optional, and leaving it out is what says "no GPU, and that is fine": with
+`min_gpu_memory_mb: 0` the app reads an absent `gpu` as a trainer that fits.
+Reporting `gpu: {available: false}` explicitly is also accepted and reaches the
+same verdict — but it is the longer way to say the same thing, so prefer
+omitting the key. Report `gpu` only when the trainer actually has a device and
+the figure is worth comparing against.
 
 Register it, and allow it to train, with two variables (on the worker or per
 deployment via `application_env_vars`):
@@ -744,7 +825,8 @@ receives the error as a string, so the code is in the message, first, as
 `[refusal:<code>]` (match `\[refusal:([a-z_]+)\]`). `get_training_capabilities()`
 reports the same code per model as `reason_code` (null when it `fits`), so a
 page can say why a model cannot train without attempting a call. Each model
-also lists its trainer's optional `features` (e.g. `embedding`). The codes are a
+also lists its trainer's optional `features` (e.g. `embedding`; `ignore_mask`: areas of
+an image may stay unlabelled, which the other trainers refuse). The codes are a
 published contract and are only ever added to, never renamed:
 
 | code | when |
@@ -761,7 +843,7 @@ published contract and are only ever added to, never renamed:
 | `no_gpu` | the trainer's runtime has no GPU |
 | `insufficient_gpu_memory` | the GPU is smaller than the model type needs |
 | `store_unwritable` | the runtime cannot write its run store |
-| `base_checkpoint_unavailable` | this site cannot obtain the model type's base weights (micro-SAM preflight) |
+| `base_checkpoint_unavailable` | this site cannot obtain the model type's base weights (micro-SAM and Cellpose) |
 | `training_disabled` | the training switch is off (`MODEL_FINETUNE_TRAINING` / `training_enabled`) |
 | `trainer_lost_run` | an external trainer answered `UNKNOWN` for a running session (recorded on the run, which ends `FAILED`) |
 | `trainer_status_invalid` | an external trainer's `status` answer had no valid state word (recorded on the run) |
@@ -775,6 +857,48 @@ published contract and are only ever added to, never renamed:
 Every code in that last group also carries `[feature:ignore_mask]`, and so does the `feature_unsupported` refusal a backend without the capability gives, so one `[feature:…]` read tells a page that a refusal is about ignored pixels whichever of the five it is.
 
 `trainer_lost_run`, `trainer_status_invalid`, `trainer_no_checkpoint` and `ignore_mask_not_applied` are not raised by `start_training`. They appear in a run's `message` (`get_training_status`), where the same pattern finds them.
+
+### Where Cellpose's starting weights come from
+
+Before Cellpose looks for `cpsam_v2`, `cpdino` or `cpdino-vitb`, the app puts the file into
+its model folder, from Hugging Face, where Cellpose publishes them. Each file is compared
+with a sha256 in `cellpose_weights.py` before it gets its name. Hugging Face refuses some
+sites (429). There the operator puts the file into the folder by hand, `.cellpose/models`
+in the home folder of the app; the app takes it if its size is right.
+
+If a site gets a file nowhere, `get_training_capabilities` lists the model as not trainable
+with the code `base_checkpoint_unavailable` and says which address refused, and
+`start_training` refuses before it takes a GPU.
+
+### How the weights of a pool travel (`MODEL_FINETUNE_POOL_LINKS`)
+
+A contribution is one file of about 1.2 GB. Hypha can sign a link straight to the object
+store behind it, and then its server does not carry the file. Not every site reaches that
+store: a firewall can allow the Hypha server and nothing else.
+
+| Value | What happens |
+|---|---|
+| `auto` (default) | The app tries the store for a few seconds before it moves weights. If the store answers, they go straight there, else through the Hypha server. The log says which way was taken. |
+| `direct` | Always straight to the store. If that fails, it is an error. |
+| `server` | Always through the Hypha server. |
+
+`auto:<host>` and `direct:<host>` name the only store the links may point to. Set the value
+with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
+
+- **Before a training whose model is meant for a pool, call `check_pool_links()`.** It tries
+  the store from the app and from the replica that trains, in a few seconds, and says which
+  way the weights will take and what is in the way.
+- Straight to the store a file goes as one upload. Through the Hypha server it goes in parts
+  of 20 MiB, because its gateway ends a request after about 90 seconds, with a pause of
+  3 seconds after each part, because they pass the one CPU of the server.
+- It concerns the weights only: contributing, starting a run from a pool, scoring and
+  merging. The small index and metadata files always go through the server.
+- The replica that moves a file is the one that tries. An answer holds for ten minutes.
+- A run that starts from a pool records the way its weights took
+  (`pool_provenance.weights_way`).
+- A signed link is the access to the file, so none is written down: a run that starts
+  from a pool records `pool:<artifact>@<version>`. A link that a caller gives as `init_checkpoint`
+  is recorded without its signature.
 
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 

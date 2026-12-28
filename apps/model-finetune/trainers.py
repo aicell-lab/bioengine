@@ -361,7 +361,13 @@ CELLPOSE = TrainerSpec(
     name="cellpose",
     model_types=("cpsam", "cpdino", "cpdino-vitb"),
     builtin=True,
-    features=frozenset({FEATURE_POOL_CONTRIBUTION, FEATURE_AUTOMATIC_SEGMENTATION}),
+    features=frozenset(
+        {
+            FEATURE_POOL_CONTRIBUTION,
+            FEATURE_AUTOMATIC_SEGMENTATION,
+            FEATURE_BASE_CHECKPOINT_PREFLIGHT,
+        }
+    ),
     training_params=_COMMON_PARAMS + ("diam_mean", "train_tile_size"),
     # cpsam raises for any bsize != 256 (cellpose/train.py); cpdino is free.
     fixed_tile_size={"cpsam": 256},
