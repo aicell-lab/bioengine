@@ -101,6 +101,22 @@ def test_a_storage_that_stays_away_ends_the_request(computed):
     assert len(computed.sent) == 2, "the next look does not try again"
 
 
+@pytest.mark.parametrize("broken", [[503, 503, 503], [503, 200, 503, 503]])
+def test_two_looks_at_once_see_the_same_end(computed, broken):
+    computed.broken = list(broken)
+    computed.job(400_000)
+
+    async def both():
+        look = computed.get_infer_status
+        return await asyncio.gather(*(look(request_id="ij-1") for _ in range(2)))
+
+    first, second = asyncio.run(both())
+    assert first == second == computed.ask()
+    assert (first["state"] == "failed") == bool(first["error"])
+    assert first["state"] == ("failed" if broken[1] == 503 else "completed")
+    assert len(computed.sent) == 2
+
+
 def test_the_end_is_kept_for_a_new_replica(computed):
     computed._is_anonymous = True
     computed.job(400_000)
@@ -192,18 +208,54 @@ def test_a_stack_arrives_whole():
         assert np.array_equal(entry._decode_image(_tiff(stack, **how), ".tiff"), stack)
 
 
-@pytest.mark.parametrize("shape", [(40, 50), (40, 50, 3)])
-def test_ordinary_images_are_read_as_before(shape):
+def _ordinary():
+    from PIL import Image
+
+    rng = np.random.default_rng(0)
+    grey, rgb = (rng.integers(0, 255, s, "uint8") for s in ((64, 80), (64, 80, 3)))
+    yield "grey", _tiff(grey)
+    for dtype in ("uint16", "int32", "float32"):
+        yield dtype, _tiff(grey.astype(dtype) * 200)
+    yield "inverted grey", _tiff(grey, photometric="miniswhite")
+    yield "colour", _tiff(rgb)
+    yield "colour in tiles", _tiff(rgb, tile=(16, 16), compression="zlib")
+    yield "colour in planes", _tiff(
+        np.moveaxis(rgb, -1, 0), photometric="rgb", planarconfig="separate"
+    )
+    for name, image in {
+        "palette": Image.fromarray(rgb).quantize(64),
+        "transparent": Image.fromarray(rgb).convert("RGBA"),
+        "black and white": Image.fromarray(grey > 99),
+        "print colours": Image.fromarray(rgb).convert("CMYK"),
+    }.items():
+        buffer = BytesIO()
+        image.save(buffer, "TIFF", compression="tiff_lzw")
+        yield name, buffer
+    pages, buffer = [Image.fromarray(rgb).quantize(64)] * 2, BytesIO()
+    pages[0].save(buffer, "TIFF", save_all=True, append_images=pages[1:])
+    yield "pages of a palette", buffer
+
+
+@pytest.mark.parametrize("kind, buffer", _ordinary())
+def test_ordinary_images_are_read_as_before(kind, buffer):
     import imageio.v3 as iio
 
-    image = np.random.default_rng(0).integers(0, 255, shape, "uint8")
-    assert np.array_equal(entry._decode_image(_tiff(image), ".tif"), image)
-    png = BytesIO(iio.imwrite("<bytes>", image, extension=".png"))
-    assert np.array_equal(entry._decode_image(png, ".png"), image)
+    before = iio.imread(BytesIO(buffer.getvalue()))
+    got = entry._decode_image(BytesIO(buffer.getvalue()), ".tif")
+    assert got.dtype == before.dtype and np.array_equal(got, before)
+
+
+def test_colours_of_16_bits_keep_them():
+    image = np.random.default_rng(0).integers(0, 60000, (64, 80, 3), "uint16")
+    for planes in (False, True):
+        pixels = np.moveaxis(image, -1, 0) if planes else image
+        how = "separate" if planes else "contig"
+        buffer = _tiff(pixels, photometric="rgb", planarconfig=how)
+        assert np.array_equal(entry._decode_image(buffer, ".tif"), image)
 
 
 def test_what_tifffile_cannot_read_goes_the_old_way(monkeypatch):
-    image = np.arange(200, dtype="uint8").reshape(10, 20)
+    image = np.arange(400, dtype="uint8").reshape(2, 10, 20)
     buffer = _tiff(image)
 
     def broken(b):
@@ -211,33 +263,54 @@ def test_what_tifffile_cannot_read_goes_the_old_way(monkeypatch):
         raise ValueError("needs imagecodecs")
 
     monkeypatch.setattr(tifffile, "TiffFile", broken)
-    assert np.array_equal(entry._decode_image(buffer, ".tif"), image)
+    assert np.array_equal(entry._decode_image(buffer, ".tif"), image[0])
 
 
 # --- old environments
 
 
-@pytest.mark.parametrize("ready_since_days, removed", [(0, False), (2, True)])
-def test_environments_that_were_replaced_go_after_a_day(
-    tmp_path, monkeypatch, ready_since_days, removed
-):
+def test_environments_that_were_replaced_go_after_a_day(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     root = tmp_path / ".model-runner-envs"
     text = (Path(runtime.__file__).parent / "requirements-cellpose3.txt").read_bytes()
     current = root / runtime._alt_venv_dirname("cellpose3", text)
-    old = [root / "cellpose3", root / "cellpose3-0123456789ab", root / ".old-cellpose3"]
-    others = [
-        root / "nodeps-0123456789ab",
-        root / "cellpose33",
-        root / ".cellpose3.lock",
-    ]
+    old = [root / "cellpose3", root / "cellpose3-0123456789ab"]
+    others = [root / n for n in ("nodeps-0123456789ab", "cellpose33", ".old-nodeps-1")]
+    long_ago = time.time() - 30 * 86400
     for folder in [current, *old, *others]:
         (folder / "bin").mkdir(parents=True)
         (folder / ".ready").write_text("")
-    then = time.time() - ready_since_days * 86400
-    os.utime(current / ".ready", (then, then))
+        os.utime(folder / ".ready", (long_ago, long_ago))
     inst = object.__new__(runtime.RuntimeDeployment.func_or_class)
-    assert inst._ensure_alt_venv("cellpose3") == str(current / "bin" / "python")
-    [t.join(10) for t in threading.enumerate() if t is not threading.current_thread()]
-    assert [f.exists() for f in old] == [not removed] * 3
-    assert all(f.exists() for f in [current, *others])
+
+    def use():
+        assert inst._ensure_alt_venv("cellpose3") == str(current / "bin" / "python")
+        for t in threading.enumerate():
+            t is threading.current_thread() or t.join(10)
+
+    def a_day_later():
+        for mark in root.glob("*/.replaced"):
+            then = mark.stat().st_mtime - 86401
+            os.utime(mark, (then, then))
+
+    # The release was taken back to an environment that was built long ago: the one
+    # that a replica may still run from stays for a day all the same.
+    use()
+    use()
+    assert all(f.exists() for f in [current, *old, *others])
+    # It is used again meanwhile, so its day starts anew.
+    a_day_later()
+    current, back = old[1], current
+    monkeypatch.setattr(runtime, "_alt_venv_dirname", lambda *_: current.name)
+    use()
+    assert current.exists() and back.exists() and not old[0].exists()
+    current, back = back, current
+    use()
+    assert current.exists() and back.exists()
+    # An interrupted removal is finished the next time.
+    (root / ".old-cellpose3-1" / "bin").mkdir(parents=True)
+    a_day_later()
+    use()
+    assert current.exists() and not back.exists()
+    assert not (root / ".old-cellpose3-1").exists()
+    assert all(f.exists() for f in others)

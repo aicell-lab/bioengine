@@ -170,6 +170,12 @@ while True:
 result = status["result"]                    # dict keyed by output id, or {"error": ...}
 ```
 
+A result of up to about 260 kB comes back as arrays, a larger one as download links
+(`.npy` files, valid for one hour). A Model Runner deployed without a token
+(`is_anonymous` in `get_status`) cannot give links: there a larger result makes the
+request `failed`, `return_download_url=True` is refused, and over plain HTTP no array can
+be fetched at all.
+
 ### Adjusting pre/postprocessing
 
 `infer` takes `preprocessing` and `postprocessing` as `{op_id: {kwarg: value}}`, patching

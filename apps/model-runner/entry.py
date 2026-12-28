@@ -166,31 +166,45 @@ _PREFLIGHT_RDF_TIMEOUT_S = 5.0
 _PREFLIGHT_RDF_RETRY_TIMEOUT_S = 1.5
 
 
-def _decode_image(buffer: BytesIO, ext: str) -> np.ndarray:
-    """The pixels of an image file, all of them.
+def _read_whole_tiff(buffer: BytesIO) -> Optional[np.ndarray]:
+    """The pixels of a TIFF that the usual reader would lose a part of, or None.
 
-    imageio reads a TIFF with Pillow, which looks at the first page only: of two
-    channels or a stack in pages it returned the first, without a word, and two
-    interleaved channels were an error. tifffile reads the whole image. Channels are
-    moved last, as in every other colour image; the pages of a stack stay first.
+    imageio reads a TIFF with Pillow. Of several pages (channels or slices) that is
+    the first one, without a word; two interleaved channels are an error; and colours
+    of 16 bits become 8. Every other TIFF is left to Pillow, which knows palettes and
+    inverted grey values.
     """
+    import tifffile
+
+    try:
+        with tifffile.TiffFile(buffer) as tif:
+            image, page = tif.series[0], tif.pages[0]
+            samples, kind = page.samplesperpixel, page.photometric.name
+            if kind not in ("MINISBLACK", "RGB"):
+                return None
+            deep_colour = samples in (3, 4) and page.dtype != np.uint8
+            if len(image.pages) == 1 and samples in (1, 3, 4) and not deep_colour:
+                return None
+            pixels, axes = image.asarray(), image.axes
+    except Exception:  # a compression that tifffile cannot decode here
+        return None
+    if "S" in axes:
+        return np.moveaxis(pixels, axes.index("S"), -1)
+    # A stack that nobody labelled says "C" as well, so at most 8, and fewer than the
+    # image is wide and high. Older copies of the annotation page have the channels
+    # last already, whatever their label says.
+    if axes == "CYX" and pixels.shape[0] <= min(8, *pixels.shape[1:]):
+        return np.moveaxis(pixels, 0, -1)
+    return pixels
+
+
+def _decode_image(buffer: BytesIO, ext: str) -> np.ndarray:
+    """All pixels of an image file; channels last, the slices of a stack first."""
     if ext == ".npy":
         return np.load(buffer)
     if ext in (".tif", ".tiff"):
-        import tifffile
-
-        try:
-            with tifffile.TiffFile(buffer) as tif:
-                image = tif.series[0]
-                pixels, axes = image.asarray(), image.axes
-        except Exception:  # a compression that tifffile cannot decode here
-            pass
-        else:
-            # At most 8, and fewer than the image is wide and high: a stack without
-            # labels says "C" too. Older copies of the annotation page have the
-            # channels last already, whatever their label says.
-            if axes == "CYX" and pixels.shape[0] <= min(8, *pixels.shape[1:]):
-                return np.moveaxis(pixels, 0, -1)
+        pixels = _read_whole_tiff(buffer)
+        if pixels is not None:
             return pixels
     import imageio.v3 as iio
 
@@ -5432,7 +5446,8 @@ class EntryDeployment:
             False,
             description="If True, each array in the output is saved to a .npy file in S3 and the output value is a presigned download URL (str) instead of the raw np.ndarray. The URL is valid for 1 hour and is RE-SIGNED automatically if you poll after it expires, so a long-lived poll loop keeps working. "
             "RECOMMENDED FOR HTTP CALLERS: a raw ndarray cannot be JSON-encoded, so over the HTTP route an inline array result fails to encode; this flag is the documented way to get a result you can fetch. The service cannot tell an HTTP caller from an RPC one, so it cannot do this for you. "
-            "Leaving it False returns small arrays inline, unchanged. A result that would not fit in ONE RPC message is returned as URLs regardless of this flag, because an inline result that large does not come back over the RPC transport at all. The limit is hypha_rpc's: a message is sent whole only up to CHUNK_SIZE + 1024 = 263,168 bytes, and the encoded result has to fit inside that along with the message frame.",
+            "Leaving it False returns small arrays inline, unchanged. A result that would not fit in ONE RPC message is returned as URLs regardless of this flag, because an inline result that large does not come back over the RPC transport at all. The limit is hypha_rpc's: a message is sent whole only up to CHUNK_SIZE + 1024 = 263,168 bytes, and the encoded result has to fit inside that along with the message frame. "
+            "A Model Runner deployed without a token (`is_anonymous` in get_status) cannot give URLs: there True is refused, and a result over the limit makes the request `failed`.",
         ),
     ) -> str:
         """
@@ -6209,6 +6224,11 @@ class EntryDeployment:
           ndarray cannot be JSON-encoded at all. The service cannot detect the
           caller's transport, so it cannot choose this for you.
 
+        **A Model Runner deployed without a token** (``is_anonymous`` in
+        ``get_status``) cannot give URLs. There a result too large for one RPC
+        message makes the request ``failed``, and an HTTP caller cannot fetch
+        arrays at all.
+
         Each URL is valid for one hour from minting. A poll at or near expiry
         re-mints the URLs for the same objects, so a later poll is handed a
         working URL rather than an expired one, and no array is uploaded twice.
@@ -6238,11 +6258,13 @@ class EntryDeployment:
         # reading a completed job's outputs off disk exactly once, then
         # holding them in memory. A ``failed`` state already has the
         # error stored via ``_execute_infer``, so nothing to materialise.
-        if job["state"] == "completed" and not job["_result_materialized"]:
-            await self._materialize_infer_result(job)
+        # One poll at a time: two that send the same result could end differently.
+        async with job.setdefault("_handing_over", asyncio.Lock()):
+            if job["state"] == "completed" and not job["_result_materialized"]:
+                await self._materialize_infer_result(job)
 
-        # A result materialised on an earlier poll carries URLs with a finite
-        # lifetime. Hand out fresh ones rather than expired ones.
-        await self._resign_result_urls_if_stale(job)
+            # A result materialised on an earlier poll carries URLs with a finite
+            # lifetime. Hand out fresh ones rather than expired ones.
+            await self._resign_result_urls_if_stale(job)
 
         return self._infer_job_progress(job)
