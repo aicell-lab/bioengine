@@ -886,6 +886,10 @@ Every code in that last group also carries `[feature:ignore_mask]`, and so does 
 
 ### Where Cellpose's starting weights come from
 
+A training reads its starting weights in 32 bits, exactly as they are stored: the published
+ones, those of an earlier training and those of a shared model. Before 0.30.94 they were
+rounded to 16 bits at each start, so results differ slightly from earlier versions.
+
 Before Cellpose looks for `cpsam_v2`, `cpdino` or `cpdino-vitb`, the app puts the file into
 its model folder, from Hugging Face, where Cellpose publishes them. Each file is compared
 with a sha256 in `cellpose_weights.py` before it gets its name. Hugging Face refuses some
