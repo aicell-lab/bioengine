@@ -517,6 +517,13 @@ async def test_SCORING_a_pool_names_the_store_without_the_signature(monkeypatch,
     monkeypatch.setattr(pool, "current_community", lambda i: {"path": "c/v3.pt"})
     cls = entry.EntryApp.func_or_class
     inst, store = object.__new__(cls), _Store()
+    host = HOST if way else pool_links.HYPHA
+    ask = store.get_file
+
+    async def get_file(*args, **kwargs):
+        return (await ask(*args, **kwargs)).replace(HOST, host)
+
+    store.get_file = get_file
 
     class Client:
         async def disconnect(self):
@@ -528,10 +535,14 @@ async def test_SCORING_a_pool_names_the_store_without_the_signature(monkeypatch,
     async def index(am, artifact):
         return {"model_type": "cpsam"}
 
+    used = []
+
     async def refuse(url, **kwargs):
+        used.append("whole")
         raise _refused()
 
     def refuse_pieces(url, **kwargs):
+        used.append("in pieces")
         raise _refused()
 
     monkeypatch.setattr(weights_download, "in_pieces", refuse_pieces)
@@ -547,7 +558,8 @@ async def test_SCORING_a_pool_names_the_store_without_the_signature(monkeypatch,
             diam_mean=30.0,
         )
     assert store.asked == [("get", "c/v3.pt", way or LONG)]
-    assert HOST in str(e.value) and MARKER not in str(e.value)
+    assert host in str(e.value) and MARKER not in str(e.value)
+    assert used == ["whole" if way else "in pieces"]
 
 
 def _no_route(url, path):
