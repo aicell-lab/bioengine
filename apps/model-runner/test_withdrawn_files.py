@@ -25,6 +25,8 @@ class _Zoo:
         draft = request.url.params["stage"] == "true"
         files = self.staged if draft else self.published
         path = request.url.path.removeprefix("/bioimage-io/artifacts/m")
+        # Nobody may have to compress weights for us.
+        assert request.headers["accept-encoding"] == "identity"
         if files is None or (name := path.removeprefix("/files/")) not in ("", *files):
             return httpx.Response(404, json={"detail": "not found"})
         if not path:
@@ -47,7 +49,7 @@ def _cache(home, zoo, monkeypatch):
     monkeypatch.setattr(
         httpx,
         "AsyncClient",
-        lambda **_: client(transport=httpx.MockTransport(zoo)),
+        lambda **how: client(**how, transport=httpx.MockTransport(zoo)),
     )
     return ModelCache(cache_size_in_gb=1, replica_id="a")
 

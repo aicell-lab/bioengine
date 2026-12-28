@@ -20,12 +20,14 @@ doesn't talk to directly.
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
 import random
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from pathlib import Path
 from typing import Dict, List, Optional, Union
@@ -37,8 +39,35 @@ from .package import BioimageioPackage
 
 logger = logging.getLogger("ray.serve")
 
+#: Files are asked for as they are. httpx offers gzip by itself, and the server then
+#: compresses every file on its only core, although weights and images hardly shrink.
+AS_IT_IS = {"Accept-Encoding": "identity"}
+
+# httpx writes the whole address of each request, and those of the store are signed.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 #: How often a request that waits for another one's download looks again.
 DOWNLOAD_POLL_S = 2.0
+
+
+async def public_addresses(url: httpx.URL) -> List[str]:
+    """The numbers behind the name in ``url``. Only https, and only a public
+    address: the description of a model is its author's text, and this process
+    stands inside the server's network."""
+    if url.scheme != "https":
+        raise ValueError("only https addresses are fetched")
+    found = await asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443)
+    numbers = [address[0] for *_, address in found]
+    for number in numbers:
+        ip = ipaddress.ip_address(number.partition("%")[0])
+        if ip.version == 6:
+            if ip in ipaddress.ip_network("64:ff9b::/96"):  # a NAT64 gateway
+                ip = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+            else:
+                ip = ip.ipv4_mapped or ip
+        if not ip.is_global:
+            raise ValueError("this is not a public address")
+    return list(dict.fromkeys(numbers))
 
 
 def is_artifact_absent(response) -> bool:
@@ -130,7 +159,11 @@ class ModelCache:
 
         self.per_file_download_timeout = 180.0
         download_timeout = httpx.Timeout(self.per_file_download_timeout)
-        self.client = httpx.AsyncClient(timeout=download_timeout, follow_redirects=True)
+        self._store_rests_until = 0.0
+        self._pieces = asyncio.Semaphore(self._PIECES_AT_ONCE)
+        self.client = httpx.AsyncClient(
+            timeout=download_timeout, follow_redirects=True, headers=AS_IT_IS
+        )
 
         # A download that has not GROWN for this long is taken for dead. Longer
         # than one silent read may last. An attempt that is silent while it
@@ -258,6 +291,144 @@ class ModelCache:
                 async for chunk in response.aiter_bytes():
                     await f.write(chunk)
         return response
+
+    #: Files from this size on come from the store behind the zoo, in pieces of
+    #: ``_PIECE`` bytes, ``_PIECES_AT_ONCE`` at a time. Measured at KTH with 116 MB:
+    #: 28 s through the zoo's server, 25 s from the store at once, 4 s in pieces.
+    _FROM_THE_STORE = 1_000_000
+    _PIECE = 8 * 1024 * 1024
+    _PIECES_AT_ONCE = 8
+    #: After a failure the store is left alone for so long.
+    _STORE_RESTS_S = 600.0
+
+    #: The store has failed when none of a file's bytes has come for so long.
+    _STORE_SILENT_S = 30.0
+    #: How often a file that waits for its turn shows that it is not given up.
+    _SIGN_OF_LIFE_S = 30.0
+
+    async def _fetch_piece(
+        self,
+        link: httpx.URL,
+        file: int,
+        start: int,
+        end: int,
+        size: int,
+        versions: set,
+        came: List[float],
+        writers: ThreadPoolExecutor,
+    ) -> None:
+        """Write the bytes from ``start`` to ``end`` into ``file`` as they arrive."""
+        ask = self.client.stream(
+            "GET",
+            link,
+            headers={"Range": f"bytes={start}-{end - 1}"},
+            follow_redirects=False,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        async with ask as answer:
+            if not answer.headers.get("content-range", "").endswith(f"/{size}"):
+                raise ValueError(f"answer {answer.status_code} for a piece")
+            versions.add(answer.headers.get("etag"))
+            async for data in answer.aiter_bytes():
+                came[0] = time.monotonic()
+                while data:  # a disk that is nearly full may take only a part
+                    written = await asyncio.get_running_loop().run_in_executor(
+                        writers, os.pwrite, file, data, start
+                    )
+                    start, data = start + written, data[written:]
+        if start != end:
+            raise ValueError("a piece is not whole")
+
+    async def _fetch_from_store(
+        self, url: str, params: Dict[str, str], to_file: Path, size: int
+    ) -> bool:
+        """Fetch a file past the zoo's server. False if it has to come through it."""
+        if monotonic() < self._store_rests_until:
+            return False
+        host = "the store"
+        try:
+            ask = self.client.stream(
+                "GET",
+                url,
+                params={**params, "use_proxy": "false"},
+                follow_redirects=False,
+            )
+            async with ask as answer:
+                if not answer.is_redirect:
+                    return False
+                link = answer.url.join(answer.headers["location"])
+            host = link.host
+            await public_addresses(link)
+            versions, at_work, came = set(), [], [time.monotonic()]
+
+            async def piece(file, start: int) -> None:
+                end = min(start + self._PIECE, size)
+                for attempt in (1, 2, 3):
+                    async with self._pieces:
+                        if monotonic() < self._store_rests_until:
+                            raise ValueError("it failed for another file")
+                        at_work.append(start)
+                        try:
+                            await self._fetch_piece(
+                                link, file, start, end, size, versions, came, writers
+                            )
+                            return
+                        except httpx.TransportError:
+                            if attempt == 3:
+                                raise
+                        finally:
+                            at_work.remove(start)
+                    await asyncio.sleep(attempt)
+
+            async def watch() -> None:
+                # Ends when the store is silent. Other requests take a file that does
+                # not grow for dead: this one shows a sign of life while all places
+                # are taken by other files.
+                shown = time.monotonic()
+                while True:
+                    await asyncio.sleep(1)
+                    now = time.monotonic()
+                    if not at_work:
+                        came[0] = now
+                        if now - shown > self._SIGN_OF_LIFE_S:
+                            shown = now
+                            await asyncio.to_thread(os.utime, to_file)
+                    elif now - came[0] > self._STORE_SILENT_S:
+                        raise ValueError("it is silent")
+
+            file = await asyncio.to_thread(
+                os.open, to_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            )
+            writers = ThreadPoolExecutor(self._PIECES_AT_ONCE)
+            watching = asyncio.ensure_future(watch())
+            pieces = [
+                asyncio.ensure_future(piece(file, start))
+                for start in range(0, size, self._PIECE)
+            ]
+            whole = asyncio.gather(*pieces)
+            try:
+                await asyncio.wait(
+                    {watching, whole}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not whole.done():
+                    await watching  # raises
+                await whole
+            finally:
+                for task in (watching, *pieces):
+                    task.cancel()
+                await asyncio.gather(watching, whole, *pieces, return_exceptions=True)
+                # A piece that was cancelled is over at once, but not its writing.
+                await asyncio.to_thread(writers.shutdown)
+                await asyncio.to_thread(os.close, file)
+            if len(versions) != 1:
+                raise ValueError("the file changed on the way")
+            return True
+        except Exception as e:
+            self._store_rests_until = monotonic() + self._STORE_RESTS_S
+            # Not the error of httpx itself: it may name the signed address.
+            why = str(e) if isinstance(e, ValueError) else type(e).__name__
+            logger.warning(f"⚠️ {host} gave no file ({why}); the zoo's server does.")
+            return False
 
     async def _get_url_with_retry(
         self, url: str, params: Dict[str, str], to_file: Optional[Path] = None
@@ -795,8 +966,14 @@ class ModelCache:
         # Create parent directories if needed
         await asyncio.to_thread(file_path.parent.mkdir, parents=True, exist_ok=True)
 
+        params = {"stage": str(stage).lower()}
+        size = int(file_meta.get("size") or 0)
+        if size >= self._FROM_THE_STORE:
+            if await self._fetch_from_store(file_url, params, file_path, size):
+                return file_meta["name"], file_meta["last_modified"]
+
         response = await self._get_url_with_retry(
-            url=file_url, params={"stage": str(stage).lower()}, to_file=file_path
+            url=file_url, params=params, to_file=file_path
         )
 
         if response.status_code == 404 and stage:
