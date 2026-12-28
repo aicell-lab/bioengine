@@ -914,9 +914,10 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
 - **Before a training whose model is meant for a pool, call `check_pool_links()`.** It tries
   the store from the app and from the replica that trains, in a few seconds, and says which
   way the weights will take and what is in the way.
-- Straight to the store a file goes as one upload. Through the Hypha server it goes in parts
-  of 20 MiB, because its gateway ends a request after about 90 seconds, with a pause of
-  3 seconds after each part, because they pass the one CPU of the server.
+- Straight to the store or from it a file goes in one piece. Through the Hypha server it
+  goes in parts of 20 MiB, both ways, because the server ends a request after 60 to 90
+  seconds, with a pause of 3 seconds after each part, because they pass its one CPU. A file
+  of 1.2 GB so takes at least 3 minutes more, at any speed of the network.
 - It concerns the weights only: contributing, starting a run from a pool, scoring and
   merging. The small index and metadata files always go through the server.
 - The replica that moves a file is the one that tries. An answer holds for ten minutes.

@@ -97,6 +97,7 @@ class _Hypha:
     def __init__(self, direct, server=b"w" * 9):
         self.answers = {"store.example": direct, "hypha.aicell.io": server}
         self.links, self.fetched, self._rdf = [], [], RDF
+        _Hypha.now = self
 
     async def get_service(self, name):
         return self
@@ -114,6 +115,7 @@ class _Hypha:
 
     async def _get_verified(self, url, timeout=None):
         host = url.split("/")[2]
+        assert (timeout is None) == (host == "hypha.aicell.io"), "in pieces, or whole"
         self.fetched.append(host)
         if isinstance(self.answers[host], Exception):
             raise type(self.answers[host])(f"broken at {url}")
@@ -123,6 +125,12 @@ class _Hypha:
 @pytest.fixture
 def store_answers(monkeypatch):
     import pool_links
+    import weights_download
+
+    def in_pieces(url, log):
+        return asyncio.run(_Hypha.now._get_verified(url))
+
+    monkeypatch.setattr(weights_download, "in_pieces", in_pieces)
 
     monkeypatch.setattr(pool_links, "LINKS", pool_links.AUTO)
     monkeypatch.setattr(pool_links, "_ANSWERS", {})

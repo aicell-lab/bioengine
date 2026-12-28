@@ -20,6 +20,7 @@ import os
 import re
 import time
 import traceback
+import urllib.error
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -488,17 +489,35 @@ async def _start_weights(app, session_id: str, init_checkpoint: str) -> bytes:
     if not url.startswith(("http://", "https://")):
         url = await app._get_download_url(url)
     try:
+        if pool_links.way_of(url) == pool_links.SERVER:
+            return await _through_the_server(url)
         response = await app._http_retry("GET", url, timeout=600.0)
         if response.status_code != 200:
             raise FileNotFoundError(
                 f"init_checkpoint download failed ({response.status_code}) for "
                 f"{pool_links.redact(init_checkpoint)}"
             )
+    except urllib.error.HTTPError as e:
+        raise FileNotFoundError(
+            f"init_checkpoint download failed ({e.code}) for "
+            f"{pool_links.redact(init_checkpoint)}"
+        ) from None
     except Exception as e:
         if link is None:
             raise
         raise pool_links.failed(link, e, f"Fetching {init_checkpoint}") from None
     return response.content
+
+
+async def _through_the_server(url: str) -> bytes:
+    """A weights file over a link of the Hypha server, in pieces."""
+    import weights_download
+
+    return await asyncio.to_thread(
+        weights_download.in_pieces,
+        url,
+        log=lambda m: logger.warning(f"⚠️ Weights through the Hypha server: {m}"),
+    )
 
 
 def _trained_from(params: Dict[str, Any]) -> Optional[str]:
@@ -2173,7 +2192,11 @@ class EntryApp:
                 am,
                 model_id,
                 ps["source"],
-                lambda url: self._get_verified(url, timeout=600.0),
+                lambda url: (
+                    _through_the_server(url)
+                    if pool_links.way_of(url) == pool_links.SERVER
+                    else self._get_verified(url, timeout=600.0)
+                ),
             )
             cache_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(_write_file_atomic, weights_path, content)

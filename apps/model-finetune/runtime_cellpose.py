@@ -648,6 +648,12 @@ class CellposeRuntime:
         from urllib.error import HTTPError, URLError
         from urllib.request import urlopen
 
+        if pool_links.way_of(url) == pool_links.SERVER:
+            import weights_download
+
+            return weights_download.in_pieces(
+                url, log=lambda m: logger.warning(f"⚠️ Member download: {m}")
+            )
         for attempt in range(_MEMBER_DOWNLOAD_ATTEMPTS):
             try:
                 with urlopen(url, timeout=600) as resp:
