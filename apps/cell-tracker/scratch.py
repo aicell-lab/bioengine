@@ -26,9 +26,9 @@ class ScratchFull(RuntimeError):
     """The disk has no room; the message is written for the user."""
 
 
-def _is_network(path: str) -> bool:
-    """True when ``path`` lies on a network file system (a file without a name stays
-    visible there, and reading is slower)."""
+def _is_unsuited(path: str) -> bool:
+    """True when ``path`` is not the computer's own disk: a network file system (a file
+    without a name stays visible there, and reading is slower) or memory (tmpfs)."""
     path, best = os.path.realpath(path), ("", "")
     try:
         with open("/proc/mounts") as fh:
@@ -40,7 +40,8 @@ def _is_network(path: str) -> bool:
                         best = (at, kind)
     except OSError:
         return False
-    return best[1].startswith(("nfs", "cifs", "smb", "fuse", "lustre", "ceph", "gpfs"))
+    kinds = ("nfs", "cifs", "smb", "fuse", "lustre", "ceph", "gpfs", "tmpfs", "ramfs")
+    return best[1].startswith(kinds)
 
 
 def folder() -> str:
@@ -50,7 +51,7 @@ def folder() -> str:
     if _dir is None:
         given = os.getenv("CELL_TRACKER_SCRATCH")
         local = [p for p in ("/tmp", "/var/tmp") if os.access(p, os.W_OK | os.X_OK)]
-        local = [p for p in local if not _is_network(p)]
+        local = [p for p in local if not _is_unsuited(p)]
         _dir = given or (local + [tempfile.gettempdir()])[0]
     return _dir
 

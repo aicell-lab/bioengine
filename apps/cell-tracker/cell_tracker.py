@@ -46,17 +46,20 @@ MAX_JOB_BYTES = 3328 * 2**20  # one job: images + 2 uint16 label stacks
 MAX_ACTIVE_TOTAL = 3  # queued or running jobs on this replica
 MAX_UPLOAD_BYTES_PER_USER = 1024 * 2**20  # decoded, one user's open uploads
 # Memory (4096 MiB) holds only what is being worked on:
-#   PARTS_BUDGET, chunks of files still arriving    512 MiB
+#   PARTS_BUDGET, chunks of files still arriving    768 MiB
 #   one file being joined and decoded         256 + 300 MiB
 #   building one results zip (_zip_lock: one), linking one run (_link_lock: one)
 #   interpreter, numpy, laptrack, hypha-rpc        ~800 MiB
-PARTS_BUDGET = 512 * 2**20  # chunks of files still arriving, everybody's
+PARTS_BUDGET = 768 * 2**20  # chunks of files still arriving, everybody's
+PARTS_PER_USER = 256 * 2**20  # the same, one user's
+PARTS_IDLE_S = 600  # a file whose next chunk does not come for so long is dropped
 MAX_FILE_BYTES = 256 * 2**20  # one uploaded file (a stack is sent in chunks)
 MAX_DECODED_BYTES = 300 * 2**20  # one file's frames, decoded in memory at once
 MEM_CACHE_JOBS = 2  # finished jobs cached in memory (least recently used dropped)
 KEEP_JOBS_PER_USER = 20  # finished jobs kept in storage per user
 KEEP_DAYS = 14  # finished jobs older than this are deleted from storage
 HEARTBEAT_S = 30  # a running job refreshes its stored record this often
+OUTAGE_S = 900  # a run waits so long for a server or a Model Runner that is away
 STALE_S = 180  # an unfinished job not refreshed for this long is resumed by any replica
 
 
@@ -161,6 +164,8 @@ class CellTracker:
         # so an upload during the slow load cannot take the same room.
         self._reserved = 0
         self._zip_lock = asyncio.Lock()  # one results zip is built at a time
+        self._svc_lock = asyncio.Lock()  # one reconnection at a time
+        self._runners: Dict[str, Any] = {}  # Model Runner id -> the newest handle
         self._link_lock = asyncio.Lock()  # one run links at a time (memory budget)
         here = Path(__file__).parent
         # reported by ping, so a page can show which service version it talks to: the
@@ -410,10 +415,17 @@ class CellTracker:
             raise ValueError(f"chunk {index} outside 0..{total - 1}")
         old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
         self._check_room(uid, name, len(data) - old)
-        if self._parts_bytes() + len(data) - old > PARTS_BUDGET:
+        self._drop_idle_parts()
+        more = len(data) - old
+        if self._parts_bytes(uid) + more > max(PARTS_PER_USER, MAX_FILE_BYTES):
+            raise ValueError(
+                f"{name}: other files of yours are still arriving in chunks. Send one "
+                "large file after the other."
+            )
+        if self._parts_bytes() + more > PARTS_BUDGET:
             raise ValueError(
                 f"{name}: Cell Tracker is receiving too many large files at once. Try "
-                "again in a minute."
+                "again in a few minutes."
             )
         part = ds["parts"].setdefault(name, {"total": total, "chunks": {}})
         if part["total"] != total:
@@ -422,6 +434,7 @@ class CellTracker:
                 f"chunks said {part['total']}. Start the upload of this file again."
             )
         part["chunks"][index] = bytes(data)
+        part["at"] = time.time()
         size = sum(len(c) for c in part["chunks"].values())
         if size > MAX_FILE_BYTES:
             ds["parts"].pop(name, None)
@@ -444,6 +457,17 @@ class CellTracker:
             **self._dataset_summary(ds, len(added)),
         }
 
+    def _drop_idle_parts(self) -> None:
+        """Forget files that stopped arriving, so a broken upload blocks nobody."""
+        now = time.time()
+        for d in self._datasets.values():
+            for name in [
+                k
+                for k, p in d["parts"].items()
+                if now - p.get("at", now) > PARTS_IDLE_S
+            ]:
+                d["parts"].pop(name)
+
     def _add_file(self, ds, uid: str, name: str, data: bytes) -> List[str]:
         import core
 
@@ -453,23 +477,25 @@ class CellTracker:
                 "several files of consecutive frames, named in order, and upload them "
                 "together: they are one film."
             )
-        limit = min(
-            MAX_DECODED_BYTES,
-            MAX_UPLOAD_BYTES_PER_USER - self._held_bytes(uid),
-            self._room_left(),
-        )
+        mine = MAX_UPLOAD_BYTES_PER_USER - self._held_bytes(uid)
+        limit = min(MAX_DECODED_BYTES, mine, self._room_left())
         # refused from the header, before any pixel is decoded; InputError names the file
-        arr = core.decode_frames(name, data, max_bytes=limit)
+        try:
+            arr = core.decode_frames(name, data, max_bytes=limit)
+        except core.TooLarge as e:
+            if (e.nbytes or limit + 1) > min(mine, self._room_left()):
+                # not this one file: the film or the app is full, and that is another
+                # message with other advice (never returns)
+                self._check_room(uid, name, e.nbytes or limit + 1)
+            raise
         self._check_room(uid, name, arr.nbytes)
-        added = []
-        if arr.ndim == 2:
-            ds["frames"][name] = _to_disk(arr)
-            added.append(name)
-        else:
-            for i in range(arr.shape[0]):
-                ds["frames"][f"{name}#{i:05d}"] = _to_disk(arr[i])
-                added.append(f"{name}#{i:05d}")
-        return added
+        stack = arr.ndim != 2
+        new = {  # all of them or, on a full disk, none
+            f"{name}#{i:05d}" if stack else name: _to_disk(a)
+            for i, a in enumerate(arr if stack else [arr])
+        }
+        ds["frames"].update(new)
+        return list(new)
 
     @staticmethod
     def _dataset_summary(ds, added: int) -> Dict[str, Any]:
@@ -838,18 +864,36 @@ class CellTracker:
         ]
         return sorted(ks, key=lambda k: self._jobs[k].get("_used", 0))
 
+    def _disk_left(self) -> int:
+        """Bytes the disk itself can still take, less what running jobs will write."""
+        import scratch
+
+        coming = sum(
+            int(j.get("mem_bytes") or 0) - sum(im.nbytes for im in j["_images"])
+            for j in self._jobs.values()
+            if j["state"] in ("queued", "running") and "_images" in j
+        )
+        free = scratch.free_bytes() - scratch.KEEP_FREE_BYTES
+        return free - coming - self._reserved
+
+    def _fits(self) -> int:
+        """Bytes that fit now, by DISK_BUDGET and by the disk itself."""
+        return min(DISK_BUDGET - self._mem_total(), self._disk_left())
+
     def _room_left(self) -> int:
         """Bytes that could be made free now, counting droppable cached jobs."""
-        free = sum(int(self._jobs[k].get("mem_bytes") or 0) for k in self._droppable())
-        return DISK_BUDGET - self._mem_total() + free
+        cached = sum(
+            int(self._jobs[k].get("mem_bytes") or 0) for k in self._droppable()
+        )
+        return self._fits() + cached
 
     def _make_room(self, extra: int) -> bool:
-        """Drop cached finished jobs until `extra` more bytes fit in DISK_BUDGET."""
+        """Drop cached finished jobs until `extra` more bytes fit."""
         for k in self._droppable():
-            if self._mem_total() + extra <= DISK_BUDGET:
+            if extra <= self._fits():
                 break
             self._jobs.pop(k, None)
-        return self._mem_total() + extra <= DISK_BUDGET
+        return extra <= self._fits()
 
     def _own_dataset(self, dataset_id: str, uid: str) -> Dict[str, Any]:
         """The caller's dataset. Another user's dataset reads exactly like a missing one."""
@@ -1051,8 +1095,10 @@ class CellTracker:
     ) -> Any:
         import core
 
-        last = None
-        for attempt in range(3):
+        last, attempt, away_since = None, 0, None
+        rid = runner or MODEL_RUNNER_ID
+        while attempt < 3:
+            mr = self._runners.get(rid, mr)  # a newer one, after an outage
             try:
                 return await core.segment_frame(
                     mr,
@@ -1066,10 +1112,30 @@ class CellTracker:
                 raise  # a refused result (host, redirect, inline, size) is not transient
             except Exception as e:  # transient transport/queue failures: retry
                 last = e
-                _log(
-                    f"segment attempt {attempt + 1} failed: {type(e).__name__}: {str(e)[:300]}"
-                )
-                await asyncio.sleep(5 * (attempt + 1))
+                _log(f"segment attempt failed: {type(e).__name__}: {str(e)[:300]}")
+            if core.connection_lost(last):
+                # The server or the Model Runner is being restarted. A film of hours
+                # must not end with it: wait, and ask for the service anew.
+                away_since = away_since or time.time()
+                if time.time() - away_since > OUTAGE_S:
+                    break
+                await asyncio.sleep(15)
+                try:
+                    async with self._svc_lock:
+                        if self._runners.get(rid, mr) is mr:  # not renewed meanwhile
+                            self._runners[rid] = await asyncio.wait_for(
+                                self._svc(rid), 60
+                            )
+                except Exception as e:
+                    _log(f"Model Runner is still away: {type(e).__name__}")
+                continue
+            away_since, attempt = None, attempt + 1
+            await asyncio.sleep(5 * attempt)
+        if away_since:
+            raise RuntimeError(
+                f"Model Runner could not be reached for {OUTAGE_S // 60} minutes. "
+                "Start the run again."
+            )
         raise RuntimeError(
             f"Model Runner failed 3 times: {type(last).__name__}: {last}"
         )
@@ -1100,6 +1166,8 @@ class CellTracker:
             await asyncio.sleep(60)
 
     async def _resume_stale(self) -> None:
+        import scratch
+
         now = time.time()
         for p in await self._store.list_pending():
             job_id, oh = p.get("job_id"), p.get("owner_hash")
@@ -1129,6 +1197,9 @@ class CellTracker:
                 await self._store.put_meta(oh, m)
                 try:
                     images = await self._store.get_inputs(oh, job_id, _to_disk)
+                except scratch.ScratchFull as e:  # a shortage passes: stays pending
+                    _log(f"{job_id} waits for room on the disk: {e}")
+                    return
                 except Exception as e:
                     m.update(
                         state="failed",
@@ -1180,7 +1251,7 @@ class CellTracker:
             imgs = j["_images"]
             n = len(imgs)
             runner = j.get("model_runner") or MODEL_RUNNER_ID
-            mr = await self._svc(runner)
+            mr = self._runners[runner] = await self._svc(runner)
             spec = j.get("model_spec")  # absent on runs from before 1.3.0: curated
             if spec and spec.get("derived") and "output_axes" not in spec:
                 # stored by a version before 1.5.1, resumed by this one

@@ -1287,7 +1287,12 @@ def _to_gray(arr: np.ndarray) -> np.ndarray:
 
 
 class TooLarge(InputError):
-    """The file would decode to more pixels than there is room for."""
+    """The file would decode to more pixels than there is room for. ``nbytes``: how
+    many, where the file says so."""
+
+    def __init__(self, text: str, nbytes: Optional[int] = None):
+        super().__init__(text)
+        self.nbytes = nbytes
 
 
 def _check_size(name: str, shape, dtype, max_bytes: Optional[int]) -> None:
@@ -1305,7 +1310,8 @@ def _check_size(name: str, shape, dtype, max_bytes: Optional[int]) -> None:
             f"{name} decodes to {n / 2**20:.0f} MB of pixels; at most "
             f"{max(0, max_bytes) / 2**20:.0f} MB fits right now. Split it "
             "into several files of consecutive frames, named in order, and upload them "
-            "together, or start a run with what is already uploaded."
+            "together, or start a run with what is already uploaded.",
+            nbytes=n,
         )
 
 
@@ -1554,6 +1560,31 @@ async def _upload_large(
             ) from e
         out[name] = slot["file_path"]
     return out
+
+
+# What a lost connection looks like; it comes as different types, also from the far side.
+_AWAY = (
+    "failed to send the request",
+    "websocket",
+    "connection closed",
+    "connection lost",
+    "connection is closed",
+    "not connected",
+    "service not found",
+    "client not found",
+    "client disconnected",
+    "http 502",
+    "http 503",
+    "error 502",
+    "error 503",
+)
+
+
+def connection_lost(e: BaseException) -> bool:
+    """True when the server or the service at its other end is away, not when a call
+    was answered with an error."""
+    text = str(e).lower()
+    return isinstance(e, ConnectionError) or any(k in text for k in _AWAY)
 
 
 def _next_look(waited: float) -> float:

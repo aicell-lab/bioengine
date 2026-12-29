@@ -973,7 +973,7 @@ def test_a_stored_run_being_opened_keeps_its_room_from_an_upload(
     need = _stored_job(t, "user-a", jid, n=4, side=256, state="completed")
     monkeypatch.setattr(ct_module, "DISK_BUDGET", need + 2**19)  # room for 0.5 MiB
     err = _upload_during(t, lambda: t._done(jid, "user-a"))
-    assert isinstance(err, core.TooLarge)  # the upload saw the reserved room
+    assert "holding too much data" in str(err)  # the upload saw the reserved room
     assert "_masks" in t._jobs[jid]  # and the run did open
     assert t._mem_total() <= ct_module.DISK_BUDGET
     assert t._reserved == 0
@@ -991,7 +991,7 @@ def test_a_run_being_resumed_keeps_its_room_from_an_upload(ct_module, monkeypatc
     need = _stored_job(t, "user-a", jid, n=4, side=256, state="running")
     monkeypatch.setattr(ct_module, "DISK_BUDGET", need + 2**19)
     err = _upload_during(t, t._resume_stale)
-    assert isinstance(err, core.TooLarge)
+    assert "holding too much data" in str(err)
     assert "_images" in t._jobs[jid]
     assert t._mem_total() <= ct_module.DISK_BUDGET
     assert t._reserved == 0
@@ -3480,7 +3480,7 @@ def test_the_computers_own_disk_comes_before_shared_storage(monkeypatch, tmp_pat
     import scratch
 
     monkeypatch.setattr(scratch, "_dir", None)
-    monkeypatch.setattr(scratch, "_is_network", lambda p: p == "/tmp")
+    monkeypatch.setattr(scratch, "_is_unsuited", lambda p: p == "/tmp")
     monkeypatch.delenv("CELL_TRACKER_SCRATCH", raising=False)
     assert scratch.folder() == "/var/tmp"
     monkeypatch.setattr(scratch, "_dir", None)
@@ -3567,3 +3567,184 @@ def test_crowded_cells_whose_steps_are_not_clear_do_not_count():
     near = _walk(4.0, 60, gap=9.0)  # the second neighbour is not twice as far
     h = core.suggest_link_distance(near)
     assert h["steps"] == 7 * 6  # only those at the edge, which have none behind them
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["one file a frame", "stack"])
+def test_a_film_above_the_limit_is_told_the_limit_and_its_size(
+    ct_module, monkeypatch, compressed
+):
+    monkeypatch.setattr(ct_module, "MAX_UPLOAD_BYTES_PER_USER", 4 * 2**20)
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    one = _tif(np.zeros((1024, 768), np.uint16))  # 1.5 MB
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        for i in range(2):
+            await t.add_frames(ds, [{"name": f"t{i}.tif", "data": one}], context=c)
+        stack = np.zeros((3, 1024, 768), np.uint16)
+        how = {"compression": "zlib", "metadata": {"axes": "TYX"}}
+        last = _tif(stack, **how) if compressed else one
+        await t.add_frames(ds, [{"name": "t2.tif", "data": last}], context=c)
+
+    with pytest.raises(ValueError) as e:
+        run(go())
+    text = str(e.value)
+    assert "takes 4 MB" in text and "shorter parts" in text
+    assert ("make it 8 MB" if compressed else "make it 4 MB") in text
+    assert "Split it into several files" not in text
+
+
+def test_uploads_that_broke_off_block_nobody(ct_module, monkeypatch):
+    monkeypatch.setattr(ct_module, "PARTS_BUDGET", 1000)
+    monkeypatch.setattr(ct_module, "PARTS_PER_USER", 700)
+    monkeypatch.setattr(ct_module, "MAX_FILE_BYTES", 700)
+    t = ct_module.CellTracker()
+
+    async def chunk(who, name, size):
+        c = _ctx(who)
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        await t.add_file_chunk(
+            ds, name=name, index=0, total=2, data=b"x" * size, context=c
+        )
+
+    run(chunk("user-a", "a.tif", 600))
+    with pytest.raises(ValueError, match="other files of yours are still arriving"):
+        run(chunk("user-a", "a2.tif", 200))  # one user cannot take it all
+    run(chunk("user-b", "b.tif", 300))
+    with pytest.raises(ValueError, match="too many large files at once"):
+        run(chunk("user-c", "c.tif", 300))
+    for d in t._datasets.values():
+        for p in d["parts"].values():
+            p["at"] -= ct_module.PARTS_IDLE_S + 1
+    run(chunk("user-c", "c.tif", 600))
+    assert t._parts_bytes() == 600
+
+
+def test_a_run_that_the_disk_cannot_hold_is_refused_at_the_start(
+    ct_module, monkeypatch
+):
+    import scratch
+
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    t._hypha = FakeHypha()
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        img = _tif(np.ones((500, 500), np.uint8))
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        room = scratch.KEEP_FREE_BYTES + 900_000  # its two masks need 1 MB
+        monkeypatch.setattr(scratch, "free_bytes", lambda: room)
+        await t.start_tracking(
+            ds,
+            model_id="passionate-bug",
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            context=c,
+        )
+
+    with pytest.raises(RuntimeError, match="try again in a few minutes"):
+        run(go())
+    assert not t._jobs
+
+
+def test_a_run_waits_for_room_on_the_disk_instead_of_failing(ct_module, monkeypatch):
+    import scratch
+
+    t, jid = ct_module.CellTracker(), "job-aaaaaaaaaaaa"
+    t._store = store.JobStore(MemBackend(), root="r")
+    _stored_job(t, "user-a", jid, n=4, side=64, state="running")
+    oh = store.owner_hash("user-a")
+    monkeypatch.setattr(scratch, "free_bytes", lambda: 0)
+    run(t._resume_stale())
+    full = scratch.ScratchFull("no room")
+
+    def put(a):  # the room was there at the check and gone at the write
+        raise full
+
+    monkeypatch.setattr(scratch, "free_bytes", lambda: 10**12)
+    monkeypatch.setattr(ct_module, "_to_disk", put)
+    run(t._resume_stale())
+    assert jid not in t._jobs and t._reserved == 0
+    assert run(t._store.get_meta(oh, jid))["state"] == "running"
+    assert [p["job_id"] for p in run(t._store.list_pending())] == [jid]
+
+
+def test_a_stack_is_added_whole_or_not_at_all(ct_module, monkeypatch):
+    import scratch
+
+    t, c, n = ct_module.CellTracker(), _ctx("user-a"), []
+
+    def put(a):
+        n.append(1)
+        if len(n) == 3:
+            raise scratch.ScratchFull("no room")
+        return a
+
+    monkeypatch.setattr(ct_module, "_to_disk", put)
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        film = _tif(np.ones((5, 40, 40), np.uint16), metadata={"axes": "TYX"})
+        try:
+            await t.add_frames(ds, [{"name": "a.tif", "data": film}], context=c)
+        finally:
+            assert t._datasets[ds]["frames"] == {}
+
+    with pytest.raises(RuntimeError, match="no room"):
+        run(go())
+
+
+# ------------------------------------------------- a server that is away for a moment
+def _outage(ct_module, monkeypatch, back_after, error):
+    clock, asked = [0.0], []
+
+    async def sleep(s):
+        clock[0] += s
+
+    async def segment(mr, *a, **k):
+        asked.append(mr)
+        if clock[0] < back_after:
+            raise error
+        return "mask"
+
+    t = ct_module.CellTracker()
+
+    async def svc(sid):
+        return f"handle {len(asked)}"
+
+    t._svc = svc
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(core, "segment_frame", segment)
+    return t, asked, lambda: run(t._segment_frame("old", "m", np.ones((4, 4))))
+
+
+LOST = Exception("Failed to send the request when calling method (x), error: WebSocket")
+
+
+def test_a_run_waits_out_a_restart_of_the_server(ct_module, monkeypatch):
+    t, asked, go = _outage(ct_module, monkeypatch, 300, LOST)
+    assert go() == "mask"
+    assert asked[0] == "old" and asked[-1] != "old"  # with a new handle
+    n = len(asked)
+    assert go() == "mask" and asked[n:] == [asked[n - 1]]  # the next frame has it too
+    t, asked, go = _outage(ct_module, monkeypatch, 5000, LOST)
+    with pytest.raises(RuntimeError, match="could not be reached for 15 minutes"):
+        go()
+
+
+def test_an_error_of_the_model_still_ends_after_three_times(ct_module, monkeypatch):
+    t, asked, go = _outage(ct_module, monkeypatch, 5000, RuntimeError("bad input"))
+    with pytest.raises(RuntimeError, match="failed 3 times: RuntimeError: bad input"):
+        go()
+    assert len(asked) == 3
+    for e, away in (
+        (ConnectionResetError("x"), True),
+        (Exception("KeyError: 'Service not found: a/b@*'"), True),
+        (Exception("CUDA out of memory"), False),
+        (TimeoutError("m: no result after 1800s"), False),
+    ):
+        assert core.connection_lost(e) is away
