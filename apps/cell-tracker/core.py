@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import io
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -744,6 +744,48 @@ def division_limits(masks: List[np.ndarray]) -> Dict[str, float]:
     }
 
 
+def suggest_link_distance(cells: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """A link distance read from the cells themselves, or None when nothing can be said.
+
+    A step is the way from a cell to its nearest neighbour in the next frame, counted
+    only when each is the other's nearest and the second nearest is at least twice as
+    far. The suggestion is three times the 95 % step, or 1.5 cell diameters when that is
+    more (daughters appear about a cell length from the mother), to the nearest 5 px,
+    within 10 to 100. Tried on the reference tracks of seven kinds of movies (HeLa
+    nuclei, three bacteria, three cell lines): it lies within one step of the best of
+    15, 25, 40 and 60 px on each.
+    """
+    from scipy.spatial import cKDTree
+
+    by_frame: Dict[int, List[Tuple[float, float]]] = {}
+    for c in cells:
+        by_frame.setdefault(int(c["frame"]), []).append(
+            (float(c["centroid_y"]), float(c["centroid_x"]))
+        )
+    steps: List[float] = []
+    for t in sorted(by_frame):
+        if t + 1 not in by_frame:
+            continue
+        a, b = np.array(by_frame[t]), np.array(by_frame[t + 1])
+        d, k = cKDTree(b).query(a, k=2)  # one cell only: the second is at infinity
+        _, back = cKDTree(a).query(b, k=1)
+        near = np.minimum(k[:, 0], len(b) - 1)
+        clear = (back[near] == np.arange(len(a))) & (d[:, 0] < 0.5 * d[:, 1])
+        steps += d[clear, 0].tolist()
+    if len(steps) < 20:
+        return None
+    step = float(np.quantile(steps, 0.95))
+    area = np.median([float(c["area"]) for c in cells])
+    diameter = float(2 * np.sqrt(area / np.pi))
+    px = 5 * round(max(3 * step, 1.5 * diameter) / 5)
+    return {
+        "px": int(min(100, max(10, px))),
+        "step_95_px": round(step, 1),
+        "cell_diameter_px": round(diameter, 1),
+        "steps": len(steps),
+    }
+
+
 def filter_divisions(
     spots: List[Dict[str, Any]],
     edges: List[Dict[str, Any]],
@@ -1245,7 +1287,12 @@ def _to_gray(arr: np.ndarray) -> np.ndarray:
 
 
 class TooLarge(InputError):
-    """The file would decode to more pixels than there is room for."""
+    """The file would decode to more pixels than there is room for. ``nbytes``: how
+    many, where the file says so."""
+
+    def __init__(self, text: str, nbytes: Optional[int] = None):
+        super().__init__(text)
+        self.nbytes = nbytes
 
 
 def _check_size(name: str, shape, dtype, max_bytes: Optional[int]) -> None:
@@ -1261,8 +1308,10 @@ def _check_size(name: str, shape, dtype, max_bytes: Optional[int]) -> None:
     if n > max_bytes:
         raise TooLarge(
             f"{name} decodes to {n / 2**20:.0f} MB of pixels; at most "
-            f"{max(0, max_bytes) / 2**20:.0f} MB fits right now. Upload a shorter "
-            "time-lapse, or start a run with what is already uploaded."
+            f"{max(0, max_bytes) / 2**20:.0f} MB fits right now. Split it "
+            "into several files of consecutive frames, named in order, and upload them "
+            "together, or start a run with what is already uploaded.",
+            nbytes=n,
         )
 
 
@@ -1513,6 +1562,58 @@ async def _upload_large(
     return out
 
 
+# What a lost connection looks like; it comes as different types, also from the far side.
+_AWAY = (
+    "failed to send the request",
+    "method call timed out",
+    "no answer in time",  # _upload_large
+    "websocket",
+    "connection closed",
+    "connection lost",
+    "connection is closed",
+    "not connected",
+    "service not found",
+    "client not found",
+    "client disconnected",
+    "http 502",
+    "http 503",
+    "error 502",
+    "error 503",
+)
+
+
+def connection_lost(e: BaseException) -> bool:
+    """True when the server or the service at its other end is away, not when a call
+    was answered with an error."""
+    text = str(e).lower()
+    if isinstance(e, TimeoutError) and not text:
+        return True  # one of the short calls hung; a slow model has a text of its own
+    return isinstance(e, ConnectionError) or any(k in text for k in _AWAY)
+
+
+def answered(e: BaseException) -> bool:
+    """True when the server itself answered: the connection to it is well, only the
+    service that was asked for is not there or not allowed."""
+    text = str(e).lower()
+    return any(
+        k in text
+        for k in (
+            "service not found",
+            "client not found",
+            "not connected",
+            "client disconnected",
+            "permission",
+            "not authorized",
+        )
+    )
+
+
+def _next_look(waited: float) -> float:
+    """Seconds until the next question for a result. A warm model has a frame ready after
+    about 3 s, so the first questions come every second; a cold start takes minutes."""
+    return 1.0 if waited < 10 else 2.0 if waited < 40 else 5.0
+
+
 async def _infer_once(
     mr,
     model_id: str,
@@ -1525,10 +1626,9 @@ async def _infer_once(
 
     sent = await _upload_large(mr, inputs, allowed_host)
     rid = await mr.infer(model_id=model_id, inputs=sent, return_download_url=True)
-    t0, delay = time.time(), 2
+    t0 = time.time()
     while True:
-        await asyncio.sleep(delay)
-        delay = min(10, delay * 2)
+        await asyncio.sleep(_next_look(time.time() - t0))
         st = await asyncio.wait_for(mr.get_infer_status(request_id=rid), 60)
         if st.get("completed_at") is not None or st["state"] in (
             "completed",
@@ -1614,6 +1714,7 @@ def ctc_export(
     masks: List[np.ndarray],
     seg_of: Dict[Tuple[int, int], int],
     seg_parent: Dict[int, int],
+    keep: Callable = lambda a: a,
 ) -> Tuple[List[np.ndarray], str, Dict[Tuple[int, int], int]]:
     """Cell Tracking Challenge result from per-object segment ids.
 
@@ -1622,7 +1723,8 @@ def ctc_export(
     (gap closing) is split at each gap, the later piece taking the earlier one as
     parent, which is how the CTC format encodes a gap. Objects with no segment
     become single-frame tracks. Returns (relabelled masks, res_track.txt text,
-    {(frame, label): CTC label}).
+    {(frame, label): CTC label}). ``keep`` is applied to each relabelled mask as it is
+    made (e.g. scratch.put).
     """
     frames_of: Dict[int, List[int]] = {}
     nxt = max([s for s in seg_of.values()] + list(seg_parent) + [0]) + 1
@@ -1674,6 +1776,6 @@ def ctc_export(
             L = ctc_id[(seg_of[(t, int(lab))], t)]
             lut[lab] = L
             label_map[(t, int(lab))] = L
-        out.append(lut[m])
+        out.append(keep(lut[m]))
     text = "".join(f"{L} {b} {e} {p or 0}\n" for L, (b, e, p) in sorted(rows.items()))
     return out, text, label_map

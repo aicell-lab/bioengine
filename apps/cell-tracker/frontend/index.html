@@ -87,7 +87,7 @@
 <header>
   <div>
     <h1>Cell Tracker</h1>
-    <div class="sub">Segment with a BioImage Model Zoo model, then link the cells over time with TrackMate's tracking algorithms.<br><span id="versions">page 1.5.3</span></div>
+    <div class="sub">Segment with a BioImage Model Zoo model, then link the cells over time with TrackMate's tracking algorithms.<br><span id="versions">page 1.6.0</span></div>
   </div>
   <div class="spacer"></div>
   <div id="statusLine"><span class="dot" id="statusDot"></span><span id="status">Starting…</span></div>
@@ -103,7 +103,7 @@
       <input type="file" id="fileInput" multiple accept=".tif,.tiff,.png,.npy" hidden />
       <div id="drop" tabindex="0" role="button" aria-label="Choose time-lapse frames">
         <strong>Choose frames</strong> or drop them here<br/>
-        <span class="hint">A 2D time-lapse: one 2D file per frame (t000.tif, t001.tif, …) or one (T,Y,X) TIFF stack, single channel. Frames are ordered by file name. Z-stacks and multichannel images are refused. Up to 256 MB per file.</span>
+        <span class="hint">A 2D time-lapse: one 2D file per frame (t000.tif, t001.tif, …) or one (T,Y,X) TIFF stack, single channel. Frames are ordered by file name. Z-stacks and multichannel images are refused. Up to 256 MB per file and about 1 GB per film: send a longer stack as several files.</span>
       </div>
       <div id="fileSummary" class="hint"></div>
       <div class="row">
@@ -179,6 +179,7 @@
       <div style="display:flex;align-items:center;gap:1rem;margin-bottom:.7rem"><h2 style="margin:0">Dataset statistics</h2>
         <label id="unitRow" hidden style="font-size:.82rem;color:var(--fg-dim);display:flex;gap:.4rem;align-items:center">Units <select id="unitSel" style="width:auto"></select></label></div>
       <div class="stats" id="statsTiles"></div>
+      <div id="linkHint" class="empty" hidden><span id="linkHintText"></span> <button id="linkHintBtn"></button></div>
       <div class="charts">
         <div class="chart"><h3>Cells per frame</h3><div id="cpfChart"></div></div>
         <div class="chart"><h3>Divisions per frame <span class="muted unchecked" style="font-weight:400">detected, not checked</span></h3><div id="divChart"></div><div id="divNote" class="empty" hidden></div></div>
@@ -261,7 +262,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 let server = null, svc = null;
-const PAGE_VERSION = "1.5.3"; // equals manifest.yaml version (tested)
+const PAGE_VERSION = "1.6.0"; // equals manifest.yaml version (tested)
 let anyZoo = false;           // the service takes any zoo model and a Model Runner service id (1.3.0+)
 let files = [];               // File objects, sorted by name
 let job = null;               // current completed job record
@@ -429,7 +430,7 @@ $("runBtn").onclick = async () => {
   running = true; refreshRun(); hideRunSettingsNote();
   try {
     const big = files.find(f => f.size > MAX_FILE_BYTES);
-    if (big) throw new Error(`ValueError: ${big.name} is ${(big.size / 2 ** 20).toFixed(0)} MB; the limit is ${(MAX_FILE_BYTES / 2 ** 20).toFixed(0)} MB per file. Split it into shorter time-lapses.`);
+    if (big) throw new Error(`ValueError: ${big.name} is ${(big.size / 2 ** 20).toFixed(0)} MB; the limit is ${(MAX_FILE_BYTES / 2 ** 20).toFixed(0)} MB per file. Split it into several files of consecutive frames, named in order, and choose them together: they are one film.`);
     setStatus("busy", "Uploading frames…");
     $("uploadProg").hidden = false; $("uploadLbl").textContent = "Uploading";
     // storage keeps the 20 newest finished runs; none goes without the user's yes, asked before the upload
@@ -460,6 +461,7 @@ $("runBtn").onclick = async () => {
           sent += data.length;
           if (r && r.n_frames != null) nFrames = r.n_frames;
           progress(`${f.name}: ${(sent / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
+          if (c === n - 1 && !(r && r.n_frames != null)) throw new Error(`ValueError: ${f.name} did not arrive whole. Run again: the film is uploaded anew.`);
         }
         i++;
         continue;
@@ -568,6 +570,15 @@ const SETTING_IDS = ["modelSel", "otherModel", "runnerSvc", "trackerSel", "linkD
 function hideRunSettingsNote() { $("runSettingsNote").hidden = true; }
 for (const id of SETTING_IDS) for (const ev of ["input", "change"]) $(id).addEventListener(ev, hideRunSettingsNote);
 // what the division search took out; runs from before 1.5.2 carry a minimum distance between the daughters instead
+// The link distance the cells of this run suggest, and how it came about. Used only on a click.
+function showLinkHint(job) {
+  const h = job.suggested_link_distance, used = (job.params || {}).max_link_distance;
+  $("linkHint").hidden = !h || used == null || Math.abs(h.px - used) < 5;
+  if ($("linkHint").hidden) return;
+  $("linkHintText").textContent = `This run linked cells up to ${fmtNum(used)} px apart; ${h.px} px may suit this film better. 95 % of the clear steps from one frame to the next are at most ${h.step_95_px} px and a cell is ${h.cell_diameter_px} px wide; the suggestion is three times the step or one and a half cells, whichever is more. A larger distance finds more links and divisions of fast cells, and also more false ones.`;
+  $("linkHintBtn").textContent = `Use ${h.px} px for the next run`;
+  $("linkHintBtn").onclick = () => { $("linkDist").value = h.px; $("linkDist").dispatchEvent(new Event("change")); $("linkHintBtn").textContent = `Set to ${h.px} px`; };
+}
 function divisionRule(ds) {
   return ds.sister_min_distance_px != null
     ? `, sisters at least ${ds.sister_min_distance_px.toFixed(1)} px apart`
@@ -626,6 +637,7 @@ async function openJob(jobId) {
   const ds = job.division_search;
   $("divNote").hidden = !ds;
   if (ds) $("divNote").textContent = `Division search: cell diameter ${ds.cell_diameter_px.toFixed(1)} px; daughters within ${ds.division_radius_px.toFixed(1)} px of the mother${divisionRule(ds)}; ${ds.divisions_cut} of ${ds.divisions_found} divisions found by the tracker were taken out.`;
+  showLinkHint(job);
   $("welcome").hidden = true; $("resultsCard").hidden = false; $("viewerCard").hidden = false;
   $("slider").max = n - 1; $("slider").value = 0; cur = 0;
   setupMeasures(c.columns);

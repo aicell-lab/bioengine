@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -78,20 +79,23 @@ def _purge_stale_source_modules(source_root: str) -> None:
     importlib.invalidate_caches()
 
 
-def hash_source_tree(source: Path) -> str:
+def hash_source_tree(source: Path, names: Optional[Dict[str, str]] = None) -> str:
     """Content hash of a materialised app source tree (bytecode caches excluded).
 
     A version string can't distinguish same-version-different-content; this can.
     The submit task bakes it onto each user class as ``code_hash`` so a running
     replica reports the code it actually loaded, and the introspect task returns
     it so the worker can tell a real content change from an unchanged redeploy.
-    Both must hash the same way for those two values to be comparable.
+    Both must hash the same way for those two values to be comparable. Of the files in
+    ``names`` only, if given: an app may add some of its own.
     """
     import hashlib
 
     hasher = hashlib.md5()
     for path in sorted(source.rglob("*")):
         if path.is_file() and "__pycache__" not in path.parts:
+            if names and path.relative_to(source).as_posix() not in names:
+                continue
             hasher.update(path.relative_to(source).as_posix().encode())
             hasher.update(path.read_bytes())
     return hasher.hexdigest()[:16]
@@ -171,7 +175,13 @@ def introspect_app_in_ray_task(
     import os
     from pathlib import Path
 
-    from bioengine._app.replica_init import _ensure_source
+    from bioengine._app.replica_init import (
+        _DEPLOYED_FILES,
+        _ensure_source,
+        _files_of,
+        source_digest,
+        source_files,
+    )
 
     # Apply env_vars from runtime_env onto the process so _ensure_source
     # reads the same keys as the eventual replicas. Overwrite (not
@@ -190,7 +200,13 @@ def introspect_app_in_ray_task(
         )
 
     logger = logging.getLogger("ray.serve")
-    source = _ensure_source(app_dir, version, logger)
+    # A restarting worker knows the files of an app that runs already in the version of its
+    # start list. It keeps them, so a change of the published ones is not taken.
+    expected = env_vars.get("BIOENGINE_SOURCE_DIGEST")
+    source = _ensure_source(app_dir, version, logger, copy_will_do=bool(expected))
+    # The replicas start only with exactly these files, see ``_sync_source_from_hypha``.
+    files = (expected and _files_of(app_dir, expected)) or source_files(source)
+    (app_dir / _DEPLOYED_FILES).write_text(json.dumps(files))
 
     src_str = str(source)
     if src_str not in sys.path:
@@ -203,7 +219,11 @@ def introspect_app_in_ray_task(
     # content change from a version string that stayed the same (a re-staged
     # version, or a redeploy at "latest"). The spec alone can't: a changed
     # method body leaves qualnames and schemas identical.
-    return {"spec": spec, "source_signature": hash_source_tree(source)}
+    return {
+        "spec": spec,
+        "source_signature": hash_source_tree(source, files),
+        "source_digest": source_digest(files),
+    }
 
 
 def _walk(
@@ -547,7 +567,11 @@ def build_and_run_application(
     from ray import cloudpickle as ray_cloudpickle
     from ray import serve
 
-    from bioengine._app.replica_init import _ensure_source
+    from bioengine._app.replica_init import (
+        TASK_SYNCS_ITSELF,
+        _ensure_source,
+        _files_of,
+    )
     from bioengine.apps.proxy_deployment import ProxyDeployment
 
     # Re-apply env_vars from the task's runtime_env so the source loader
@@ -562,21 +586,36 @@ def build_and_run_application(
     # line. Deliberately added after the loop above: this build task imports
     # the user module but is not itself a replica, and claiming otherwise
     # would be a lie the accessor believes.
-    replica_env_vars = {**replica_env_vars, "BIOENGINE_REPLICA": "1"}
+    #
+    # Ray hands the variables of this task on to the replicas. They have to fetch and
+    # compare their source at the start of their process, so that one is emptied.
+    replica_env_vars = {
+        **replica_env_vars,
+        "BIOENGINE_REPLICA": "1",
+        TASK_SYNCS_ITSELF: "",
+    }
 
     head_app_dir = Path(replica_env_vars["BIOENGINE_APP_DIR"])
     head_version = replica_env_vars.get("BIOENGINE_ARTIFACT_VERSION") or spec.get(
         "version", ""
     )
+    # A repair may use the copy of the deployment. After a ``deploy_app`` the first look
+    # has just fetched the files, so the copy is what was published then.
     head_source = _ensure_source(
-        head_app_dir, head_version, logging.getLogger("ray.serve")
+        head_app_dir,
+        head_version,
+        logging.getLogger("ray.serve"),
+        copy_will_do="BIOENGINE_SOURCE_DIGEST" in replica_env_vars,
     )
     src_str = str(head_source)
     if src_str not in sys.path:
         sys.path.insert(0, src_str)
     _purge_stale_source_modules(src_str)
 
-    source_hash = hash_source_tree(head_source)
+    digest = replica_env_vars.get("BIOENGINE_SOURCE_DIGEST")
+    source_hash = hash_source_tree(
+        head_source, _files_of(head_app_dir, digest) if digest else None
+    )
     head_artifact_id = replica_env_vars.get("BIOENGINE_ARTIFACT_ID")
 
     handles: Dict[str, Any] = {}

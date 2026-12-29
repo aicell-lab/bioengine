@@ -6,6 +6,7 @@ model, and the choice is the real one of the entry, through its own methods.
 
 import asyncio
 import json
+import threading
 import time
 
 import pytest
@@ -223,7 +224,7 @@ def test_a_test_counts_like_an_inference(tmp_path):
         await test
 
     asyncio.run(go())
-    assert [method for method, _ in e.sent] == ["test", "predict_from_disk"]
+    assert sorted(method for method, _ in e.sent) == ["predict_from_disk", "test"]
     assert {part for _, part in e.sent} == {"x", "y"}
     assert e._calls.open("x") == e._calls.open("y") == 0
 
@@ -530,16 +531,64 @@ def test_the_replica_says_what_it_has_and_which_call_is_there(replica, tmp_path)
     assert json.loads((folder / "state.json").read_text())["part"] == "x"
 
 
+def test_the_replica_says_which_environment_is_loaded(replica, tmp_path):
+    """The entry must not remove it. After the model it is free again."""
+    replica._ensure_alt_venv = lambda name: "/python"
+
+    async def go():
+        await replica.infer("r1", "sheep")
+        rdf = str(tmp_path / "models" / "sheep" / "rdf.yaml")
+        (tmp_path / _RUNTIME._INFERENCE_DIR_NAME / "r2" / "input").mkdir(parents=True)
+        await replica.predict_from_disk("r2", rdf, python_env="own:abc")
+        assert replica.board.read()["x"]["python_env"] == "own:abc"
+        await replica.infer("r3", "sheep")
+
+    asyncio.run(go())
+    assert replica.board.read()["x"]["python_env"] is None
+
+
+def test_an_environment_is_in_use_from_the_start_of_the_load(replica, tmp_path):
+    """A load can take minutes, and a cancelled request no longer protects it."""
+    replica._ensure_alt_venv = lambda name: "/python"
+    load, seen = replica._spawn_warm, []
+
+    def spawn(*args):
+        seen.append(replica.board.read()["x"]["python_env"])
+        load(*args)
+
+    replica._spawn_warm = spawn
+
+    async def go():
+        await replica.infer("r1", "sheep")
+        rdf = str(tmp_path / "models" / "sheep" / "rdf.yaml")
+        (tmp_path / _RUNTIME._INFERENCE_DIR_NAME / "r2" / "input").mkdir(parents=True)
+        await replica.predict_from_disk("r2", rdf, python_env="own:abc")
+
+    asyncio.run(go())
+    assert seen == [None, "own:abc"]
+
+
 def test_the_replica_runs_the_waiting_calls_of_its_model_first(replica):
+    """The first load ends only when all the others wait, however slow this machine is."""
+    load, all_wait = replica._spawn_warm, threading.Event()
+
+    def spawn(*args):
+        assert all_wait.wait(30)
+        load(*args)
+
+    replica._spawn_warm = spawn
+    replica._gpu_lock = turns = parts.Turns(30, 0)
+
     async def go():
         calls = []
         for i, model in enumerate(["a", "b", "a", "b", "a"]):
             calls.append(asyncio.ensure_future(replica.infer(f"r{i}", model)))
-            await asyncio.sleep(0.005)
+            while not turns.locked() or len(turns._waiting) < i:
+                await asyncio.sleep(0.001)
+        all_wait.set()
         await asyncio.gather(*calls)
 
-    replica._gpu_lock = parts.Turns(30, 0)
-    asyncio.run(go())
+    asyncio.run(asyncio.wait_for(go(), 60))
     assert replica.loads == ["a", "b"]
 
 

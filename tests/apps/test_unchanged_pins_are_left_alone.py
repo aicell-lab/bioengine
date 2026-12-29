@@ -525,6 +525,24 @@ async def test_a_deployment_that_somebody_asks_for_is_never_skipped():
     assert await _start(_worker(), at_worker_start=False) == 1
 
 
+@pytest.mark.parametrize(
+    "running, at_worker_start, kept",
+    [
+        ({"source_digest": "d"}, True, "d"),
+        # Also under a new worker, which deploys the app again.
+        ({"source_digest": "d", "framework_id": "of the last worker"}, True, "d"),
+        ({"source_digest": "d"}, False, None),  # Somebody asks for it.
+        ({"source_digest": "d", "version": "0.0.1"}, True, None),
+        ({}, True, None),  # Deployed by an older worker.
+    ],
+    ids=["same", "new worker", "deploy_app", "other version", "not known"],
+)
+async def test_a_restart_builds_from_the_files_that_run(running, at_worker_start, kept):
+    harness = _worker(running=running)
+    await _start(harness, at_worker_start)
+    assert harness.m.built_with["source_digest"] == kept
+
+
 async def test_nor_is_one_that_is_asked_for_while_a_pin_is_tried_again():
     """The service of the worker is there by then."""
     harness = _worker()

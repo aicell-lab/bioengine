@@ -44,6 +44,11 @@ def _setup_replica(instance: Any) -> None:
     """
     os.environ["BIOENGINE_REPLICA"] = "1"
 
+    from bioengine._app import replica_init
+
+    if replica_init.REFUSED:
+        raise replica_init.SourceChangedError(str(replica_init.REFUSED))
+
     logger = logging.getLogger("ray.serve")
     if os.environ.get("BIOENGINE_DEBUG") == "1":
         logger.setLevel(logging.DEBUG)
@@ -77,12 +82,15 @@ def _baked_identity(cls: type) -> Dict[str, Optional[str]]:
     detect and force a real restart. Falls back to the env var only if the build
     didn't bake the identity.
     """
+    from bioengine._app import replica_init
+
     return {
         "artifact_id": getattr(cls, "_bioengine_baked_artifact_id", None)
         or os.environ.get("BIOENGINE_ARTIFACT_ID"),
         "version": getattr(cls, "_bioengine_baked_version", None)
         or os.environ.get("BIOENGINE_ARTIFACT_VERSION"),
         "code_hash": getattr(cls, "_bioengine_baked_code_hash", None),
+        "published_files_changed": replica_init.RUNS_FROM_ITS_COPY,
     }
 
 

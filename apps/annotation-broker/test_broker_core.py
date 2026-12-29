@@ -527,13 +527,17 @@ class TestAddLabel:
     def test_appends_label(self):
         meta = _meta(labels=[])
         bc.add_label(meta, "cells", "cell bodies")
-        assert meta["labels"] == [{"name": "cells", "description": "cell bodies"}]
+        assert meta["labels"] == [
+            {"name": "cells", "description": "cell bodies", "colour_index": 0}
+        ]
 
     def test_idempotent(self):
         meta = _meta(labels=[])
         bc.add_label(meta, "cells", "cell bodies")
         bc.add_label(meta, "cells", "different description ignored")
-        assert meta["labels"] == [{"name": "cells", "description": "cell bodies"}]
+        assert meta["labels"] == [
+            {"name": "cells", "description": "cell bodies", "colour_index": 0}
+        ]
 
     def test_invalid_name_raises(self):
         meta = _meta(labels=[])

@@ -3484,6 +3484,47 @@ def list_dataset_ids(root: Optional[Path] = None) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
+# A dataset holds at most this many labels: the pages have one colour and one
+# number key for each.
+MAX_LABELS_PER_DATASET = 8
+
+
+def assign_colour_indexes(labels: List[Dict[str, Any]]) -> None:
+    """Store on each label the colour the pages show it in, so it stays.
+
+    Same rule as the pages: among the first eight labels in stored order, a
+    valid stored ``colour_index`` is kept (the earlier label wins) and every
+    other label takes the first index nobody holds.
+    """
+    first = labels[:MAX_LABELS_PER_DATASET]
+    held: set = set()
+    free: List[Dict[str, Any]] = []
+    for label in first:
+        index = label.get("colour_index")
+        if (
+            type(index) is int
+            and 0 <= index < MAX_LABELS_PER_DATASET
+            and index not in held
+        ):
+            held.add(index)
+        else:
+            free.append(label)
+    for label in free:
+        index = next(i for i in range(MAX_LABELS_PER_DATASET) if i not in held)
+        label["colour_index"] = index
+        held.add(index)
+
+
+def remove_label(metadata: Dict[str, Any], name: str) -> Dict[str, Any]:
+    """Drop a label without changing the colour of any other."""
+    labels = metadata.get("labels", []) or []
+    assign_colour_indexes(labels)
+    metadata["labels"] = [l for l in labels if l.get("name") != name]
+    # A label beyond the eighth had no colour; it may get the freed one.
+    assign_colour_indexes(metadata["labels"])
+    return metadata
+
+
 def add_label(
     metadata: Dict[str, Any], name: str, description: str = ""
 ) -> Dict[str, Any]:
@@ -3492,7 +3533,13 @@ def add_label(
     labels = metadata.setdefault("labels", [])
     if any(l.get("name") == name for l in labels):
         return metadata  # idempotent: already present
+    if len(labels) >= MAX_LABELS_PER_DATASET:
+        raise ValueError(
+            f"label_limit: a dataset holds at most {MAX_LABELS_PER_DATASET} "
+            "labels. Delete one before adding another."
+        )
     labels.append({"name": name, "description": description})
+    assign_colour_indexes(labels)
     return metadata
 
 

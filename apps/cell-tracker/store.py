@@ -22,7 +22,7 @@ import io
 import json
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -50,6 +50,10 @@ def check_owner_hash(oh: Any) -> str:
     if not isinstance(oh, str) or not OWNER_HASH_RE.match(oh):
         raise ValueError("bad owner hash")
     return oh
+
+
+def _same(array: np.ndarray) -> np.ndarray:
+    return array
 
 
 def frames_per_chunk(frame: np.ndarray) -> int:
@@ -156,7 +160,10 @@ class JobStore:
             n += 1
         return n
 
-    async def get_inputs(self, oh: str, job_id: str) -> List[np.ndarray]:
+    async def get_inputs(
+        self, oh: str, job_id: str, keep: Callable = _same
+    ) -> List[np.ndarray]:
+        """The frames; ``keep`` is applied to each as it arrives (e.g. scratch.put)."""
         d = self._dir(oh, job_id)
         names = sorted(n for n in await self.b.list(d) if n.startswith("input_"))
         frames: List[np.ndarray] = []
@@ -164,7 +171,8 @@ class JobStore:
             raw = await self.b.get(f"{d}/{n}")
             if raw is None:
                 raise FileNotFoundError(f"{d}/{n}")
-            frames.extend(list(np.load(io.BytesIO(raw), allow_pickle=False)))
+            stack = np.load(io.BytesIO(raw), allow_pickle=False)
+            frames.extend(keep(a) for a in stack)
         return frames
 
     async def put_results(
@@ -192,7 +200,9 @@ class JobStore:
             gzip.compress(json.dumps(tables, default=float).encode()),
         )
 
-    async def get_results(self, oh: str, job_id: str) -> Dict[str, Any]:
+    async def get_results(
+        self, oh: str, job_id: str, keep: Callable = _same
+    ) -> Dict[str, Any]:
         d = self._dir(oh, job_id)
         names = sorted(n for n in await self.b.list(d) if n.startswith("result_"))
         masks: List[np.ndarray] = []
@@ -202,8 +212,8 @@ class JobStore:
             if raw is None:
                 raise FileNotFoundError(f"{d}/{n}")
             z = np.load(io.BytesIO(raw), allow_pickle=False)
-            masks.extend(list(z["masks"]))
-            ctc.extend(list(z["ctc"]))
+            masks.extend(keep(a) for a in z["masks"])
+            ctc.extend(keep(a) for a in z["ctc"])
         raw = await self.b.get(f"{d}/tables.json.gz")
         if raw is None:
             raise FileNotFoundError(f"{d}/tables.json.gz")
