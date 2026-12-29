@@ -3026,6 +3026,7 @@ def test_the_repair_of_a_package_is_read_from_its_steps():
         ("passionate-bug", UNREPAIRED, "copies"),
         ("passionate-bug", None, "copies"),  # the description cannot be read
         ("idealistic-eagle", REPAIRED, None),  # Cellpose-SAM: always copies
+        ("micro-sam-like", REPAIRED, None),  # any other model with three channels too
     ],
 )
 def test_one_filled_channel_only_for_a_repaired_package(
@@ -3065,7 +3066,10 @@ def test_one_filled_channel_only_for_a_repaired_package(
     meta.update(
         model_id=model,
         model_runner=ct_module.MODEL_RUNNER_ID,
-        model_spec=dict(core.MODEL_SPECS[model], name=model),
+        model_spec=dict(
+            core.MODEL_SPECS.get(model) or core.MODEL_SPECS["passionate-bug"],
+            name=model,
+        ),
         params={
             "tracker": "lap",
             "max_link_distance": 12.0,
@@ -4155,6 +4159,91 @@ def test_a_storage_that_is_not_back_yet_is_moved_later(ct_module, monkeypatch):
     run(t._retire())  # the next scan
     assert t._store.b.s3 == "new" and not old.open and not t._retired
     assert (Link.opened, Link.closed) == (2, 1)
+
+
+def _handles(t, monkeypatch):
+    """The storage handle of the connection that is in use when it is asked for."""
+    gates = {}
+
+    async def s3():
+        now = t._hypha
+        if now in gates:
+            await gates[now].wait()
+        return now
+
+    monkeypatch.setattr(t, "_s3", s3)
+    t._store = store.JobStore(store.S3Backend(t._hypha), root="r")
+    return gates
+
+
+def test_a_second_loss_while_the_first_connection_closes(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+    _handles(t, monkeypatch)
+    one, two, three = t._hypha, Link(), Link()
+
+    async def go():
+        closing, go_on = asyncio.Event(), asyncio.Event()
+
+        async def slow():
+            closing.set()
+            await go_on.wait()
+            one.open = False
+
+        one.disconnect = slow
+        t._retired.append(one)
+        t._hypha = two  # connection 1 was lost while the storage was away
+        scan = asyncio.create_task(t._retire())
+        await closing.wait()
+        t._retired.append(two)
+        t._hypha = three  # and now connection 2, with the storage away again
+        go_on.set()
+        await scan
+        # connection 2 still carries the storage: it must not have been closed
+        assert t._store.b.s3 is two and two.open and t._retired == [two]
+        await t._retire()  # the next scan
+
+    run(go())
+    assert t._store.b.s3 is three and three.open and not two.open and not one.open
+    assert not t._retired
+
+
+def test_a_late_answer_does_not_move_the_storage_back(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+    gates = _handles(t, monkeypatch)
+    one, two, three = t._hypha, Link(), Link()
+
+    async def go():
+        gates[two] = asyncio.Event()
+        t._retired.append(one)
+        t._hypha = two
+        late = asyncio.create_task(t._retire())
+        await asyncio.sleep(0)
+        t._retired.append(two)
+        t._hypha = three
+        await t._retire()
+        assert t._store.b.s3 is three
+        gates[two].set()  # the storage answers for connection 2 only now
+        await late
+
+    run(go())
+    assert t._store.b.s3 is three and three.open and not t._retired
+    assert not one.open and not two.open
+
+
+def test_a_storage_opened_on_a_lost_connection_is_not_used(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, None)
+    _handles(t, monkeypatch)
+    t._store = None
+    new, lose = Link(), [True]
+
+    async def list_pending(self):
+        if lose.pop() if lose else False:
+            t._hypha = new  # lost and replaced while the storage is being opened
+        return []
+
+    monkeypatch.setattr(store.JobStore, "list_pending", list_pending)
+    assert run(t._open_store()) is False and t._store is None
+    assert run(t._open_store()) is True and t._store.b.s3 is new
 
 
 def test_the_last_chunk_may_be_sent_again_at_the_limit_too(ct_module, monkeypatch):

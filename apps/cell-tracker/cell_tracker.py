@@ -207,6 +207,7 @@ class CellTracker:
         not hide the stored runs until the next restart."""
         import store
 
+        used = self._hypha
         try:
             s3 = await self._s3()
             # A test deployment sets CELL_TRACKER_STORE to its own prefix, so it never
@@ -217,6 +218,8 @@ class CellTracker:
         except Exception as e:
             _log(f"job storage UNAVAILABLE, results are held in memory only: {e}")
             return False
+        if self._hypha is not used:
+            return False  # replaced meanwhile, and closed: the next scan opens it
         self._store = st
         _log(f"job storage: public/s3-storage, prefix {root}")
         return True
@@ -306,15 +309,23 @@ class CellTracker:
             _log(f"the job storage is not back yet: {type(e).__name__}")
 
     async def _retire(self) -> None:
-        """Move the job storage off the connections that were replaced; close them."""
-        if not self._retired:
+        """Move the job storage off the connections that were replaced; close them.
+        A further connection may be lost while this waits. It is then left to the next
+        call: what is closed here was replaced before the storage was moved."""
+        replaced, now = list(self._retired), self._hypha
+        if not replaced:
             return
         if self._store is not None:
-            self._store.b.s3 = await self._s3()
-        while self._retired:
-            old = self._retired.pop()
+            s3 = await self._s3()
+            if self._hypha is not now:
+                return  # this handle belongs to a connection that is gone as well
+            self._store.b.s3 = s3
+        for old in replaced:
+            if old not in self._retired:
+                continue  # another call closes it
+            self._retired.remove(old)
             try:
-                await old.disconnect()
+                await asyncio.wait_for(old.disconnect(), 30)
             except Exception as e:
                 _log(f"an old connection did not close: {type(e).__name__}")
 
@@ -1184,8 +1195,9 @@ class CellTracker:
 
     async def _gray_way(self, mr, model_id: str, spec) -> Any:
         """The spec with "gray": how the frames of this run are put into the channels.
-        Decided once, before the first frame, so that a film is never fed in two ways,
-        and kept in the run's record. "copies" when the description cannot be read:
+        Decided before the first frame and kept in the run's record. A run resumed after
+        a restart decides again and segments every frame anew, so a film is never fed
+        in two ways. "copies" when the description cannot be read:
         that works with every version of the package."""
         import core
 
