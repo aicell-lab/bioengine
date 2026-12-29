@@ -65,7 +65,7 @@ class _Handle:
         return other
 
     async def __call__(self, rdf_path=None, only_on=None, **_):
-        now = time.monotonic()
+        now = asyncio.get_running_loop().time()
         self.sent.append((self.method, self.part))
         self.times.append(now)
         replica = self.replicas.get(self.part) or next(iter(self.replicas.values()))
@@ -123,6 +123,23 @@ def test_two_tests_at_once_use_both_replicas(tmp_path):
     assert {part for _, part in e.sent} == {"x", "y"}
 
 
+def _run(coroutine):
+    """``asyncio.run`` with a clock that jumps to the next timer: exact, and at once."""
+    loop = asyncio.new_event_loop()
+    now = [0.0]
+    select = loop._selector.select
+
+    def jump(timeout):
+        now[0] += timeout or 0
+        return select(0)
+
+    loop._selector.select, loop.time = jump, lambda: now[0]
+    try:
+        return loop.run_until_complete(asyncio.wait_for(coroutine, 1e6))
+    finally:
+        loop.close()
+
+
 async def _caller(infer, model, n, longest=None):
     for _ in range(n):
         began = time.monotonic()
@@ -142,15 +159,30 @@ def test_two_callers_with_two_models_each_keep_a_replica(tmp_path):
     assert e.loads() == [1, 1]
 
 
-def test_three_callers_with_three_models_do_not_push_each_other_out_in_turn(tmp_path):
-    e = _Entry(tmp_path, limit=0.12)
+def test_three_callers_with_three_models_do_not_push_each_other_out_in_turn(
+    tmp_path, monkeypatch
+):
+    """With the times of KTH, on the simulated clock."""
+
+    async def at_once(call, *args):
+        return call(*args)
+
+    monkeypatch.setattr(entry.asyncio, "to_thread", at_once)
+    monkeypatch.setitem(globals(), "LOAD", 28)
+    monkeypatch.setitem(globals(), "RUN", 1)
+    e = _Entry(tmp_path, limit=parts.LIMIT_S, pause=parts.PAUSE_S)
+
+    async def caller(model):
+        for _ in range(40):
+            await e.infer(model)
+            await asyncio.sleep(1.5)
 
     async def go():
-        await asyncio.gather(*(_caller(e.infer, m, 20) for m in "abc"))
+        await asyncio.gather(*(caller(m) for m in "abc"))
 
-    asyncio.run(go())
-    # Without a home for each model it is about one load for each of the 60 calls.
-    assert sum(e.loads()) <= 15
+    _run(go())
+    # Without a home for each model it is about one load for each of the 120 calls.
+    assert sum(e.loads()) <= 12
 
 
 def test_the_replica_whose_model_was_used_longest_ago_gives_way(tmp_path):
@@ -230,23 +262,6 @@ def test_a_test_counts_like_an_inference(tmp_path):
 
 
 # --- the order in one replica --------------------------------------------------
-
-
-def _run(coroutine):
-    """``asyncio.run`` with a clock that jumps to the next timer: exact, and at once."""
-    loop = asyncio.new_event_loop()
-    now = [0.0]
-    select = loop._selector.select
-
-    def jump(timeout):
-        now[0] += timeout or 0
-        return select(0)
-
-    loop._selector.select, loop.time = jump, lambda: now[0]
-    try:
-        return loop.run_until_complete(asyncio.wait_for(coroutine, 1000))
-    finally:
-        loop.close()
 
 
 def _order(turns, calls, hold=0.0):

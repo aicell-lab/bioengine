@@ -150,7 +150,7 @@ def test_the_conda_build_uses_it(disks, monkeypatch):
     monkeypatch.setattr(entry.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "mamba")
     inst = object.__new__(_ENTRY)
-    inst._mark_env_complete = lambda name: None
+    inst._mark_env_complete = lambda name, size: None
     env = inst._mamba_env_vars()
     asyncio.run(inst._mamba_env_create("e", b"dependencies: []\n", env, wf="onnx"))
     assert ("env", "create") in zip(seen["cmd"], seen["cmd"][1:]) and seen["exists"]
@@ -200,7 +200,7 @@ def test_a_cancelled_build_is_stopped_before_its_folder_goes(
     monkeypatch.setattr(entry, "resolve_conda_binary", lambda: str(conda))
     inst = object.__new__(_ENTRY)
     marked = []
-    inst._mark_env_complete = marked.append
+    inst._mark_env_complete = lambda name, size: marked.append(name)
 
     def running(pid):
         try:
@@ -273,6 +273,7 @@ def test_only_the_replica_can_say_that_a_build_has_finished(disks):
     """Not the build, by a file inside: it could write that before it fails. Nor
     is an environment accepted from before builds were limited."""
     inst = object.__new__(_ENTRY)
+    inst._env_inuse = {}
     env = inst._mamba_env_vars()
     folder = Path(env["CONDA_ENVS_PATH"]) / "e"
     (folder / "bin").mkdir(parents=True)
@@ -374,7 +375,7 @@ def test_the_folder_is_made_and_removed_off_the_event_loop(disks, monkeypatch):
     monkeypatch.setattr(entry, "local_build_env", lambda env: _Watched())
     monkeypatch.setattr(entry, "resolve_conda_binary", lambda: "true")
     inst = object.__new__(_ENTRY)
-    inst._mark_env_complete = lambda name: None
+    inst._mark_env_complete = lambda name, size: None
     asyncio.run(inst._mamba_env_create("e", b"", inst._mamba_env_vars()))
     assert where == [False, False]
 

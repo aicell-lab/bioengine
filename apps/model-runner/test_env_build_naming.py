@@ -58,6 +58,8 @@ class _Builder:
             setattr(self, name, _method_of(_ENTRY_CLS, name, self))
         self._split_pip = _ENTRY_CLS._split_pip
         self._run_build = _ENTRY_CLS._run_build
+        self._CONDA_ENV_LOOK_S = _ENTRY_CLS._CONDA_ENV_LOOK_S
+        self._conda_env_max_gb = _ENTRY_CLS._conda_env_max_gb
         envs_dir.mkdir(parents=True, exist_ok=True)
         self._env_build_lock = asyncio.Lock()
         self.exists = True
@@ -82,6 +84,12 @@ class _Builder:
 
     async def _mamba_env_exists(self, env_name, env_vars) -> bool:
         return self.exists
+
+    def _env_is_ready(self, env_name) -> bool:
+        return self.exists
+
+    async def _du_bytes(self, *paths, changing=False):
+        return 0
 
     def _touch_env(self, env_name) -> None:
         return None

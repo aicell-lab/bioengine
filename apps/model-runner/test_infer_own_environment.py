@@ -232,6 +232,9 @@ def _builder(monkeypatch, there):
         async def _evict_lru_if_over_budget(self, needed, env_vars):
             did.append("make room for " + " ".join(sorted(needed)))
 
+        def _env_is_ready(self, name):
+            return name in there
+
         async def _mamba_env_exists(self, name, env_vars):
             return name in there
 
@@ -254,7 +257,7 @@ def test_room_is_made_only_when_something_is_built(monkeypatch, tmp_path):
     b, did = _builder(monkeypatch, {"env-t"})
     path = str(tmp_path / "m/rdf.yaml")
     assert asyncio.run(b._prebuild_conda_envs(path, "m", only="torchscript"))
-    assert did == ["used env-t", "taken env-t"]
+    assert did == ["taken env-t", "used env-t"]
     did.clear()
     asyncio.run(b._prebuild_conda_envs(path, "m"))
     # What is there is marked as used before anything is removed.
