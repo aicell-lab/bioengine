@@ -537,6 +537,18 @@ async def _weights_from(app, url: str) -> bytes:
     return await app._get_verified(url, timeout=600.0)
 
 
+def _here_for_the_gpu(app) -> set:
+    """The callers that are here for the GPU, this one with them until its call ends.
+    Each call is a task of its own. Work that goes on after its call is not counted: it
+    takes no place at the worker's door."""
+    callers = vars(app).setdefault("_gpu_callers", set())
+    me = asyncio.current_task()
+    if not carry_on.is_carried():
+        callers.add(me)
+        me.add_done_callback(callers.discard)
+    return callers
+
+
 def _pool_lock(app, pool_artifact_id: str) -> asyncio.Lock:
     """Held by whoever writes the index of this pool, from reading it to the commit."""
     locks = vars(app).setdefault("_pool_locks", {})
@@ -1088,11 +1100,11 @@ async def _complete_weights(
     num_cpus=1,
     memory_mb=4 * 1024,
     pip=_read_pip("requirements-entry.txt"),
-    # Twice what the worker lets into an app at once (ten, unless it was deployed with
+    # More than the worker lets into an app at once (ten, unless it was deployed with
     # another number), because this deployment also calls itself: `stay_awake` holds a
     # place for 15 s. With ten here, it once took the last one, and the question how far
     # a training is waited 9 s.
-    max_ongoing_requests=20,
+    max_ongoing_requests=availability.PLACES,
     # Scales to zero so an idle deployment holds nothing on an HPC login node;
     # the proxy stays up and serves the service either way. Held at one replica
     # because the training/export task maps and the GPU semaphore are
@@ -1639,22 +1651,20 @@ class EntryApp:
             )
 
     async def _check_runtime_available(self, model_type: Optional[str] = None) -> None:
-        # Each call is a task of its own, and here for the GPU until that task ends.
-        calls = vars(self).setdefault("_gpu_calls", set())
-        me = asyncio.current_task()
-        calls.add(me)
-        me.add_done_callback(calls.discard)
+        callers = _here_for_the_gpu(self)
         await availability.check(
-            self._runtime_for(model_type), self._trainings_now, lambda: len(calls)
+            self._runtime_for(model_type), self._trainings_now, lambda: len(callers)
         )
 
     def _trainings_now(self) -> Dict[str, int]:
-        """The trainings of this instance that hold the card and that wait for it."""
+        """The trainings of this instance that hold the card and that wait for it. One
+        of an external trainer runs on a cluster of its own."""
         import training
 
         count = {"running": 0, "waiting": 0}
         for session_id, task in list(self._training_tasks.items()):
-            if not task.done():
+            spec = trainers.builtin_spec(training.session_backend(session_id))
+            if not task.done() and spec is not None and spec.local_gpu:
                 status = training.read_status(session_id).get("status")
                 count["running" if status == "TRAINING" else "waiting"] += 1
         return count
@@ -6122,6 +6132,7 @@ class EntryApp:
             raise ValueError(
                 "contribute currently accepts cpsam (cellpose) sessions only."
             )
+        _here_for_the_gpu(self)
         return await carry_on.carry_on(
             self,
             carry_on.key_of(
@@ -6681,6 +6692,7 @@ class EntryApp:
             rule=rule,
             mailboxes=mailboxes,
         )
+        _here_for_the_gpu(self)
         return await carry_on.carry_on(
             self,
             await asyncio.to_thread(carry_on.key_of, "aggregate", asked),

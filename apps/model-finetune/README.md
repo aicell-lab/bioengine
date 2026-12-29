@@ -192,12 +192,11 @@ turns a whole image on the card; cut such images into pieces. A `batch_size` abo
 measured on so small a card. The gate compares the card's total memory, so other programs on it
 can still take the room.
 
-**Busy is not gone.** A call that needs the GPU waits up to a minute for a place while trainings or
-other calls are at work, but not when more than eight such calls are here already: the worker lets
-ten callers into an app at once, and the state of a training must stay within reach. If there is no
-place, the refusal says "The GPU is busy, not gone" with the
-number of trainings that run and wait: try again later. "Not available yet" is only said when the
-GPU part does not run.
+**Busy is not gone.** Calls that need the GPU wait for it behind trainings and other calls, as long
+as the worker lets a call last (ten minutes). Only the tenth caller at once is not kept while a
+training runs: the worker lets ten callers into an app, and the state of the training must stay within
+reach. It is refused after some seconds with "The GPU is busy, not gone" and the number of trainings
+that run and wait: try again later. "Not available yet" is only said when the GPU part does not run.
 
 `get_training_capabilities()` answers the VRAM question **CPU-side** so it never
 wakes a GPU. On a SLURM-autoscaled worker (where a live probe would trigger a cold

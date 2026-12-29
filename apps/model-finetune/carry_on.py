@@ -81,8 +81,25 @@ async def carry_on(app: Any, key: str, work: Callable[[], Awaitable[Any]]) -> An
 LONGEST_S = 12 * 3600.0
 
 
+#: The name of a task whose work no longer belongs to a call. A name and not a context
+#: variable: the worker ships these modules by value, and such a variable cannot be
+#: packed, so the app did not start.
+CARRIED = "carried-on"
+
+
+def is_carried() -> bool:
+    task = asyncio.current_task()
+    return task is not None and task.get_name() == CARRIED
+
+
 async def _run(work: Callable[[], Awaitable[Any]]) -> Any:
-    return await asyncio.wait_for(work(), LONGEST_S)
+
+    async def alone() -> Any:
+        return await work()
+
+    # wait_for puts what it is given into a task; the name belongs to that one.
+    named = asyncio.create_task(alone(), name=CARRIED)
+    return await asyncio.wait_for(named, LONGEST_S)
 
 
 def _over(tasks: Dict[str, asyncio.Task], key: str, task: asyncio.Task) -> None:

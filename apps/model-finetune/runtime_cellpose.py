@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import bioengine
+import availability
 import busy
 import carry_on
 import cellpose_weights
@@ -94,12 +95,14 @@ def _read_pip(name: str) -> List[str]:
     gpu_memory_mb=-1,
     memory_mb=_RUNTIME_MEMORY_MB,
     pip=_read_pip("requirements-runtime-cellpose.txt"),
-    max_ongoing_requests=10,
+    # More places than callers can come in: calls wait in here for the card, and the
+    # quick question of the entry must find a place beside them. See availability.py.
+    max_ongoing_requests=availability.PLACES,
     # One replica, not autoscaled. Serve chooses which replica to stop from node
     # occupancy and replica age only, never from work in progress, so a second replica
     # makes the one holding a live merge removable — and min_replicas bounds the count,
     # not the identity. A burst is absorbed by one replica regardless, since
-    # max_ongoing_requests admits ten of them before an upscale can take any.
+    # max_ongoing_requests admits all of them before an upscale can take any.
     autoscaling_config={
         "min_replicas": 1,
         "initial_replicas": 1,
@@ -123,7 +126,7 @@ class CellposeRuntime:
         self._gpu_mem_cached: Optional[Dict[str, Any]] = None
         self._soup_dl_bytes = 0
         # The entry's admission check sizes ONE resident merge, but Serve's
-        # max_ongoing_requests admits ten into this replica — so merges must be
+        # max_ongoing_requests admits many into this replica — so merges must be
         # single-flight here for that model to hold.
         self._soup_sem = asyncio.Semaphore(1)
         self._soup_idle_rss: Optional[int] = None
