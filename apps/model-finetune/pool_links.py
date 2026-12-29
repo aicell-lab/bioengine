@@ -1,9 +1,9 @@
 """Links to the weights of a shared pool: through the Hypha server, or straight to its
 object store.
 
-A contribution is one file of about 1.2 GB. Through the server it passes the server's
-memory, and one upload of that size has ended at its gateway with a timeout. Hypha can
-sign a link to the store behind it instead (``use_proxy=False``). The files stay where
+A contribution is one file of about 1.2 GB. Through the server it takes longer than the
+time one request may last, so it goes in parts there. Hypha can sign a link to the store
+behind it instead (``use_proxy=False``), which is faster. The files stay where
 they are; only their way changes. Not every site reaches the store, so by default the
 app tries it for a few seconds first and takes the way that works. The small index and
 metadata files always go through the server.
@@ -25,6 +25,9 @@ ENV_VAR = "MODEL_FINETUNE_POOL_LINKS"
 AUTO, SERVER, DIRECT = "auto", "server", "direct"
 #: Its links can point to itself, whatever was asked for.
 HYPHA = "hypha.aicell.io"
+#: For every download. httpx asks for gzip by itself. Weights do not get smaller by
+#: packing, and a packed body has no length that a cut one could be told by.
+NOT_PACKED = {"Accept-Encoding": "identity"}
 
 
 def _host(link: str) -> str:
@@ -132,12 +135,15 @@ _ANSWERS: Dict[Tuple[str, str], Tuple[float, Optional[str]]] = {}
 
 
 async def _reason_against(
-    host: str, at: str, ask: Callable[[str], Awaitable[Optional[str]]]
+    host: str,
+    at: str,
+    ask: Callable[[str], Awaitable[Optional[str]]],
+    any_store: bool = False,
 ) -> Optional[str]:
     """Why the weights cannot go straight to *host*, or None."""
     if host == HYPHA:
         return "Hypha gives no link to a store of its own"
-    if STORE and host != STORE:
+    if STORE and host != STORE and not any_store:
         return f"Hypha gave a link to {host}, and {ENV_VAR} allows only {STORE}"
     when, answer = _ANSWERS.get((at, host), (None, None))
     if when is None or time.monotonic() - when > HOLDS_S:
@@ -197,7 +203,7 @@ async def _link(ask, near=None, through_server=None) -> Any:
 
 def _checked(link: str) -> str:
     """*link*, if it goes where the setting says. A direct link to the Hypha server would
-    send the weights through its memory, which is what the setting is there to avoid."""
+    send the weights through the server, which is what the setting is there to avoid."""
     host = _host(link)
     if host != STORE if STORE else host == HYPHA:
         raise PoolLinkFailed(
@@ -207,8 +213,72 @@ def _checked(link: str) -> str:
     return link
 
 
+async def model_file(am, artifact_id: str, path: str, **which: Any) -> str:
+    """Where THIS process fetches the weights of a published model from: straight from
+    the store that holds them if it answers, else through the Hypha server. Every
+    collection can have a store of its own, so the setting for the pools counts only
+    where it says ``server``."""
+    import bioengine
+
+    ask = partial(am.get_file, artifact_id, file_path=path, **which)
+    if LINKS != SERVER:
+        try:
+            link = await ask(use_proxy=False)
+        except Exception as e:
+            why = f"Hypha gave no link: {type(e).__name__}: {redact(e)}"
+        else:
+            why = await _reason_against(_host(link), "here", _here, any_store=True)
+            if why is None:
+                return link
+        bioengine.logger.info(f"{path} comes through the Hypha server ({why})")
+    return await ask()
+
+
+async def fetch_model_file(am, artifact_id: str, path: str, fetch) -> Any:
+    """What *fetch* makes of the link of :func:`model_file`. A store that answers the try
+    can still fail in the middle of a large file; then once more through the server,
+    which always worked. No link gets into the error or the log."""
+    import bioengine
+
+    def what(url: str, error: BaseException) -> str:
+        return (
+            f"Fetching {path} of {artifact_id} failed at {urlsplit(url).netloc}: "
+            f"{type(error).__name__}: {redact(error)}"
+        )
+
+    url = await model_file(am, artifact_id, path)
+    try:
+        return await fetch(url)
+    except Exception as e:
+        said = what(url, e)
+    if way_of(url) == SERVER:
+        raise PoolLinkFailed(said)
+    bioengine.logger.warning(f"{said}. It is fetched through the Hypha server now.")
+    url = await am.get_file(artifact_id, file_path=path)
+    try:
+        return await fetch(url)
+    except Exception as e:
+        said = what(url, e)
+    raise PoolLinkFailed(said)
+
+
+#: How long a link through the server lives. A merge makes the links of all its members
+#: before it fetches the first, and through the server each member takes minutes.
+SERVER_LINK_S = 21600
+
+
 async def get(am, artifact_id: str, path: str, near=None) -> str:
-    return await _link(partial(am.get_file, artifact_id, file_path=path), near)
+    ask = partial(am.get_file, artifact_id, file_path=path)
+
+    async def through_server() -> str:
+        try:
+            return await ask(expires_in=SERVER_LINK_S)
+        except Exception:
+            # A server that knows no such option still gives its usual link. If the
+            # reason is another one, this second request says so.
+            return await ask()
+
+    return await _link(ask, near, through_server)
 
 
 async def put(am, artifact_id: str, path: str, near=None, through_server=None) -> Any:

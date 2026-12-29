@@ -124,10 +124,17 @@ def _open_url_stream(url: str, timeout_s: float = 300.0):
 
     `urlopen`'s object already has `.read(n)`, which is all the fence needs, so
     the bytes are never collected into memory: a 375 MB encoder would otherwise
-    be held whole inside a Serve replica.
+    be held whole inside a Serve replica. The Hypha server ends a request after 60
+    seconds, so through it the file comes in pieces, one in memory at a time.
     """
     import urllib.request
 
+    import pool_links
+
+    if pool_links.way_of(url) == pool_links.SERVER:
+        import weights_download
+
+        return weights_download.Stream(url)
     return urllib.request.urlopen(url, timeout=timeout_s)
 
 
@@ -660,16 +667,15 @@ class RuntimeApp:
         from hypha_rpc import connect_to_server
 
         import base_checkpoint_mirror as bcm
+        import pool_links
 
         server = await connect_to_server({"server_url": _HYPHA_SERVER_URL})
         try:
             am = await server.get_service("public/artifact-manager")
             out = {}
             for name in names:
-                out[name] = await am.get_file(
-                    artifact_id=bcm.MIRROR_ARTIFACT_ID,
-                    file_path=name,
-                    version=bcm.MIRROR_VERSION,
+                out[name] = await pool_links.model_file(
+                    am, bcm.MIRROR_ARTIFACT_ID, name, version=bcm.MIRROR_VERSION
                 )
             return out
         finally:

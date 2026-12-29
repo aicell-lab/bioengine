@@ -1693,7 +1693,7 @@ class _Cellpose:
     """Cellpose 4.2.1.1 as far as a path that does not exist goes: it says nothing to
     the caller and loads the published weights."""
 
-    def __init__(self, gpu, pretrained_model):
+    def __init__(self, gpu, pretrained_model, use_bfloat16=True):
         import os
 
         found = os.path.exists(str(pretrained_model))

@@ -1230,6 +1230,9 @@ def run_record_dir(application_id: str) -> str:
 #: they are, with no error, also when the change was meant to take something private
 #: OUT of them. `test_run_record_shape.py` fails when the content changes and this
 #: does not.
+#: One case needs no new number: a field that only runs of a newer app can have, such as
+#: ``seed``. No record already shared is wrong without it, and a new number would send
+#: every finished run to the server once more.
 #: 2: credentials are also taken out of URLs inside a longer text, and
 #: ``user:password@`` out of any URL.
 RUN_RECORD_VERSION = 2
@@ -3487,6 +3490,7 @@ RUN_CONFIG_FIELDS = (
     "metrics",
     "resume_session_id",
     "pool_provenance",
+    "seed",
 )
 
 
@@ -3502,8 +3506,11 @@ def config_for_display(params: Any) -> Dict[str, Any]:
     if not isinstance(params, dict):
         return {}
     said = {k: params[k] for k in RUN_CONFIG_FIELDS if k in params}
-    if said.get("val_fraction", 0) is None:  # the caller named no share
+    # Shown only where the caller chose them.
+    if said.get("val_fraction", 0) is None:
         del said["val_fraction"]
+    if not said.get("seed", True):
+        del said["seed"]
     return said
 
 

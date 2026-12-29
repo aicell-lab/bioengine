@@ -505,7 +505,11 @@ class CellposeRuntime:
 
         base = training.cellpose_base_model(model_type)
         self._put_weights_there(base)
-        model = cpmodels.CellposeModel(gpu=False, pretrained_model=base)
+        # In float32, as a training starts from them: else the distance of a contribution
+        # from its base would hold the rounding to bfloat16 as well.
+        model = cpmodels.CellposeModel(
+            gpu=False, pretrained_model=base, use_bfloat16=False
+        )
         return {
             key: value.detach().cpu() for key, value in model.net.state_dict().items()
         }
@@ -648,6 +652,12 @@ class CellposeRuntime:
         from urllib.error import HTTPError, URLError
         from urllib.request import urlopen
 
+        if pool_links.way_of(url) == pool_links.SERVER:
+            import weights_download
+
+            return weights_download.in_pieces(
+                url, log=lambda m: logger.warning(f"⚠️ Member download: {m}")
+            )
         for attempt in range(_MEMBER_DOWNLOAD_ATTEMPTS):
             try:
                 with urlopen(url, timeout=600) as resp:
@@ -1108,8 +1118,8 @@ class CellposeRuntime:
                 # creation, never recomputed -- bf16(32.9281082153) is exactly 33.0.
                 # Measured 2026-11-14 on cpsam_v2: the stock checkpoint FILE is a bare
                 # 348-key OrderedDict containing NO key matching /diam/, and
-                # diam_labels/diam_mean exist only on the constructed net, as bfloat16 at
-                # exactly 30.0 (and bf16(30.0) == 30.0 exactly). So for the stock base
+                # diam_labels/diam_mean exist only on the constructed net, at
+                # exactly 30.0, which bfloat16 holds exactly too. So for the stock base
                 # there is no float32 source to prefer -- torch.load cannot return a value
                 # the file does not hold -- and the constructed net loses nothing.
                 # The branch ABOVE must stay on torch.load: a fine-tuned base DOES carry a

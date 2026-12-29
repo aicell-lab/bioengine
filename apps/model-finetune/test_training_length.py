@@ -309,7 +309,7 @@ def test_the_published_parameter_has_NO_default_and_names_the_rule():
     assert f"at least {tl.MIN_STEPS} training steps" in spec["description"]
 
 
-def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
+def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch, tmp_path):
     """Through train_worker_cellpose.main with Cellpose replaced."""
     import sys
     from pathlib import Path
@@ -336,7 +336,13 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
     cellpose = types.ModuleType("cellpose")
     models = types.ModuleType("cellpose.models")
     net = types.SimpleNamespace(dtype="f")
-    models.CellposeModel = lambda **k: types.SimpleNamespace(net=net)
+    built = []
+
+    def model(**kwargs):
+        built.append(kwargs)
+        return types.SimpleNamespace(net=net)
+
+    models.CellposeModel = model
     train = types.ModuleType("cellpose.train")
     train.train_seg = train_seg
     cellpose.models, cellpose.train = models, train
@@ -347,6 +353,8 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
     monkeypatch.setattr(twc, "_measure_diameters", lambda files: {}, raising=False)
     monkeypatch.setattr("cellpose_weights.ensure", lambda name: None)
     monkeypatch.setattr(twc, "_evaluate_validation", evaluate)
+    earlier = tmp_path / "earlier.pt"
+    earlier.write_bytes(b"weights")
     k, drawn, most = tl.cellpose_plan(5, 2, 1, N)
     for least, epochs, images, steps in ((N, 5 * k, drawn, most), (None, 10, 1, 10)):
         sid = training.new_session_id()
@@ -364,6 +372,7 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
                 "val_images": ["c"],
                 "val_labels": ["c"],
                 "val_reused_train": least is None,
+                "checkpoint_path": None if least else str(earlier),
             },
         )
         twc.main(sid)
@@ -374,3 +383,9 @@ def test_the_CELLPOSE_worker_asks_for_these_steps(monkeypatch):
         # Five epochs of so many images are what a contribution is weighed by.
         assert 5 * status["images_per_epoch"] == epochs * images
         assert bool(status["length_warning"]) == (steps < tl.MIN_STEPS)
+    # Read in bfloat16, Cellpose's default, the start would lose a part of what an
+    # earlier training changed.
+    assert [(b["pretrained_model"], b["use_bfloat16"]) for b in built] == [
+        ("cpsam_v2", False),
+        (str(earlier), False),
+    ]

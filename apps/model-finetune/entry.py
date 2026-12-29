@@ -20,6 +20,7 @@ import os
 import re
 import time
 import traceback
+import urllib.error
 import uuid
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -476,6 +477,7 @@ _FEATURE_NEEDS = {
     trainers.FEATURE_AUTOMATIC_SEGMENTATION: (
         "automatic segmentation (a segmentation decoder)"
     ),
+    trainers.FEATURE_TRAINING_SEED: "a seedable training stream",
 }
 
 
@@ -487,17 +489,78 @@ async def _start_weights(app, session_id: str, init_checkpoint: str) -> bytes:
     if not url.startswith(("http://", "https://")):
         url = await app._get_download_url(url)
     try:
+        if pool_links.way_of(url) == pool_links.SERVER:
+            return await _through_the_server(url)
         response = await app._http_retry("GET", url, timeout=600.0)
         if response.status_code != 200:
             raise FileNotFoundError(
                 f"init_checkpoint download failed ({response.status_code}) for "
                 f"{pool_links.redact(init_checkpoint)}"
             )
+    except urllib.error.HTTPError as e:
+        raise FileNotFoundError(
+            f"init_checkpoint download failed ({e.code}) for "
+            f"{pool_links.redact(init_checkpoint)}"
+        ) from None
     except Exception as e:
         if link is None:
             raise
         raise pool_links.failed(link, e, f"Fetching {init_checkpoint}") from None
     return response.content
+
+
+async def _through_the_server(url: str) -> bytes:
+    """A weights file over a link of the Hypha server, in pieces. A caller that stops
+    waiting ends the download after the piece under way."""
+    import threading
+
+    import weights_download
+
+    left = threading.Event()
+    try:
+        return await asyncio.to_thread(
+            weights_download.in_pieces,
+            url,
+            log=lambda m: logger.warning(f"⚠️ Weights through the Hypha server: {m}"),
+            stopped=left.is_set,
+        )
+    finally:
+        left.set()
+
+
+async def _weights_from(app, url: str) -> bytes:
+    """A published weights file from *url*. THE way for them in this process: over a link of
+    the Hypha server in pieces, from a store in one request."""
+    if pool_links.way_of(url) == pool_links.SERVER:
+        return await _through_the_server(url)
+    return await app._get_verified(url, timeout=600.0)
+
+
+def _trained_from(params: Dict[str, Any]) -> Optional[str]:
+    """The model a run was trained from, as a contribution names it. A run that goes on
+    from an earlier one started where that one did. None if an earlier run cannot be
+    read here: then nobody knows, and "stock" would be a claim."""
+    import pool
+    import training
+
+    seen = set()
+    while params.get("resume_session_id"):
+        earlier = params["resume_session_id"]
+        if earlier in seen:
+            return None
+        seen.add(earlier)
+        try:
+            params = training.read_training_params(earlier)
+        except Exception:
+            return None
+    provenance = params.get("pool_provenance")
+    if provenance:
+        return pool.model_name(
+            provenance.get("pool_artifact_id"), provenance.get("community_version")
+        )
+    if params.get("init_checkpoint"):
+        return str(params["init_checkpoint"])
+    return pool.model_name(None, None)
 
 
 def _require_feature(spec, feature: str, what: str, model_type) -> None:
@@ -1165,7 +1228,7 @@ class EntryApp:
             repeatable=("put_file", "get_file"),
             logger=logger,
         )
-        self._http = httpx.AsyncClient(timeout=60.0)
+        self._http = httpx.AsyncClient(timeout=60.0, headers=pool_links.NOT_PACKED)
         self._busy.start()
         # Started here rather than in __init__ because it needs the connection
         # and the HTTP client this method builds. A restart re-runs _connect, so
@@ -2141,8 +2204,12 @@ class EntryApp:
             ps = rdf["weights"]["pytorch_state_dict"]
             model_type = ps["architecture"]["kwargs"]["model_type"]
 
-            w_url = await am.get_file(model_id, file_path=ps["source"])
-            content = await self._get_verified(w_url, timeout=600.0)
+            content = await pool_links.fetch_model_file(
+                am,
+                model_id,
+                ps["source"],
+                lambda url: _weights_from(self, url),
+            )
             cache_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(_write_file_atomic, weights_path, content)
             meta = {"model_type": model_type}
@@ -3909,6 +3976,17 @@ class EntryApp:
         label: str = Field(
             "", description="Optional human-readable tag for this session."
         ),
+        seed: int = Field(
+            0,
+            ge=0,
+            le=2**32 - 1,
+            description="cellpose only: training seed, for replicate runs of one "
+            "configuration. Two runs with the same data, settings and seed draw "
+            "the same images, augmentations and stochastic-depth masks; a "
+            "different seed draws different ones. 0, the default, is the "
+            "unseeded behaviour of earlier versions exactly. Recorded in the "
+            "run's config. A nonzero seed is refused for micro-sam.",
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Start fine-tuning a segmentation model on annotated images and return
@@ -4009,6 +4087,13 @@ class EntryApp:
         # Before the session dir exists, so a bad name fails the call outright
         # rather than leaving a PREPARING session behind.
         selected_metrics = training.validate_metrics(metrics)
+
+        # Refused rather than ignored: a seed that changes nothing would make
+        # three "replicates" one run three times, with nothing to say so.
+        if seed:
+            _require_feature(
+                trainer_spec, trainers.FEATURE_TRAINING_SEED, "seed", model_type
+            )
 
         if init_from_pool_version and not init_from_pool:
             raise ValueError(
@@ -4167,6 +4252,7 @@ class EntryApp:
             patch_shape=(patch_size, patch_size),
             num_workers=0,
             metrics=selected_metrics,
+            seed=seed,
         )
         task = asyncio.create_task(
             self._run_training(
@@ -5892,13 +5978,7 @@ class EntryApp:
         if model_type != "cpsam":
             raise ValueError(f"contribute is cpsam-only for now, not '{model_type}'.")
 
-        provenance = params.get("pool_provenance")
-        if provenance:
-            base_checkpoint_id = f"{provenance.get('pool_artifact_id')}@{provenance.get('community_version')}"
-        elif params.get("init_checkpoint"):
-            base_checkpoint_id = str(params["init_checkpoint"])
-        else:
-            base_checkpoint_id = "stock-cpsam"
+        base_checkpoint_id = _trained_from(params)
 
         await self._check_runtime_available(model_type)
         runtime = self._runtime_for(model_type)
@@ -6023,6 +6103,9 @@ class EntryApp:
                         "n_train_images": int(n_inputs),
                         "n_bytes": int(info["n_bytes"]),
                         "uploaded_at": uploaded_at,
+                        # Here too, because a merge of one round reads the index only.
+                        "base_checkpoint_id": base_checkpoint_id,
+                        "seed": params.get("seed"),
                     },
                 )
                 i_url = await am.put_file(pool_artifact_id, file_path=pool.POOL_INDEX)
@@ -6188,7 +6271,7 @@ class EntryApp:
                 weights_rel = cc["path"]
             w_url = await pool_links.get(am, pool_artifact_id, weights_rel)
             try:
-                content = await self._get_verified(w_url, timeout=600.0)
+                content = await _weights_from(self, w_url)
             except Exception as e:
                 raise pool_links.failed(
                     w_url, e, f"Fetching the weights of pool '{pool_artifact_id}'"
@@ -6302,6 +6385,15 @@ class EntryApp:
             30.0,
             gt=0,
             description="Mean object diameter in pixels for auto-segmentation.",
+        ),
+        rule: Literal["gated", "round_average"] = Field(
+            "gated",
+            description="How to merge. 'gated': contributions join a group that grows "
+            "from merge to merge, each only if it does not lower the score on split A. "
+            "'round_average': the equal mean of the contributions of one round, that is "
+            "of those trained from the current shared model, without a gate; eps is not "
+            "used. Contributions trained from another model are left out and named in "
+            "not_this_round.",
         ),
         context=None,
     ) -> Dict[str, Any]:
@@ -6534,7 +6626,10 @@ class EntryApp:
             cc = pool.current_community(index)
             cur_member_ids: List[str] = []
             by_id = {c["contribution_id"]: c for c in index.get("contributions", [])}
-            if cc and cc.get("path"):
+            one_round = rule == "round_average"
+            # The head is what this round's contributions were trained FROM; its own
+            # members do not carry on into the average.
+            if cc and cc.get("path") and not one_round:
                 cur_manifest = json.loads(
                     (
                         await _download(pool.community_paths(cc["version"])["manifest"])
@@ -6544,6 +6639,27 @@ class EntryApp:
             cur_member_paths = [by_id[cid]["weights_path"] for cid in cur_member_ids]
 
             pending = pool.undecided_contributions(index)
+            not_this_round: List[Dict[str, Any]] = []
+            if one_round:
+                head_version = cc["version"] if (cc and cc.get("path")) else None
+                pending, not_this_round = pool.of_this_round(
+                    pending, pool_artifact_id, head_version
+                )
+                if not pending:
+                    raise ValueError(
+                        "aggregate() refused this merge: no undecided contribution was "
+                        "trained from the current shared model "
+                        f"({pool.model_name(pool_artifact_id, head_version)}); "
+                        f"{len(not_this_round)} were trained from another one"
+                    )
+                if len(pending) > max_batch:
+                    # What is put off would come from an older model at the next merge
+                    # and never count.
+                    raise ValueError(
+                        f"aggregate() refused this merge: {len(pending)} contributions "
+                        f"belong to this round and max_batch is {max_batch}; a round is "
+                        "averaged as a whole"
+                    )
             batch = pending[:max_batch]
             deferred_ids = [c["contribution_id"] for c in pending[max_batch:]]
             cand_path = {c["contribution_id"]: c["weights_path"] for c in batch}
@@ -6667,6 +6783,7 @@ class EntryApp:
                     "created_at": time.time(),
                 }
 
+            # For the average of a round this is not a bar, and nothing is scored here.
             cur = (
                 await _score(cur_member_paths, gate_id)
                 if cur_member_paths
@@ -6678,13 +6795,15 @@ class EntryApp:
             # current soup, on A. Re-scored against the CURRENT head (a stale solo
             # score misorders once the soup has grown).
             marg = {}
-            for c in batch:
+            for c in [] if one_round else batch:
                 cid = c["contribution_id"]
                 marg[cid] = (
                     await _score(cur_member_paths + [cand_path[cid]], gate_id)
                 )["f1"]
             ordered = sorted(
-                batch, key=lambda c: marg[c["contribution_id"]], reverse=True
+                [] if one_round else batch,
+                key=lambda c: marg[c["contribution_id"]],
+                reverse=True,
             )
 
             s_paths = list(cur_member_paths)
@@ -6717,6 +6836,33 @@ class EntryApp:
                     s_pass = trial
                     admitted.append(cid)
 
+            if one_round and batch:
+                # Every contribution of the round whose bytes are what it deposited.
+                admitted = s_ids = [c["contribution_id"] for c in batch]
+                s_paths = [cand_path[cid] for cid in s_ids]
+                members_record = [
+                    {
+                        "contribution_id": cid,
+                        "marginal_score": None,
+                        "gate_score": None,
+                        "included": True,
+                    }
+                    for cid in s_ids
+                ]
+                s_pass = await _score(s_paths, gate_id)
+                s_a = s_pass["f1"]
+            how = {
+                "rule": rule,
+                "trained_from": (
+                    pool.model_name(
+                        pool_artifact_id,
+                        cc["version"] if (cc and cc.get("path")) else None,
+                    )
+                    if one_round
+                    else None
+                ),
+                "not_this_round": not_this_round,
+            }
             changed = bool(admitted)
             baseline_version = (
                 cc["version"] if (cc and cc.get("path")) else "stock-cpsam"
@@ -6821,6 +6967,7 @@ class EntryApp:
                         non_learned=non_learned_block,
                         member_non_learned=member_nl,
                     )
+                    manifest.update(how)
                     m_url = await am.put_file(
                         pool_artifact_id, file_path=paths["manifest"]
                     )
@@ -6894,6 +7041,7 @@ class EntryApp:
                 {
                     "published_version": new_version,
                     "baseline_version": baseline_version,
+                    **how,
                     "members": members_record,
                     # Kept out of "members": a members row reads "evaluated, not
                     # included" and carries the gate scores that decision rests on. A
@@ -6937,6 +7085,7 @@ class EntryApp:
         return {
             "schema_version": pool.SCHEMA_VERSION,
             "published_version": new_version,
+            **how,
             "admitted": admitted,
             "rejected": [
                 m["contribution_id"] for m in members_record if not m["included"]
