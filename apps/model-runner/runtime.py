@@ -1710,6 +1710,29 @@ def rdf_declares_own_environment(rdf: Optional[dict]) -> bool:
     return False
 
 
+def weights_with_own_environment(rdf_path: str) -> List[str]:
+    """The weight formats of an RDF on disk that name an environment, in its order."""
+    import yaml
+
+    with open(rdf_path, "r") as f:
+        weights = (yaml.safe_load(f) or {}).get("weights") or {}
+    return [
+        name
+        for name, entry in weights.items()
+        if rdf_declares_own_environment({"weights": {name: entry}})
+    ]
+
+
+def own_environment_python(name: str) -> Path:
+    """The Python of an environment that the entry has built for a model."""
+    envs = Path(os.environ["HOME"]) / ".bioengine-conda" / "envs"
+    return envs / name / "bin" / "python"
+
+
+#: ``python_env`` of a call names an environment of the model itself with this in front.
+OWN_ENVIRONMENT = "own:"
+
+
 def model_declares_own_environment(rdf_path: str) -> bool:
     """:func:`rdf_declares_own_environment` for an RDF still on disk.
 
@@ -2167,7 +2190,12 @@ class RuntimeDeployment:
         self._named, self._part = named, part
         await asyncio.to_thread(self._write_board)
 
-    def _write_board(self, model: Optional[str] = None, used: float = 0) -> None:
+    def _write_board(
+        self,
+        model: Optional[str] = None,
+        used: float = 0,
+        python_env: Optional[str] = None,
+    ) -> None:
         """Say which model is loaded here. Without arguments: the same as before."""
         if self._part is None:
             return
@@ -2176,6 +2204,8 @@ class RuntimeDeployment:
                 "model": model,
                 "model_key": self._gpu_lock.loaded,
                 "used": used,
+                # The entry does not remove an environment that is loaded.
+                "python_env": python_env,
             }
         try:
             board = Board(Path(os.environ["HOME"]) / self._PARTS_DIR_NAME)
@@ -3183,11 +3213,23 @@ class RuntimeDeployment:
         succeeds is what makes a half-built directory detectable, and an
         ``flock`` keeps two replicas — which share this HOME — from building
         into the same directory at once.
+
+        An environment that a model names itself is not built here: the entry has
+        built it before the call.
         """
         import fcntl
         import shutil
         import subprocess
         import sys
+
+        if name.startswith(OWN_ENVIRONMENT):
+            python = own_environment_python(name[len(OWN_ENVIRONMENT) :])
+            if python.exists():
+                return str(python)
+            raise RuntimeError(
+                "The environment of this model is not there any more. Please send the "
+                "image again, then it is built anew."
+            )
 
         req = Path(__file__).parent / f"requirements-{name}.txt"
         if not req.exists():
@@ -3339,6 +3381,16 @@ class RuntimeDeployment:
         supply a module the environment lacks and never shadow one it has.
         """
         env = self._safe_subprocess_env()
+        if (python_env or "").startswith(OWN_ENVIRONMENT):
+            # Nothing of this replica's Python: another version, other packages. The
+            # rest is what ``conda activate`` would set for a program in it.
+            for name in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH"):
+                env.pop(name, None)
+            root = own_environment_python(python_env[len(OWN_ENVIRONMENT) :]).parents[1]
+            env["PYTHONNOUSERSITE"] = "1"
+            env["CONDA_PREFIX"] = str(root)
+            env["PATH"] = f"{root / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+            return env
         if python_env:
             return env
         overlay = self._ensure_nodeps_overlay()
@@ -3554,7 +3606,7 @@ class RuntimeDeployment:
             )
 
             await asyncio.to_thread(
-                self._write_board, model_name(rdf_path), time.time()
+                self._write_board, model_name(rdf_path), time.time(), python_env
             )
             state["runtime_completed_at"] = time.time()
             await asyncio.to_thread(self._write_state_file, state_file, state)
