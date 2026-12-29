@@ -106,6 +106,12 @@ def _user_errors(f):
     return wrapper
 
 
+_NO_STORAGE = (
+    "Stored runs cannot be read at the moment: the storage service does not answer. "
+    "They are not lost. Cell Tracker tries again every minute; please try again soon."
+)
+
+
 def _caller(context: Optional[Dict[str, Any]]) -> str:
     """The calling user's id, from the context Hypha injects at the service boundary
     (a client cannot set it). Anonymous callers are refused, and so is a call that
@@ -178,6 +184,13 @@ class CellTracker:
             {"server_url": SERVER_URL, "token": self._token}
         )
         _log("connected to", SERVER_URL)
+        await self._open_store()
+        self._spawn(self._resume_loop())
+
+    async def _open_store(self) -> bool:
+        """Reach the job storage. Called at the start and, until it answers, again by
+        the resume loop: a storage service that is away for a moment at the start must
+        not hide the stored runs until the next restart."""
         import store
 
         try:
@@ -189,13 +202,43 @@ class CellTracker:
             # A test deployment sets CELL_TRACKER_STORE to its own prefix, so it never
             # resumes or prunes the production instance's jobs.
             root = os.getenv("CELL_TRACKER_STORE") or "apps/cell-tracker"
-            self._store = store.JobStore(store.S3Backend(s3), root=root)
-            await self._store.list_pending()  # fail here, not on a user's first call
-            _log(f"job storage: public/s3-storage, prefix {root}")
+            st = store.JobStore(store.S3Backend(s3), root=root)
+            await st.list_pending()  # fail here, not on a user's first call
         except Exception as e:
-            self._store = None
             _log(f"job storage UNAVAILABLE, results are held in memory only: {e}")
-        self._spawn(self._resume_loop())
+            return False
+        self._store = st
+        _log(f"job storage: public/s3-storage, prefix {root}")
+        return True
+
+    async def _store_held_jobs(self) -> None:
+        """Save the runs that finished while the storage was away."""
+        for j in list(self._jobs.values()):
+            if j["state"] != "completed" or j.get("_stored") or "_masks" not in j:
+                continue
+            try:
+                await self._store.put_inputs(j["owner_hash"], j["job_id"], j["_images"])
+                await self._put_results(j)
+                await self._store.put_meta(j["owner_hash"], _public(j, keep_owner=True))
+                j["_stored"] = True
+                j.pop("storage_error", None)
+            except Exception as e:
+                _log(f"could not store {j['job_id']} after the storage came back: {e}")
+
+    async def _put_results(self, j: Dict[str, Any]) -> None:
+        await self._store.put_results(
+            j["owner_hash"],
+            j["job_id"],
+            j["_masks"],
+            j["_ctc"],
+            {
+                "cells": j["_cells"],
+                "tracks": j["_tracks"],
+                "segments": j["_segments"],
+                "ctc_tracks": j["_ctc_tracks"],
+                "res_track": j["_res_track"],
+            },
+        )
 
     def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -240,6 +283,7 @@ class CellTracker:
             "linking": "in this app (TrackMate LAP and Kalman trackers)",
             "storage": self._store is not None,
             "keep_days": KEEP_DAYS,
+            "keep_runs": KEEP_JOBS_PER_USER,
             "max_file_bytes": MAX_FILE_BYTES,
         }
 
@@ -452,6 +496,12 @@ class CellTracker:
             description="Optional: minutes between frames. Given, times are also "
             "shown in min and speeds per min.",
         ),
+        remove_oldest: bool = Field(
+            False,
+            description="Storage keeps your 20 newest finished runs. If this run would "
+            "push out a completed one, the call is refused with its name, so you can "
+            "download it first (get_results_zip); call again with true to remove it.",
+        ),
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Segment every frame and link the cells. Returns a job id; poll get_job."""
@@ -483,7 +533,10 @@ class CellTracker:
             raise ValueError(
                 "division_search needs tracker 'lap' with allow_splitting on"
             )
-        # The only await before the job is inserted: everything after it, from the
+        if isinstance(remove_oldest, FieldInfo):  # as for the calibration above
+            remove_oldest = False
+        many = await self._runs_that_go(_ohash(uid), remove_oldest is True)
+        # The last await before the job is inserted: everything after it, from the
         # dataset look-up to self._jobs[job_id] = j, runs without yielding, so the
         # memory checks below still hold when the job is counted.
         spec = await self._resolve_model(model_runner, model_id)
@@ -545,6 +598,7 @@ class CellTracker:
             "frame_names": names,
             "mem_bytes": need,
             "_images": images,
+            "_removes": many,
         }
         if division_search:  # only when on, so an off run's record is 1.3.0's
             j["params"]["division_search"] = True
@@ -554,6 +608,33 @@ class CellTracker:
         self._datasets.pop(dataset_id, None)  # the job now holds the frames
         self._job_tasks[job_id] = self._spawn(self._run(job_id, save_inputs=True))
         return {"job_id": job_id, "n_frames": len(names)}
+
+    async def _runs_that_go(self, oh: str, agreed: bool) -> List[str]:
+        """The stored runs a new run pushes out. A completed one goes only when the user
+        has agreed; failed and cancelled ones hold no result and go without a question.
+        """
+        if self._store is None:
+            return []
+        try:
+            _, many = await self._store.to_drop(
+                oh, KEEP_JOBS_PER_USER, KEEP_DAYS * 86400
+            )
+        except Exception as e:  # nothing is removed then, and the run may start
+            _log(f"could not read which runs go: {e}")
+            return []
+        lost = [m for m in many if m.get("state") == "completed"]
+        if lost and not agreed:
+            names = "; ".join(
+                f"{m['job_id']} ({m.get('dataset')}, {m.get('n_frames')} frames, "
+                f"{time.strftime('%Y-%m-%d', time.gmtime(m.get('submitted_at') or 0))})"
+                for m in lost
+            )
+            raise ValueError(
+                f"Storage keeps your {KEEP_JOBS_PER_USER} newest finished runs. This "
+                f"run would remove: {names}. Download what you need with "
+                "get_results_zip, then call start_tracking with remove_oldest=true."
+            )
+        return [m["job_id"] for m in many]
 
     @bioengine.method(context=True)
     @_user_errors
@@ -609,15 +690,24 @@ class CellTracker:
     async def list_jobs(
         self, context: Optional[Dict[str, Any]] = None
     ) -> List[Dict[str, Any]]:
-        """The caller's own jobs: running ones and those kept in storage."""
+        """The caller's own jobs: running ones and those kept in storage. Storage keeps
+        the 20 newest finished runs for 14 days; `removed_by_next_run` marks a completed
+        run that start_tracking would remove."""
         uid = _caller(context)
         oh = _ohash(uid)
+        if self._store is None:
+            # An empty list would read as "your runs are gone".
+            raise RuntimeError(_NO_STORAGE)
         jobs = {k: j for k, j in self._jobs.items() if j.get("owner_hash") == oh}
-        if self._store is not None:
-            for m in await self._store.list_metas(oh):
-                jobs.setdefault(m["job_id"], m)
+        for m in await self._store.list_metas(oh):
+            jobs.setdefault(m["job_id"], m)
+        _, many = await self._store.to_drop(oh, KEEP_JOBS_PER_USER, KEEP_DAYS * 86400)
+        goes = {m["job_id"] for m in many if m.get("state") == "completed"}
         keys = ("job_id", "state", "dataset", "model_id", "n_frames", "submitted_at")
-        return [{k: j.get(k) for k in keys} for j in jobs.values()]
+        return [
+            {k: j.get(k) for k in keys} | {"removed_by_next_run": jid in goes}
+            for jid, j in jobs.items()
+        ]
 
     def _held_bytes(self, uid: Optional[str]) -> int:
         """Bytes held for open uploads, decoded frames plus partial files: one
@@ -720,6 +810,8 @@ class CellTracker:
                 m.get("job_id") != job_id or m.get("owner_hash") != oh
             ):
                 m = None
+        if m is None and self._store is None:
+            raise RuntimeError(_NO_STORAGE)
         if m is None:
             raise KeyError(
                 f"Unknown job_id {job_id!r}. Finished runs are kept for {KEEP_DAYS} days."
@@ -789,6 +881,16 @@ class CellTracker:
         done.sort(key=lambda k: self._jobs[k].get("_used", 0))
         for k in done[: max(0, len(done) - MEM_CACHE_JOBS)]:
             self._jobs.pop(k, None)
+
+    async def _remove_runs(self, j: Dict[str, Any]) -> None:
+        """Remove the runs named when this one was started, and those past their time.
+        Never one that finished in between: the user was not told about it."""
+        oh = j["owner_hash"]
+        old, _ = await self._store.to_drop(oh, KEEP_JOBS_PER_USER, KEEP_DAYS * 86400)
+        gone = {m["job_id"] for m in old} | set(j.pop("_removes", None) or ())
+        for job_id in sorted(gone):
+            await self._store.delete_job(oh, job_id)
+            self._jobs.pop(job_id, None)
 
     async def _save_meta(self, j: Dict[str, Any]) -> None:
         if self._store is None:
@@ -914,6 +1016,8 @@ class CellTracker:
         await asyncio.sleep(10)
         while True:
             try:
+                if self._store is None and await self._open_store():
+                    await self._store_held_jobs()
                 if self._store is not None:
                     await self._resume_stale()
             except Exception as e:
@@ -988,12 +1092,11 @@ class CellTracker:
                         await self._store.put_inputs(
                             j["owner_hash"], job_id, j["_images"]
                         )
+                        j["_stored_inputs"] = True
                     j["heartbeat"] = time.time()
                     await self._save_meta(j)  # the record exists before the mark
                     await self._store.mark_pending(j["owner_hash"], job_id)
-                    await self._store.prune(
-                        j["owner_hash"], KEEP_JOBS_PER_USER, KEEP_DAYS * 86400
-                    )
+                    await self._remove_runs(j)
                     hb = self._spawn(self._heartbeat(j, hb_stop))
                 except Exception as e:  # run anyway; only a restart could lose it
                     _log(f"could not store the frames of {job_id}: {e}")
@@ -1073,19 +1176,12 @@ class CellTracker:
             if self._store is not None:
                 j["phase"] = "saving the results"
                 try:
-                    await self._store.put_results(
-                        j["owner_hash"],
-                        job_id,
-                        j["_masks"],
-                        j["_ctc"],
-                        {
-                            "cells": j["_cells"],
-                            "tracks": j["_tracks"],
-                            "segments": j["_segments"],
-                            "ctc_tracks": j["_ctc_tracks"],
-                            "res_track": j["_res_track"],
-                        },
-                    )
+                    if not j.get("_stored_inputs"):  # storage was away at the start
+                        await self._store.put_inputs(
+                            j["owner_hash"], job_id, j["_images"]
+                        )
+                        j["_stored_inputs"] = True
+                    await self._put_results(j)
                     j["_stored"] = True
                 except (
                     Exception

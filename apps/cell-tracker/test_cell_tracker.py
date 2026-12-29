@@ -342,6 +342,159 @@ def _victim(ct_module):
     return t, ha, jid
 
 
+# ------------------------------ storage that is away, and runs that would be removed
+def _with_runs(ct_module, n, state="completed", uid="user-a"):
+    """A tracker whose storage holds ``n`` finished runs, run 0 the oldest."""
+    import time
+
+    t, oh = ct_module.CellTracker(), store.owner_hash(uid)
+    t._store = store.JobStore(MemBackend(), root="r")
+    for i in range(n):
+        run(
+            t._store.put_meta(
+                oh,
+                {
+                    "job_id": f"job-{i:012x}",
+                    "owner_hash": oh,
+                    "state": state,
+                    "dataset": f"film {i}",
+                    "n_frames": 7,
+                    "submitted_at": time.time() - 9000 + i,
+                    "completed_at": time.time() - 8000 + i,
+                },
+            )
+        )
+    return t, oh
+
+
+def test_a_run_that_would_remove_a_completed_one_is_refused_with_its_name(ct_module):
+    t, oh = _with_runs(ct_module, 21)
+    with pytest.raises(ValueError, match=r"job-000000000000 \(film 0, 7 frames, 20"):
+        run(t._runs_that_go(oh, False))
+    assert len(run(t._store.list_metas(oh))) == 21  # nothing went
+    marked = [j for j in run(t.list_jobs(context=_ctx("user-a")))]
+    assert [j["job_id"] for j in marked if j["removed_by_next_run"]] == [
+        "job-000000000000"
+    ]
+
+
+def test_twenty_runs_start_the_next_one_without_a_question(ct_module):
+    t, oh = _with_runs(ct_module, 20)
+    assert run(t._runs_that_go(oh, False)) == []
+    assert not any(
+        j["removed_by_next_run"] for j in run(t.list_jobs(context=_ctx("user-a")))
+    )
+
+
+def test_failed_runs_go_without_a_question(ct_module):
+    t, oh = _with_runs(ct_module, 21, state="failed")
+    assert run(t._runs_that_go(oh, False)) == ["job-000000000000"]
+
+
+def test_after_a_yes_exactly_the_named_run_is_removed(ct_module):
+    t, oh = _with_runs(ct_module, 21)
+    names = run(t._runs_that_go(oh, True))
+    assert names == ["job-000000000000"]
+    # another run finishes between the start and the removal: it stays
+    more, _ = _with_runs(ct_module, 23)
+    run(more._remove_runs({"owner_hash": oh, "_removes": names}))
+    left = {m["job_id"] for m in run(more._store.list_metas(oh))}
+    assert len(left) == 22 and "job-000000000000" not in left
+
+
+def test_start_tracking_asks_before_it_removes(ct_module):
+    t, oh = _with_runs(ct_module, 21)
+    t._hypha = FakeHypha()
+    c = _ctx("user-a")
+
+    async def go(**kw):
+        ds = (await t.create_dataset(name="new", context=c))["dataset_id"]
+        img = _tif(np.ones((40, 40), np.uint16))
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        return await t.start_tracking(
+            ds,
+            model_id="passionate-bug",
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            context=c,
+            **kw,
+        )
+
+    with pytest.raises(ValueError, match="remove_oldest=true"):
+        run(go())
+    assert not t._jobs
+
+    async def yes():
+        out = await go(remove_oldest=True)
+        job = t._jobs[out["job_id"]]
+        t._job_tasks[out["job_id"]].cancel()
+        return job["_removes"]
+
+    assert run(yes()) == ["job-000000000000"]
+
+
+def test_without_storage_the_lists_say_so_instead_of_being_empty(ct_module):
+    t = ct_module.CellTracker()
+    for call in (
+        t.list_jobs(context=_ctx("user-a")),
+        t.get_job(job_id="job-aaaaaaaaaaaa", context=_ctx("user-a")),
+    ):
+        with pytest.raises(RuntimeError, match="Stored runs cannot be read.*not lost"):
+            run(call)
+
+
+def test_storage_that_was_away_at_the_start_comes_back(ct_module, monkeypatch):
+    t, oh = ct_module.CellTracker(), store.owner_hash("user-a")
+    kept, tries = store.JobStore(MemBackend(), root="r"), []
+
+    async def open_store():
+        tries.append(1)
+        if len(tries) < 3:
+            return False
+        t._store = kept
+        return True
+
+    real, naps = asyncio.sleep, []
+
+    async def sleep(s):
+        naps.append(s)
+        if len(naps) > 5:
+            raise asyncio.CancelledError
+        await real(0)
+
+    # a run that finished while the storage was away, with its results in memory
+    img = [np.ones((8, 8), np.uint16)]
+    job = {
+        "job_id": "job-bbbbbbbbbbbb",
+        "owner": "user-a",
+        "owner_hash": oh,
+        "state": "completed",
+        "dataset": "held",
+        "_images": img,
+        "_masks": img,
+        "_ctc": img,
+        "_cells": [],
+        "_tracks": [],
+        "_segments": [],
+        "_ctc_tracks": [],
+        "_res_track": "",
+        "storage_error": "away",
+    }
+    t._jobs[job["job_id"]] = job
+    monkeypatch.setattr(t, "_open_store", open_store)
+    monkeypatch.setattr(ct_module.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        run(t._resume_loop())
+    monkeypatch.undo()
+    assert len(tries) == 3 and t._store is kept  # not asked again once it answers
+    assert job["_stored"] and "storage_error" not in job
+    assert [m["dataset"] for m in run(kept.list_metas(oh))] == ["held"]
+    assert run(kept.get_inputs(oh, job["job_id"]))[0].shape == (8, 8)
+
+
 TRAVERSALS = [
     "../{ha}/job-aaaaaaaaaaaa",
     "job-aaaaaaaaaaaa/../../{ha}/job-aaaaaaaaaaaa",
