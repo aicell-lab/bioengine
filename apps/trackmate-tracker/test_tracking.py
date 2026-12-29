@@ -362,6 +362,11 @@ def test_fit_to_axes_grid_channels_and_fixed():
     x = fit_to_axes(img, axes)
     assert x.shape == (1, 3, 704, 1104)
     assert np.array_equal(x[0, 2, :700, :1100], img)
+    # Cellpose: the first channel only
+    x = fit_to_axes(img, axes, first_channel_only=True)
+    assert np.array_equal(x[0, 0, :700, :1100], img) and not x[0, 1:].any()
+    rgb = np.stack([img] * 3)
+    assert fit_to_axes(rgb, axes, first_channel_only=True)[0, 1:].any()
     # a fixed size larger than the image pads; smaller is refused
     fixed = [
         {"type": "batch"},
@@ -381,6 +386,42 @@ def test_fit_to_axes_grid_channels_and_fixed():
             {"id": "x", "size": {"min": 16, "step": 16}},
         ],
     ).shape == (1, 80, 80)
+
+
+@pytest.mark.parametrize("tags,filled", [(["Cellpose"], 1), (["micro-sam"], 3)])
+def test_model_runner_gets_a_frame_as_the_models_family_wants_it(tags, filled):
+    import asyncio
+    from providers import SegmentationClient
+
+    axes = [
+        {"type": "batch"},
+        {"type": "channel", "channel_names": ["a", "b", "c"]},
+        {"id": "y", "size": {"min": 8, "step": 8}},
+        {"id": "x", "size": {"min": 8, "step": 8}},
+    ]
+    sent = []
+
+    class Runner:
+        async def get_model_rdf(self, model_id):
+            return {"tags": tags, "inputs": [{"id": "in", "axes": axes}]}
+
+        async def infer(self, model_id, inputs, **kw):
+            sent.append(inputs)
+            return "r"
+
+        async def get_infer_status(self, rid):
+            labels = np.ones((1, 1, 16, 16), np.int32)
+            return {"state": "completed", "result": {"labels": labels}}
+
+    class Server:
+        async def get_service(self, sid):
+            return Runner()
+
+    spec = normalize_provider({"type": "model-runner", "model_id": "m"})
+    client = SegmentationClient(Server(), None)
+    for _ in range(2):  # the second frame uses the kept description
+        asyncio.run(client.segment(spec, np.ones((16, 16), np.float32)))
+    assert [int(x[0].any(axis=(1, 2)).sum()) for x in sent] == [filled, filled]
 
 
 # ---------------------------------------------------------------- final ids
