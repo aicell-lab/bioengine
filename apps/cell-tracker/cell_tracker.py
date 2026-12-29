@@ -167,6 +167,7 @@ class CellTracker:
         self._zip_lock = asyncio.Lock()  # one results zip is built at a time
         self._svc_lock = asyncio.Lock()  # one frame asks for a new Model Runner handle
         self._link_up = asyncio.Lock()  # one call replaces a dead connection
+        self._retired: List[Any] = []  # replaced, but the storage may still use them
         self._runners: Dict[str, Any] = {}  # Model Runner id -> the newest handle
         self._link_lock = asyncio.Lock()  # one run links at a time (memory budget)
         here = Path(__file__).parent
@@ -297,13 +298,25 @@ class CellTracker:
 
         _log("reconnecting to Hypha")
         new = await connect_to_server({"server_url": SERVER_URL, "token": self._token})
-        old, self._hypha = self._hypha, new
+        self._retired.append(self._hypha)
+        self._hypha = new
+        try:
+            await self._retire()
+        except Exception as e:  # the resume loop tries it again
+            _log(f"the job storage is not back yet: {type(e).__name__}")
+
+    async def _retire(self) -> None:
+        """Move the job storage off the connections that were replaced; close them."""
+        if not self._retired:
+            return
         if self._store is not None:
             self._store.b.s3 = await self._s3()
-        try:
-            await old.disconnect()
-        except Exception as e:
-            _log(f"the old connection did not close: {type(e).__name__}")
+        while self._retired:
+            old = self._retired.pop()
+            try:
+                await old.disconnect()
+            except Exception as e:
+                _log(f"an old connection did not close: {type(e).__name__}")
 
     async def _s3(self):
         return await bioengine.reconnecting_service(
@@ -447,9 +460,6 @@ class CellTracker:
         name, index, total = str(name), int(index), int(total)
         if not 0 <= index < total:
             raise ValueError(f"chunk {index} outside 0..{total - 1}")
-        old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
-        self._check_room(uid, name, len(data) - old)
-        self._drop_idle_parts()
         if index > 0 and ds["whole"].get(name) == total:
             # its answer was lost and the chunk is sent again; the file is in place
             return {
@@ -457,6 +467,9 @@ class CellTracker:
                 "total": total,
                 **self._dataset_summary(ds, 0),
             }
+        old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
+        self._check_room(uid, name, len(data) - old)
+        self._drop_idle_parts()
         if index == 0:  # the file is sent (again) from its start
             ds["dropped"].pop(name, None)
             ds["whole"].pop(name, None)
@@ -1235,6 +1248,7 @@ class CellTracker:
         await asyncio.sleep(10)
         while True:
             try:
+                await self._retire()
                 if self._store is not None or await self._open_store():
                     await self._store_held_jobs()
                     await self._resume_stale()

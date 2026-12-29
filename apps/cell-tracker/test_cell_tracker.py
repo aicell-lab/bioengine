@@ -4028,3 +4028,40 @@ def test_uploads_that_are_never_started_do_not_fill_the_disk(ct_module, monkeypa
     t._datasets[first]["used"] -= ct_module.UPLOAD_IDLE_S + 1
     run(upload("user-c"))
     assert first not in t._datasets and second in t._datasets
+
+
+def test_a_storage_that_is_not_back_yet_is_moved_later(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+    old, t._store = t._hypha, store.JobStore(store.S3Backend("old"), root="r")
+    answers = [ConnectionError("no storage"), "new"]
+
+    async def s3():
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    monkeypatch.setattr(t, "_s3", s3)
+    assert run(t._svc("a/b")).startswith("a/b by")  # the call itself goes through
+    assert t._store.b.s3 == "old" and old.open
+    run(t._retire())  # the next scan
+    assert t._store.b.s3 == "new" and not old.open and not t._retired
+    assert (Link.opened, Link.closed) == (2, 1)
+
+
+def test_the_last_chunk_may_be_sent_again_at_the_limit_too(ct_module, monkeypatch):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    b = _tif(np.full((10, 60, 60), 7, np.uint16), metadata={"axes": "TYX"})
+    monkeypatch.setattr(ct_module, "MAX_UPLOAD_BYTES_PER_USER", len(b) + 2000)
+    k = -(-len(b) // 4)
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        for q in (0, 1, 2, 3, 3):
+            d = b[q * k : (q + 1) * k]
+            r = await t.add_file_chunk(
+                ds, name="f.tif", index=q, total=4, data=d, context=c
+            )
+        return r
+
+    assert run(go())["n_frames"] == 10
