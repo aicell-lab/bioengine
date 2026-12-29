@@ -48,9 +48,7 @@ _GROWS = "for i in $(seq 6000); do head -c 200000 /dev/zero > f$i; sleep 0.02; d
 
 def test_a_build_that_grows_too_large_is_stopped_and_leaves_nothing(builder):
     builder.conda(_GROWS)
-    with pytest.raises(
-        entry.EnvBuildError, match="larger than 0.0195312 GB, the limit"
-    ):
+    with pytest.raises(entry.EnvBuildError, match="is larger than 0.0195312 GB"):
         asyncio.run(asyncio.wait_for(builder.build(), 45))
     assert not (builder._conda_envs_dir() / "e").exists()
     assert not builder._env_is_ready("e")
@@ -73,6 +71,59 @@ def test_files_that_go_while_they_are_counted_do_not_blind_the_look(builder, tmp
     assert asked[0] is True and asked[-1] is False
 
 
+def test_the_packages_of_the_build_do_not_count_as_the_environment(builder):
+    """They lie there twice: unpacked in the folder of the build, and installed."""
+    write = "head -c 12000000 /dev/zero > f$i"
+    builder.conda(
+        f'mkdir "$CONDA_PKGS_DIRS"; i=1; {write}; cp f1 "$CONDA_PKGS_DIRS"; sleep 1'
+    )
+    asyncio.run(builder.build())
+    assert builder._env_is_ready("e")
+
+
+def test_the_packages_of_the_build_have_a_limit_too(builder):
+    builder.conda('mkdir "$CONDA_PKGS_DIRS"; cd "$CONDA_PKGS_DIRS"; ' + _GROWS)
+    with pytest.raises(entry.EnvBuildError, match="packages of more than 0.0390625 GB"):
+        asyncio.run(asyncio.wait_for(builder.build(), 45))
+    assert not (builder._conda_envs_dir() / "e").exists()
+
+
+def test_the_step_of_pip_is_watched_too(builder, monkeypatch):
+    """Where the clock of the file server runs ahead, pip has a step of its own."""
+    monkeypatch.setattr(entry, "clock_ahead", lambda folder: 60.0)
+    monkeypatch.setattr(entry, "date_back", lambda folder: None)
+    builder.conda(f'if [ "$1" = run ]; then {_GROWS}; fi')
+    spec = b"dependencies: [python, {pip: [torch]}]\n"
+    with pytest.raises(entry.EnvBuildError, match="is larger than 0.0195312 GB"):
+        asyncio.run(
+            asyncio.wait_for(
+                builder._mamba_env_create("e", spec, builder.vars, wf="onnx"), 45
+            )
+        )
+
+
+def test_a_look_that_is_cancelled_leaves_no_program(builder, tmp_path, monkeypatch):
+    slow = tmp_path / "bin" / "du"
+    slow.parent.mkdir()
+    slow.write_text(f"#!/bin/sh\necho $$ > {tmp_path}/pid\nexec sleep 60\n")
+    slow.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{slow.parent}{os.pathsep}{os.environ['PATH']}")
+
+    async def go():
+        look = asyncio.ensure_future(builder._du_bytes(tmp_path))
+        while not (tmp_path / "pid").exists() or not (tmp_path / "pid").read_text():
+            await asyncio.sleep(0.01)
+        look.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await look
+        await asyncio.sleep(0.2)
+
+    asyncio.run(go())
+    pid = int((tmp_path / "pid").read_text())
+    stat = Path(f"/proc/{pid}/stat")
+    assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+
+
 def test_the_next_build_works(builder):
     builder.conda(_GROWS)
     with pytest.raises(entry.EnvBuildError):
@@ -87,7 +138,7 @@ def test_what_is_too_large_at_the_end_is_not_kept(builder):
     """Too quick for a look in between."""
     builder._CONDA_ENV_LOOK_S = 60
     builder.conda("head -c 30000000 /dev/zero > f")
-    with pytest.raises(entry.EnvBuildError, match="the limit of this server"):
+    with pytest.raises(entry.EnvBuildError, match="is larger than 0.0195312 GB"):
         asyncio.run(builder.build())
     assert not (builder._conda_envs_dir() / "e").exists()
 

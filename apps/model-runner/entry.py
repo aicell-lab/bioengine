@@ -1009,7 +1009,12 @@ class EntryDeployment:
     _CONDA_ENV_UNKNOWN_GB = 10
     # The hard limit for one environment, set from ``CONDA_ENV_MAX_GB``.
     _conda_env_max_gb = 30.0
-    # Pause between two looks at the size of an environment that is being built.
+    # Its packages lie in a folder of the build's own as well, on another disk mostly, so
+    # that folder may take this many times the limit. It is gone after the build.
+    _CONDA_BUILD_FACTOR = 2
+    # Pause between two looks at the size of an environment that is being built. A look
+    # itself takes a minute and more for a large one on a network disk, and what is
+    # written meanwhile can go over the limit.
     _CONDA_ENV_LOOK_S = 10.0
 
     # Test reports are published to per-model child artifacts under this
@@ -1588,7 +1593,11 @@ class EntryDeployment:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, _ = await proc.communicate()
+            try:
+                stdout, _ = await proc.communicate()
+            finally:
+                with contextlib.suppress(ProcessLookupError):  # cancelled: end it too
+                    proc.kill()
             if proc.returncode != 0 and not changing:
                 return None
             return int(stdout.decode().splitlines()[-1].split()[0]) * 1024
@@ -2857,16 +2866,20 @@ class EntryDeployment:
             await self._mamba_env_remove(env_name, env_vars)
 
         logger.info(f"🐍 {conda_bin} env create ({wf!r}) → {env_name}")
-        grown: List[int] = []
+        most = self._conda_env_max_gb * 1024**3
+        grown: List[str] = []
 
         async def too_large() -> None:
             while not grown:
                 await asyncio.sleep(self._CONDA_ENV_LOOK_S)
-                size = await self._du_bytes(
-                    env_dir, *([own] if own else []), changing=True
-                )
-                if (size or 0) > self._conda_env_max_gb * 1024**3:
-                    grown.append(size)
+                if (await self._du_bytes(env_dir, changing=True) or 0) > most:
+                    grown.append("environment")
+                elif (
+                    own
+                    and (await self._du_bytes(own, changing=True) or 0)
+                    > most * self._CONDA_BUILD_FACTOR
+                ):
+                    grown.append("build")
 
         create = [conda_bin, "env", "create", "--yes", f"--name={env_name}"]
         ahead = await asyncio.to_thread(clock_ahead, building.parent)
@@ -2935,12 +2948,20 @@ class EntryDeployment:
                 await asyncio.to_thread(shutil.rmtree, own, ignore_errors=True)
             await asyncio.to_thread(build.__exit__, None, None, None)
         size = None if grown or returncode != 0 else await self._du_bytes(env_dir)
-        if grown or (size or 0) > self._conda_env_max_gb * 1024**3:
+        if (size or 0) > most:
+            grown.append("environment")
+        if grown:
             await self._mamba_env_remove(env_name, env_vars)
+            limit = f"{self._conda_env_max_gb:g} GB"
+            what = {
+                "environment": f"is larger than {limit}",
+                "build": "needs packages of more than "
+                f"{self._conda_env_max_gb * self._CONDA_BUILD_FACTOR:g} GB for its build",
+            }[grown[0]]
             raise EnvBuildError(
-                f"The environment that the {wf!r} weights name is larger than "
-                f"{self._conda_env_max_gb:g} GB, the limit of this server for one "
-                "environment. Its build was stopped, and nothing of it is kept.",
+                f"The environment that the {wf!r} weights name {what}. The limit of "
+                f"this server for one environment is {limit}. Its build was stopped, "
+                "and nothing of it is kept.",
                 weight_format=wf,
                 env_name=env_name,
             )
