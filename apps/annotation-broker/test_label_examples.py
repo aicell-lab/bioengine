@@ -171,7 +171,11 @@ async def test_a_manager_updates_the_description_in_the_record_and_the_file(setu
         context=ctx(MANAGER),
     )
     assert out["labels"] == [
-        {"name": LABEL, "description": "ER: endoplasmic reticulum"}
+        {
+            "name": LABEL,
+            "description": "ER: endoplasmic reticulum",
+            "colour_index": 0,
+        }
     ]
     stored = core.read_metadata(ARTIFACT, root=root)
     assert stored["labels"][0]["description"] == "ER: endoplasmic reticulum"
