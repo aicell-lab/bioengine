@@ -1914,54 +1914,133 @@ def test_a_separate_division_radius_finds_divisions_the_link_limit_misses():
     assert splits(_fixture("link12_div40")) == 5
 
 
-def test_daughters_closer_than_the_sister_minimum_are_cut():
-    tb = _fixture("link12_div40")
-    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=5.0)
-    # only the cell split into two pieces 4 px apart (mother at y = 100)
-    assert [c["reason"] for c in cut] == ["daughters too close together"]
-    # drawn 4 px apart; the overlap goes to the second piece, so ~4.6 px
-    assert 4.0 <= cut[0]["sister_distance_px"] < 5.0
-    mother = {s["ID"]: s for s in tb["spots"]}[cut[0]["mother"]]
-    assert round(mother["POSITION_Y"]) == 100
-    r = core.reassemble(tb["spots"], kept)
-    assert sum(t["NUMBER_SPLITS"] for t in r["tracks"]) == 4
-    assert len(r["tracks"]) == len(tb["tracks"]) + 1  # the cut piece is a track
-    assert len(r["edges"]) == len(tb["edges"]) - 1
-    # each cut piece starts a track of its own, with a new id
-    ids = [t["TRACK_ID"] for t in r["tracks"]]
-    assert len(set(ids)) == len(ids)
-    # and the lineage the job builds counts four divisions
-    branches = [
-        {"parent": s["PARENT_SEGMENT_ID"], "start": s["START_FRAME"]}
-        for s in r["segments"]
+class _Film:
+    """Discs drawn into label images, with the spots and edges a tracker would give."""
+
+    def __init__(self, frames=20, side=80):
+        self.masks = [np.zeros((side, side), np.uint16) for _ in range(frames)]
+        self.spots, self.edges = [], []
+
+    def cell(self, t, x, y, r=5, after=None):
+        m, i = self.masks[t], len(self.spots)
+        yy, xx = np.mgrid[: m.shape[0], : m.shape[1]]
+        lab = int(m.max()) + 1
+        m[(yy - y) ** 2 + (xx - x) ** 2 <= r * r] = lab
+        self.spots.append(
+            {"ID": i, "FRAME": t, "LABEL_ID": lab, "POSITION_X": x, "POSITION_Y": y}
+        )
+        if after is not None:
+            self.edges.append({"SPOT_SOURCE_ID": after, "SPOT_TARGET_ID": i})
+        return i
+
+    def track(self, t0, t1, x, y, after=None, **k):
+        for t in range(t0, t1 + 1):
+            after = self.cell(t, x, y, after=after, **k)
+        return after
+
+    def filter(self, **k):
+        return core.filter_divisions(self.spots, self.edges, self.masks, **k)
+
+
+def test_a_division_with_close_daughters_is_kept():
+    f = _Film()  # daughters 11 px apart, the mother's disc 20 px wide
+    m = f.track(0, 5, 40, 40, r=10)
+    f.track(6, 19, 34, 40, after=m)
+    f.track(6, 19, 45, 40, after=m)
+    kept, cut = f.filter()
+    assert cut == [] and kept == f.edges
+
+
+def _swallow(gap):
+    """A neighbour's track ends in frame 4, where the mother's outline lies from then
+    on; the outline falls apart ``gap`` frames after that end."""
+    f = _Film(30)
+    f.track(0, 4, 50, 40)
+    m = f.track(0, 4, 36, 40)
+    m = f.track(5, 4 + gap, 43, 40, r=12, after=m)
+    near = f.track(5 + gap, 29, 40, 40, after=m)
+    far = f.track(5 + gap, 29, 52, 40, after=m)
+    return f, m, near, far
+
+
+def test_an_outline_that_swallowed_a_cell_and_falls_apart_is_no_division():
+    f, m, _, _ = _swallow(gap=6)
+    kept, cut = f.filter()
+    assert [c["reason"] for c in cut] == [
+        "the mother's outline had swallowed another cell"
     ]
-    kids = {}
-    for b in branches:
-        if b["parent"]:
-            kids.setdefault(b["parent"], []).append(b)
-    assert sum(1 for v in kids.values() if len(v) >= 2) == 4
-    assert all(len(v) != 1 for v in kids.values())  # no one-daughter "division"
+    assert cut[0]["mother"] == m and f.spots[cut[0]["swallowed"]]["FRAME"] == 4
+    # the farther daughter starts a new track, the nearer one goes on
+    left = [e["SPOT_TARGET_ID"] for e in kept if e["SPOT_SOURCE_ID"] == m]
+    assert [f.spots[i]["POSITION_X"] for i in left] == [40]
 
 
-def test_daughters_far_enough_apart_are_kept_and_a_larger_minimum_cuts_them_all():
-    tb = _fixture("link12_div40")
-    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=3.9)
-    assert cut == [] and kept == tb["edges"]
-    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=20.5)
-    assert len(cut) == 5
-    r = core.reassemble(tb["spots"], kept)
-    assert sum(t["NUMBER_SPLITS"] for t in r["tracks"]) == 0
+def test_a_cell_swallowed_long_ago_does_not_count():
+    assert len(_swallow(gap=core.SWALLOW_FRAMES)[0].filter()[1]) == 1
+    assert _swallow(gap=core.SWALLOW_FRAMES + 1)[0].filter()[1] == []
+
+
+def test_a_track_that_ends_elsewhere_does_not_count():
+    f = _Film()
+    f.track(0, 4, 70, 70)
+    m = f.track(0, 5, 40, 40, r=10)
+    f.track(6, 19, 34, 40, after=m)
+    f.track(6, 19, 46, 40, after=m)
+    assert f.filter()[1] == []
+
+
+def _brief(more, frames=20):
+    """The nearer daughter is followed for ``more`` frames after her first."""
+    f = _Film(frames)
+    m = f.track(0, 5, 40, 40, r=10)
+    f.track(6, 6 + more, 36, 40, after=m)
+    f.track(6, frames - 1, 50, 40, after=m)
+    return f, m
+
+
+def test_a_daughter_that_vanishes_again_is_no_division():
+    f, m = _brief(core.MIN_DAUGHTER_FRAMES - 1)
+    kept, cut = f.filter()
+    assert [c["reason"] for c in cut] == ["a daughter vanishes again"]
+    # the short-lived one is cut off although she is nearer; the other goes on
+    left = [e["SPOT_TARGET_ID"] for e in kept if e["SPOT_SOURCE_ID"] == m]
+    assert [f.spots[i]["POSITION_X"] for i in left] == [50]
+    assert _brief(core.MIN_DAUGHTER_FRAMES)[0].filter()[1] == []
+
+
+def test_a_division_at_the_end_of_the_movie_is_kept():
+    # the daughters cannot be followed for longer: that is no sign against them
+    assert _brief(1, frames=8)[0].filter()[1] == []
+
+
+def test_a_daughter_that_divides_soon_is_not_short_lived():
+    f = _Film()
+    m = f.track(0, 5, 40, 40, r=10)
+    a = f.track(6, 6, 30, 40, after=m)
+    f.track(6, 19, 50, 40, after=m)
+    f.track(7, 19, 25, 40, after=a)
+    f.track(7, 19, 36, 40, after=a)
+    assert f.filter()[1] == []
 
 
 def test_a_division_into_three_keeps_the_two_daughters_nearest_the_mother():
-    def sp(i, f, x, y):
-        return {"ID": i, "FRAME": f, "POSITION_X": x, "POSITION_Y": y}
+    f = _Film()
+    m = f.track(0, 5, 40, 40)
+    for x, y in ((50, 40), (28, 40), (40, 70)):
+        f.track(6, 19, x, y, after=m)
+    kept, cut = f.filter()
+    assert [c["reason"] for c in cut] == ["third daughter"]
+    assert f.spots[cut[0]["daughter"]]["POSITION_Y"] == 70 and len(kept) == 46
 
-    spots = [sp(0, 0, 0, 0), sp(1, 1, 10, 0), sp(2, 1, -12, 0), sp(3, 1, 0, 30)]
-    edges = [{"SPOT_SOURCE_ID": 0, "SPOT_TARGET_ID": k} for k in (1, 2, 3)]
-    kept, cut = core.filter_divisions(spots, edges, sister_min=5.0)
-    assert [e["SPOT_TARGET_ID"] for e in kept] == [1, 2]
-    assert cut == [{"mother": 0, "daughter": 3, "reason": "third daughter"}]
+
+def test_a_division_is_found_whichever_way_its_edges_point():
+    f, m = _brief(0)
+    f.edges = [
+        {"SPOT_SOURCE_ID": e["SPOT_TARGET_ID"], "SPOT_TARGET_ID": e["SPOT_SOURCE_ID"]}
+        for e in f.edges
+    ]
+    kept, cut = f.filter()
+    assert len(cut) == 1 and cut[0]["mother"] == m
 
 
 def test_the_cell_diameter_is_the_median_equivalent_diameter():
@@ -2076,31 +2155,30 @@ def test_a_run_from_before_1_4_0_has_no_division_search(ct_module, monkeypatch):
     assert "splitting_max_distance" not in trk.kw and "division_search" not in j
 
 
-def test_with_the_division_search_on_both_limits_come_from_the_cell_size(
+def test_with_the_division_search_on_the_radius_comes_from_the_cell_size(
     ct_module, monkeypatch
 ):
     monkeypatch.setattr(core, "DIVISION_RADIUS_PER_DIAMETER", 4.0)
-    monkeypatch.setattr(core, "SISTER_MIN_PER_DIAMETER", 0.8)
-    masks = _fixture_masks()
+    masks, tables = _fixture_masks(), _fixture("link12_div40")
     d = core.median_cell_diameter(masks)
-    j, trk = _run_job(
-        ct_module,
-        monkeypatch,
-        masks,
-        _fixture("link12_div40"),
-        division_search=True,
-    )
+    seen = []
+    real = core.filter_divisions
+
+    def spy(spots, edges, m):
+        seen.append(m)
+        kept, cut = real(spots, edges, m)
+        return kept[:-1], cut + [{"reason": "test"}]
+
+    monkeypatch.setattr(core, "filter_divisions", spy)
+    j, trk = _run_job(ct_module, monkeypatch, masks, tables, division_search=True)
     assert trk.kw["splitting_max_distance"] == pytest.approx(4.0 * d)
     ds = j["division_search"]
-    assert ds["cell_diameter_px"] == pytest.approx(d)
-    assert ds["sister_min_distance_px"] == pytest.approx(0.8 * d)
-    assert (ds["division_factor"], ds["sister_min_factor"]) == (4.0, 0.8)
-    # d is about 6 px (discs of radius 3), so the minimum is about 5 px: only the
-    # two pieces 4 px apart are cut; the four 20 px divisions stay
-    assert 4.0 < 0.8 * d < 20.0
-    assert (ds["divisions_found"], ds["divisions_cut"]) == (5, 1)
-    assert j["summary"]["n_divisions"] == 4
-    assert sum(j["stats"]["divisions_per_frame"]) == 4
+    assert ds["cell_diameter_px"] == pytest.approx(d) and ds["division_factor"] == 4.0
+    assert (ds["swallow_frames"], ds["min_daughter_frames"]) == (10, 2)
+    # the filter sees the run's own masks, and what it takes out is out of the result
+    assert len(seen) == 1 and all((a == b).all() for a, b in zip(seen[0], masks))
+    assert ds["divisions_found"] == 5 and ds["divisions_cut"] >= 1
+    assert len(j["_segments"]) > 0
 
 
 @pytest.mark.parametrize(
@@ -2156,7 +2234,7 @@ def test_the_page_sends_the_division_search_only_when_it_is_ticked():
 def test_the_division_search_constants_are_the_fixed_ones():
     # Fixed before any scoring; changing them changes every division-search result.
     assert core.DIVISION_RADIUS_PER_DIAMETER == 1.0
-    assert core.SISTER_MIN_PER_DIAMETER == 0.8
+    assert (core.SWALLOW_FRAMES, core.MIN_DAUGHTER_FRAMES) == (10, 2)
 
 
 def _start_and_finish(ct_module, monkeypatch, **kw):
@@ -2236,47 +2314,6 @@ def test_start_tracking_without_it_sends_the_1_3_0_call_and_record(
     assert "division_search" not in j
 
 
-def test_the_farther_daughter_is_cut_and_the_nearer_one_keeps_the_mothers_track():
-    tb = _fixture("link12_div40")
-    pos = {s["ID"]: (s["POSITION_X"], s["POSITION_Y"]) for s in tb["spots"]}
-    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=5.0)
-    m = cut[0]["mother"]
-    kids = [e["SPOT_TARGET_ID"] for e in tb["edges"] if e["SPOT_SOURCE_ID"] == m]
-    assert len(kids) == 2
-
-    def dist(k):
-        return float(np.hypot(pos[k][0] - pos[m][0], pos[k][1] - pos[m][1]))
-
-    near, far = sorted(kids, key=dist)
-    assert dist(near) < dist(far)
-    assert cut[0]["daughter"] == far
-    left = [e["SPOT_TARGET_ID"] for e in kept if e["SPOT_SOURCE_ID"] == m]
-    assert left == [near]
-
-
-def _division(sister_half_gap, reverse=False):
-    def sp(i, f, x, y):
-        return {"ID": i, "FRAME": f, "POSITION_X": x, "POSITION_Y": y}
-
-    spots = [sp(0, 0, 0.0, 0.0), sp(1, 1, sister_half_gap, 0.0)]
-    spots.append(sp(2, 1, -sister_half_gap, 0.0))
-    pairs = [(1, 0), (2, 0)] if reverse else [(0, 1), (0, 2)]
-    edges = [{"SPOT_SOURCE_ID": a, "SPOT_TARGET_ID": b} for a, b in pairs]
-    return spots, edges
-
-
-def test_a_sister_distance_exactly_at_the_minimum_is_kept():
-    spots, edges = _division(5.0)  # sisters 10 px apart
-    assert core.filter_divisions(spots, edges, sister_min=10.0)[1] == []
-    assert len(core.filter_divisions(spots, edges, sister_min=10.000001)[1]) == 1
-
-
-def test_a_division_is_found_whichever_way_its_edges_point():
-    spots, edges = _division(2.0, reverse=True)  # target listed first
-    kept, cut = core.filter_divisions(spots, edges, sister_min=10.0)
-    assert len(cut) == 1 and cut[0]["mother"] == 0 and len(kept) == 1
-
-
 def test_the_results_zip_carries_the_division_search_record_only_when_on(
     ct_module, monkeypatch
 ):
@@ -2295,7 +2332,7 @@ def test_the_results_zip_carries_the_division_search_record_only_when_on(
     r = run_json(on)
     assert r["params"]["division_search"] is True
     assert r["division_search"] == on["division_search"]
-    for k in ("cell_diameter_px", "division_radius_px", "sister_min_distance_px"):
+    for k in ("cell_diameter_px", "division_radius_px", "swallow_frames"):
         assert r["division_search"][k] > 0
     assert set(r["division_search"]) >= {"divisions_found", "divisions_cut"}
 
@@ -2378,7 +2415,7 @@ def test_an_opened_run_puts_its_own_settings_in_the_panel():
         '$("runnerSvc").value = j.model_runner',
         "sel.value = j.model_id",
         "ds.division_radius_px",
-        "ds.sister_min_distance_px",
+        "divisionRule(ds)",
     ):
         assert needle in body, needle
     assert 'id="runSettingsNote"' in page

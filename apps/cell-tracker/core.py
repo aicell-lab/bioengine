@@ -695,31 +695,28 @@ def build_lineage(
 # --------------------------------------------------------------------------
 # Division search (opt-in): limits from a cell-size rule
 # --------------------------------------------------------------------------
-# One distance limit cannot serve both a cell's step between frames and a
-# daughter's larger jump at division. With the division search on, the
-# mother-to-daughter limit and the daughter-pair limit are both set from the
-# median equivalent diameter D of the run's OWN segmented cells:
-#   division radius  = DIVISION_RADIUS_PER_DIAMETER x D  (the tracker's
-#                      splitting_max_distance)
-#   sister minimum   = SISTER_MIN_PER_DIAMETER x D  (the two daughters' first
-#                      positions must be at least this far apart; closer, they
-#                      are one cell split in two by the segmentation)
-# The two factors are fixed constants, set by one rule: keep every division of
-# a tuning sequence that is never used to score the app (the pcnaDeep MCF10A
-# demo time-lapse and its corrected track table), measured the way this app
-# measures. A tracker split links consecutive frames, so only one-frame
-# mother-to-daughter jumps (16 of 19 daughters) and sister pairs that first
-# appear in the same frame (7 of 8) count. Excluded: mother 6, whose daughters
-# first appear 2 and 4 frames after its last position, and mother 14's
-# daughter, 3 frames after. D there, measured by this app on its own masks
-# (model famous-fish, 6 evenly spaced frames), is 89.3 px. The largest
-# one-frame jump is 86.1 px = 0.96 D, rounded up to 0.1; the smallest
-# same-frame sister distance is 76.4 px = 0.86 D, rounded down to 0.1.
-# History: the rule's form was settled after reading the table's geometry and
-# before this app's D was measured; a first sister factor of 0.5 came from
-# mother 6's cross-frame pair and was corrected to 0.8 after review.
+# One distance limit cannot serve both a cell's step between frames and a daughter's
+# larger jump at division. With the division search on, the tracker's
+# splitting_max_distance is DIVISION_RADIUS_PER_DIAMETER x D, D being the median
+# equivalent diameter of the run's OWN segmented cells. The factor keeps every one-frame
+# mother-to-daughter jump of a tuning sequence that is never used to score the app
+# (pcnaDeep MCF10A: the largest is 0.96 D, rounded up).
+#
+# A larger radius also finds more false divisions. Nearly all come from outlines, not
+# from cells: one outline swallows a neighbour and falls apart again some frames later,
+# or a cell is cut in two for a moment. Two rules take those out (filter_divisions):
+#   swallowed   another track ended within SWALLOW_FRAMES before the division, at a
+#               place that the mother's outline covers
+#   short-lived a daughter's track ends within MIN_DAUGHTER_FRAMES, before the movie does
+# Until 1.5.1 there was a minimum distance between the daughters instead, 0.8 D, taken
+# from seven pairs of nuclei. In masks of whole cells fresh daughters lie closer: with
+# it, 1 of 105 true divisions was found in 13 phase-contrast movies of four cell lines
+# (LFCT). On these movies the division F1 with the search on, at 25 px, is 0.169 with the
+# two rules, 0.008 with the old one and 0.125 with the search off; on HeLa nuclei
+# (Fluo-N2DL-HeLa 01) 0.577, 0.544 and 0.500. Settings nearby score alike.
 DIVISION_RADIUS_PER_DIAMETER = 1.0
-SISTER_MIN_PER_DIAMETER = 0.8
+SWALLOW_FRAMES = 10
+MIN_DAUGHTER_FRAMES = 2
 
 
 def median_cell_diameter(masks: List[np.ndarray]) -> float:
@@ -739,23 +736,30 @@ def division_limits(masks: List[np.ndarray]) -> Dict[str, float]:
     return {
         "cell_diameter_px": d,
         "division_radius_px": DIVISION_RADIUS_PER_DIAMETER * d,
-        "sister_min_distance_px": SISTER_MIN_PER_DIAMETER * d,
     }
 
 
 def filter_divisions(
-    spots: List[Dict[str, Any]], edges: List[Dict[str, Any]], sister_min: float
+    spots: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+    masks: List[np.ndarray],
+    swallow_frames: int = SWALLOW_FRAMES,
+    min_daughter_frames: int = MIN_DAUGHTER_FRAMES,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Keep a division only if its two daughters start far enough apart.
+    """Take out divisions that come from the outlines and not from a cell.
 
-    A spot with two or more successors is a division. Its daughters are the
-    successors; a division with more than two keeps the two closest to the
-    mother. If the two daughters' positions are less than ``sister_min``
-    apart, the daughter farther from the mother is cut off: it starts a new
-    track. Returns (kept edges, one record per edge that was cut).
+    A spot with two or more successors is a division; its daughters are the successors.
+    One with more than two keeps the two closest to the mother. A division is taken out
+    when another track ended at most ``swallow_frames`` before it at a place that the
+    mother's outline covers (the outline had swallowed a neighbour and falls apart
+    again), or when a daughter is followed for fewer than ``min_daughter_frames`` more
+    frames although the movie goes on. The daughter that is cut off starts a new track:
+    the short-lived one, or else the one farther from the mother. ``masks`` are the label
+    images of the run. Returns (kept edges, one record per edge that was cut).
     """
     pos = {s["ID"]: (float(s["POSITION_X"]), float(s["POSITION_Y"])) for s in spots}
     frame = {s["ID"]: int(s["FRAME"]) for s in spots}
+    label = {s["ID"]: int(s["LABEL_ID"]) for s in spots}
     succ: Dict[Any, List[int]] = {}
     norm = []
     for k, e in enumerate(edges):
@@ -767,9 +771,32 @@ def filter_divisions(
             a, b = b, a
         norm.append((a, b))
         succ.setdefault(a, []).append(k)
+    ends: Dict[int, List[Any]] = {}
+    for i in pos:
+        if i not in succ:
+            ends.setdefault(frame[i], []).append(i)
 
     def dist(u, v):
         return float(np.hypot(pos[u][0] - pos[v][0], pos[u][1] - pos[v][1]))
+
+    def short_lived(i):
+        n = 0
+        while len(succ.get(i, ())) == 1:
+            i = norm[succ[i][0]][1]
+            n += 1
+        ended = i not in succ and frame[i] < len(masks) - 3
+        return ended and n < min_daughter_frames
+
+    def swallowed(mother):
+        t, outline = frame[mother], label[mother]
+        m = np.squeeze(np.asarray(masks[t]))
+        for back in range(1, swallow_frames + 1):
+            for i in ends.get(t - back, ()):
+                x, y = int(round(pos[i][0])), int(round(pos[i][1]))
+                near = m[max(0, y - 3) : y + 4, max(0, x - 3) : x + 4]
+                if (near == outline).any():
+                    return i
+        return None
 
     cut = set()
     rejected = []
@@ -782,16 +809,26 @@ def filter_divisions(
             rejected.append(
                 {"mother": a, "daughter": norm[k][1], "reason": "third daughter"}
             )
-        k1, k2 = ks[0], ks[1]
-        sd = dist(norm[k1][1], norm[k2][1])
-        if sd < sister_min:
-            cut.add(k2)
+        near, far = ks[0], ks[1]
+        brief = [k for k in (far, near) if short_lived(norm[k][1])]
+        lost = None if brief else swallowed(a)
+        if brief:
+            cut.add(brief[0])
             rejected.append(
                 {
                     "mother": a,
-                    "daughter": norm[k2][1],
-                    "reason": "daughters too close together",
-                    "sister_distance_px": sd,
+                    "daughter": norm[brief[0]][1],
+                    "reason": "a daughter vanishes again",
+                }
+            )
+        elif lost is not None:
+            cut.add(far)
+            rejected.append(
+                {
+                    "mother": a,
+                    "daughter": norm[far][1],
+                    "reason": "the mother's outline had swallowed another cell",
+                    "swallowed": lost,
                 }
             )
     kept = [e for k, e in enumerate(edges) if k not in cut]

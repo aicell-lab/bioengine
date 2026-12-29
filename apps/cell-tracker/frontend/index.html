@@ -560,6 +560,12 @@ async function refreshJobs() {
 const SETTING_IDS = ["modelSel", "otherModel", "runnerSvc", "trackerSel", "linkDist", "frameGap", "splitChk", "divSearchChk", "pixelSize", "frameInterval"];
 function hideRunSettingsNote() { $("runSettingsNote").hidden = true; }
 for (const id of SETTING_IDS) for (const ev of ["input", "change"]) $(id).addEventListener(ev, hideRunSettingsNote);
+// what the division search took out; runs from before 1.5.2 carry a minimum distance between the daughters instead
+function divisionRule(ds) {
+  return ds.sister_min_distance_px != null
+    ? `, sisters at least ${ds.sister_min_distance_px.toFixed(1)} px apart`
+    : `, without those where the mother's outline had swallowed another cell in the ${ds.swallow_frames} frames before or a daughter vanishes within ${ds.min_daughter_frames} frames`;
+}
 function showRunSettings(j) {
   const p = j.params || {};
   const sel = $("modelSel");
@@ -586,7 +592,7 @@ function showRunSettings(j) {
   const ds = j.division_search;
   $("runSettingsNote").hidden = false;
   $("runSettingsNote").textContent = "These are the settings of the opened run." + (ds
-    ? ` Its division search limits: cell diameter ${ds.cell_diameter_px.toFixed(1)} px, daughters within ${ds.division_radius_px.toFixed(1)} px of the mother, sisters at least ${ds.sister_min_distance_px.toFixed(1)} px apart.`
+    ? ` Its division search limits: cell diameter ${ds.cell_diameter_px.toFixed(1)} px, daughters within ${ds.division_radius_px.toFixed(1)} px of the mother${divisionRule(ds)}.`
     : "") + " Change them to start a new run.";
 }
 async function openJob(jobId) {
@@ -612,7 +618,7 @@ async function openJob(jobId) {
   showRunSettings(job);
   const ds = job.division_search;
   $("divNote").hidden = !ds;
-  if (ds) $("divNote").textContent = `Division search: cell diameter ${ds.cell_diameter_px.toFixed(1)} px; daughters within ${ds.division_radius_px.toFixed(1)} px of the mother and at least ${ds.sister_min_distance_px.toFixed(1)} px apart; ${ds.divisions_cut} of ${ds.divisions_found} divisions found by the tracker were cut.`;
+  if (ds) $("divNote").textContent = `Division search: cell diameter ${ds.cell_diameter_px.toFixed(1)} px; daughters within ${ds.division_radius_px.toFixed(1)} px of the mother${divisionRule(ds)}; ${ds.divisions_cut} of ${ds.divisions_found} divisions found by the tracker were taken out.`;
   $("welcome").hidden = true; $("resultsCard").hidden = false; $("viewerCard").hidden = false;
   $("slider").max = n - 1; $("slider").value = 0; cur = 0;
   setupMeasures(c.columns);

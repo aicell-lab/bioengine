@@ -485,10 +485,11 @@ class CellTracker:
             False,
             description="Search divisions separately from frame-to-frame links "
             "(LAP with allow_splitting only). The app measures the median cell "
-            "diameter D on its own masks; a daughter may start up to a fixed factor "
-            "x D from its mother, and the two daughters must start at least a "
-            "second fixed factor x D apart. The run's record "
-            "(get_job: division_search) gives D, both factors and both limits. "
+            "diameter D on its own masks; a daughter may start up to D from its mother. "
+            "Divisions that come from the outlines are taken out: when the mother's "
+            "outline had swallowed another cell within the 10 frames before, and when a "
+            "daughter vanishes again within 2 frames. The run's record "
+            "(get_job: division_search) gives D, the limits and how many were taken out. "
             "Off: linking is exactly as without this option.",
         ),
         pixel_size_um: Optional[float] = Field(
@@ -1178,8 +1179,8 @@ class CellTracker:
                 found = int(
                     sum(int(t.get("NUMBER_SPLITS", 0) or 0) for t in tables["tracks"])
                 )
-                kept, cut = core.filter_divisions(
-                    tables["spots"], tables["edges"], div["sister_min_distance_px"]
+                kept, cut = await loop.run_in_executor(
+                    None, core.filter_divisions, tables["spots"], tables["edges"], masks
                 )
                 if cut:
                     tables = core.reassemble(tables["spots"], kept)
@@ -1187,7 +1188,8 @@ class CellTracker:
                     divisions_found=found,
                     divisions_cut=len(cut),
                     division_factor=core.DIVISION_RADIUS_PER_DIAMETER,
-                    sister_min_factor=core.SISTER_MIN_PER_DIAMETER,
+                    swallow_frames=core.SWALLOW_FRAMES,
+                    min_daughter_frames=core.MIN_DAUGHTER_FRAMES,
                 )
                 j["division_search"] = div
             j["phase"] = "measuring"
