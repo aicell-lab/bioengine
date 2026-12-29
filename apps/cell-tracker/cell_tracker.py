@@ -426,8 +426,9 @@ class CellTracker:
         if size > MAX_FILE_BYTES:
             ds["parts"].pop(name, None)
             raise ValueError(
-                f"{name} is larger than {MAX_FILE_BYTES // 2**20} MB; split it into "
-                "shorter time-lapses."
+                f"{name} is larger than {MAX_FILE_BYTES // 2**20} MB. Split it into "
+                "several files of consecutive frames, named in order, and upload them "
+                "together: they are one film."
             )
         if len(part["chunks"]) < part["total"]:
             return {"received": len(part["chunks"]), "total": part["total"]}
@@ -448,8 +449,9 @@ class CellTracker:
 
         if len(data) > MAX_FILE_BYTES:
             raise ValueError(
-                f"{name} is larger than {MAX_FILE_BYTES // 2**20} MB; split it into "
-                "shorter time-lapses."
+                f"{name} is larger than {MAX_FILE_BYTES // 2**20} MB. Split it into "
+                "several files of consecutive frames, named in order, and upload them "
+                "together: they are one film."
             )
         limit = min(
             MAX_DECODED_BYTES,

@@ -1303,8 +1303,9 @@ def _check_size(name: str, shape, dtype, max_bytes: Optional[int]) -> None:
     if n > max_bytes:
         raise TooLarge(
             f"{name} decodes to {n / 2**20:.0f} MB of pixels; at most "
-            f"{max(0, max_bytes) / 2**20:.0f} MB fits right now. Upload a shorter "
-            "time-lapse, or start a run with what is already uploaded."
+            f"{max(0, max_bytes) / 2**20:.0f} MB fits right now. Split it "
+            "into several files of consecutive frames, named in order, and upload them "
+            "together, or start a run with what is already uploaded."
         )
 
 

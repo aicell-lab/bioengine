@@ -430,7 +430,7 @@ $("runBtn").onclick = async () => {
   running = true; refreshRun(); hideRunSettingsNote();
   try {
     const big = files.find(f => f.size > MAX_FILE_BYTES);
-    if (big) throw new Error(`ValueError: ${big.name} is ${(big.size / 2 ** 20).toFixed(0)} MB; the limit is ${(MAX_FILE_BYTES / 2 ** 20).toFixed(0)} MB per file. Split it into shorter time-lapses.`);
+    if (big) throw new Error(`ValueError: ${big.name} is ${(big.size / 2 ** 20).toFixed(0)} MB; the limit is ${(MAX_FILE_BYTES / 2 ** 20).toFixed(0)} MB per file. Split it into several files of consecutive frames, named in order, and choose them together: they are one film.`);
     setStatus("busy", "Uploading frames…");
     $("uploadProg").hidden = false; $("uploadLbl").textContent = "Uploading";
     // storage keeps the 20 newest finished runs; none goes without the user's yes, asked before the upload
