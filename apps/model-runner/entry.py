@@ -54,6 +54,7 @@ from model_cache.cache import (
     public_addresses,
     unknown_model_error,
 )
+from parts import At, Board, Calls, identity
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     LONGEST_RUN_S,
@@ -1097,6 +1098,10 @@ class EntryDeployment:
     # to ``output/<key>.npy``, and records state timestamps in
     # ``state.json``. Kept in sync with ``RuntimeDeployment._INFERENCE_DIR_NAME``.
     _INFERENCE_DIR_NAME = ".model-runner-inference"
+    # Kept in sync with ``RuntimeDeployment._PARTS_DIR_NAME``.
+    _PARTS_DIR_NAME = ".model-runner-parts"
+    # Set in ``_async_init``. Without it Ray Serve chooses the replica.
+    _board: Optional[Board] = None
 
     # What this runner has LEARNED it cannot serve: one record per model,
     # written the first time an ``infer`` run fails on a missing dependency in
@@ -1297,6 +1302,8 @@ class EntryDeployment:
         # are adopted into this replica's registry rather than reaped.
         self._inference_dir = Path(os.environ["HOME"]) / self._INFERENCE_DIR_NAME
         self._inference_dir.mkdir(parents=True, exist_ok=True)
+        self._board = Board(Path(os.environ["HOME"]) / self._PARTS_DIR_NAME)
+        self._calls = Calls()
         self._unservable_path = Path(os.environ["HOME"]) / self._UNSERVABLE_FILE_NAME
         await asyncio.to_thread(self._recover_infer_jobs)
 
@@ -3326,6 +3333,11 @@ class EntryDeployment:
         ``queue["waiting_to_route"]`` counts jobs dispatched to the inference
         runtime that no replica has taken yet — work that no metric counted,
         while each job reported ``running`` regardless.
+
+        ``gpus`` names for each GPU the loaded ``model`` (``None``: none) and the number
+        of ``calls`` given to it. A GPU holds one model, and to load another one takes
+        10 to 30 s and more. A call goes to the GPU that has its model, and waits there
+        at most 30 s behind calls for another one that is loaded.
         """
         return {
             "workspace": self.hypha_client.config.workspace,
@@ -3334,6 +3346,7 @@ class EntryDeployment:
             "test_reports_writable": self._test_reports_writable,
             "queue": self._queue_snapshot(),
             "limits": self._limits_in_force(),
+            "gpus": await self._loaded_models(),
         }
 
     @staticmethod
@@ -4299,7 +4312,7 @@ class EntryDeployment:
                         )
 
                     self._update_test_job(job, state="running")
-                    test_report = await self.runtime.test(
+                    test_report = await self._test_on_a_part(
                         rdf_path=package.source,
                         custom_environment=custom_environment,
                         python_env=_python_env_for(model_id),
@@ -4325,7 +4338,7 @@ class EntryDeployment:
                                 "published verdict to zero — re-running once "
                                 "before publishing."
                             )
-                            test_report = await self.runtime.test(
+                            test_report = await self._test_on_a_part(
                                 rdf_path=package.source,
                                 custom_environment=custom_environment,
                                 python_env=_python_env_for(model_id),
@@ -5721,12 +5734,16 @@ class EntryDeployment:
         # TypeError on every inference. No arm caught that until one asked the
         # runtime what it had RECEIVED, because the test double accepted
         # ``**kwargs`` and inspected nothing.
+        model = identity(call_kwargs)
+        part = await self._choose_part(model)
         call = asyncio.ensure_future(
-            self.runtime.predict_from_disk(request_id=request_id, **call_kwargs)
+            self._at(part).predict_from_disk(request_id=request_id, **call_kwargs)
         )
         try:
             while True:
                 done, _ = await asyncio.wait({call}, timeout=_ROUTING_POLL_S)
+                if part:
+                    part = self._really_on(part, request_id, model)
                 if done:
                     break
                 # A replica has it: stop bounding, however long it now takes.
@@ -5745,8 +5762,67 @@ class EntryDeployment:
         except BackPressureError as exc:
             raise _busy_retry_later_error(request_id, time.time() - started) from exc
         finally:
+            if part:
+                self._calls.done(part)
             if not call.done():
                 call.cancel()
+
+    # === Which GPU replica takes a call ===
+
+    async def _choose_part(self, model: str) -> Optional[str]:
+        """The replica that shall take a call, counted as given to it.
+
+        ``None`` when no replica has written its name: Ray Serve then chooses, as it
+        did before.
+        """
+        if self._board is None:
+            return None
+        try:
+            parts = await asyncio.to_thread(self._board.read)
+        except OSError as e:
+            logger.warning(f"Could not read which models are loaded: {e}")
+            return None
+        part = self._calls.choose(parts, model)
+        self._calls.given(part, model)
+        return part
+
+    def _at(self, part: Optional[str]) -> Any:
+        """The runtime, or the chosen replica of it.
+
+        A replica that is gone or full is no error: Ray Serve takes another one after
+        a second.
+        """
+        return At(self.runtime, part) if part else self.runtime
+
+    def _really_on(self, part: str, request_id: str, model: str) -> str:
+        """The replica that has the request, when it is not the chosen one."""
+        real = (self._read_runtime_state_file(request_id) or {}).get("part")
+        if real is None or real == part:
+            return part
+        self._calls.moved(part, real, model)
+        return real
+
+    async def _test_on_a_part(self, **call_kwargs) -> dict:
+        """``runtime.test``, counted like an inference. It leaves no model loaded."""
+        part = await self._choose_part("a test")
+        try:
+            return await self._at(part).test(**call_kwargs)
+        finally:
+            if part:
+                self._calls.done(part)
+
+    async def _loaded_models(self) -> List[Dict[str, Any]]:
+        """For ``get_status``: the model that each GPU replica has loaded."""
+        if self._board is None:
+            return []
+        try:
+            parts = await asyncio.to_thread(self._board.read)
+        except OSError:
+            return []
+        return [
+            {"model": state.get("model"), "calls": self._calls.open(part)}
+            for part, state in sorted(parts.items())
+        ]
 
     def _queue_snapshot(self) -> Dict[str, int]:
         """Service-level counts of unfinished work, split by what it waits on.

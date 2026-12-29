@@ -235,7 +235,7 @@ def test_venv_is_built_before_the_gpu_lock_is_taken():
     """
     src = RUNTIME.read_text()
     body = src[src.index("    async def predict_from_disk(") :]
-    body = body[: body.index("async with self._gpu_lock:")]
+    body = body[: body.index("async with self._gpu_lock.turn(")]
     assert "_ensure_alt_venv" in body, body[-600:]
 
 
