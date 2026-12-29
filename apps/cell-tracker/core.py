@@ -749,7 +749,7 @@ def suggest_link_distance(cells: List[Dict[str, Any]]) -> Optional[Dict[str, Any
 
     A step is the way from a cell to its nearest neighbour in the next frame, counted
     only when each is the other's nearest and the second nearest is at least twice as
-    far. The suggestion is twice the 95 % step, or 1.5 cell diameters when that is
+    far. The suggestion is three times the 95 % step, or 1.5 cell diameters when that is
     more (daughters appear about a cell length from the mother), to the nearest 5 px,
     within 10 to 100. Tried on the reference tracks of seven kinds of movies (HeLa
     nuclei, three bacteria, three cell lines): it lies within one step of the best of
@@ -777,7 +777,7 @@ def suggest_link_distance(cells: List[Dict[str, Any]]) -> Optional[Dict[str, Any
     step = float(np.quantile(steps, 0.95))
     area = np.median([float(c["area"]) for c in cells])
     diameter = float(2 * np.sqrt(area / np.pi))
-    px = 5 * round(max(2 * step, 1.5 * diameter) / 5)
+    px = 5 * round(max(3 * step, 1.5 * diameter) / 5)
     return {
         "px": int(min(100, max(10, px))),
         "step_95_px": round(step, 1),

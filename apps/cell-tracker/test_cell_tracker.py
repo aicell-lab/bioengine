@@ -3548,7 +3548,7 @@ def _walk(step, area, n=6, frames=8, gap=120.0):
 
 @pytest.mark.parametrize(
     "step,area,px",
-    [(2.0, 200, 25), (20.0, 200, 40), (1.0, 1200, 60), (0.0, 12, 10), (55, 90, 100)],
+    [(2.0, 200, 25), (20.0, 200, 60), (1.0, 1200, 60), (0.0, 12, 10), (55, 90, 100)],
     ids=["slow", "fast", "large cells", "never below 10", "never above 100"],
 )
 def test_the_suggestion_follows_step_and_size(step, area, px):

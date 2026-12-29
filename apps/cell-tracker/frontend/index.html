@@ -574,7 +574,7 @@ function showLinkHint(job) {
   const h = job.suggested_link_distance, used = (job.params || {}).max_link_distance;
   $("linkHint").hidden = !h || used == null || Math.abs(h.px - used) < 5;
   if ($("linkHint").hidden) return;
-  $("linkHintText").textContent = `This run linked cells up to ${fmtNum(used)} px apart; ${h.px} px may suit this film better. 95 % of the clear steps from one frame to the next are at most ${h.step_95_px} px and a cell is ${h.cell_diameter_px} px wide; the suggestion is twice the step or one and a half cells, whichever is more. A larger distance finds more links and divisions of fast cells, and also more false ones.`;
+  $("linkHintText").textContent = `This run linked cells up to ${fmtNum(used)} px apart; ${h.px} px may suit this film better. 95 % of the clear steps from one frame to the next are at most ${h.step_95_px} px and a cell is ${h.cell_diameter_px} px wide; the suggestion is three times the step or one and a half cells, whichever is more. A larger distance finds more links and divisions of fast cells, and also more false ones.`;
   $("linkHintBtn").textContent = `Use ${h.px} px for the next run`;
   $("linkHintBtn").onclick = () => { $("linkDist").value = h.px; $("linkDist").dispatchEvent(new Event("change")); $("linkHintBtn").textContent = `Set to ${h.px} px`; };
 }
