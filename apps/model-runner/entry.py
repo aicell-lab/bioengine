@@ -66,6 +66,7 @@ from parts import (
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     LONGEST_RUN_S,
+    OWN_ENVIRONMENT,
     SINGLE_INPUT_KEY,
     RuntimeDeployment,
     model_declares_own_environment,
@@ -79,6 +80,7 @@ from runtime import (
     pin_bioimageio_conda_env,
     rdf_declares_own_environment,
     resolve_conda_binary,
+    weights_with_own_environment,
     why_rights_stay,
 )
 
@@ -940,9 +942,9 @@ def _unservable_environment_refusal(model_id: str, dependency_error: str) -> str
         f"model-runner serves infer() in this runner's DEFAULT environment, not "
         f"in the one the model declares. Running it in the default environment "
         f"fails with: {dependency_error}. This is a limitation of this runner's "
-        f"environment, not a fault in the model — to exercise the model in the "
-        f"environment it declares, call "
-        f"test(model_id='{model_id}', custom_environment=True)."
+        f"environment, not a fault in the model. To run it in the environment it "
+        f"declares, pass custom_environment=True to infer() (or to test()). The first "
+        f"time that environment is built, which can take many minutes."
     )
 
 
@@ -1666,7 +1668,16 @@ class EntryDeployment:
 
     def _inuse_env_names(self) -> set:
         """Env names with a live test using them (positive refcount)."""
-        return {name for name, count in self._env_inuse.items() if count > 0}
+        used = {name for name, count in self._env_inuse.items() if count > 0}
+        try:  # a model stays loaded after its last call, and its packages are read late
+            loaded = self._board.read().values() if self._board else ()
+        except OSError:
+            loaded = ()
+        for part in loaded:
+            env = part.get("python_env") or ""
+            if env.startswith(OWN_ENVIRONMENT):
+                used.add(env[len(OWN_ENVIRONMENT) :])
+        return used
 
     async def _sweep_old_envs_if_due(self, env_vars: Dict[str, str]) -> None:
         """Age-based sweep: at most once per ``_CONDA_ENV_MAX_AGE_DAYS``.
@@ -1888,7 +1899,7 @@ class EntryDeployment:
         granted in entry order, so the job actually building must be the
         one reported at position 0 — keeping the position consistent with
         the ``env_setup`` start timestamp (start set iff position 0).
-        Infer never enters ``env_setup``, so this is test-only.
+        Tests and inferences wait in the same queue.
         """
         if job["state"] != "env_setup":
             return None
@@ -1899,7 +1910,7 @@ class EntryDeployment:
             return 0
         ts = job["env_setup_ts"]
         ahead = 0
-        for other in self._test_jobs.values():
+        for other in (*self._test_jobs.values(), *self._infer_jobs.values()):
             if other["state"] != "env_setup":
                 continue
             if other["env_started_ts"] is not None:
@@ -2075,15 +2086,12 @@ class EntryDeployment:
             # The image came as an array, so the caller can take one too.
             "sent_as_array": False,
             # Step timestamps that surface in the progress dict.
-            # ``env_setup`` is never populated for infer (no per-model
-            # env prebuild on the infer path) but is kept in the schema
-            # for symmetry with test.
+            # ``env_setup`` is set for infer only with ``custom_environment``.
             "model_download_ts": None,
             "env_setup_ts": None,
             "running_ts": None,
             # Execution-start timestamps (position #0 reached).
-            # ``env_started_ts`` is never set on the infer path (no env
-            # prebuild); ``run_started_ts`` is filled from the runtime's
+            # ``run_started_ts`` is filled from the runtime's
             # ``runtime_started_at`` marker.
             "env_started_ts": None,
             "run_started_ts": None,
@@ -2301,6 +2309,8 @@ class EntryDeployment:
             now = time.time()
             if state == "model_download" and job["model_download_ts"] is None:
                 job["model_download_ts"] = now
+            elif state == "env_setup" and job["env_setup_ts"] is None:
+                job["env_setup_ts"] = now
             elif state == "running" and job["running_ts"] is None:
                 job["running_ts"] = now
             if state in ("completed", "failed", "cancelled"):
@@ -2347,9 +2357,8 @@ class EntryDeployment:
 
         Same schema as ``_job_progress`` (test): ``state`` plus a monotonic
         timeline bracketed by ``submitted_at`` / ``completed_at`` and the
-        per-stage ``stages`` map. ``env_setup`` is always None on the infer
-        path since there's no per-model environment prebuild, so its
-        ``stages`` entry never queues.
+        per-stage ``stages`` map. ``env_setup`` is None without
+        ``custom_environment``.
         """
         # Fill the run execution-start from ``state.json`` on the shared
         # PVC. Once the runtime has acquired ``_gpu_lock`` for this request
@@ -2480,7 +2489,11 @@ class EntryDeployment:
         return model_declares_own_environment(rdf_path)
 
     async def _prebuild_conda_envs(
-        self, rdf_path: str, model_id: str, job: Optional[dict] = None
+        self,
+        rdf_path: str,
+        model_id: str,
+        job: Optional[dict] = None,
+        only: Optional[str] = None,
     ) -> List[str]:
         """CPU-side, non-blocking pre-creation of every conda env the
         model needs for ``custom_environment=True`` tests.
@@ -2488,6 +2501,8 @@ class EntryDeployment:
         Returns the env names this test needs, each marked in use so
         eviction/sweep won't reap them. The caller MUST pass the returned
         list to ``_release_inuse_envs`` once ``runtime.test`` returns.
+
+        ``only`` one weight format: an inference runs one, a test all of them.
 
         Runs entirely on this EntryDeployment replica (no GPU held). Loads
         the model description, walks the present weight formats,
@@ -2536,7 +2551,7 @@ class EntryDeployment:
             job["custom_env"] = env_meta
         for wf_name in weight_formats:
             wf = getattr(descr.weights, wf_name, None)
-            if not wf:
+            if not wf or only not in (None, wf_name):
                 continue
             env_name, encoded = self._compute_conda_env_name(
                 wf, Path(rdf_path).resolve().parent.name
@@ -2566,17 +2581,6 @@ class EntryDeployment:
             if job is not None and job["env_started_ts"] is None:
                 job["env_started_ts"] = time.time()
 
-            # Weekly age-based sweep — remove envs untouched for
-            # more than ``_CONDA_ENV_MAX_AGE_DAYS`` days. Marker
-            # file gates frequency so this is at most a per-week
-            # cost.
-            await self._sweep_old_envs_if_due(env_vars)
-
-            # LRU eviction if we're already over the ceiling. Envs
-            # this test itself needs (``needed_env_names``) are
-            # protected regardless of age.
-            await self._evict_lru_if_over_budget(needed_env_names, env_vars)
-
             logger.info(
                 f"🐍 Prebuild: checking {len(env_specs)} conda env(s) for "
                 f"'{model_id}' ({[wf for wf, _, _ in env_specs]})"
@@ -2595,6 +2599,14 @@ class EntryDeployment:
                 logger.info(f"✅ Reusing cached conda env(s) for {cached}.")
 
             if to_create:
+                # Make room only now: to measure the folder takes minutes on a network
+                # disk, and an environment that is there needs none. Those of this
+                # model are marked as used first, so that neither step removes one.
+                for (_, name, _), exists in zip(env_specs, exists_results):
+                    if exists:
+                        self._touch_env(name)
+                await self._sweep_old_envs_if_due(env_vars)
+                await self._evict_lru_if_over_budget(needed_env_names, env_vars)
                 logger.info(
                     f"🐍 Building {len(to_create)} missing conda env(s) concurrently: "
                     f"{[wf for wf, _, _ in to_create]}"
@@ -5384,6 +5396,42 @@ class EntryDeployment:
             model_id, str(record.get("error") or "a missing dependency")
         )
 
+    @staticmethod
+    def _own_environment_possible(model_id: str) -> None:
+        """Say at once when this server cannot build the environment of a model."""
+        if resolve_conda_binary() is None:
+            raise RuntimeError(
+                f"This server has none of {', '.join(CONDA_IMPLEMENTATIONS)}, so it "
+                f"cannot build the environment that {model_id!r} names. Leave "
+                "custom_environment out, or use a server that has one."
+            )
+        may_run(model_id.rsplit("/", 1)[-1], build=True)
+
+    @staticmethod
+    def _own_environment_weights(
+        model_id: str, rdf_path: str, weights_format: Optional[str]
+    ) -> str:
+        """The weight format that ``infer`` runs in the environment that it names."""
+        named = weights_with_own_environment(rdf_path)
+        if not named:
+            raise ValueError(
+                f"The model {model_id!r} names no environment of its own. Leave "
+                "custom_environment out."
+            )
+        if weights_format:
+            if weights_format in named:
+                return weights_format
+            raise ValueError(
+                f"The {weights_format!r} weights of {model_id!r} name no environment of "
+                f"their own; these do: {', '.join(named)}."
+            )
+        if len(named) > 1:
+            raise ValueError(
+                f"Several weights of {model_id!r} name an environment of their own: "
+                f"{', '.join(named)}. Please choose one with weights_format."
+            )
+        return named[0]
+
     async def _note_unservable_environment(
         self, model_id: str, rdf_path: Optional[str], remote_modified: float, error: str
     ) -> None:
@@ -5477,6 +5525,16 @@ class EntryDeployment:
             '"cellprob_threshold": 0.0, "min_size": 15}}). Dropping an op with '
             "None returns the model's raw output — "
             '{"cellpose_flow_dynamics": None} yields Cellpose-4 flow fields.',
+        ),
+        custom_environment: Optional[bool] = Field(
+            False,
+            description="If True, the model runs in the conda environment that its own "
+            "weights name, and not in the one of this runner. Most models run without "
+            "it, also those that name one: use it when infer says that a package is "
+            "missing, for example \"No module named 'sam3'\". The first use builds that "
+            "environment, which can take many minutes (state 'env_setup'); it is then "
+            "kept, also for test(custom_environment=True). An error when the model "
+            "names no environment.",
         ),
         return_download_url: Optional[bool] = Field(
             False,
@@ -5650,7 +5708,14 @@ class EntryDeployment:
         # 38.5 s for naked-rabbit, after the queue wait, with the cause buried
         # in a wrapped stderr tail. Refusing here costs none of
         # that and names what the user can do instead.
-        unservable_error = await self._unservable_environment_error(model_id, model_rdf)
+        # In the environment of the model itself that is no reason.
+        unservable_error = None
+        if custom_environment:
+            self._own_environment_possible(model_id)
+        else:
+            unservable_error = await self._unservable_environment_error(
+                model_id, model_rdf
+            )
         if unservable_error:
             logger.info(
                 f"⛔ Refusing inference for '{model_id}' before queueing: "
@@ -5697,6 +5762,7 @@ class EntryDeployment:
                 default_blocksize_parameter=default_blocksize_parameter,
                 sample_id=sample_id,
                 cache=cache,
+                custom_environment=bool(custom_environment),
                 overrides={
                     "preprocessing": preprocessing or {},
                     "postprocessing": postprocessing or {},
@@ -5963,12 +6029,14 @@ class EntryDeployment:
         sample_id: Optional[str],
         cache: str,
         overrides: Dict[str, Dict[str, Optional[dict]]],
+        custom_environment: bool = False,
     ) -> None:
         """Background inference driver — model download → runtime dispatch.
 
         Mirrors ``_execute_test`` for the infer path. State transitions:
 
         * ``queued`` → ``model_download`` (ts stamped)
+        * → ``env_setup`` (only with ``custom_environment``)
         * → ``running`` (entry timestamp — the true ``runtime_started_at``
           is filled lazily on poll from ``state.json``)
         * → ``completed`` on success (result NOT read here; the first
@@ -5984,6 +6052,8 @@ class EntryDeployment:
         # ``_note_unservable_environment`` records nothing without them.
         failed_rdf_path: Optional[str] = None
         failed_remote_modified: float = 0.0
+        own_env: Optional[str] = None
+        needed_envs: List[str] = []
         try:
             self._update_infer_job(job, state="model_download")
             await self._persist_infer_job(job)
@@ -6005,6 +6075,23 @@ class EntryDeployment:
                 # Package preparation, as in ``_execute_test``.
                 await self._localize_files(package, model_id)
 
+                if custom_environment:
+                    weights_format = await asyncio.to_thread(
+                        self._own_environment_weights,
+                        model_id,
+                        package.source,
+                        weights_format,
+                    )
+                    self._update_infer_job(job, state="env_setup")
+                    await self._persist_infer_job(job)
+                    needed_envs = await self._prebuild_conda_envs(
+                        rdf_path=package.source,
+                        model_id=model_id,
+                        job=job,
+                        only=weights_format,
+                    )
+                    own_env = OWN_ENVIRONMENT + needed_envs[0]
+
                 # Move to ``running`` before the RPC. The RPC itself
                 # may queue at the runtime router; the poll refines
                 # ``running_ts`` from the state.json marker, and
@@ -6020,7 +6107,7 @@ class EntryDeployment:
                     remote_modified=package.latest_remote_modified,
                     force_reload=(cache == "skip"),
                     overrides=overrides,
-                    python_env=_python_env_for(model_id),
+                    python_env=own_env or _python_env_for(model_id),
                 )
 
             self._update_infer_job(job, state="completed")
@@ -6038,9 +6125,10 @@ class EntryDeployment:
             # bookkeeping cannot change what the caller is told about their own
             # run, which is already decided.
             try:
-                await self._note_unservable_environment(
-                    model_id, failed_rdf_path, failed_remote_modified, str(exc)
-                )
+                if not custom_environment:  # that says nothing about our environment
+                    await self._note_unservable_environment(
+                        model_id, failed_rdf_path, failed_remote_modified, str(exc)
+                    )
             except Exception as note_error:  # pragma: no cover - defensive
                 logger.warning(
                     f"⚠️ Could not record the environment failure for "
@@ -6061,6 +6149,8 @@ class EntryDeployment:
             # so the caller still gets the error after a replica swap
             # instead of a bare "unknown request_id".
             await self._persist_infer_job(job)
+        finally:
+            self._release_inuse_envs(needed_envs)
 
     def _encoded_progress_size(self, job: dict) -> int:
         """Bytes the status response actually packs to, for THIS job.
@@ -6264,7 +6354,7 @@ class EntryDeployment:
         Response shape (same schema as ``get_test_status``)::
 
             {
-              "state":          str,          # queued / model_download /
+              "state":          str,          # queued / model_download / env_setup /
                                               # running / completed / failed / cancelled
               "submitted_at":   float,        # ts when the request was queued
               "completed_at":   float | None, # ts when finished, None until then
@@ -6273,8 +6363,8 @@ class EntryDeployment:
               "error":          str | None,   # the same error, or None
               "stages": {                     # per-stage timeline + queue position
                 "model_download": {"start": float|None, "end": float|None},
-                "env_setup": {"start": None, "end": None,
-                              "queue_position": None},  # unused on the infer path
+                "env_setup": {"start": float|None, "end": float|None,
+                              "queue_position": int|None},  # with custom_environment
                 "run":       {"start": float|None, "end": float|None,
                               "queue_position": int|None},  # combined test+infer GPU queue
               },
