@@ -454,6 +454,26 @@ async def test_the_worker_hands_the_digest_to_every_part() -> None:
     assert replica_init.TASK_SYNCS_ITSELF not in app.replica_env_vars
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kept", ["digest-1", None])
+async def test_the_first_look_is_told_which_files_to_keep(kept) -> None:
+    from tests.apps.test_adoption_preserves_auto_redeploy import (
+        _build_with_the_real_builder,
+    )
+
+    told = []
+
+    async def look(entry_id, env_vars, runtime_env):
+        told.append(env_vars.get("BIOENGINE_SOURCE_DIGEST"))
+        raise LookupError
+
+    with pytest.raises(LookupError):
+        await _build_with_the_real_builder(
+            True, {"_introspect_via_ray_task": look}, source_digest=kept
+        )
+    assert told == [kept]
+
+
 def test_the_start_of_a_task_of_the_worker_fetches_nothing(
     deployed, fake_hypha, monkeypatch
 ) -> None:
