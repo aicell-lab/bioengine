@@ -1850,45 +1850,40 @@ class AnnotationBroker:
         meta, _caller, _role = self._require_role(context, artifact_id, "manager")
         folder = core.label_folder(name)
 
-        failed: List[str] = []
-
-        async def _rm_dir(dir_path: str) -> None:
-            entries = await self._list_files_or_none(artifact_id, dir_path)
-            if entries is None:
-                # Not the same as an empty folder: nothing here was removed.
-                failed.append(f"{dir_path}/")
-                return
+        async def _walk(dir_path: str) -> tuple:
+            """``(files, unread)`` below *dir_path*, over all listing pages."""
+            entries, complete = await self._list_files_all(artifact_id, dir_path)
+            files: List[str] = []
+            unread: List[str] = [] if complete else [f"{dir_path}/"]
             for entry in entries:
                 n = entry.get("name") if isinstance(entry, dict) else str(entry)
                 if not n:
                     continue
-                is_dir = isinstance(entry, dict) and (
-                    entry.get("type") == "directory" or entry.get("is_dir")
-                )
                 path = f"{dir_path}/{n}"
-                if is_dir:
-                    await _rm_dir(path)
+                if isinstance(entry, dict) and (
+                    entry.get("type") == "directory" or entry.get("is_dir")
+                ):
+                    below, below_unread = await _walk(path)
+                    files += below
+                    unread += below_unread
                 else:
-                    try:
-                        await self._am.remove_file(
-                            artifact_id=artifact_id, file_path=path
-                        )
-                    except Exception as exc:
-                        # Committed by another call in the meantime: let
-                        # _ensure_staged reopen the artifact and start over.
-                        if core.is_stage_mode_error(exc):
-                            raise
-                        failed.append(path)
-                        logger.warning(
-                            f"annotation-broker: failed to remove '{path}' from "
-                            f"'{artifact_id}': {exc}"
-                        )
+                    files.append(path)
+            return files, unread
 
-        async def _do():
-            failed.clear()
-            await _rm_dir(folder)
-
-        await self._ensure_staged(artifact_id, _do)
+        async def _remove_all() -> None:
+            files, _unread = await _walk(folder)
+            for path in files:
+                try:
+                    await self._am.remove_file(artifact_id=artifact_id, file_path=path)
+                except Exception as exc:
+                    # Committed by another call in the meantime: let
+                    # _ensure_staged reopen the artifact and start over.
+                    if core.is_stage_mode_error(exc):
+                        raise
+                    logger.warning(
+                        f"annotation-broker: failed to remove '{path}' from "
+                        f"'{artifact_id}': {exc}"
+                    )
 
         # Read-modify-write through update_metadata: `meta` was read before the awaits
         # above, and those awaits DELETE the label's files. Writing the stale record
@@ -1908,12 +1903,25 @@ class AnnotationBroker:
             # would be the opposite error — another label may still be trained.
             record.pop(core.TRAINED_FLAG, None)
 
-        meta = core.update_metadata(artifact_id, _drop_the_label, root=STATE_ROOT)
-        # Persist the deletion into the committed version as well: staged
-        # removals alone leave the last committed snapshot holding the label
-        # files. Reuses the ACL mirror cycle (commit + re-stage, tolerant of
-        # pending uploads); permissions are rebuilt unchanged.
-        await self._apply_permissions(artifact_id, meta)
+        # A removal made while another call's commit is running is accepted and
+        # then lost with that commit, without an error. So what is left is read
+        # back after our own commit, and removed again.
+        failed: List[str] = []
+        for attempt in range(3):
+            await self._ensure_staged(artifact_id, _remove_all)
+            if attempt == 0:
+                meta = core.update_metadata(
+                    artifact_id, _drop_the_label, root=STATE_ROOT
+                )
+            # Persist the deletion into the committed version as well: staged
+            # removals alone leave the last committed snapshot holding the
+            # label files. Reuses the ACL mirror cycle (commit + re-stage,
+            # tolerant of pending uploads); permissions are rebuilt unchanged.
+            await self._apply_permissions(artifact_id, meta)
+            files, unread = await _walk(folder)
+            failed = files + unread
+            if not failed:
+                break
         result = dict(meta)
         result["failed_files"] = failed
         return result

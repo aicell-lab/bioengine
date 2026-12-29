@@ -20,23 +20,30 @@ STAGE_ERROR = "Artifact must be in staging mode."
 class FolderAm:
     """Files under one label folder, with Hypha's staged/committed rule."""
 
-    def __init__(self, files, commit_before=(), broken=(), listing_fails=False):
+    def __init__(
+        self, files, commit_before=(), broken=(), listing_fails=False, lost=()
+    ):
         self.files = set(files)
         self.staged = True
         # A commit by another call arrives just before these removals.
         self.commit_before = list(commit_before)
         self.broken = set(broken)
         self.listing_fails = listing_fails
+        # Removals that another call's running commit swallows, once each.
+        self.lost = set(lost)
+        self.marked = set()
 
-    async def list_files(self, _artifact_id, dir_path="", stage=True, **_kw):
+    async def list_files(
+        self, _artifact_id, dir_path="", stage=True, limit=1000, offset=0, **_kw
+    ):
         if self.listing_fails:
             raise RuntimeError("storage unavailable")
         prefix = f"{dir_path}/"
         return [
             {"name": path[len(prefix) :], "type": "file"}
             for path in sorted(self.files)
-            if path.startswith(prefix)
-        ]
+            if path.startswith(prefix) and path not in self.marked
+        ][offset : offset + min(limit, 1000)]
 
     async def remove_file(self, artifact_id=None, file_path=None, **_kw):
         if file_path in self.commit_before:
@@ -46,7 +53,13 @@ class FolderAm:
             raise AssertionError(STAGE_ERROR)
         if file_path in self.broken:
             raise RuntimeError("no such object")
-        self.files.discard(file_path)
+        self.marked.add(file_path)
+
+    async def commit(self):
+        swallowed = self.marked & self.lost
+        self.lost -= swallowed
+        self.files -= self.marked - swallowed
+        self.marked = set()
 
     async def edit(self, artifact_id=None, stage=None, **_kw):
         self.staged = bool(stage)
@@ -81,7 +94,7 @@ def _broker(monkeypatch, tmp_path, am, labels):
         return await core.ensure_staged(fn, restage, sleep=_no_sleep)
 
     async def _apply_permissions(artifact_id, meta):
-        return None
+        await am.commit()
 
     monkeypatch.setattr(broker, "_ensure_staged", _ensure_staged)
     monkeypatch.setattr(broker, "_apply_permissions", _apply_permissions)
@@ -152,6 +165,32 @@ async def test_deleting_a_label_keeps_the_colour_of_the_others(monkeypatch, tmp_
 
     colours = {l["name"]: l["colour_index"] for l in result["labels"]}
     assert colours == {"nucleus": 1, "debris": 2}
+
+
+@pytest.mark.asyncio
+async def test_a_removal_lost_to_another_commit_is_made_again(monkeypatch, tmp_path):
+    am = FolderAm(FILES, lost=["label_cell/users.json"])
+    broker = _broker(monkeypatch, tmp_path, am, ["cell"])
+
+    result = await bk.AnnotationBroker.delete_label(
+        broker, artifact_id=ARTIFACT, name="cell", context={}
+    )
+
+    assert am.files == set()
+    assert result["failed_files"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_folder_larger_than_one_listing_page_is_emptied(monkeypatch, tmp_path):
+    am = FolderAm([f"label_cell/{i:04d}.png" for i in range(2300)])
+    broker = _broker(monkeypatch, tmp_path, am, ["cell"])
+
+    result = await bk.AnnotationBroker.delete_label(
+        broker, artifact_id=ARTIFACT, name="cell", context={}
+    )
+
+    assert am.files == set()
+    assert result["failed_files"] == []
 
 
 def test_eight_labels_are_accepted_and_the_ninth_is_refused():
