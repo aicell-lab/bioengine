@@ -957,6 +957,7 @@ class AppBuilder:
         )
         spec = introspect_result["spec"]
         source_signature = introspect_result.get("source_signature")
+        env_vars["BIOENGINE_SOURCE_DIGEST"] = introspect_result["source_digest"]
         self.logger.info(f"Introspect task returned for '{application_id}'")
 
         # Sanity check: format_version round-trip.

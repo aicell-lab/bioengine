@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -171,7 +172,12 @@ def introspect_app_in_ray_task(
     import os
     from pathlib import Path
 
-    from bioengine._app.replica_init import _ensure_source
+    from bioengine._app.replica_init import (
+        _DEPLOYED_FILES,
+        _ensure_source,
+        source_digest,
+        source_files,
+    )
 
     # Apply env_vars from runtime_env onto the process so _ensure_source
     # reads the same keys as the eventual replicas. Overwrite (not
@@ -191,6 +197,9 @@ def introspect_app_in_ray_task(
 
     logger = logging.getLogger("ray.serve")
     source = _ensure_source(app_dir, version, logger)
+    # The replicas start only with exactly these files, see ``_sync_source_from_hypha``.
+    files = source_files(source)
+    (app_dir / _DEPLOYED_FILES).write_text(json.dumps(files))
 
     src_str = str(source)
     if src_str not in sys.path:
@@ -203,7 +212,11 @@ def introspect_app_in_ray_task(
     # content change from a version string that stayed the same (a re-staged
     # version, or a redeploy at "latest"). The spec alone can't: a changed
     # method body leaves qualnames and schemas identical.
-    return {"spec": spec, "source_signature": hash_source_tree(source)}
+    return {
+        "spec": spec,
+        "source_signature": hash_source_tree(source),
+        "source_digest": source_digest(files),
+    }
 
 
 def _walk(

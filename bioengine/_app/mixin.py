@@ -44,6 +44,11 @@ def _setup_replica(instance: Any) -> None:
     """
     os.environ["BIOENGINE_REPLICA"] = "1"
 
+    from bioengine._app import replica_init
+
+    if replica_init.REFUSED:
+        raise replica_init.SourceChanged(str(replica_init.REFUSED))
+
     logger = logging.getLogger("ray.serve")
     if os.environ.get("BIOENGINE_DEBUG") == "1":
         logger.setLevel(logging.DEBUG)

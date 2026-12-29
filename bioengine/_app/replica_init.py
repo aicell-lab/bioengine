@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import errno
 import fnmatch
+import hashlib
 import json
 import logging
 import math
@@ -173,6 +174,34 @@ def _prune_empty_dirs(start: Path, stop_at: Path) -> None:
         d = d.parent
 
 
+def source_files(source: Path) -> Dict[str, str]:
+    """The files of a source tree with the sha256 of each, without caches of Python."""
+    return {
+        path.relative_to(source).as_posix(): _sha256(path)
+        for path in source.rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+    }
+
+
+def _sha256(path: Path) -> str:
+    with open(path, "rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def source_digest(files: Dict[str, str]) -> str:
+    """One checksum over the names and the contents of all files."""
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+class SourceChanged(RuntimeError):
+    """The published files are not those that the application was deployed with."""
+
+
+#: Set when this process was refused the files. The import hook that starts the setup has
+#: to go on after an error, so ``bioengine._app.mixin`` asks here before a part starts.
+REFUSED: Optional[SourceChanged] = None
+
+
 def _sync_source_from_hypha(
     files_url: str,
     version: str,
@@ -187,13 +216,20 @@ def _sync_source_from_hypha(
     snapshot (or that are missing on disk), deletes files that vanished from the
     artifact, and rewrites the snapshot only after every download succeeds so a
     partial failure re-syncs cleanly on the next attempt.
+
+    ``BIOENGINE_SOURCE_DIGEST`` is the :func:`source_digest` of the deployment. If it is
+    set, ``source/`` is changed only if it then holds exactly these files. Raises
+    :class:`SourceChanged` otherwise.
     """
+    expected = os.environ.get("BIOENGINE_SOURCE_DIGEST")
     remote = _list_source_files(files_url, version, token, logger)
 
     # From here to the end of the sync, a replica that takes over from this one must not
     # trust the marker of an earlier sync. Not before: without Hypha nothing has changed,
     # and a waiting replica can start from what is on the disk.
-    snapshot_path.with_name(_VERSION_MARKER).unlink(missing_ok=True)
+    marker = snapshot_path.with_name(_VERSION_MARKER)
+    marked = marker.read_text() if marker.is_file() else None
+    marker.unlink(missing_ok=True)
 
     snapshot: Dict[str, str] = {}
     if snapshot_path.exists():
@@ -203,12 +239,51 @@ def _sync_source_from_hypha(
             snapshot = {}
 
     source.mkdir(parents=True, exist_ok=True)
+    incoming = source.with_name(".incoming")
+    shutil.rmtree(incoming, ignore_errors=True)
 
-    downloaded = 0
-    for relpath, last_modified in remote.items():
-        if snapshot.get(relpath) != last_modified or not (source / relpath).is_file():
-            _download_file(files_url, relpath, version, token, source / relpath, logger)
-            downloaded += 1
+    def download(relpaths: List[str]) -> None:
+        for relpath in relpaths:
+            (incoming / relpath).parent.mkdir(parents=True, exist_ok=True)
+            _download_file(
+                files_url, relpath, version, token, incoming / relpath, logger
+            )
+
+    def after_the_sync() -> Dict[str, str]:
+        return {
+            relpath: _sha256(
+                incoming / relpath
+                if (incoming / relpath).is_file()
+                else source / relpath
+            )
+            for relpath in remote
+        }
+
+    try:
+        changed = [
+            relpath
+            for relpath, last_modified in remote.items()
+            if snapshot.get(relpath) != last_modified
+            or not (source / relpath).is_file()
+        ]
+        download(changed)
+        if expected and source_digest(after_the_sync()) != expected:
+            # A file on the disk may be damaged. What Hypha has now decides.
+            download([relpath for relpath in remote if relpath not in changed])
+            found = after_the_sync()
+            if source_digest(found) != expected:
+                if marked is not None:  # What is on the disk is as it was.
+                    marker.write_text(marked)
+                raise SourceChanged(_what_changed(source.parent, found))
+
+        downloaded = 0
+        for relpath in remote:
+            if (incoming / relpath).is_file():
+                (source / relpath).parent.mkdir(parents=True, exist_ok=True)
+                os.replace(incoming / relpath, source / relpath)
+                downloaded += 1
+    finally:
+        shutil.rmtree(incoming, ignore_errors=True)
 
     # Reconcile against the whole source tree, not just the snapshot: delete any
     # file no longer in the artifact — covers files removed between versions AND
@@ -226,6 +301,29 @@ def _sync_source_from_hypha(
     logger.info(
         f"BioEngine: synced source from Hypha "
         f"({downloaded} downloaded, {removed} removed, {len(remote)} total) → {source}"
+    )
+
+
+#: The files of the last deployment with the checksum of each, written by the worker's
+#: first look at an application. Only to name what differs; the digest decides.
+_DEPLOYED_FILES = ".deployed_files.json"
+
+
+def _what_changed(app_dir: Path, found: Dict[str, str]) -> str:
+    try:
+        deployed = json.loads((app_dir / _DEPLOYED_FILES).read_text())
+        names = sorted(
+            name
+            for name in deployed.keys() | found.keys()
+            if deployed.get(name) != found.get(name)
+        )
+    except (OSError, ValueError, AttributeError):
+        names = []
+    which = f" ({', '.join(names[:5])}{', ...' if names[5:] else ''})" if names else ""
+    return (
+        "the published files of this version are not those that the application was "
+        f"deployed with{which}. No replica starts with them. If the change is wanted, "
+        "deploy the application again"
     )
 
 
@@ -646,6 +744,11 @@ def _ensure_source(
     # Identity keys on the artifact too, not just the version string, so a
     # reused application_id across artifacts can't serve stale source.
     identity = f"{artifact_id}@{version}"
+    expected = os.environ.get("BIOENGINE_SOURCE_DIGEST")
+
+    def is_as_deployed() -> bool:
+        return not expected or source_digest(source_files(source)) == expected
+
     if local_root_env and artifact_id:
         alias = artifact_id.split("/")[-1]
         candidate = Path(local_root_env) / alias
@@ -678,6 +781,7 @@ def _ensure_source(
             and source.is_dir()
             and version_marker.is_file()
             and version_marker.read_text().strip() == identity
+            and is_as_deployed()
         ):
             logger.info(
                 f"BioEngine: source already at {identity}; another replica "
@@ -710,8 +814,15 @@ def _ensure_source(
                 and source.is_dir()
                 and version_marker.is_file()
                 and version_marker.read_text().strip() == identity
+                and is_as_deployed()
             ):
                 raise exc
+            if isinstance(exc, SourceChanged):
+                logger.error(
+                    f"BioEngine: {exc}. It starts from the copy on the disk, which still "
+                    "holds the files of the deployment"
+                )
+                return source
             logger.warning(
                 f"BioEngine: the source cannot be compared with Hypha ({exc!r}); "
                 f"starting from the copy of {identity} on the disk"
@@ -772,7 +883,12 @@ def setup_replica_environment() -> None:
     os.environ["TMP"] = str(tmp)
     os.environ["TEMP"] = str(tmp)
 
-    source = _ensure_source(app_dir, version, logger, copy_will_do=True)
+    global REFUSED
+    try:
+        source = _ensure_source(app_dir, version, logger, copy_will_do=True)
+    except SourceChanged as exc:
+        REFUSED = exc
+        raise
 
     src_str = str(source)
     if src_str not in sys.path:

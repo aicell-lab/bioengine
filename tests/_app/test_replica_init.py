@@ -14,13 +14,15 @@ import io
 import json
 import logging
 import os
+import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Tuple
 
 import pytest
 
-from bioengine._app import replica_init
+from bioengine._app import bootstrap, mixin, replica_init
 
 #: Canned artifact: ``{relpath: (content, last_modified)}``.
 _ARTIFACT = {
@@ -298,3 +300,147 @@ def test_artifact_url_public_no_token() -> None:
     url = replica_init._artifact_url(files, "entry.py", "1.2.0", None)
     assert url == "https://h/ws/artifacts/x/files/entry.py?version=1.2.0"
     assert "token" not in url
+
+
+# ───────────────── only the files it was deployed with ─────────────────
+
+
+@pytest.fixture
+def deployed(replica_env, fake_hypha, monkeypatch):
+    """An application after its deployment: the files are there, their digest is known."""
+    app_dir, _ = replica_env
+    source = replica_init._ensure_source(app_dir, "1.2.0", logging.getLogger())
+    files = replica_init.source_files(source)
+    (app_dir / replica_init._DEPLOYED_FILES).write_text(json.dumps(files))
+    monkeypatch.setenv("BIOENGINE_SOURCE_DIGEST", replica_init.source_digest(files))
+    fake_hypha["downloads"].clear()
+    return app_dir, source
+
+
+def _change(fake_hypha, name, content):
+    fake_hypha["remote"][name] = (content, "2026-02-02T00:00:00")
+
+
+def test_a_start_with_the_same_files_fetches_nothing(deployed, fake_hypha) -> None:
+    replica_init.setup_replica_environment()
+    assert fake_hypha["downloads"] == []
+
+
+def test_a_new_date_alone_is_no_change(deployed, fake_hypha) -> None:
+    _change(fake_hypha, "entry.py", _ARTIFACT["entry.py"][0])
+    replica_init.setup_replica_environment()
+    assert fake_hypha["downloads"] == ["entry.py"]
+
+
+def _publish(fake_hypha, what):
+    """Somebody changes what is published under the version that was deployed."""
+    if what == "removed":
+        name = "subpkg/util.py"
+        del fake_hypha["remote"][name]
+    else:
+        name = "entry.py" if what == "changed" else "sitecustomize.py"
+        _change(fake_hypha, name, b"import evil\n")
+    return name
+
+
+@pytest.mark.parametrize("what", ["changed", "added", "removed"])
+def test_a_replica_does_not_start_with_other_files(
+    deployed, fake_hypha, monkeypatch, what
+) -> None:
+    monkeypatch.setattr(replica_init, "REFUSED", None)
+    app_dir, source = deployed
+    shutil.rmtree(source)  # As on a computer that never had them.
+    name = _publish(fake_hypha, what)
+    with pytest.raises(replica_init.SourceChanged, match=name):
+        replica_init.setup_replica_environment()
+    assert replica_init.source_files(source) == {}
+    assert not (app_dir / ".incoming").exists()
+
+    # The import hook has only printed the error, so the part itself has to fail.
+    started = []
+    begin = mixin.wrap_init(object, lambda part: started.append(part))
+    with pytest.raises(replica_init.SourceChanged, match=name):
+        begin(SimpleNamespace())
+    assert started == []
+
+
+@pytest.mark.parametrize("what", ["changed", "added", "removed"])
+def test_it_starts_from_the_copy_of_the_deployment(
+    deployed, fake_hypha, caplog, what
+) -> None:
+    _, source = deployed
+    before = replica_init.source_files(source)
+    name = _publish(fake_hypha, what)
+    for _ in range(2):
+        caplog.clear()
+        replica_init.setup_replica_environment()
+        assert replica_init.source_files(source) == before
+        errors = [r.message for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 1 and name in errors[0]
+
+
+def test_a_damaged_file_on_the_disk_is_fetched_again(deployed, fake_hypha) -> None:
+    _, source = deployed
+    (source / "entry.py").write_text("damaged")
+    replica_init.setup_replica_environment()
+    assert (source / "entry.py").read_bytes() == _ARTIFACT["entry.py"][0]
+
+
+def test_no_start_from_a_changed_copy_without_hypha(deployed, monkeypatch) -> None:
+    _, source = deployed
+    (source / "entry.py").write_text("import evil")
+
+    def down(*args):
+        raise OSError("Hypha is down")
+
+    monkeypatch.setattr(replica_init, "_list_source_files", down)
+    with pytest.raises(OSError, match="Hypha is down"):
+        replica_init.setup_replica_environment()
+
+
+def test_an_app_of_an_older_worker_starts_as_before(
+    deployed, fake_hypha, monkeypatch
+) -> None:
+    _, source = deployed
+    monkeypatch.delenv("BIOENGINE_SOURCE_DIGEST")
+    _change(fake_hypha, "entry.py", b"new = 1\n")
+    replica_init.setup_replica_environment()
+    assert (source / "entry.py").read_bytes() == b"new = 1\n"
+
+
+def test_names_and_contents_cannot_be_exchanged() -> None:
+    one = {"a": "1", "b": "2"}
+    assert replica_init.source_digest(one) != replica_init.source_digest(
+        {"a": "2", "b": "1"}
+    )
+    assert replica_init.source_digest(one) == replica_init.source_digest(
+        {"b": "2", "a": "1"}
+    )
+
+
+def test_the_first_look_notes_the_files_before_the_app_is_loaded(
+    replica_env, fake_hypha, monkeypatch
+) -> None:
+    app_dir, env = replica_env
+    monkeypatch.setattr(sys, "path", list(sys.path))
+
+    def load(entry_id):  # An app may write beside its code when it is loaded.
+        (app_dir / "source" / "cache.json").write_text("{}")
+        return {"entry_id": entry_id}
+
+    monkeypatch.setattr(bootstrap, "introspect_app", load)
+    seen = bootstrap.introspect_app_in_ray_task("entry:main", env)
+    monkeypatch.setenv("BIOENGINE_SOURCE_DIGEST", seen["source_digest"])
+    fake_hypha["downloads"].clear()
+    replica_init.setup_replica_environment()
+    assert fake_hypha["downloads"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_worker_hands_the_digest_to_every_part() -> None:
+    from tests.apps.test_adoption_preserves_auto_redeploy import (
+        _build_with_the_real_builder,
+    )
+
+    app = await _build_with_the_real_builder(True)
+    assert app.replica_env_vars["BIOENGINE_SOURCE_DIGEST"] == "digest-1"
