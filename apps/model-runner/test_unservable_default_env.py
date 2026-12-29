@@ -227,7 +227,7 @@ class _RuntimeHarness:
     """
 
     def __init__(self, *, smoke: Optional[dict] = None) -> None:
-        self._gpu_lock = asyncio.Lock()
+        self._gpu_lock = runtime.Turns()
         self._warm = None
         self.smoke_calls: List[str] = []
         self.test_calls: List[tuple] = []
@@ -237,7 +237,12 @@ class _RuntimeHarness:
         self.test = _method_of(_RUNTIME_CLS, "test", self)
         # No GPU here, so the real GPU checks have nothing to report.
         self._gpu_unusable = None
-        for name in ("_raise_if_condemned", "_raise_if_gpu_unusable"):
+        self._part = None
+        for name in (
+            "_raise_if_condemned",
+            "_raise_if_gpu_unusable",
+            "_write_board",
+        ):
             setattr(self, name, _method_of(_RUNTIME_CLS, name, self))
 
     def _get_memory_usage(self):

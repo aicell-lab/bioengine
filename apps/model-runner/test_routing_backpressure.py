@@ -142,12 +142,16 @@ class _Entry:
         self.runtime = runtime_
         self._infer_jobs = {}
         self._test_jobs = {}
+        self._board = None  # no replica has written its name
         impl = _impl(entry.EntryDeployment)
         # Bind ONLY what the class actually has. Binding unconditionally would
         # make every arm die of AttributeError on an unfixed tree, including the
         # controls — an ERROR where a named assertion belongs.
         for name in (
             "_dispatch_predict",
+            "_choose_part",
+            "_send_to",
+            "_really_on",
             "_queue_snapshot",
             "_runtime_has_received",
             "_runtime_phase",

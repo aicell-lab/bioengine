@@ -54,6 +54,15 @@ from model_cache.cache import (
     public_addresses,
     unknown_model_error,
 )
+from parts import (
+    ASK_AGAIN_S,
+    ELSEWHERE,
+    LIMIT_S,
+    At,
+    Board,
+    Calls,
+    identity,
+)
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     LONGEST_RUN_S,
@@ -1097,6 +1106,10 @@ class EntryDeployment:
     # to ``output/<key>.npy``, and records state timestamps in
     # ``state.json``. Kept in sync with ``RuntimeDeployment._INFERENCE_DIR_NAME``.
     _INFERENCE_DIR_NAME = ".model-runner-inference"
+    # Kept in sync with ``RuntimeDeployment._PARTS_DIR_NAME``.
+    _PARTS_DIR_NAME = ".model-runner-parts"
+    # Set in ``_async_init``. Without it Ray Serve chooses the replica.
+    _board: Optional[Board] = None
 
     # What this runner has LEARNED it cannot serve: one record per model,
     # written the first time an ``infer`` run fails on a missing dependency in
@@ -1297,6 +1310,8 @@ class EntryDeployment:
         # are adopted into this replica's registry rather than reaped.
         self._inference_dir = Path(os.environ["HOME"]) / self._INFERENCE_DIR_NAME
         self._inference_dir.mkdir(parents=True, exist_ok=True)
+        self._board = Board(Path(os.environ["HOME"]) / self._PARTS_DIR_NAME)
+        self._calls = Calls()
         self._unservable_path = Path(os.environ["HOME"]) / self._UNSERVABLE_FILE_NAME
         await asyncio.to_thread(self._recover_infer_jobs)
 
@@ -1956,6 +1971,9 @@ class EntryDeployment:
             # never got a live execution stamp; fall back to its GPU-queue
             # entry mark so a terminal stage still reports a start.
             run_start = run_entry_ts
+        run_position = self._run_queue_position(job)
+        waits = job["state"] == "running" and run_start is None
+        waiting = {"others_first_max_s": LIMIT_S} if waits else {}
         return {
             "model_download": {
                 "start": download_ts,
@@ -1969,7 +1987,8 @@ class EntryDeployment:
             "run": {
                 "start": run_start,
                 "end": done_ts,
-                "queue_position": self._run_queue_position(job),
+                "queue_position": run_position,
+                **waiting,
             },
         }
 
@@ -2353,11 +2372,13 @@ class EntryDeployment:
         # a position-0 (executing) job with no start. Lazy-stamp it the first
         # time it's observed at the front of the GPU queue — mirrors the test
         # path (``_job_progress``) so a running job always carries a start and
-        # a queued one (position > 0) never does.
+        # a queued one (position > 0) never does. Not while a replica has it and says
+        # that it has not started: the GPU may wait for the caller of its loaded model.
         if (
             job["run_started_ts"] is None
             and job["state"] == "running"
             and self._run_queue_position(job) == 0
+            and self._runtime_phase(job["job_id"]) != "received"
         ):
             job["run_started_ts"] = time.time()
 
@@ -3326,6 +3347,12 @@ class EntryDeployment:
         ``queue["waiting_to_route"]`` counts jobs dispatched to the inference
         runtime that no replica has taken yet — work that no metric counted,
         while each job reported ``running`` regardless.
+
+        ``gpus`` names for each GPU the loaded ``model`` (``None``: none) and the number
+        of ``calls`` given to it. A GPU holds one model, and to load another one takes
+        10 to 30 s and more. A call goes to the GPU that has its model. Calls for the
+        loaded model go before a waiting call for another one, but not for longer than
+        ``others_first_max_s`` seconds after that call has come.
         """
         return {
             "workspace": self.hypha_client.config.workspace,
@@ -3334,6 +3361,8 @@ class EntryDeployment:
             "test_reports_writable": self._test_reports_writable,
             "queue": self._queue_snapshot(),
             "limits": self._limits_in_force(),
+            "gpus": await self._loaded_models(),
+            "others_first_max_s": LIMIT_S,
         }
 
     @staticmethod
@@ -4299,7 +4328,7 @@ class EntryDeployment:
                         )
 
                     self._update_test_job(job, state="running")
-                    test_report = await self.runtime.test(
+                    test_report = await self._test_on_a_part(
                         rdf_path=package.source,
                         custom_environment=custom_environment,
                         python_env=_python_env_for(model_id),
@@ -4325,7 +4354,7 @@ class EntryDeployment:
                                 "published verdict to zero — re-running once "
                                 "before publishing."
                             )
-                            test_report = await self.runtime.test(
+                            test_report = await self._test_on_a_part(
                                 rdf_path=package.source,
                                 custom_environment=custom_environment,
                                 python_env=_python_env_for(model_id),
@@ -4903,8 +4932,10 @@ class EntryDeployment:
             }
 
         ``queue_position`` inside a stage is non-None only while the job is
-        in that stage: 0 = executing, N = N jobs ahead (up to 2 GPU jobs
-        may run at once, so ``run`` can drop 2→0).
+        in that stage: 0 = executing or next, N = N jobs ahead (up to 2 GPU jobs
+        may run at once, so ``run`` can drop 2→0). It counts by arrival. While a
+        job waits for the GPU, ``run`` has ``others_first_max_s`` too: for so many
+        seconds at most, later calls for the loaded model go first.
 
         Runs are held for 24 hours after completion, then dropped. The
         registry is per-Entry replica and in-memory — a run started on
@@ -5721,12 +5752,21 @@ class EntryDeployment:
         # TypeError on every inference. No arm caught that until one asked the
         # runtime what it had RECEIVED, because the test double accepted
         # ``**kwargs`` and inspected nothing.
+        model = identity(call_kwargs)
+        part = await self._choose_part(model)
         call = asyncio.ensure_future(
-            self.runtime.predict_from_disk(request_id=request_id, **call_kwargs)
+            self._send_to(
+                part,
+                lambda runtime, **only_on: runtime.predict_from_disk(
+                    request_id=request_id, **only_on, **call_kwargs
+                ),
+            )
         )
         try:
             while True:
                 done, _ = await asyncio.wait({call}, timeout=_ROUTING_POLL_S)
+                if part:
+                    part = self._really_on(part, request_id, model)
                 if done:
                     break
                 # A replica has it: stop bounding, however long it now takes.
@@ -5745,8 +5785,76 @@ class EntryDeployment:
         except BackPressureError as exc:
             raise _busy_retry_later_error(request_id, time.time() - started) from exc
         finally:
+            if part:
+                self._calls.done(part, model)
             if not call.done():
                 call.cancel()
+
+    # === Which GPU replica takes a call ===
+
+    async def _choose_part(self, model: Optional[str]) -> Optional[str]:
+        """The replica that shall take a call, counted as given to it.
+
+        ``None`` when no replica has written its name: Ray Serve then chooses, as it
+        did before.
+        """
+        if self._board is None:
+            return None
+        try:
+            parts = await asyncio.to_thread(self._board.read)
+        except OSError as e:
+            logger.warning(f"Could not read which models are loaded: {e}")
+            return None
+        part = self._calls.choose(parts, model)
+        self._calls.given(part, model)
+        return part
+
+    async def _send_to(self, part: Optional[str], send: Any) -> Any:
+        """``send`` a call to the chosen replica, or to any when there is none.
+
+        For Ray Serve the name is a wish: when many calls come at once, some reach
+        another replica, which would throw out its model for them. It hands them back,
+        and they are sent again. A replica that is gone or full is no error: in the end
+        any other one takes the call.
+        """
+        for pause in ASK_AGAIN_S if part else ():
+            answer = await send(At(self.runtime, part), only_on=part)
+            if not (isinstance(answer, str) and answer == ELSEWHERE):
+                return answer
+            await asyncio.sleep(pause)
+        return await send(self.runtime)
+
+    def _really_on(self, part: str, request_id: str, model: str) -> str:
+        """The replica that has the request, when it is not the chosen one."""
+        real = (self._read_runtime_state_file(request_id) or {}).get("part")
+        if real is None or real == part:
+            return part
+        self._calls.moved(part, real, model)
+        return real
+
+    async def _test_on_a_part(self, **call_kwargs) -> dict:
+        """``runtime.test``, counted like an inference. It leaves no model loaded."""
+        part = await self._choose_part(None)
+        try:
+            return await self._send_to(
+                part, lambda runtime, **only_on: runtime.test(**only_on, **call_kwargs)
+            )
+        finally:
+            if part:
+                self._calls.done(part, None)
+
+    async def _loaded_models(self) -> List[Dict[str, Any]]:
+        """For ``get_status``: the model that each GPU replica has loaded."""
+        if self._board is None:
+            return []
+        try:
+            parts = await asyncio.to_thread(self._board.read)
+        except OSError:
+            return []
+        return [
+            {"model": state.get("model"), "calls": self._calls.open(part)}
+            for part, state in sorted(parts.items())
+        ]
 
     def _queue_snapshot(self) -> Dict[str, int]:
         """Service-level counts of unfinished work, split by what it waits on.
@@ -6184,6 +6292,12 @@ class EntryDeployment:
         The key is ``state``; there is no ``status`` key. After a failure or a
         cancellation ``error`` is the message, and otherwise it is ``None``.
         ``result`` is ``{"error": message}`` then, which has the form of an output.
+
+        **While a request waits for the GPU**, ``stages["run"]`` has
+        ``others_first_max_s`` too: a GPU holds one model, and for so many seconds at
+        most, later requests for the loaded model go before this one. So
+        ``queue_position``, which counts by arrival, can stay the same for a while.
+        Then its own model is loaded, which takes 10 to 30 s and more.
 
         ``checks_skipped`` is **absent** on the normal path and is never nested
         inside ``result``. ``infer`` checks before queueing that the input fits

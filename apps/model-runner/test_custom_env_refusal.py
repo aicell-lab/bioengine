@@ -216,6 +216,7 @@ class _Harness:
         self.package = _Package(rdf)
         self.model_cache = _ModelCache(self.package)
         self.runtime = _Runtime(report)
+        self._board = None  # no replica has written its name
         self._env_inuse: Dict[str, int] = {}
         self._test_jobs: Dict[str, dict] = {}
         self._test_jobs_ttl_sec = 3600
@@ -236,6 +237,9 @@ class _Harness:
         # paraphrase of them.
         for name in (
             "_execute_test",
+            "_test_on_a_part",
+            "_choose_part",
+            "_send_to",
             "_new_test_job",
             "_sweep_expired_test_jobs",
             "_update_test_job",
