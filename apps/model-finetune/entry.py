@@ -30,6 +30,7 @@ from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 
 import bioengine
 import busy
+import carry_on
 import httpx
 
 import ngff_region
@@ -1198,6 +1199,7 @@ class EntryApp:
         # own bounds, but neither sees that an aggregate is what is holding them.
         self._merges_in_flight = 0
         self._busy = busy.BusyLog({"aggregate": lambda: self._merges_in_flight > 0})
+        self._carry_on_tasks = {}
         self._awake = busy.StayAwake(self._work_nobody_waits_for, self._own_handle)
         # One merge at a time per pool. aggregate() picks its community version by
         # probing which ones exist and then spends minutes building the soup before
@@ -1283,7 +1285,11 @@ class EntryApp:
         """Is there a training run or an export here that no open request holds?"""
         return any(
             not task.done()
-            for tasks in (self._training_tasks, self._export_tasks)
+            for tasks in (
+                self._training_tasks,
+                self._export_tasks,
+                self._carry_on_tasks,
+            )
             for task in list(tasks.values())
         )
 
@@ -6048,10 +6054,10 @@ class EntryApp:
         weights digest: re-depositing a checkpoint the pool already holds
         appends nothing and returns the first deposit's record with
         deduplicated=true, so a client that lost its response to a gateway
-        timeout can safely retry. cpsam(cellpose) sessions only for now."""
-        import time as _time
-
-        import pool
+        timeout can safely retry. On a slow line the upload takes longer than the ten
+        minutes a call may last. It goes on after the call has ended with a timeout:
+        call again with the same arguments, and the call waits for the same upload.
+        cpsam(cellpose) sessions only for now."""
         import training
 
         # BEFORE get_status, whose "session ... is <status>, not COMPLETED" error
@@ -6075,6 +6081,41 @@ class EntryApp:
             raise ValueError(
                 "contribute currently accepts cpsam (cellpose) sessions only."
             )
+        return await carry_on.carry_on(
+            self,
+            carry_on.key_of(
+                "contribute",
+                session_id,
+                pool_artifact_id,
+                pool_token,
+                dataset_fingerprint,
+                solo_val_metric,
+            ),
+            lambda: __class__._contribute(
+                self,
+                session_id,
+                pool_artifact_id,
+                pool_token,
+                dataset_fingerprint,
+                solo_val_metric,
+                st,
+            ),
+        )
+
+    async def _contribute(
+        self,
+        session_id: str,
+        pool_artifact_id: str,
+        pool_token: str,
+        dataset_fingerprint: Optional[str],
+        solo_val_metric: Optional[float],
+        st: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        import time as _time
+
+        import pool
+        import training
+
         params = training.read_training_params(session_id)
         model_type = params.get("model_type") or st.get("model_type")
         if model_type != "cpsam":
@@ -6548,8 +6589,10 @@ class EntryApp:
         re-reads them, and a run killed mid-merge pays only for the passes it lost
         rather than starting over. ``resumed_passes`` in the result reports how many
         were reused; anything else — different splits, a different ``diam_mean``, a
-        schema bump — discards the journal and scores from scratch."""
-        import pool
+        schema bump — discards the journal and scores from scratch.
+
+        A merge goes on when the call that started it ends with a timeout after ten
+        minutes. Call again with the same arguments to wait for the same merge."""
         import training
 
         # FIRST, before any pool I/O, any GPU reservation and any scoring pass.
@@ -6564,6 +6607,48 @@ class EntryApp:
             _POOL_COORDINATORS,
             pool_artifact_id=pool_artifact_id,
         )
+
+        asked = dict(
+            pool_artifact_id=pool_artifact_id,
+            pool_token=pool_token,
+            gate_val_images=gate_val_images,
+            gate_val_labels=gate_val_labels,
+            witness_val_images=witness_val_images,
+            witness_val_labels=witness_val_labels,
+            gate_split=gate_split,
+            witness_split=witness_split,
+            eps=eps,
+            max_batch=max_batch,
+            min_members=min_members,
+            diam_mean=diam_mean,
+            rule=rule,
+            mailboxes=mailboxes,
+        )
+        return await carry_on.carry_on(
+            self,
+            await asyncio.to_thread(carry_on.key_of, "aggregate", asked),
+            lambda: __class__._aggregate(self, **asked),
+        )
+
+    async def _aggregate(
+        self,
+        pool_artifact_id: str,
+        pool_token: str,
+        gate_val_images: List[Union[np.ndarray, str]],
+        gate_val_labels: List[Union[np.ndarray, str]],
+        witness_val_images: List[Union[np.ndarray, str]],
+        witness_val_labels: List[Union[np.ndarray, str]],
+        gate_split: Dict[str, Any],
+        witness_split: Dict[str, Any],
+        eps: float,
+        max_batch: int,
+        min_members: Optional[int],
+        diam_mean: float,
+        rule: Literal["gated", "round_average"],
+        mailboxes: Optional[List[str]],
+    ) -> Dict[str, Any]:
+        import pool
+        import training
 
         model_type = "cpsam"
         await self._check_runtime_available(model_type)

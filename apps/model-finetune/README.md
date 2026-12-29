@@ -950,6 +950,13 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
   straight from the store that holds them if it answers, else through the server. Only the
   value `server` changes that; a named host is about the pools.
 
+### On a slow line
+
+A worker ends every call after ten minutes, and the weights are 1.2 GB. An upload by `contribute`
+and a merge by `aggregate` go on when their call has ended with a timeout. Call again with the same
+arguments: the call waits for the same work and does not start another. A redeploy of the app does
+end the work.
+
 ### A mailbox for each contributor (`mailboxes`)
 
 An artifact has one open edit, and every contribution rewrites the index of its pool. Two that

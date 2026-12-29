@@ -55,12 +55,12 @@ def _entry():
     return object.__new__(cls)
 
 
-def test_a_waiting_run_and_an_export_count_and_a_finished_one_does_not():
+def test_a_waiting_run_an_export_and_an_upload_count_and_a_finished_one_does_not():
     async def go():
         app = _entry()
-        app._training_tasks, app._export_tasks = {}, {}
+        app._training_tasks, app._export_tasks, app._carry_on_tasks = {}, {}, {}
         assert not app._work_nobody_waits_for()
-        for tasks in (app._training_tasks, app._export_tasks):
+        for tasks in (app._training_tasks, app._export_tasks, app._carry_on_tasks):
             tasks["x"] = asyncio.create_task(asyncio.sleep(30))
             assert app._work_nobody_waits_for()
             tasks["x"].cancel()
