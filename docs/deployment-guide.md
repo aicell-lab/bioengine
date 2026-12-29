@@ -245,6 +245,12 @@ docker run -d --restart on-failure --name bioengine-worker -e HYPHA_TOKEN ... \
 | `--service-visibility` | `public` | `public` or `protected` — see [Who can see the worker](#who-can-see-the-worker) |
 | `--enable-access-requests` | off | Let non-admins ask to become admins — see [Letting users ask for access](#letting-users-ask-for-access) |
 | `--client-id` | auto | Unique service identifier |
+| `--runtime-env-setup-timeout-seconds` | 3600 | How long the packages of one application may take to install, in every mode |
+
+The packages of an application are installed at its first start on a computer. If that takes longer
+than the limit, Ray removes what is there and starts from nothing, three times in all; with the
+default that is three hours. `get_app_status` says from the first limit on that the parts wait for
+longer than that, and names the cause after the third. Raise the limit where the connection is slow.
 
 The workspace directory defaults to `~/.bioengine` and is mounted into the container at `/.bioengine`.
 
@@ -613,6 +619,16 @@ These models then run with all rights of the server. `*` stands for all models: 
 **One thing remains possible:** a package that is being installed could take away the right to run the server's own conda or Python, where these belong to the same user. It cannot change what is in them. Installing conda again repairs it.
 
 **A model cannot download files while it runs.** Name each file in the model's description (`rdf.yaml`) with its https address, and its `sha256` so that a wrong file is noticed. Model Runner then fetches it before the model starts.
+
+## What a worker asks and tells others
+
+- **Location.** At the start the worker asks a public web service (ipwho.is, then others) for the region
+  of its computer, and shows it in its status. `--no-location-lookup` leaves that out.
+- **Reports of Ray.** Ray would send reports about its use to its makers. A worker that starts Ray itself
+  switches that off, also the one empty report that Ray sends to say so. Set
+  `RAY_USAGE_STATS_ENABLED=1` to allow them: `bioengine worker start` and the SLURM script hand it on,
+  with a container of your own it belongs inside. On an external cluster set
+  `RAY_USAGE_STATS_ENABLED=0` and `RAY_USAGE_STATS_REPORT_URL=http://127.0.0.1:9/` on the head node of Ray.
 
 ## After deployment
 

@@ -2,6 +2,8 @@
 
 import asyncio
 import io
+import re
+import time
 
 import numpy as np
 import pytest
@@ -340,6 +342,191 @@ def _victim(ct_module):
     run(t._store.put_inputs(ha, jid, img))
     run(t._store.put_results(ha, jid, img, img, tables))
     return t, ha, jid
+
+
+# ------------------------------ storage that is away, and runs that would be removed
+def _with_runs(ct_module, n, state="completed", uid="user-a"):
+    """A tracker whose storage holds ``n`` finished runs, run 0 the oldest."""
+    import time
+
+    t, oh = ct_module.CellTracker(), store.owner_hash(uid)
+    t._store = store.JobStore(MemBackend(), root="r")
+    for i in range(n):
+        run(
+            t._store.put_meta(
+                oh,
+                {
+                    "job_id": f"job-{i:012x}",
+                    "owner_hash": oh,
+                    "state": state,
+                    "dataset": f"film {i}",
+                    "n_frames": 7,
+                    "submitted_at": time.time() - 9000 + i,
+                    "completed_at": time.time() - 8000 + i,
+                },
+            )
+        )
+    return t, oh
+
+
+def test_a_run_that_would_remove_a_completed_one_is_refused_with_its_name(ct_module):
+    t, oh = _with_runs(ct_module, 21)
+    with pytest.raises(ValueError, match=r"job-000000000000 \(film 0, 7 frames, 20"):
+        run(t._runs_that_go(oh, []))
+    assert len(run(t._store.list_metas(oh))) == 21  # nothing went
+    marked = [j for j in run(t.list_jobs(context=_ctx("user-a")))]
+    assert [j["job_id"] for j in marked if j["removed_by_next_run"]] == [
+        "job-000000000000"
+    ]
+
+
+def test_twenty_runs_start_the_next_one_without_a_question(ct_module):
+    t, oh = _with_runs(ct_module, 20)
+    assert run(t._runs_that_go(oh, [])) == []
+    assert not any(
+        j["removed_by_next_run"] for j in run(t.list_jobs(context=_ctx("user-a")))
+    )
+
+
+def test_failed_runs_go_without_a_question(ct_module):
+    t, oh = _with_runs(ct_module, 21, state="failed")
+    assert run(t._runs_that_go(oh, [])) == ["job-000000000000"]
+
+
+def test_after_a_yes_exactly_the_named_run_is_removed(ct_module):
+    t, oh = _with_runs(ct_module, 21)
+    names = run(t._runs_that_go(oh, ["job-000000000000"]))
+    assert names == ["job-000000000000"]
+    # another run finishes between the start and the removal: it stays
+    more, _ = _with_runs(ct_module, 23)
+    run(more._remove_runs({"owner_hash": oh, "_removes": names}))
+    left = {m["job_id"] for m in run(more._store.list_metas(oh))}
+    assert len(left) == 22 and "job-000000000000" not in left
+
+
+def test_start_tracking_asks_before_it_removes(ct_module):
+    t, oh = _with_runs(ct_module, 21)
+    t._hypha = FakeHypha()
+    c = _ctx("user-a")
+
+    async def go(**kw):
+        ds = (await t.create_dataset(name="new", context=c))["dataset_id"]
+        img = _tif(np.ones((40, 40), np.uint16))
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        return await t.start_tracking(
+            ds,
+            model_id="passionate-bug",
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            context=c,
+            **kw,
+        )
+
+    with pytest.raises(ValueError, match="job-000000000000 .*remove_runs"):
+        run(go())
+    assert not t._jobs
+
+    async def yes():
+        out = await go(remove_runs=["job-000000000000"])
+        job = t._jobs[out["job_id"]]
+        t._job_tasks[out["job_id"]].cancel()
+        return job["_removes"]
+
+    assert run(yes()) == ["job-000000000000"]
+
+
+def test_without_storage_the_lists_say_so_instead_of_being_empty(ct_module):
+    t = ct_module.CellTracker()
+    for call in (
+        t.list_jobs(context=_ctx("user-a")),
+        t.get_job(job_id="job-aaaaaaaaaaaa", context=_ctx("user-a")),
+    ):
+        with pytest.raises(RuntimeError, match="Stored runs cannot be read.*not lost"):
+            run(call)
+
+
+def test_storage_that_was_away_at_the_start_comes_back(ct_module, monkeypatch):
+    t, oh = ct_module.CellTracker(), store.owner_hash("user-a")
+    kept, tries = store.JobStore(MemBackend(), root="r"), []
+
+    async def open_store():
+        tries.append(1)
+        if len(tries) < 3:
+            return False
+        t._store = kept
+        return True
+
+    real, naps = asyncio.sleep, []
+
+    async def sleep(s):
+        naps.append(s)
+        if len(naps) > 5:
+            raise asyncio.CancelledError
+        await real(0)
+
+    # a run that finished while the storage was away, with its results in memory
+    img = [np.ones((8, 8), np.uint16)]
+    job = {
+        "job_id": "job-bbbbbbbbbbbb",
+        "owner": "user-a",
+        "owner_hash": oh,
+        "state": "completed",
+        "dataset": "held",
+        "_images": img,
+        "_masks": img,
+        "_ctc": img,
+        "_cells": [],
+        "_tracks": [],
+        "_segments": [],
+        "_ctc_tracks": [],
+        "_res_track": "",
+        "storage_error": "away",
+    }
+    t._jobs[job["job_id"]] = job
+    monkeypatch.setattr(t, "_open_store", open_store)
+    monkeypatch.setattr(ct_module.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        run(t._resume_loop())
+    monkeypatch.undo()
+    assert len(tries) == 3 and t._store is kept  # not asked again once it answers
+    assert job["_stored"] and "storage_error" not in job
+    assert [m["dataset"] for m in run(kept.list_metas(oh))] == ["held"]
+    assert run(kept.get_inputs(oh, job["job_id"]))[0].shape == (8, 8)
+
+
+def test_ping_and_list_models_need_no_login_and_name_no_user(ct_module):
+    t, _ = _with_runs(ct_module, 3)
+    t._jobs["job-aaaaaaaaaaaa"] = {"owner": "user-a", "state": "running"}
+    anonymous = {"user": {"id": "anonymous", "is_anonymous": True}}
+    said = [
+        run(call(context=c))
+        for call in (t.ping, t.list_models)
+        for c in (None, anonymous, _ctx("user-a"))
+    ]
+    for s in said:
+        assert "user-a" not in repr(s) and "job-" not in repr(s)
+    for a, b in ((said[0], said[2]), (said[3], said[5])):  # the same for everybody
+        assert {k: v for k, v in a.items() if k != "uptime"} == {
+            k: v for k, v in b.items() if k != "uptime"
+        }
+    with pytest.raises(PermissionError):
+        run(t.list_jobs(context=anonymous))
+
+
+def test_a_time_lapse_that_is_too_long_is_told_its_size_and_what_to_do(ct_module):
+    t = ct_module.CellTracker()
+    t._datasets["ds-1"] = {
+        "owner": "user-a",
+        "frames": {"a": np.zeros((100, 1000, 1000), np.uint16)},
+        "parts": {},
+    }
+    with pytest.raises(ValueError) as e:
+        t._check_room("user-a", "film.tif", 230 * 2**20)
+    assert "takes 300 MB" in str(e.value) and "make it 421 MB" in str(e.value)
+    assert "shorter parts" in str(e.value)
 
 
 TRAVERSALS = [
@@ -1202,6 +1389,131 @@ def test_a_model_runner_returning_a_foreign_url_fails_the_frame():
         )
 
 
+# ------------------------------------------------- large frames go by upload
+class _UploadServer:
+    """A local store: PUT keeps the body, /moved redirects, /broken answers 500."""
+
+    def __enter__(self):
+        import http.server
+        import threading
+
+        got = self.got = {}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/moved":
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                elif self.path == "/broken":
+                    self.send_response(500)
+                else:
+                    got[self.path] = (body, self.headers.get("Content-Type"))
+                    self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_port}"
+        return self
+
+    def __exit__(self, *a):
+        self.srv.shutdown()
+
+
+class _UploadRunner:
+    """A Model Runner that finds one object; remembers what infer was given."""
+
+    def __init__(self, url="", path="/f.npy"):
+        self.url, self.path, self.slots = url, path, 0
+
+    async def get_upload_url(self, file_type):
+        assert file_type == ".npy"
+        self.slots += 1
+        return {"upload_url": self.url + self.path, "file_path": "up" + self.path}
+
+    async def infer(self, **k):
+        self.inputs = k["inputs"]
+        return "r1"
+
+    async def get_infer_status(self, **k):
+        lab = np.zeros(self.shape, np.uint16)
+        lab[..., 2:9, 2:9] = 1
+        return {"state": "completed", "completed_at": 1, "result": {"labels": lab}}
+
+
+_UP_SPEC = {
+    "input": "input",
+    "channels": 1,
+    "step": 1,
+    "min": 0,
+    "output": "labels",
+    "kind": "labels",
+}
+
+
+def _segment(mr, side, **kw):
+    mr.shape = (1, 1, side, side)
+    im = np.random.default_rng(0).integers(0, 900, (side, side)).astype(np.uint16)
+    return im, run(core.segment_frame(mr, "m", im, spec=_UP_SPEC, **kw))
+
+
+def test_a_large_frame_is_uploaded_and_the_call_holds_only_its_path():
+    with _UploadServer() as up:
+        mr = _UploadRunner(up.url)
+        im, lab = _segment(mr, 1000)  # 4 MB as float32
+        assert mr.inputs == {"input": "up/f.npy"} and lab.max() == 1
+        body, ctype = up.got["/f.npy"]
+        sent = np.load(io.BytesIO(body), allow_pickle=False)
+        want = core.prepare_input(im, _UP_SPEC)[0]["input"]
+        assert sent.dtype == want.dtype and np.array_equal(sent, want)
+        assert not ctype
+
+
+def test_a_small_frame_stays_in_the_call():
+    mr = _UploadRunner("http://127.0.0.1:9")
+    _, lab = _segment(mr, 200)
+    assert mr.slots == 0 and isinstance(mr.inputs["input"], np.ndarray)
+    assert lab.max() == 1
+
+
+def test_a_runner_without_uploads_gets_a_large_frame_in_the_call():
+    class Old:
+        infer = _UploadRunner.infer
+        get_infer_status = _UploadRunner.get_infer_status
+
+    mr = Old()
+    _, lab = _segment(mr, 1000)
+    assert isinstance(mr.inputs["input"], np.ndarray) and lab.max() == 1
+
+
+def test_a_frame_is_never_uploaded_to_another_host():
+    with _UploadServer() as up:
+        mr = _UploadRunner(up.url)
+        with pytest.raises(core.ResultRefused, match="only https://hypha.example"):
+            _segment(mr, 1000, allowed_host="hypha.example")
+        assert not up.got and not hasattr(mr, "inputs")
+
+
+def test_an_upload_that_redirects_is_refused():
+    with _UploadServer() as up:
+        with pytest.raises(core.ResultRefused, match="redirected"):
+            _segment(_UploadRunner(up.url, "/moved"), 1000)
+        assert not up.got
+
+
+def test_a_failed_upload_says_so_and_infers_nothing():
+    with _UploadServer() as up:
+        mr = _UploadRunner(up.url, "/broken")
+        with pytest.raises(RuntimeError, match="could not be uploaded.*500"):
+            _segment(mr, 1000)
+        assert not hasattr(mr, "inputs")
+
+
 # --------------------------------------------- the model_runner parameter
 class FakeHypha:
     def __init__(
@@ -1604,54 +1916,133 @@ def test_a_separate_division_radius_finds_divisions_the_link_limit_misses():
     assert splits(_fixture("link12_div40")) == 5
 
 
-def test_daughters_closer_than_the_sister_minimum_are_cut():
-    tb = _fixture("link12_div40")
-    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=5.0)
-    # only the cell split into two pieces 4 px apart (mother at y = 100)
-    assert [c["reason"] for c in cut] == ["daughters too close together"]
-    # drawn 4 px apart; the overlap goes to the second piece, so ~4.6 px
-    assert 4.0 <= cut[0]["sister_distance_px"] < 5.0
-    mother = {s["ID"]: s for s in tb["spots"]}[cut[0]["mother"]]
-    assert round(mother["POSITION_Y"]) == 100
-    r = core.reassemble(tb["spots"], kept)
-    assert sum(t["NUMBER_SPLITS"] for t in r["tracks"]) == 4
-    assert len(r["tracks"]) == len(tb["tracks"]) + 1  # the cut piece is a track
-    assert len(r["edges"]) == len(tb["edges"]) - 1
-    # each cut piece starts a track of its own, with a new id
-    ids = [t["TRACK_ID"] for t in r["tracks"]]
-    assert len(set(ids)) == len(ids)
-    # and the lineage the job builds counts four divisions
-    branches = [
-        {"parent": s["PARENT_SEGMENT_ID"], "start": s["START_FRAME"]}
-        for s in r["segments"]
+class _Film:
+    """Discs drawn into label images, with the spots and edges a tracker would give."""
+
+    def __init__(self, frames=20, side=80):
+        self.masks = [np.zeros((side, side), np.uint16) for _ in range(frames)]
+        self.spots, self.edges = [], []
+
+    def cell(self, t, x, y, r=5, after=None):
+        m, i = self.masks[t], len(self.spots)
+        yy, xx = np.mgrid[: m.shape[0], : m.shape[1]]
+        lab = int(m.max()) + 1
+        m[(yy - y) ** 2 + (xx - x) ** 2 <= r * r] = lab
+        self.spots.append(
+            {"ID": i, "FRAME": t, "LABEL_ID": lab, "POSITION_X": x, "POSITION_Y": y}
+        )
+        if after is not None:
+            self.edges.append({"SPOT_SOURCE_ID": after, "SPOT_TARGET_ID": i})
+        return i
+
+    def track(self, t0, t1, x, y, after=None, **k):
+        for t in range(t0, t1 + 1):
+            after = self.cell(t, x, y, after=after, **k)
+        return after
+
+    def filter(self, **k):
+        return core.filter_divisions(self.spots, self.edges, self.masks, **k)
+
+
+def test_a_division_with_close_daughters_is_kept():
+    f = _Film()  # daughters 11 px apart, the mother's disc 20 px wide
+    m = f.track(0, 5, 40, 40, r=10)
+    f.track(6, 19, 34, 40, after=m)
+    f.track(6, 19, 45, 40, after=m)
+    kept, cut = f.filter()
+    assert cut == [] and kept == f.edges
+
+
+def _swallow(gap):
+    """A neighbour's track ends in frame 4, where the mother's outline lies from then
+    on; the outline falls apart ``gap`` frames after that end."""
+    f = _Film(30)
+    f.track(0, 4, 50, 40)
+    m = f.track(0, 4, 36, 40)
+    m = f.track(5, 4 + gap, 43, 40, r=12, after=m)
+    near = f.track(5 + gap, 29, 40, 40, after=m)
+    far = f.track(5 + gap, 29, 52, 40, after=m)
+    return f, m, near, far
+
+
+def test_an_outline_that_swallowed_a_cell_and_falls_apart_is_no_division():
+    f, m, _, _ = _swallow(gap=6)
+    kept, cut = f.filter()
+    assert [c["reason"] for c in cut] == [
+        "the mother's outline had swallowed another cell"
     ]
-    kids = {}
-    for b in branches:
-        if b["parent"]:
-            kids.setdefault(b["parent"], []).append(b)
-    assert sum(1 for v in kids.values() if len(v) >= 2) == 4
-    assert all(len(v) != 1 for v in kids.values())  # no one-daughter "division"
+    assert cut[0]["mother"] == m and f.spots[cut[0]["swallowed"]]["FRAME"] == 4
+    # the farther daughter starts a new track, the nearer one goes on
+    left = [e["SPOT_TARGET_ID"] for e in kept if e["SPOT_SOURCE_ID"] == m]
+    assert [f.spots[i]["POSITION_X"] for i in left] == [40]
 
 
-def test_daughters_far_enough_apart_are_kept_and_a_larger_minimum_cuts_them_all():
-    tb = _fixture("link12_div40")
-    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=3.9)
-    assert cut == [] and kept == tb["edges"]
-    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=20.5)
-    assert len(cut) == 5
-    r = core.reassemble(tb["spots"], kept)
-    assert sum(t["NUMBER_SPLITS"] for t in r["tracks"]) == 0
+def test_a_cell_swallowed_long_ago_does_not_count():
+    assert len(_swallow(gap=core.SWALLOW_FRAMES)[0].filter()[1]) == 1
+    assert _swallow(gap=core.SWALLOW_FRAMES + 1)[0].filter()[1] == []
+
+
+def test_a_track_that_ends_elsewhere_does_not_count():
+    f = _Film()
+    f.track(0, 4, 70, 70)
+    m = f.track(0, 5, 40, 40, r=10)
+    f.track(6, 19, 34, 40, after=m)
+    f.track(6, 19, 46, 40, after=m)
+    assert f.filter()[1] == []
+
+
+def _brief(more, frames=20):
+    """The nearer daughter is followed for ``more`` frames after her first."""
+    f = _Film(frames)
+    m = f.track(0, 5, 40, 40, r=10)
+    f.track(6, 6 + more, 36, 40, after=m)
+    f.track(6, frames - 1, 50, 40, after=m)
+    return f, m
+
+
+def test_a_daughter_that_vanishes_again_is_no_division():
+    f, m = _brief(core.MIN_DAUGHTER_FRAMES - 1)
+    kept, cut = f.filter()
+    assert [c["reason"] for c in cut] == ["a daughter vanishes again"]
+    # the short-lived one is cut off although she is nearer; the other goes on
+    left = [e["SPOT_TARGET_ID"] for e in kept if e["SPOT_SOURCE_ID"] == m]
+    assert [f.spots[i]["POSITION_X"] for i in left] == [50]
+    assert _brief(core.MIN_DAUGHTER_FRAMES)[0].filter()[1] == []
+
+
+def test_a_division_at_the_end_of_the_movie_is_kept():
+    # the daughters cannot be followed for longer: that is no sign against them
+    assert _brief(1, frames=8)[0].filter()[1] == []
+
+
+def test_a_daughter_that_divides_soon_is_not_short_lived():
+    f = _Film()
+    m = f.track(0, 5, 40, 40, r=10)
+    a = f.track(6, 6, 30, 40, after=m)
+    f.track(6, 19, 50, 40, after=m)
+    f.track(7, 19, 25, 40, after=a)
+    f.track(7, 19, 36, 40, after=a)
+    assert f.filter()[1] == []
 
 
 def test_a_division_into_three_keeps_the_two_daughters_nearest_the_mother():
-    def sp(i, f, x, y):
-        return {"ID": i, "FRAME": f, "POSITION_X": x, "POSITION_Y": y}
+    f = _Film()
+    m = f.track(0, 5, 40, 40)
+    for x, y in ((50, 40), (28, 40), (40, 70)):
+        f.track(6, 19, x, y, after=m)
+    kept, cut = f.filter()
+    assert [c["reason"] for c in cut] == ["third daughter"]
+    assert f.spots[cut[0]["daughter"]]["POSITION_Y"] == 70 and len(kept) == 46
 
-    spots = [sp(0, 0, 0, 0), sp(1, 1, 10, 0), sp(2, 1, -12, 0), sp(3, 1, 0, 30)]
-    edges = [{"SPOT_SOURCE_ID": 0, "SPOT_TARGET_ID": k} for k in (1, 2, 3)]
-    kept, cut = core.filter_divisions(spots, edges, sister_min=5.0)
-    assert [e["SPOT_TARGET_ID"] for e in kept] == [1, 2]
-    assert cut == [{"mother": 0, "daughter": 3, "reason": "third daughter"}]
+
+def test_a_division_is_found_whichever_way_its_edges_point():
+    f, m = _brief(0)
+    f.edges = [
+        {"SPOT_SOURCE_ID": e["SPOT_TARGET_ID"], "SPOT_TARGET_ID": e["SPOT_SOURCE_ID"]}
+        for e in f.edges
+    ]
+    kept, cut = f.filter()
+    assert len(cut) == 1 and cut[0]["mother"] == m
 
 
 def test_the_cell_diameter_is_the_median_equivalent_diameter():
@@ -1766,31 +2157,30 @@ def test_a_run_from_before_1_4_0_has_no_division_search(ct_module, monkeypatch):
     assert "splitting_max_distance" not in trk.kw and "division_search" not in j
 
 
-def test_with_the_division_search_on_both_limits_come_from_the_cell_size(
+def test_with_the_division_search_on_the_radius_comes_from_the_cell_size(
     ct_module, monkeypatch
 ):
     monkeypatch.setattr(core, "DIVISION_RADIUS_PER_DIAMETER", 4.0)
-    monkeypatch.setattr(core, "SISTER_MIN_PER_DIAMETER", 0.8)
-    masks = _fixture_masks()
+    masks, tables = _fixture_masks(), _fixture("link12_div40")
     d = core.median_cell_diameter(masks)
-    j, trk = _run_job(
-        ct_module,
-        monkeypatch,
-        masks,
-        _fixture("link12_div40"),
-        division_search=True,
-    )
+    seen = []
+    real = core.filter_divisions
+
+    def spy(spots, edges, m):
+        seen.append(m)
+        kept, cut = real(spots, edges, m)
+        return kept[:-1], cut + [{"reason": "test"}]
+
+    monkeypatch.setattr(core, "filter_divisions", spy)
+    j, trk = _run_job(ct_module, monkeypatch, masks, tables, division_search=True)
     assert trk.kw["splitting_max_distance"] == pytest.approx(4.0 * d)
     ds = j["division_search"]
-    assert ds["cell_diameter_px"] == pytest.approx(d)
-    assert ds["sister_min_distance_px"] == pytest.approx(0.8 * d)
-    assert (ds["division_factor"], ds["sister_min_factor"]) == (4.0, 0.8)
-    # d is about 6 px (discs of radius 3), so the minimum is about 5 px: only the
-    # two pieces 4 px apart are cut; the four 20 px divisions stay
-    assert 4.0 < 0.8 * d < 20.0
-    assert (ds["divisions_found"], ds["divisions_cut"]) == (5, 1)
-    assert j["summary"]["n_divisions"] == 4
-    assert sum(j["stats"]["divisions_per_frame"]) == 4
+    assert ds["cell_diameter_px"] == pytest.approx(d) and ds["division_factor"] == 4.0
+    assert (ds["swallow_frames"], ds["min_daughter_frames"]) == (10, 2)
+    # the filter sees the run's own masks, and what it takes out is out of the result
+    assert len(seen) == 1 and all((a == b).all() for a, b in zip(seen[0], masks))
+    assert ds["divisions_found"] == 5 and ds["divisions_cut"] >= 1
+    assert len(j["_segments"]) > 0
 
 
 @pytest.mark.parametrize(
@@ -1846,7 +2236,7 @@ def test_the_page_sends_the_division_search_only_when_it_is_ticked():
 def test_the_division_search_constants_are_the_fixed_ones():
     # Fixed before any scoring; changing them changes every division-search result.
     assert core.DIVISION_RADIUS_PER_DIAMETER == 1.0
-    assert core.SISTER_MIN_PER_DIAMETER == 0.8
+    assert (core.SWALLOW_FRAMES, core.MIN_DAUGHTER_FRAMES) == (10, 2)
 
 
 def _start_and_finish(ct_module, monkeypatch, **kw):
@@ -1926,47 +2316,6 @@ def test_start_tracking_without_it_sends_the_1_3_0_call_and_record(
     assert "division_search" not in j
 
 
-def test_the_farther_daughter_is_cut_and_the_nearer_one_keeps_the_mothers_track():
-    tb = _fixture("link12_div40")
-    pos = {s["ID"]: (s["POSITION_X"], s["POSITION_Y"]) for s in tb["spots"]}
-    kept, cut = core.filter_divisions(tb["spots"], tb["edges"], sister_min=5.0)
-    m = cut[0]["mother"]
-    kids = [e["SPOT_TARGET_ID"] for e in tb["edges"] if e["SPOT_SOURCE_ID"] == m]
-    assert len(kids) == 2
-
-    def dist(k):
-        return float(np.hypot(pos[k][0] - pos[m][0], pos[k][1] - pos[m][1]))
-
-    near, far = sorted(kids, key=dist)
-    assert dist(near) < dist(far)
-    assert cut[0]["daughter"] == far
-    left = [e["SPOT_TARGET_ID"] for e in kept if e["SPOT_SOURCE_ID"] == m]
-    assert left == [near]
-
-
-def _division(sister_half_gap, reverse=False):
-    def sp(i, f, x, y):
-        return {"ID": i, "FRAME": f, "POSITION_X": x, "POSITION_Y": y}
-
-    spots = [sp(0, 0, 0.0, 0.0), sp(1, 1, sister_half_gap, 0.0)]
-    spots.append(sp(2, 1, -sister_half_gap, 0.0))
-    pairs = [(1, 0), (2, 0)] if reverse else [(0, 1), (0, 2)]
-    edges = [{"SPOT_SOURCE_ID": a, "SPOT_TARGET_ID": b} for a, b in pairs]
-    return spots, edges
-
-
-def test_a_sister_distance_exactly_at_the_minimum_is_kept():
-    spots, edges = _division(5.0)  # sisters 10 px apart
-    assert core.filter_divisions(spots, edges, sister_min=10.0)[1] == []
-    assert len(core.filter_divisions(spots, edges, sister_min=10.000001)[1]) == 1
-
-
-def test_a_division_is_found_whichever_way_its_edges_point():
-    spots, edges = _division(2.0, reverse=True)  # target listed first
-    kept, cut = core.filter_divisions(spots, edges, sister_min=10.0)
-    assert len(cut) == 1 and cut[0]["mother"] == 0 and len(kept) == 1
-
-
 def test_the_results_zip_carries_the_division_search_record_only_when_on(
     ct_module, monkeypatch
 ):
@@ -1985,7 +2334,7 @@ def test_the_results_zip_carries_the_division_search_record_only_when_on(
     r = run_json(on)
     assert r["params"]["division_search"] is True
     assert r["division_search"] == on["division_search"]
-    for k in ("cell_diameter_px", "division_radius_px", "sister_min_distance_px"):
+    for k in ("cell_diameter_px", "division_radius_px", "swallow_frames"):
         assert r["division_search"][k] > 0
     assert set(r["division_search"]) >= {"divisions_found", "divisions_cut"}
 
@@ -2068,7 +2417,7 @@ def test_an_opened_run_puts_its_own_settings_in_the_panel():
         '$("runnerSvc").value = j.model_runner',
         "sel.value = j.model_id",
         "ds.division_radius_px",
-        "ds.sister_min_distance_px",
+        "divisionRule(ds)",
     ):
         assert needle in body, needle
     assert 'id="runSettingsNote"' in page
@@ -2699,3 +3048,268 @@ def test_an_x_first_output_of_another_shape_is_refused_not_guessed():
     # y before x: leading axes may be dropped, as before
     spec["output_axes"] = ["batch", "channel", "y", "x"]
     assert core.output_to_labels(np.ones((8, 8), np.uint16), spec, (8, 8)).max() == 1
+
+
+# ------------------------------------------- consent by name, storage that was away
+def _meta(i, oh, now):
+    return {
+        "job_id": f"job-{i:012x}",
+        "owner_hash": oh,
+        "state": "completed",
+        "dataset": f"film {i}",
+        "n_frames": 7,
+        "submitted_at": now - 9000 + i,
+        "completed_at": now - 8000 + i,
+    }
+
+
+def test_consent_covers_only_the_runs_it_names(ct_module):
+    t, oh = _with_runs(ct_module, 21)
+    t._hypha = FakeHypha()
+    c = _ctx("user-a")
+    jobs = run(t.list_jobs(context=c))
+    named = [j["job_id"] for j in jobs if j["removed_by_next_run"]]
+    new = "job-000000000001"
+
+    async def go(finishes, names):
+        ds = (await t.create_dataset(name="new", context=c))["dataset_id"]
+        img = _tif(np.ones((40, 40), np.uint16))
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        if finishes:  # another run finishes during the upload
+            await t._store.put_meta(oh, _meta(21, oh, time.time()))
+        out = await t.start_tracking(
+            ds,
+            model_id="passionate-bug",
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            remove_runs=names,
+            context=c,
+        )
+        t._job_tasks[out["job_id"]].cancel()
+        return t._jobs[out["job_id"]]["_removes"]
+
+    with pytest.raises(ValueError, match=new):
+        run(go(True, named))
+    assert len(run(t._store.list_metas(oh))) == 22  # nothing went
+    assert sorted(run(go(False, named + [new]))) == named + [new]
+
+
+def test_the_question_is_whole_with_many_runs_and_long_names(ct_module):
+    t, oh = _with_runs(ct_module, 25)
+    for m in run(t._store.list_metas(oh)):
+        run(t._store.put_meta(oh, {**m, "dataset": "x" * 250}))
+    agreed, asked = [], 0
+    while True:
+        try:
+            gone = run(t._runs_that_go(oh, agreed))
+            break
+        except ValueError as e:
+            text = ct_module._user_error(e)
+        assert text.endswith("to remove_runs."), text
+        named = re.findall(r"job-[0-9a-f]{12}", text)
+        assert named and not set(named) & set(agreed)
+        agreed, asked = agreed + named, asked + 1
+    assert asked == 2 and sorted(gone) == sorted(agreed) and len(gone) == 5
+
+
+def _seg_fail(ct_module, monkeypatch, exc, calls):
+    t = ct_module.CellTracker()
+    real = asyncio.sleep
+    monkeypatch.setattr(ct_module.asyncio, "sleep", lambda s: real(0))
+
+    class R(_UploadRunner):
+        async def get_upload_url(self, file_type):
+            calls.append(1)
+            raise exc
+
+    mr = R()
+    mr.shape = (1, 1, 1000, 1000)
+    with pytest.raises(RuntimeError) as e:
+        run(t._segment_frame(mr, "m", np.ones((1000, 1000), np.uint16), dict(_UP_SPEC)))
+    return ct_module._user_error(e.value)
+
+
+def test_message_when_the_address_never_comes(ct_module, monkeypatch):
+    calls = []
+    m = _seg_fail(ct_module, monkeypatch, asyncio.TimeoutError(), calls)
+    print("\nMESSAGE", repr(m), len(calls))
+    assert "upload" in m
+
+
+def test_failed_run_of_the_outage_is_released(ct_module):
+    t = ct_module.CellTracker()
+    oh = store.owner_hash("user-a")
+    big = 900 * 2**20
+    im = [np.ones((8, 8), np.uint16)]
+    for k, st in (("job-aaaaaaaaaaaa", "failed"), ("job-bbbbbbbbbbbb", "cancelled")):
+        t._jobs[k] = {
+            "job_id": k,
+            "owner": "user-a",
+            "owner_hash": oh,
+            "state": "queued",
+            "phase": "",
+            "model_id": "m",
+            "model_runner": "x/y",
+            "model_spec": None,
+            "n_frames": 1,
+            "frames_segmented": 0,
+            "params": {},
+            "mem_bytes": big,
+            "_images": im,
+        }
+
+        async def svc(s, st=st):
+            raise (
+                asyncio.CancelledError()
+                if st == "cancelled"
+                else RuntimeError("no runner")
+            )
+
+        t._svc = svc
+        run(t._run(k, save_inputs=True))
+        assert t._jobs[k]["state"] == st
+    assert "_images" not in t._jobs["job-aaaaaaaaaaaa"]  # freed during the outage
+    t._store = store.JobStore(MemBackend(), root="r")
+    run(t._store_held_jobs())
+    t._trim_cache()
+    print(
+        "\nHELD",
+        {k: (j["state"], j.get("_stored"), "_images" in j) for k, j in t._jobs.items()},
+        "room for 100 MB:",
+        t._make_room(100 * 2**20),
+    )
+    assert t._make_room(100 * 2**20)
+
+
+def test_a_held_run_that_fails_to_save_once_is_tried_again(ct_module, monkeypatch):
+    t = ct_module.CellTracker()
+    oh = store.owner_hash("user-a")
+    im = [np.ones((8, 8), np.uint16)]
+    k = "job-bbbbbbbbbbbb"
+    t._jobs[k] = {
+        "job_id": k,
+        "owner": "user-a",
+        "owner_hash": oh,
+        "state": "completed",
+        "_images": im,
+        "_masks": im,
+        "_ctc": im,
+        "_cells": [],
+        "_tracks": [],
+        "_segments": [],
+        "_ctc_tracks": [],
+        "_res_track": "",
+    }
+    kept = store.JobStore(MemBackend(), root="r")
+    real_put = kept.put_inputs
+    n = []
+
+    async def put(*a):
+        n.append(1)
+        if len(n) == 1:
+            raise RuntimeError("503")
+        return await real_put(*a)
+
+    kept.put_inputs = put
+
+    async def open_store():
+        t._store = kept
+        return True
+
+    monkeypatch.setattr(t, "_open_store", open_store)
+    real = asyncio.sleep
+    naps = []
+
+    async def sleep(s):
+        naps.append(s)
+        if len(naps) > 8:
+            raise asyncio.CancelledError
+        await real(0)
+
+    monkeypatch.setattr(ct_module.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        run(t._resume_loop())
+    print("\nTRIES", len(n), "stored", t._jobs[k].get("_stored"))
+    assert t._jobs[k].get("_stored")
+
+
+def test_own_running_job_is_listed_without_storage(ct_module):
+    t = ct_module.CellTracker()
+    oh = store.owner_hash("user-a")
+    k = "job-cccccccccccc"
+    t._jobs[k] = {
+        "job_id": k,
+        "owner": "user-a",
+        "owner_hash": oh,
+        "state": "running",
+        "submitted_at": 1,
+    }
+    assert run(t.get_job(job_id=k, context=_ctx("user-a")))["state"] == "running"
+    run(t.list_jobs(context=_ctx("user-a")))
+
+
+def test_storage_comes_back_in_the_middle(ct_module, monkeypatch):
+    masks = _fixture_masks()
+    t = ct_module.CellTracker()
+    oh = store.owner_hash("user-a")
+    kept = store.JobStore(MemBackend(), root="r")
+
+    async def svc(s):
+        return object()
+
+    t._svc = svc
+    it = iter(masks)
+    n = []
+
+    async def seg(*a, **k):
+        n.append(1)
+        if len(n) == 2:
+            t._store = kept
+            await t._store_held_jobs()
+            await t._resume_stale()
+        return next(it)
+
+    monkeypatch.setattr(t, "_segment_frame", seg)
+    k = "job-dddddddddddd"
+    t._jobs[k] = {
+        "job_id": k,
+        "owner": "user-a",
+        "owner_hash": oh,
+        "state": "queued",
+        "phase": "",
+        "model_id": "m",
+        "model_runner": ct_module.MODEL_RUNNER_ID,
+        "model_spec": None,
+        "n_frames": len(masks),
+        "frames_segmented": 0,
+        "frames_linked": 0,
+        "submitted_at": time.time(),
+        "dataset": "d",
+        "frame_names": ["a"],
+        "_removes": [],
+        "params": {
+            "tracker": "lap",
+            "max_link_distance": 12.0,
+            "max_frame_gap": 2,
+            "allow_splitting": True,
+        },
+        "_images": [np.full(m.shape, 10, np.uint16) for m in masks],
+    }
+    run(t._run(k, save_inputs=True))
+    assert t._jobs[k]["state"] == "completed", t._jobs[k]["error"]
+    t._jobs.clear()
+    d = run(t._done(k, "user-a"))
+    assert len(d["_masks"]) == len(masks) == len(d["_images"])
+    assert run(kept.list_pending()) == []
+
+
+def test_the_description_fits_the_hypha_server():
+    """A longer one registers no service: the app runs, but nobody can call it."""
+    import yaml
+    from pathlib import Path
+
+    m = yaml.safe_load((Path(core.__file__).parent / "manifest.yaml").read_text())
+    assert len(m["description"]) <= 1024

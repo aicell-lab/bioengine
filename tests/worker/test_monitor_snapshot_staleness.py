@@ -194,6 +194,7 @@ def ray_cluster_with_history(history: OrderedDict) -> RayCluster:
     cluster.mode = "slurm"
     cluster.start_time = 1_700_000_000.0
     cluster.head_geo_location = None
+    cluster.location_lookup = True
     cluster.cluster_status_history = history
     cluster._last_slurm_jobs = None
     return cluster

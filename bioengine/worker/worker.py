@@ -602,6 +602,7 @@ class BioEngineWorker:
         admin_users: Optional[List[str]] = None,
         enable_access_requests: bool = False,
         service_visibility: Literal["public", "protected"] = "public",
+        location_lookup: bool = True,
         workspace_dir: Union[str, Path] = f"{os.environ['HOME']}/.bioengine",
         ray_workspace_dir: Optional[Union[str, Path]] = None,
         startup_applications: Optional[List[dict]] = None,
@@ -659,6 +660,8 @@ class BioEngineWorker:
                         non-admin can ask to become an admin of this worker. Off by
                         default — turning it on puts a method on the public worker
                         service that an unauthenticated caller can invoke.
+            location_lookup: Ask public web services for the region of this computer. If
+                False the worker reports no location.
             service_visibility: Hypha visibility of the worker service, "public"
                         (default; listed to and readable by every client, anonymous
                         included) or "protected" (only members of the worker's
@@ -861,8 +864,11 @@ class BioEngineWorker:
                 "timezone": None,
             }
 
+            self.location_lookup = location_lookup
+
             # Configure Ray cluster with environment-specific parameters
             ray_cluster_config = ray_cluster_config or {}
+            self._set_parameter(ray_cluster_config, "location_lookup", location_lookup)
 
             # Set core parameters with precedence for explicit values
             self._set_parameter(ray_cluster_config, "mode", mode)
@@ -966,6 +972,8 @@ class BioEngineWorker:
         fallback only when a provider returned country but no lat/lon.
         Failures are logged but never propagated.
         """
+        if not self.location_lookup:
+            return
         # Retry as long as country_name is still unknown
         if self.geo_location.get("country_name") is None:
             try:

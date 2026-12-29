@@ -57,6 +57,7 @@ WHAT THIS DOES NOT CATCH, stated so nobody reads it as wider than it is:
 
 import ast
 import pathlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -93,7 +94,9 @@ def _env_vars_fixture() -> dict:
 
 def _submit_runtime_env(env_vars: dict) -> dict:
     # No instance state is read, so an unbound call is the whole function under test.
-    return AppBuilder._build_submit_runtime_env(None, env_vars)
+    return AppBuilder._build_submit_runtime_env(
+        SimpleNamespace(setup_timeout_seconds=3600), env_vars
+    )
 
 
 # ───────────────────────── leg 1: the exclusion ───────────────────────────────
@@ -292,6 +295,8 @@ def _drive_submit(monkeypatch, built_app):
     monkeypatch.setattr(builder_mod, "ray", _FakeRay(calls, {"status": "ok"}))
 
     inst = builder_mod.AppBuilder.__new__(builder_mod.AppBuilder)
+    if not hasattr(inst, "setup_timeout_seconds"):
+        inst.setup_timeout_seconds = 3600
     inst.logger = logging.getLogger("test-0795")
     stored = []
 

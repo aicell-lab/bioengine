@@ -1133,6 +1133,7 @@ class AppsManager:
             log_file=log_file,
             proxy_actor_name=self.ray_cluster.proxy_actor_name,
             elastic_gpu_cluster=self.ray_cluster.mode == "slurm",
+            setup_timeout_seconds=self.ray_cluster.runtime_env_setup_timeout_seconds,
             debug=debug,
         )
 
@@ -1758,6 +1759,8 @@ class AppsManager:
                 await self.app_claims.claim(
                     application_id, "deploy", version, artifact_id
                 )
+            # Not last_updated_at: that is the last deploy_app, also after a repair.
+            self._deployed_applications[application_id]["submitted_at"] = time.time()
             await self.app_builder.submit(built_app, application_id)
             if repair:
                 # An application that was left alone runs with the tokens of this build now.
@@ -3106,16 +3109,30 @@ class AppsManager:
 
     _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
     _EXCEPTION_LINE = re.compile(r"^[\w.]*(?:Error|Exception)(?::|$)")
+    _INSTALL_LIMIT = re.compile(r"within the timeout of (\d+) seconds")
 
     @classmethod
-    def _failed_deployment_cause(cls, message: str, max_chars: int = 300) -> str:
+    def _failed_deployment_cause(
+        cls, message: str, max_chars: int = 300, install_limit: Any = None
+    ) -> str:
         """The one line of a failing deployment's message that names the cause.
 
         Serve's message for a deployment that failed to start is a summary line
         followed by a traceback, and the cause is the exception it ends with --
         thousands of characters in. The last exception line is taken; failing
-        that, the last non-empty line.
+        that, the last non-empty line. An installation that Ray has ended at its limit
+        ends with a bare "TimeoutError", so that one is said in words.
         """
+        if limit := cls._INSTALL_LIMIT.search(message or ""):
+            more_time = (
+                "The worker's option --runtime-env-setup-timeout-seconds allows more time"
+                if int(limit[1]) == install_limit
+                else "The application itself sets this limit, in its ray_actor_options"
+            )
+            return (
+                f"its packages were not installed within {limit[1]} s. Ray then removes "
+                f"them and starts from nothing. {more_time}"
+            )
         lines = [
             line.strip()
             for line in cls._ANSI_ESCAPE.sub("", message or "").splitlines()
@@ -3133,7 +3150,11 @@ class AppsManager:
 
     @classmethod
     def _with_failed_deployment_causes(
-        cls, message: str, deployments: Dict[str, Any]
+        cls,
+        message: str,
+        deployments: Dict[str, Any],
+        again: bool = False,
+        install_limit: Any = None,
     ) -> str:
         """Append each failing deployment's cause to a DEPLOY_FAILED message.
 
@@ -3143,6 +3164,9 @@ class AppsManager:
         ``deployments.<name>.message``, at the end of a traceback. A caller or
         dashboard that reads the top-level message alone sees no cause and guesses
         one. The full message stays where it was.
+
+        An application that is deployed again after its packages were not installed in
+        time shows that cause too: until the next try has ended, nothing else says it.
         """
         causes = []
         for name, info in (deployments or {}).items():
@@ -3150,13 +3174,44 @@ class AppsManager:
                 continue
             if info.get("status") not in ("DEPLOY_FAILED", "UNHEALTHY"):
                 continue
-            cause = cls._failed_deployment_cause(info.get("message") or "")
+            if again and not cls._INSTALL_LIMIT.search(info.get("message") or ""):
+                continue
+            cause = cls._failed_deployment_cause(
+                info.get("message") or "", install_limit=install_limit
+            )
             if not cause or cause in (message or ""):
                 continue
             causes.append(f"{name}: {cause}")
         if not causes:
             return message
         return (f"{message} " if message else "") + "Cause: " + " | ".join(causes)
+
+    @staticmethod
+    def _with_slow_installations(
+        message: str, deployments: Dict[str, Any], waited: float, limit: int
+    ) -> str:
+        """Say that parts wait for longer than their packages may take to install.
+
+        Ray tries an installation three times, each until the limit, before it tells Serve
+        that it failed. With a limit of an hour the status would be silent for three.
+        """
+        if waited <= limit:
+            return message
+        slow = [
+            name
+            for name, info in (deployments or {}).items()
+            if isinstance(info, dict)
+            and "runtime environment to be installed" in (info.get("message") or "")
+        ]
+        if not slow:
+            return message
+        return (f"{message} " if message else "") + (
+            f"{', '.join(slow)}: not started after {round(waited / 60)} min. If the packages "
+            f"are still being installed, the limit of {limit} s was reached, unless the "
+            "application sets one of its own: Ray removes them and starts from nothing, "
+            "three times in all. The worker's option --runtime-env-setup-timeout-seconds "
+            "allows more time."
+        )
 
     async def _get_app_status(
         self,
@@ -3251,8 +3306,20 @@ class AppsManager:
                 death_causes=death_causes,
                 death_cause_query_failed=death_cause_query_failed,
             )
-            if status == "DEPLOY_FAILED":
-                message = self._with_failed_deployment_causes(message, deployments)
+            if status in ("DEPLOY_FAILED", "DEPLOYING"):
+                limit = self.ray_cluster.runtime_env_setup_timeout_seconds
+                message = self._with_failed_deployment_causes(
+                    message,
+                    deployments,
+                    again=status == "DEPLOYING",
+                    install_limit=limit,
+                )
+                if status == "DEPLOYING":
+                    now = time.time()
+                    waited = now - (application_info.get("submitted_at") or now)
+                    message = self._with_slow_installations(
+                        message, deployments, waited, limit
+                    )
         else:
             if application_info["is_deployed"].is_set() and handed_over_to:
                 status = "DEPLOYING"
