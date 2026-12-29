@@ -76,6 +76,12 @@ def _package_rule():
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "three_channels"
     ]
     assert uses == ["three_channels(img_np, self.trained_on_grayscale)"]
+    # The flag gets from the rdf to the rule, and the rule's result to the network.
+    lines = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.stmt)]
+    assert lines.count("self.trained_on_grayscale = trained_on_grayscale") == 1
+    rule = "img_np = three_channels(img_np, self.trained_on_grayscale)"
+    loop = next(x for x in lines if x.startswith("for img in x:")).split("\n    ")
+    assert loop[-2:] == [rule, "image_list.append(img_np)"]
     return lambda chw, gray: np.moveaxis(
         space["three_channels"](np.moveaxis(chw, 0, -1), gray), -1, 0
     )
