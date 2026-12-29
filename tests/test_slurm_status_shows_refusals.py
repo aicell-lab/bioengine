@@ -579,6 +579,7 @@ def test_the_message_names_what_the_worker_waits_for():
 async def test_a_deploying_application_says_what_it_waits_for(serve_knows_it):
     manager = _make_manager(replicas={}, registered=False)
     manager.ray_cluster._last_slurm_jobs = _jobs(error=SILENT)
+    manager.ray_cluster.runtime_env_setup_timeout_seconds = 3600
 
     async def message(status):
         info = manager._deployed_applications[APP_ID]
