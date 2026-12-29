@@ -150,6 +150,8 @@ def _passthrough_env(
     resolved = [
         ("HYPHA_TOKEN", token),
         ("BIOENGINE_SERVER_URL", server_url),
+        # The worker switches Ray's reports off unless the site says otherwise.
+        ("RAY_USAGE_STATS_ENABLED", os.environ.get("RAY_USAGE_STATS_ENABLED")),
     ]
     if census:
         # The container name is what an operator recognises in a co-tenancy

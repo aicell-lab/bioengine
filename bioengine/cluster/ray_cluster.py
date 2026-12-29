@@ -46,9 +46,15 @@ from bioengine.utils import (
 # evicted by a single deploy.
 DEFAULT_RUNTIME_ENV_PIP_CACHE_SIZE_GB = 30
 
+#: The packages of an application may take an hour to install. Ray itself allows 600 s.
+DEFAULT_RUNTIME_ENV_SETUP_TIMEOUT_SECONDS = 3600
+
 # The modes in which this process starts Ray, and therefore the only modes in which exporting
 # RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB here can reach the Ray processes that read it.
 SELF_STARTED_MODES = ("single-machine", "slurm")
+
+#: Where Ray sends its reports when they are switched off: to the discard port of this computer.
+NO_REPORTS_URL = "http://127.0.0.1:9/"
 
 # WHICH NODES that export actually reaches, which is NOT the same question as whether this
 # process starts Ray. Ray reads the cap per node, out of each runtime_env agent's own
@@ -212,8 +218,10 @@ class RayCluster:
         runtime_env_pip_cache_size_gb: Optional[
             int
         ] = None,  # Ray's own default is 10 GB
+        runtime_env_setup_timeout_seconds: Optional[int] = None,
         force_clean_up: bool = True,
         enable_container_runtime: bool = False,
+        location_lookup: bool = True,
         # SLURM Worker Configuration parameters
         image: str = f"ghcr.io/aicell-lab/bioengine-worker:{bioengine.__version__}",
         worker_workspace_dir: Optional[str] = None,
@@ -269,6 +277,8 @@ class RayCluster:
                 memory reservation plus the memory already held by other tenants of the
                 host may occupy before a startup warning is logged. Default 0.9. Set to
                 0 to disable the check. Never blocks startup.
+            runtime_env_setup_timeout_seconds: How long the packages of an application may
+                take to install on one node, in every mode. Default 3600.
             runtime_env_pip_cache_size_gb: Size of pip cache for runtime environments in GB.
                 Applied by exporting RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB, which Ray reads PER NODE
                 out of each runtime_env agent's own environment. So which nodes it reaches depends
@@ -287,6 +297,7 @@ class RayCluster:
                 None (the default) means not passed, and DEFAULT_RUNTIME_ENV_PIP_CACHE_SIZE_GB is
                 used.
             force_clean_up: Force cleanup of previous Ray cluster on start. Default True.
+            location_lookup: Ask public web services for the region of the head node.
             enable_container_runtime: Opt-in container-as-runtime for apps
                 using ``@bioengine.app(container_image=…)`` (single-machine
                 mode). Generates a podman-compatible CDI spec at startup for
@@ -378,6 +389,7 @@ class RayCluster:
         self.is_ready = asyncio.Event()
         # Distinct from the worker process's own geo in external-cluster mode.
         self.head_geo_location: Optional[Dict] = None
+        self.location_lookup = location_lookup
 
         self.start_time = None
         self.lock_file = None
@@ -413,6 +425,13 @@ class RayCluster:
         #
         # Only a PASSED value is validated: `None` is "not passed", and the default below is this
         # module's own, never the caller's mistake.
+        if runtime_env_setup_timeout_seconds is None:
+            runtime_env_setup_timeout_seconds = (
+                DEFAULT_RUNTIME_ENV_SETUP_TIMEOUT_SECONDS
+            )
+        if runtime_env_setup_timeout_seconds <= 0:
+            raise ValueError("runtime_env_setup_timeout_seconds must be greater than 0")
+        self.runtime_env_setup_timeout_seconds = int(runtime_env_setup_timeout_seconds)
         self._runtime_env_pip_cache_requested = runtime_env_pip_cache_size_gb
         if runtime_env_pip_cache_size_gb is not None:
             if runtime_env_pip_cache_size_gb <= 0:
@@ -525,6 +544,14 @@ class RayCluster:
                     "dashboard": int(dashboard_port),
                 }
             )
+
+            # Ray sends reports about its use to its makers unless it is told not to. A site
+            # that wants them sets the variable to 1.
+            os.environ.setdefault("RAY_USAGE_STATS_ENABLED", "0")
+            if os.environ["RAY_USAGE_STATS_ENABLED"] == "0":
+                # Ray still sends one empty report to say that they are off. This address
+                # is this computer itself, where nothing listens.
+                os.environ.setdefault("RAY_USAGE_STATS_REPORT_URL", NO_REPORTS_URL)
 
             # Set runtime environment pip cache size (validated above, for every mode). This is
             # the only place the value is applied, which is why it has no effect anywhere else.
@@ -1458,18 +1485,28 @@ class RayCluster:
                 f"Connected to Ray cluster at '{self.address}' with Serve HTTP URL {self.serve_http_url}"
             )
 
-            try:
-                self.head_geo_location = await asyncio.wait_for(
-                    self.proxy_actor_handle.get_geo_location.remote(),
-                    timeout=15.0,
-                )
-            except Exception as e:
-                self.logger.warning(f"Failed to fetch Ray head-node geo location: {e}")
+            await self._look_up_head_location(logging.WARNING)
 
             return context
         except Exception as e:
             self.logger.error(f"Failed to connect to existing Ray cluster: {e}")
             raise e
+
+    async def _look_up_head_location(self, level: int) -> None:
+        """Ask for the region of the head node until a country is known, if that is allowed.
+
+        The actor there caches an answer, and never raises for a failed one.
+        """
+        if not self.location_lookup or (self.head_geo_location or {}).get(
+            "country_name"
+        ):
+            return
+        try:
+            self.head_geo_location = await asyncio.wait_for(
+                self.proxy_actor_handle.get_geo_location.remote(), timeout=15.0
+            )
+        except Exception as e:
+            self.logger.log(level, f"No location of the Ray head node: {e}")
 
     def _own_ray_session_dirs(self) -> List[str]:
         """Names of the Ray session directories that exist under THIS worker's temp dir.
@@ -2032,17 +2069,7 @@ class RayCluster:
             if len(self.cluster_status_history) > self.max_status_history_length:
                 self.cluster_status_history.popitem(last=False)
 
-            # Retry until the lookup returns a real country; the actor caches success.
-            if self.head_geo_location is None or not self.head_geo_location.get(
-                "country_name"
-            ):
-                try:
-                    self.head_geo_location = await asyncio.wait_for(
-                        self.proxy_actor_handle.get_geo_location.remote(),
-                        timeout=15.0,
-                    )
-                except Exception as e:
-                    self.logger.debug(f"Head-node geo location retry failed: {e}")
+            await self._look_up_head_location(logging.DEBUG)
 
             # Check if SLURM workers need to scale
             if self.slurm_workers:
