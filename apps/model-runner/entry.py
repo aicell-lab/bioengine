@@ -54,7 +54,15 @@ from model_cache.cache import (
     public_addresses,
     unknown_model_error,
 )
-from parts import LIMIT_S, At, Board, Calls, identity
+from parts import (
+    ASK_AGAIN_S,
+    ELSEWHERE,
+    LIMIT_S,
+    At,
+    Board,
+    Calls,
+    identity,
+)
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     LONGEST_RUN_S,
@@ -1964,7 +1972,8 @@ class EntryDeployment:
             # entry mark so a terminal stage still reports a start.
             run_start = run_entry_ts
         run_position = self._run_queue_position(job)
-        waiting = {"others_first_max_s": LIMIT_S} if run_position else {}
+        waits = job["state"] == "running" and run_start is None
+        waiting = {"others_first_max_s": LIMIT_S} if waits else {}
         return {
             "model_download": {
                 "start": download_ts,
@@ -2363,11 +2372,13 @@ class EntryDeployment:
         # a position-0 (executing) job with no start. Lazy-stamp it the first
         # time it's observed at the front of the GPU queue — mirrors the test
         # path (``_job_progress``) so a running job always carries a start and
-        # a queued one (position > 0) never does.
+        # a queued one (position > 0) never does. Not while a replica has it and says
+        # that it has not started: the GPU may wait for the caller of its loaded model.
         if (
             job["run_started_ts"] is None
             and job["state"] == "running"
             and self._run_queue_position(job) == 0
+            and self._runtime_phase(job["job_id"]) != "received"
         ):
             job["run_started_ts"] = time.time()
 
@@ -4921,7 +4932,7 @@ class EntryDeployment:
             }
 
         ``queue_position`` inside a stage is non-None only while the job is
-        in that stage: 0 = executing, N = N jobs ahead (up to 2 GPU jobs
+        in that stage: 0 = executing or next, N = N jobs ahead (up to 2 GPU jobs
         may run at once, so ``run`` can drop 2→0). It counts by arrival. While a
         job waits for the GPU, ``run`` has ``others_first_max_s`` too: for so many
         seconds at most, later calls for the loaded model go first.
@@ -5744,7 +5755,12 @@ class EntryDeployment:
         model = identity(call_kwargs)
         part = await self._choose_part(model)
         call = asyncio.ensure_future(
-            self._at(part).predict_from_disk(request_id=request_id, **call_kwargs)
+            self._ask(
+                part,
+                lambda runtime, **only_on: runtime.predict_from_disk(
+                    request_id=request_id, **only_on, **call_kwargs
+                ),
+            )
         )
         try:
             while True:
@@ -5793,13 +5809,20 @@ class EntryDeployment:
         self._calls.given(part, model)
         return part
 
-    def _at(self, part: Optional[str]) -> Any:
-        """The runtime, or the chosen replica of it.
+    async def _ask(self, part: Optional[str], send: Any) -> Any:
+        """``send`` a call to the chosen replica, or to any when there is none.
 
-        A replica that is gone or full is no error: Ray Serve takes another one after
-        a second.
+        For Ray Serve the name is a wish: when many calls come at once, some reach
+        another replica, which would throw out its model for them. It hands them back,
+        and they are sent again. A replica that is gone or full is no error: in the end
+        any other one takes the call.
         """
-        return At(self.runtime, part) if part else self.runtime
+        for pause in ASK_AGAIN_S if part else ():
+            answer = await send(At(self.runtime, part), only_on=part)
+            if not (isinstance(answer, str) and answer == ELSEWHERE):
+                return answer
+            await asyncio.sleep(pause)
+        return await send(self.runtime)
 
     def _really_on(self, part: str, request_id: str, model: str) -> str:
         """The replica that has the request, when it is not the chosen one."""
@@ -5813,7 +5836,9 @@ class EntryDeployment:
         """``runtime.test``, counted like an inference. It leaves no model loaded."""
         part = await self._choose_part(None)
         try:
-            return await self._at(part).test(**call_kwargs)
+            return await self._ask(
+                part, lambda runtime, **only_on: runtime.test(**only_on, **call_kwargs)
+            )
         finally:
             if part:
                 self._calls.done(part, None)

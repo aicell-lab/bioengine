@@ -34,11 +34,11 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Literal, Optional
+from typing import Dict, Iterable, Iterator, List, Literal, Optional, Union
 
 import bioengine
 
-from parts import Board, Turns, identity, model_name
+from parts import ELSEWHERE, Board, Turns, identity, model_name
 
 logger = logging.getLogger("ray.serve")
 logger.setLevel("INFO")
@@ -2717,8 +2717,9 @@ class RuntimeDeployment:
         rdf_path: str,
         custom_environment: bool = False,
         python_env: Optional[str] = None,
-    ) -> dict:
-        """Test model inference.
+        only_on: Optional[str] = None,
+    ) -> Union[dict, str]:
+        """Test model inference. ``only_on``: as in ``predict_from_disk``.
 
         When ``custom_environment=False`` (default), the test runs in
         the currently-active RuntimeDeployment venv — same interpreter that
@@ -2741,6 +2742,8 @@ class RuntimeDeployment:
         refuses a model ``infer()`` serves (live D3 run on #1102,
         famous-fish).
         """
+        if only_on and only_on != self._part:
+            return ELSEWHERE
         # Build the alternate venv BEFORE taking the lock, as ``infer`` does:
         # a multi-gigabyte build touches no GPU and must not hold it. A failed
         # build is NOT retried: the smoke test resolves its interpreter through
@@ -3357,9 +3360,13 @@ class RuntimeDeployment:
         force_reload: bool = False,
         overrides: Optional[Dict[str, Dict[str, Optional[dict]]]] = None,
         python_env: Optional[str] = None,
-    ) -> None:
+        only_on: Optional[str] = None,
+    ) -> Optional[str]:
         """Read inputs from disk, run inference in a subprocess, write
         outputs to disk.
+
+        ``only_on`` names the replica the call is meant for. Any other one does nothing
+        and answers ``ELSEWHERE``.
 
         Called by ``EntryDeployment._execute_infer`` after it has staged
         ``<inference_dir>/<request_id>/input/<key>.npy`` on the shared
@@ -3386,6 +3393,8 @@ class RuntimeDeployment:
         The entry's poll (``get_infer_status``) reads the outputs off
         disk and deletes the request dir after the caller collects them.
         """
+        if only_on and only_on != self._part:
+            return ELSEWHERE
         request_dir = self._inference_dir() / request_id
         input_dir = request_dir / "input"
         output_dir = request_dir / "output"

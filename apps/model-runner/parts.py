@@ -30,13 +30,20 @@ PAUSE_S = 3.0
 # A call goes to a part without its model when the parts with it have more than this
 # many calls more than that one.
 MORE_CALLS = 4
-# The same when that part's own model is in use: the change is then paid twice, because
-# the other caller needs his model back.
-MORE_CALLS_IN_USE = 15
+# When that part's own model is in use, a call goes there only if the parts with its
+# model are full: the change is paid twice, because the other caller needs his model
+# back. A part takes so many calls (``max_ongoing_requests``), Ray Serve gives the rest
+# to another one.
+MAX_CALLS = 10
 # A model counts as in use for so long after its last call.
 IN_USE_S = 10.0
 # A part that has not written for this long is gone. It writes at each health check.
 SILENT_S = 120.0
+# The answer of a part to a call that was meant for another one. When many calls come at
+# once, Ray Serve gives some of them to a part that was not named.
+ELSEWHERE = "this call was meant for another replica"
+# How long the entry waits before it asks again. After the last one any part may take it.
+ASK_AGAIN_S = (0.05, 0.2, 0.5, 1.0)
 # A model that is loaded nowhere goes back to the part that had it last, also when that
 # part has so many more calls. Otherwise three models on two parts push each other out
 # in turn, and every call pays for a change.
@@ -207,21 +214,27 @@ class Calls:
             calls = self._open.get(part)
             return calls[-1] if calls else parts[part].get("model_key")
 
-        free = min(parts, key=order)
         if model is None:
-            return free
+            return min(parts, key=order)
+        # A test may take minutes, and nothing that waits behind it is loaded yet.
+        parts = {
+            p: s for p, s in parts.items() if None not in self._open.get(p, ())
+        } or (parts)
+        free = min(parts, key=order)
         with_it = [part for part in parts if has(part) == model]
         home = self._home.get(model)
         if with_it:
             best, allowed = min(with_it, key=order), MORE_CALLS
             in_use = self.open(free) or time.time() - used(free) < IN_USE_S
             if has(free) and in_use:
-                allowed = MORE_CALLS_IN_USE
-        elif home in parts and None not in self._open.get(home, ()):
+                allowed = MAX_CALLS
+        elif home in parts:
             best, allowed = home, HOME_CALLS
         else:
             return free
-        return best if self.open(best) - self.open(free) <= allowed else free
+        full = self.open(best) >= MAX_CALLS > self.open(free)
+        more = self.open(best) - self.open(free)
+        return free if full or more > allowed else best
 
     def open(self, part: str) -> int:
         return len(self._open.get(part, ()))

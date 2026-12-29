@@ -41,23 +41,38 @@ class _Replica:
 
 
 class _Handle:
-    """The Ray Serve handle: goes where ``multiplexed_model_id`` says."""
+    """The Ray Serve handle: goes where ``multiplexed_model_id`` says.
+
+    But when more than six calls have gone out within 5 ms, the next one goes to another
+    replica. Seen with the real one: of 10 calls at once, 3 came to the wrong replica.
+    """
 
     def __init__(self, replicas, sent, method="predict_from_disk"):
         self.replicas, self.sent = replicas, sent
         self.method, self.part = method, None
+        self.times, self.handed_back = [], []
 
     def __getattr__(self, name):
-        return _Handle(self.replicas, self.sent, name)
+        other = _Handle(self.replicas, self.sent, name)
+        other.times, other.handed_back = self.times, self.handed_back
+        return other
 
     def options(self, multiplexed_model_id):
         other = _Handle(self.replicas, self.sent, self.method)
         other.part = multiplexed_model_id
+        other.times, other.handed_back = self.times, self.handed_back
         return other
 
-    async def __call__(self, rdf_path=None, **_):
+    async def __call__(self, rdf_path=None, only_on=None, **_):
+        now = time.monotonic()
         self.sent.append((self.method, self.part))
+        self.times.append(now)
         replica = self.replicas.get(self.part) or next(iter(self.replicas.values()))
+        if sum(now - t < 0.005 for t in self.times) > 6:
+            replica = next(r for r in self.replicas.values() if r is not replica)
+        if only_on and only_on != replica.name:
+            self.handed_back.append(only_on)
+            return parts.ELSEWHERE
         model = None
         if self.method == "predict_from_disk":
             model = parts.identity({"rdf_path": rdf_path})
@@ -77,7 +92,7 @@ class _Entry:
         for name in (
             "_dispatch_predict",
             "_choose_part",
-            "_at",
+            "_ask",
             "_really_on",
             "_test_on_a_part",
             "_loaded_models",
@@ -169,6 +184,33 @@ def test_many_calls_for_one_model_use_both_replicas(tmp_path):
     asyncio.run(go())
     assert e.loads() == [1, 1]
     assert min(len(r.runs) for r in e.replicas.values()) >= 5
+
+
+def test_many_calls_at_once_do_not_push_out_the_model_of_another_caller(tmp_path):
+    e = _Entry(tmp_path, limit=1)
+
+    async def many():
+        await asyncio.sleep(3 * LOAD)
+        for _ in range(4):
+            await asyncio.gather(*(e.infer("a") for _ in range(8)))
+
+    async def go():
+        await e.infer("a")
+        await asyncio.gather(many(), _caller(e.infer, "b", 40))
+
+    asyncio.run(go())
+    assert e.runtime.handed_back  # or this has tested nothing
+    assert e.loads() == [1, 1]
+
+
+def test_a_call_that_no_replica_takes_by_name_is_taken_by_any(tmp_path):
+    e = _Entry(tmp_path)
+    e._board.write("gone")
+    e._calls.given("x", "a")
+    e._calls.given("y", "a")
+    asyncio.run(e.infer("b"))
+    assert [part for _, part in e.sent] == ["gone"] * len(parts.ASK_AGAIN_S) + [None]
+    assert sum(e.loads()) == 1
 
 
 def test_a_test_counts_like_an_inference(tmp_path):
@@ -364,12 +406,39 @@ def test_many_calls_of_one_caller_do_not_push_out_a_model_in_use(ago, y_calls, c
     assert calls.choose(_state(x="a", y="b", used=(now, now - ago)), "a") == chosen
 
 
-def test_but_a_very_long_queue_does():
+def test_but_when_its_part_is_full_a_call_goes_to_the_other():
     calls = parts.Calls()
-    for _ in range(parts.MORE_CALLS_IN_USE + 1):
-        calls.given("x", "a")
     now = time.time()
-    assert calls.choose(_state(x="a", y="b", used=(now, now)), "a") == "y"
+    state = _state(x="a", y="b", used=(now, now))
+    for _ in range(parts.MAX_CALLS):
+        assert calls.choose(state, "a") == "x"
+        calls.given("x", "a")
+    assert calls.choose(state, "a") == "y"
+
+
+def test_a_part_is_full_when_ray_serve_says_so():
+    assert runtime.RuntimeDeployment.max_ongoing_requests == parts.MAX_CALLS
+
+
+def test_nothing_follows_a_call_that_waits_behind_a_test():
+    """The model of that call is not loaded, and the test may take minutes."""
+    calls = parts.Calls()
+    now = time.time()
+    state = _state(x="c", y="b", used=(now - 60, now))
+    calls.given("x", None)
+    calls.given("x", "a")
+    for _ in range(8):
+        assert calls.choose(state, "a") == "y"
+        calls.given("y", "a")
+
+
+def test_a_free_part_is_better_than_one_with_a_test_on_a_tie():
+    calls = parts.Calls()
+    calls.given("x", None)
+    calls.given("y", "b")
+    assert calls.choose(_state(used=(1, 2)), "a") == "y"
+    calls.given("y", None)
+    assert calls.choose(_state(used=(1, 2)), "a") == "x"  # a test on both
 
 
 def test_a_new_entry_replica_finds_the_loaded_model():
@@ -459,6 +528,18 @@ def test_the_replica_runs_the_waiting_calls_of_its_model_first(replica):
     assert replica.loads == ["a", "b"]
 
 
+def test_a_replica_hands_back_what_is_meant_for_another_one(replica, tmp_path):
+    async def go():
+        assert (
+            await replica.predict_from_disk("r", "/m", only_on="y") == parts.ELSEWHERE
+        )
+        assert await replica.test("/m", only_on="y") == parts.ELSEWHERE
+
+    asyncio.run(go())
+    assert not replica.loads and replica.board.read() == {}
+    assert not (tmp_path / _RUNTIME._INFERENCE_DIR_NAME).exists()
+
+
 def test_a_test_leaves_no_model_loaded(replica, tmp_path):
     async def go():
         await replica.infer("r1", "a")
@@ -546,18 +627,26 @@ def test_the_status_names_the_loaded_models(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("position", [None, 0, 2])
-def test_a_waiting_request_says_how_long_others_may_go_first(position):
+@pytest.mark.parametrize("position, started", [(2, False), (0, False), (0, True)])
+def test_a_waiting_request_says_how_long_others_may_go_first(position, started):
+    """Also the next one, while the GPU waits for the caller of its loaded model."""
     e = object.__new__(_ENTRY)
     e._run_queue_position = lambda job: position
     e._env_queue_position = lambda job: None
+    said = {"runtime_received_at": 1.0, "part": "x"}
+    if started:
+        said["runtime_started_at"] = 2.0
+    e._read_runtime_state_file = lambda request_id: said
     job = dict.fromkeys(
         "model_download_ts env_setup_ts running_ts completed_at run_started_ts "
-        "env_started_ts".split()
+        "env_started_ts started_at result error".split()
     )
-    run = e._stage_timeline({**job, "state": "running"})["run"]
+    run = e._infer_job_progress({**job, "job_id": "r", "state": "running"})["stages"][
+        "run"
+    ]
     assert run["queue_position"] == position
-    assert run.get("others_first_max_s") == (parts.LIMIT_S if position else None)
+    assert run["start"] == (2.0 if started else None)
+    assert run.get("others_first_max_s") == (None if started else parts.LIMIT_S)
 
 
 def test_the_status_does_not_name_a_model_that_is_not_public():
