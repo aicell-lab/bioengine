@@ -1202,6 +1202,131 @@ def test_a_model_runner_returning_a_foreign_url_fails_the_frame():
         )
 
 
+# ------------------------------------------------- large frames go by upload
+class _UploadServer:
+    """A local store: PUT keeps the body, /moved redirects, /broken answers 500."""
+
+    def __enter__(self):
+        import http.server
+        import threading
+
+        got = self.got = {}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/moved":
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                elif self.path == "/broken":
+                    self.send_response(500)
+                else:
+                    got[self.path] = (body, self.headers.get("Content-Type"))
+                    self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_port}"
+        return self
+
+    def __exit__(self, *a):
+        self.srv.shutdown()
+
+
+class _UploadRunner:
+    """A Model Runner that finds one object; remembers what infer was given."""
+
+    def __init__(self, url="", path="/f.npy"):
+        self.url, self.path, self.slots = url, path, 0
+
+    async def get_upload_url(self, file_type):
+        assert file_type == ".npy"
+        self.slots += 1
+        return {"upload_url": self.url + self.path, "file_path": "up" + self.path}
+
+    async def infer(self, **k):
+        self.inputs = k["inputs"]
+        return "r1"
+
+    async def get_infer_status(self, **k):
+        lab = np.zeros(self.shape, np.uint16)
+        lab[..., 2:9, 2:9] = 1
+        return {"state": "completed", "completed_at": 1, "result": {"labels": lab}}
+
+
+_UP_SPEC = {
+    "input": "input",
+    "channels": 1,
+    "step": 1,
+    "min": 0,
+    "output": "labels",
+    "kind": "labels",
+}
+
+
+def _segment(mr, side, **kw):
+    mr.shape = (1, 1, side, side)
+    im = np.random.default_rng(0).integers(0, 900, (side, side)).astype(np.uint16)
+    return im, run(core.segment_frame(mr, "m", im, spec=_UP_SPEC, **kw))
+
+
+def test_a_large_frame_is_uploaded_and_the_call_holds_only_its_path():
+    with _UploadServer() as up:
+        mr = _UploadRunner(up.url)
+        im, lab = _segment(mr, 1000)  # 4 MB as float32
+        assert mr.inputs == {"input": "up/f.npy"} and lab.max() == 1
+        body, ctype = up.got["/f.npy"]
+        sent = np.load(io.BytesIO(body), allow_pickle=False)
+        want = core.prepare_input(im, _UP_SPEC)[0]["input"]
+        assert sent.dtype == want.dtype and np.array_equal(sent, want)
+        assert not ctype
+
+
+def test_a_small_frame_stays_in_the_call():
+    mr = _UploadRunner("http://127.0.0.1:9")
+    _, lab = _segment(mr, 200)
+    assert mr.slots == 0 and isinstance(mr.inputs["input"], np.ndarray)
+    assert lab.max() == 1
+
+
+def test_a_runner_without_uploads_gets_a_large_frame_in_the_call():
+    class Old:
+        infer = _UploadRunner.infer
+        get_infer_status = _UploadRunner.get_infer_status
+
+    mr = Old()
+    _, lab = _segment(mr, 1000)
+    assert isinstance(mr.inputs["input"], np.ndarray) and lab.max() == 1
+
+
+def test_a_frame_is_never_uploaded_to_another_host():
+    with _UploadServer() as up:
+        mr = _UploadRunner(up.url)
+        with pytest.raises(core.ResultRefused, match="only https://hypha.example"):
+            _segment(mr, 1000, allowed_host="hypha.example")
+        assert not up.got and not hasattr(mr, "inputs")
+
+
+def test_an_upload_that_redirects_is_refused():
+    with _UploadServer() as up:
+        with pytest.raises(core.ResultRefused, match="redirected"):
+            _segment(_UploadRunner(up.url, "/moved"), 1000)
+        assert not up.got
+
+
+def test_a_failed_upload_says_so_and_infers_nothing():
+    with _UploadServer() as up:
+        mr = _UploadRunner(up.url, "/broken")
+        with pytest.raises(RuntimeError, match="could not be uploaded.*500"):
+            _segment(mr, 1000)
+        assert not hasattr(mr, "inputs")
+
+
 # --------------------------------------------- the model_runner parameter
 class FakeHypha:
     def __init__(

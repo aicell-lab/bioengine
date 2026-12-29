@@ -1404,13 +1404,85 @@ def fetch_npy(
     return np.load(io.BytesIO(data), allow_pickle=False)
 
 
+# An array above this size is uploaded first and the call to the Model Runner holds only
+# its path. Inside the call it passes through the Hypha server's message queue, which
+# costs that server more than twice the work (measured: 3.2 s against 1.4 s of CPU for
+# one 17 MB frame).
+UPLOAD_ABOVE_BYTES = 2 * 2**20
+
+
+def _put_npy(url: str, array: np.ndarray, allowed_host: Optional[str] = None) -> None:
+    """Upload one input array as .npy with a PUT. The address comes from the Model Runner
+    service, which a user may choose, so it is held to the rules of fetch_npy: https on
+    exactly ``allowed_host``, no redirect."""
+    import urllib.parse
+    import urllib.request
+
+    if allowed_host is not None:
+        u = urllib.parse.urlsplit(str(url))
+        if u.scheme != "https" or u.netloc != allowed_host:
+            raise ResultRefused(
+                f"Model Runner returned an upload URL on {u.scheme}://{u.netloc}; only "
+                f"https://{allowed_host} is accepted."
+            )
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            raise _NoRedirect("the upload URL redirected; refused")
+
+    buf = io.BytesIO()
+    np.save(buf, array, allow_pickle=False)
+    req = urllib.request.Request(url, data=buf.getbuffer(), method="PUT")
+    req.add_header("Content-Type", "")  # the signed URL was made without a type
+    req.add_header("Content-Length", str(buf.getbuffer().nbytes))
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=300) as r:
+        r.read(1024)
+
+
+async def _upload_large(
+    mr, inputs: Dict[str, np.ndarray], allowed_host: Optional[str] = None
+) -> Dict[str, Any]:
+    """``inputs`` with every large array replaced by the path of its upload. The path is
+    made for one call and used at once: it dies about an hour after it was made. A
+    Model Runner without ``get_upload_url`` gets the arrays in the call, as before.
+    A failed upload is an error like any other of a frame: the caller tries it again."""
+    import asyncio
+
+    out: Dict[str, Any] = dict(inputs)
+    if not hasattr(mr, "get_upload_url"):
+        return out
+    loop = asyncio.get_running_loop()
+    for name, a in inputs.items():
+        if a.nbytes <= UPLOAD_ABOVE_BYTES:
+            continue
+        slot = dict(await asyncio.wait_for(mr.get_upload_url(file_type=".npy"), 60))
+        try:
+            await loop.run_in_executor(
+                None, _put_npy, slot["upload_url"], a, allowed_host
+            )
+        except ResultRefused:
+            raise
+        except Exception as e:
+            raise RuntimeError(
+                "a frame could not be uploaded to the Model Runner: "
+                f"{type(e).__name__}: {str(e)[:200]}"
+            ) from e
+        out[name] = slot["file_path"]
+    return out
+
+
 async def _infer_once(
-    mr, model_id: str, inputs: Dict[str, np.ndarray], timeout: float = 1800
+    mr,
+    model_id: str,
+    inputs: Dict[str, np.ndarray],
+    timeout: float = 1800,
+    allowed_host: Optional[str] = None,
 ) -> Dict[str, Any]:
     import asyncio
     import time
 
-    rid = await mr.infer(model_id=model_id, inputs=inputs, return_download_url=True)
+    sent = await _upload_large(mr, inputs, allowed_host)
+    rid = await mr.infer(model_id=model_id, inputs=sent, return_download_url=True)
     t0, delay = time.time(), 2
     while True:
         await asyncio.sleep(delay)
@@ -1457,7 +1529,7 @@ async def segment_frame(
 
     async def run(img):
         inputs, shape = prepare_input(img, spec)
-        res = await _infer_once(mr, model_id, inputs)
+        res = await _infer_once(mr, model_id, inputs, allowed_host=allowed_host)
         if not res:
             raise ValueError(f"{model_id}: Model Runner returned no output.")
         key = spec["output"] if spec["output"] in res else next(iter(res))
