@@ -391,17 +391,25 @@ def test_a_program_that_is_slow_to_go_is_not_used_again(requests, copying, monke
     r._evict_warm()
 
 
-def test_cancelled_again_and_again(requests):
+def test_cancelled_again_and_again(requests, monkeypatch):
     r, ask, programs = requests("slow load")
 
     async def run():
         call = asyncio.create_task(ask(1))
         while not r._warm:
             await asyncio.sleep(0.005)
+        kill, begun = os.killpg, []
+
+        def late(*args):
+            begun or threading.Timer(0.5, kill, args).start()
+            begun.append(1)
+
+        monkeypatch.setattr(os, "killpg", late)
         while not call.done():
             call.cancel()
             await asyncio.sleep(0.002)
         assert call.cancelled() and [p.poll() for p in programs] == [-9]
+        monkeypatch.setattr(os, "killpg", kill)
         return await ask(2)
 
     assert asyncio.run(run()) == programs[1].pid
