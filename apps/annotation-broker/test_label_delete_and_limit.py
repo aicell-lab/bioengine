@@ -181,6 +181,36 @@ async def test_a_removal_lost_to_another_commit_is_made_again(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
+async def test_a_retry_does_not_undo_a_sharing_change(monkeypatch, tmp_path):
+    am = FolderAm(FILES, lost=["label_cell/users.json"])
+    broker = _broker(monkeypatch, tmp_path, am, ["cell"])
+    shared = []
+
+    def _share(record):
+        record["annotators"] = [{"id": "u2"}]
+
+    def _unshare(record):
+        record["annotators"] = []
+
+    core.update_metadata(ARTIFACT, _share, root=tmp_path)
+
+    async def _apply_permissions(artifact_id, meta):
+        shared.append([a["id"] for a in meta["annotators"]])
+        await am.commit()
+        if len(shared) == 1:
+            core.update_metadata(ARTIFACT, _unshare, root=tmp_path)
+
+    monkeypatch.setattr(broker, "_apply_permissions", _apply_permissions)
+
+    result = await bk.AnnotationBroker.delete_label(
+        broker, artifact_id=ARTIFACT, name="cell", context={}
+    )
+
+    assert shared == [["u2"], []]
+    assert result["annotators"] == []
+
+
+@pytest.mark.asyncio
 async def test_a_folder_larger_than_one_listing_page_is_emptied(monkeypatch, tmp_path):
     am = FolderAm([f"label_cell/{i:04d}.png" for i in range(2300)])
     broker = _broker(monkeypatch, tmp_path, am, ["cell"])

@@ -1913,6 +1913,14 @@ class AnnotationBroker:
                 meta = core.update_metadata(
                     artifact_id, _drop_the_label, root=STATE_ROOT
                 )
+            else:
+                # The permissions below are built from this record. Someone may
+                # have changed the sharing since the last round, and an older
+                # copy would give a removed person their access back.
+                current = core.read_metadata(artifact_id, root=STATE_ROOT)
+                if current is None:
+                    break
+                meta = current
             # Persist the deletion into the committed version as well: staged
             # removals alone leave the last committed snapshot holding the
             # label files. Reuses the ACL mirror cycle (commit + re-stage,
