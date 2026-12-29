@@ -458,7 +458,7 @@ Start it once from that folder with `sbatch bioengine-head.sh`.
 - **At the change, all apps stop and their GPU jobs end.** The worker is away until SLURM starts the next job. Apps from `--startup-applications` are deployed again. Deploy the others yourself, and let long runs save checkpoints.
 - The worker must find its token without asking, see [Supplying the token](#supplying-the-token). The token must stay valid for all the jobs that follow.
 
-**To stop the worker for good:** `touch bioengine-head.stop`, cancel the queued successor, then the running job. A successor that is still queued starts as soon as the running job is cancelled.
+**To stop the worker for good:** `touch bioengine-head.stop`, cancel the queued successor, then the running job. A successor that is still queued starts as soon as the running job is cancelled. Remove the file before you start the worker again.
 
 **To replace a running worker early,** for example for a new version, first ask SLURM when a new job would start: `sbatch --test-only bioengine-head.sh`. If that is hours away, do not cancel the running job. The worker would be gone until then.
 
