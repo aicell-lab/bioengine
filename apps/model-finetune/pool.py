@@ -1627,6 +1627,75 @@ def of_this_round(
     return now, others
 
 
+# ---------------------------------------------------------------------------
+# Mailboxes: one artifact for each contributor.
+#
+# An artifact has ONE open edit, and each contribution rewrites the pool's index. Two that
+# arrive at the same moment end each other's edit or lose an entry, and Hypha has no lock
+# to prevent it. So a contributor can write to an artifact of its own, which nobody else
+# writes: a pool with one contributor. The merge collects from there. The shared pool is
+# then written by the merge alone, and a contributor needs no right to write it.
+IN_MAILBOX = "::"
+
+
+def where_is(path: str, pool_artifact_id: str) -> Tuple[str, str]:
+    """``(artifact, path)`` of a file that the pool's index names."""
+    artifact, found, inside = path.partition(IN_MAILBOX)
+    return (artifact, inside) if found else (pool_artifact_id, path)
+
+
+def collect_mailboxes(
+    index: Dict[str, Any],
+    boxes: Dict[str, Dict[str, Any]],
+    doubles: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """*index* with the contributions of the mailboxes, ``{artifact: its index}``. Their
+    paths name the artifact. A contribution that is known already is left as it is, so
+    collecting twice changes nothing. A box of another model is refused, and so is a
+    number that stands for other weights than before: one of the two would be lost. New
+    numbers with weights that are known already count once and go into *doubles*."""
+    if not boxes:
+        return index
+    known = {
+        c.get("contribution_id"): c.get("weights_sha256")
+        for c in index.get("contributions", [])
+    }
+    digests = {c.get("weights_sha256") for c in index.get("contributions", [])}
+    new = []
+    for artifact, box in boxes.items():
+        try:
+            assert_compatible(
+                index,
+                model_type=box.get("model_type"),
+                signature=box.get("architecture_signature"),
+            )
+        except ValueError as e:
+            raise ValueError(f"mailbox '{artifact}': {e}") from None
+        for entry in box.get("contributions", []):
+            digest = entry.get("weights_sha256")
+            number = entry.get("contribution_id")
+            if number in known and digest and known[number] not in (None, digest):
+                raise ValueError(
+                    f"mailbox '{artifact}': contribution '{number}' has other weights "
+                    "than the one of this number that is known already"
+                )
+            if number in known:
+                continue
+            if digest and digest in digests:
+                if doubles is not None:
+                    doubles.append({"contribution_id": number, "mailbox": artifact})
+                continue
+            known[number] = digest
+            digests.add(digest)
+            paths = {
+                key: f"{artifact}{IN_MAILBOX}{entry[key]}"
+                for key in ("weights_path", "metadata_path")
+                if entry.get(key)
+            }
+            new.append({**entry, **paths, "mailbox": artifact})
+    return {**index, "contributions": [*index.get("contributions", []), *new]}
+
+
 def undecided_contributions(index: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Contributions that have arrived but no merge event has yet weighed — sorted
     by arrival (``uploaded_at``). Candidate order ACROSS merges is chronological, so

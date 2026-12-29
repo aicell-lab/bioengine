@@ -35,6 +35,9 @@ _log = logging.getLogger(__name__)
 
 STATUS_STALE_SECONDS = 600
 
+#: The segmentation decoder of a published micro-SAM model, beside its weights.
+DECODER_FILE = "decoder.pt"
+
 
 # === session paths + file-backed status ===
 

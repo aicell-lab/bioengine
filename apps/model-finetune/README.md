@@ -950,6 +950,31 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
   straight from the store that holds them if it answers, else through the server. Only the
   value `server` changes that; a named host is about the pools.
 
+### On a slow line
+
+A worker ends every call after ten minutes, and the weights are 1.2 GB. An upload by `contribute`
+and a merge by `aggregate` go on when their call has ended with a timeout. Call again with the same
+arguments: the call waits for the same work and does not start another. Another contribution to the
+same pool waits until this one is through. A redeploy of the app does end the work.
+
+### A mailbox for each contributor (`mailboxes`)
+
+An artifact has one open edit, and every contribution rewrites the index of its pool. Two that
+arrive at the same moment end each other's edit or lose an entry. Hypha has no lock against it.
+So give each contributor an artifact of its own, a mailbox:
+
+1. The contributor calls `contribute` with the mailbox as `pool_artifact_id`. It is a pool of
+   one contributor; nobody else writes it.
+2. The coordinator calls `aggregate` with the shared pool and `mailboxes=[...]`. The merge
+   collects what is new, takes the weights straight from the mailboxes, and writes the pool.
+3. A run starts from the shared pool as before (`init_from_pool`).
+
+All contributors can send at the same time, and none needs the right to write the shared pool
+or the mailbox of another: reading the pool and writing the own mailbox is enough. The
+coordinator's token must be able to read all of them. `aggregate` names the mailboxes without
+a contribution yet in `empty_mailboxes`, those with weights that the pool has already in
+`same_weights_again`, and refuses if a mailbox cannot be read.
+
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 
 > ⚠ **Set this, or `aggregate` refuses every caller.** Unset means *nobody*, not everybody. A worker upgraded past this change with no value configured keeps accepting deposits and stops publishing merges, with a refusal that names this variable. That is deliberate — see below — but it will surprise an operator who has not read this section.

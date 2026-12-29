@@ -20,6 +20,8 @@ raises rather than returning an empty checkpoint.
 Synthetic tensors only: torch, no cellpose, no GPU, no pool artifact.
 """
 
+import contextlib
+import asyncio
 import json
 import sys
 import types
@@ -346,3 +348,102 @@ def test_the_merge_is_not_vacuously_green_on_an_empty_member_list() -> None:
     """Without this, every arm above could be satisfied by a soup that merged nothing."""
     with pytest.raises(ValueError, match="at least one state_dict"):
         pool.uniform_soup([], base=_COMMITMENT)
+
+
+# ── two contributions to one pool, the first with a call that has ended ─────────────
+
+
+class _Slow(_Runtime):
+    """Each upload has its own weights and ends when the test says so."""
+
+    def __init__(self) -> None:
+        self.began: List[str] = []
+        self.gates: Dict[str, asyncio.Event] = {}
+
+    async def prepare_contribution(self, session_id, url, model_type=MODEL_TYPE):
+        self.began.append(session_id)
+        await self.gates.setdefault(session_id, asyncio.Event()).wait()
+        info = await super().prepare_contribution(session_id, url, model_type)
+        return {**info, "weights_sha256": session_id[-1] * 64}
+
+
+class _Mailbox(_Stub):
+    """The index is what was written last; an artifact has one open edit."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.runtime, self.open, self.most_open = _Slow(), 0, 0
+
+    def _runtime_for(self, model_type):
+        return self.runtime
+
+    async def _http_retry(self, method, url, content=b"", **kw):
+        if url == _INDEX_URL:
+            self.index = json.loads(content)
+        return await super()._http_retry(method, url, content=content, **kw)
+
+    async def _read_pool_index(self, am, pool_artifact_id):
+        return json.loads(json.dumps(await super()._read_pool_index(am, "")))
+
+    @contextlib.asynccontextmanager
+    async def _staged(self, am, artifact_id):
+        self.open += 1
+        self.most_open = max(self.most_open, self.open)
+        try:
+            yield
+        finally:
+            self.open -= 1
+
+
+@pytest.mark.parametrize("second", ["run-B", "run-A"], ids=["other-run", "new-token"])
+def test_a_second_contribution_does_not_make_the_first_DISAPPEAR(fake_training, second):
+    """The upload of A goes on after its call has ended, so B comes while A is on its
+    way. The same run with a renewed token is another piece of work as well."""
+    import entry
+
+    async def go():
+        box = _Mailbox()
+        real = entry.EntryApp.func_or_class.contribute.__get__(box)
+
+        def send(run, token):
+            return real(session_id=run, pool_artifact_id="w/box", pool_token=token)
+
+        async def until(ready):
+            for _ in range(500):
+                if ready():
+                    return
+                await asyncio.sleep(0.001)
+            raise AssertionError(box.runtime.began)
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(send("run-A", "t"), 0.05)
+        b = asyncio.create_task(send(second, "another"))
+        await asyncio.sleep(0.05)
+        assert box.runtime.began == ["run-A"], "B waits until A is through"
+        box.runtime.gates["run-A"].set()
+        await until(lambda: len(box.runtime.began) == 2)
+        box.runtime.gates[second].set()
+        out = await b
+        assert box.most_open == 1
+        assert out["deduplicated"] is (second == "run-A")
+        return [c["weights_sha256"][0] for c in box.index["contributions"]]
+
+    want = ["A", "B"] if second == "run-B" else ["A"]
+    assert asyncio.run(go()) == want
+
+
+def test_a_store_that_does_not_show_the_index_is_no_new_pool(fake_training):
+    """The server made the link, so the file is there."""
+    import entry
+
+    class Am:
+        async def get_file(self, artifact_id, file_path):
+            return "https://store.example/index"
+
+    class App:
+        async def _http_retry(self, *a, **k):
+            return types.SimpleNamespace(status_code=404)
+
+    read = entry.EntryApp.func_or_class._read_pool_index.__get__(App())
+    with pytest.raises(RuntimeError, match="at the moment"):
+        asyncio.run(read(Am(), "w/p"))

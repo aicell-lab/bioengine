@@ -26,10 +26,11 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Literal, Optional, Union
+from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 
 import bioengine
 import busy
+import carry_on
 import httpx
 
 import ngff_region
@@ -517,7 +518,7 @@ async def _through_the_server(url: str) -> bytes:
 
     left = threading.Event()
     try:
-        return await asyncio.to_thread(
+        return await carry_on.long_wait(
             weights_download.in_pieces,
             url,
             log=lambda m: logger.warning(f"⚠️ Weights through the Hypha server: {m}"),
@@ -533,6 +534,64 @@ async def _weights_from(app, url: str) -> bytes:
     if pool_links.way_of(url) == pool_links.SERVER:
         return await _through_the_server(url)
     return await app._get_verified(url, timeout=600.0)
+
+
+def _pool_lock(app, pool_artifact_id: str) -> asyncio.Lock:
+    """Held by whoever writes the index of this pool, from reading it to the commit."""
+    locks = vars(app).setdefault("_pool_locks", {})
+    return locks.setdefault(pool_artifact_id, asyncio.Lock())
+
+
+async def _pool_and_mailboxes(
+    app, am, pool_artifact_id: str, mailboxes: Optional[List[str]]
+) -> Tuple[Dict[str, Any], List[str], List[Dict[str, Any]]]:
+    """The pool's index with what the mailboxes hold, the mailboxes without a
+    contribution yet, and the contributions whose weights are in the pool already. A pool that only ever got contributions through mailboxes has
+    no index before its first merge; it starts from what the first box says of the
+    model and of its base, the others are held to the model and the layout. A pool that
+    HAS a published version and shows no index is refused: a new index would take the
+    place of its whole history. Reads only: the merge writes the index, with these
+    entries in it."""
+    import pool
+
+    boxes, empty = {}, []
+    for artifact in dict.fromkeys(mailboxes or []):
+        if artifact == pool_artifact_id:
+            raise ValueError("the pool cannot be a mailbox of itself")
+        try:
+            box = await app._read_pool_index(am, artifact)
+        except FileNotFoundError:
+            empty.append(artifact)
+            continue
+        except Exception as e:
+            raise RuntimeError(
+                f"aggregate() refused this merge: the mailbox '{artifact}' could "
+                f"not be read ({type(e).__name__}: {pool_links.redact(e)})"
+            ) from None
+        boxes[artifact] = box
+    try:
+        index = await app._read_pool_index(am, pool_artifact_id)
+    except FileNotFoundError:
+        if not boxes:
+            raise
+        first = next(iter(boxes.values()))
+        index = pool.empty_index(
+            first.get("model_type"),
+            first.get("architecture_signature"),
+            first.get("base_commitment"),
+        )
+        free = await app._next_free_community_version(am, pool_artifact_id, index)
+        if free != "v1":
+            last = f"v{int(free[1:]) - 1}"
+            raise RuntimeError(
+                f"aggregate() refused this merge: '{pool_artifact_id}' has the published "
+                f"version {last} but shows no {pool.POOL_INDEX}. A new index would take "
+                "the place of the pool's history. Try again in a few minutes. If this "
+                "was the first merge of a new pool and it broke off while it published, "
+                f"remove community/{last} from the artifact and merge again."
+            )
+    doubles: List[Dict[str, Any]] = []
+    return pool.collect_mailboxes(index, boxes, doubles), empty, doubles
 
 
 def _trained_from(params: Dict[str, Any]) -> Optional[str]:
@@ -1160,6 +1219,8 @@ class EntryApp:
         # own bounds, but neither sees that an aggregate is what is holding them.
         self._merges_in_flight = 0
         self._busy = busy.BusyLog({"aggregate": lambda: self._merges_in_flight > 0})
+        self._carry_on_tasks = {}
+        self._awake = busy.StayAwake(self._work_nobody_waits_for, self._own_handle)
         # One merge at a time per pool. aggregate() picks its community version by
         # probing which ones exist and then spends minutes building the soup before
         # publishing, so two overlapping calls both read the same free vN. Hypha does
@@ -1229,6 +1290,7 @@ class EntryApp:
         )
         self._http = httpx.AsyncClient(timeout=60.0, headers=pool_links.NOT_PACKED)
         self._busy.start()
+        self._awake.start()
         # Started here rather than in __init__ because it needs the connection
         # and the HTTP client this method builds. A restart re-runs _connect, so
         # the loop comes back with the replica.
@@ -1238,6 +1300,29 @@ class EntryApp:
         self._reattach_task = asyncio.create_task(self._reattach_remote_runs())
         logger.info(f"Connected to Hypha server at {pool_links.SERVER_URL}")
         self._log_gpu_placement()
+
+    def _work_nobody_waits_for(self) -> bool:
+        """Is there a training run or an export here that no open request holds?"""
+        return any(
+            not task.done()
+            for tasks in (
+                self._training_tasks,
+                self._export_tasks,
+                self._carry_on_tasks,
+            )
+            for task in list(tasks.values())
+        )
+
+    @staticmethod
+    def _own_handle():
+        from ray import serve
+
+        me = serve.get_replica_context()
+        return serve.get_deployment_handle(me.deployment, me.app_name)
+
+    async def stay_awake(self, seconds: float) -> None:
+        """An open request, which is all that Ray Serve counts. See busy.StayAwake."""
+        await asyncio.sleep(seconds)
 
     def _log_gpu_placement(self) -> None:
         """Say in the entry's own log whether the GPU runtimes can be placed.
@@ -1835,7 +1920,7 @@ class EntryApp:
         size = await asyncio.to_thread(lambda: fpath.stat().st_size)
         target = await _weights_target(store, file_path, n_bytes=size, ttl=ttl)
         if weights_upload.is_multipart(target):
-            sent = await asyncio.to_thread(
+            sent = await carry_on.long_wait(
                 weights_upload.put_parts,
                 fpath,
                 target,
@@ -2153,10 +2238,14 @@ class EntryApp:
         caller's draft/staged) into a shared HOME cache and return
         ``{weights_path, model_type}``. The package is a combined
         ``{model_state, decoder_state}`` checkpoint served through the same AIS
-        path as a fine-tuned session. ``model_token`` (the caller's own token)
+        path as a fine-tuned session. The published generalists ship the decoder as an
+        attachment of its own (``vit_b_decoder.pt``) and name no more than the size of
+        the network; that file goes beside the weights. ``model_token`` (the caller's own token)
         grants read access to a draft in their workspace; without it the app token
         is used, which only reaches published models.
         """
+        import training
+
         cache_dir = (
             Path.home()
             / ".bioengine"
@@ -2164,6 +2253,7 @@ class EntryApp:
             / re.sub(r"[^\w.-]", "_", model_id)
         )
         weights_path = cache_dir / "weights.pt"
+        decoder_path = weights_path.with_name(training.DECODER_FILE)
         meta_path = cache_dir / "kwargs.json"
         if weights_path.exists() and meta_path.exists():
             meta = json.loads(meta_path.read_text())
@@ -2172,7 +2262,14 @@ class EntryApp:
             # had ``_write_file_atomic``; versions before it wrote ``weights.pt`` in
             # place, and this cache lives in an app HOME that outlives any one version.
             # So an entry carrying no length is a MISS and re-downloads once.
-            if meta.pop("bytes", None) == weights_path.stat().st_size:
+            # An entry that does not say whether there is a decoder file is older than
+            # the question, and one of a published generalist lacks it.
+            size = decoder_path.stat().st_size if decoder_path.exists() else 0
+            whole = (
+                meta.pop("bytes", None) == weights_path.stat().st_size
+                and meta.pop("decoder_bytes", None) == size
+            )
+            if whole:
                 return {"weights_path": str(weights_path), **meta}
 
         caller_client = (
@@ -2204,6 +2301,18 @@ class EntryApp:
             rdf = yaml.safe_load(rdf_resp.text)
             ps = rdf["weights"]["pytorch_state_dict"]
             model_type = ps["architecture"]["kwargs"]["model_type"]
+            decoder = next(
+                (
+                    a["source"]
+                    for a in rdf.get("attachments") or []
+                    if str(a.get("source", "")).endswith("_decoder.pt")
+                ),
+                None,
+            )
+            if decoder and model_type.count("_") == 1:
+                # "vit_t" says the size only. The weights decide the rest, and every
+                # size has a model type "_lm" that this app serves.
+                model_type += "_lm"
 
             content = await pool_links.fetch_model_file(
                 am,
@@ -2211,15 +2320,33 @@ class EntryApp:
                 ps["source"],
                 lambda url: _weights_from(self, url),
             )
+            decoder_content = b""
+            if decoder:
+                decoder_content = await pool_links.fetch_model_file(
+                    am, model_id, decoder, lambda url: _weights_from(self, url)
+                )
             cache_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(_write_file_atomic, weights_path, content)
+            if decoder:
+                await asyncio.to_thread(
+                    _write_file_atomic, decoder_path, decoder_content
+                )
+            else:
+                decoder_path.unlink(missing_ok=True)
             meta = {"model_type": model_type}
             # kwargs.json is the commit marker for the pair above: the cache-hit branch
             # gates on both files existing, so it must appear whole or not at all — a
             # plain write_text makes it exist (empty) before it has content, and the
             # reader then json.loads("").
             _write_file_atomic(
-                meta_path, json.dumps({**meta, "bytes": len(content)}).encode()
+                meta_path,
+                json.dumps(
+                    {
+                        **meta,
+                        "bytes": len(content),
+                        "decoder_bytes": len(decoder_content),
+                    }
+                ).encode(),
             )
             return {"weights_path": str(weights_path), **meta}
         finally:
@@ -5647,7 +5774,12 @@ class EntryApp:
             )
         resp = await self._http_retry("GET", url, timeout=120.0)
         if resp.status_code == 404:
-            raise FileNotFoundError(f"pool index missing for '{pool_artifact_id}'.")
+            # The server made a link, so the file is there. Read as "no index", this
+            # would let a contribution or a merge begin a new one over the old.
+            raise RuntimeError(
+                f"the store does not show the index of '{pool_artifact_id}' at the "
+                "moment, though the pool has one. Nothing was changed; try again."
+            )
         resp.raise_for_status()
         return resp.json()
 
@@ -5947,10 +6079,10 @@ class EntryApp:
         weights digest: re-depositing a checkpoint the pool already holds
         appends nothing and returns the first deposit's record with
         deduplicated=true, so a client that lost its response to a gateway
-        timeout can safely retry. cpsam(cellpose) sessions only for now."""
-        import time as _time
-
-        import pool
+        timeout can safely retry. On a slow line the upload takes longer than the ten
+        minutes a call may last. It goes on after the call has ended with a timeout:
+        call again with the same arguments, and the call waits for the same upload.
+        cpsam(cellpose) sessions only for now."""
         import training
 
         # BEFORE get_status, whose "session ... is <status>, not COMPLETED" error
@@ -5974,6 +6106,41 @@ class EntryApp:
             raise ValueError(
                 "contribute currently accepts cpsam (cellpose) sessions only."
             )
+        return await carry_on.carry_on(
+            self,
+            carry_on.key_of(
+                "contribute",
+                session_id,
+                pool_artifact_id,
+                pool_token,
+                dataset_fingerprint,
+                solo_val_metric,
+            ),
+            lambda: __class__._contribute(
+                self,
+                session_id,
+                pool_artifact_id,
+                pool_token,
+                dataset_fingerprint,
+                solo_val_metric,
+                st,
+            ),
+        )
+
+    async def _contribute(
+        self,
+        session_id: str,
+        pool_artifact_id: str,
+        pool_token: str,
+        dataset_fingerprint: Optional[str],
+        solo_val_metric: Optional[float],
+        st: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        import time as _time
+
+        import pool
+        import training
+
         params = training.read_training_params(session_id)
         model_type = params.get("model_type") or st.get("model_type")
         if model_type != "cpsam":
@@ -6006,129 +6173,145 @@ class EntryApp:
         # the two return paths.
         redeposited: Optional[Dict[str, Any]] = None
 
-        am, client = await self._pool_service(pool_token)
-        try:
+        # An upload goes on when its call has ended, so a second contribution to the same
+        # pool can come while the first is still on its way. Both would read the index
+        # before either has written it, and share the artifact's one open edit.
+        lock = _pool_lock(self, pool_artifact_id)
+        if lock.locked():
+            logger.info(
+                f"contribute() is waiting: another upload or merge holds "
+                f"'{pool_artifact_id}'."
+            )
+        async with lock:
+            am, client = await self._pool_service(pool_token)
             try:
-                index = await self._read_pool_index(am, pool_artifact_id)
-            except FileNotFoundError:
-                index = None  # uninitialized pool: the first contribution bootstraps it
-            async with self._staged(am, pool_artifact_id):
-                w_url = await _weights_target(
-                    am, paths["weights"], artifact_id=pool_artifact_id, near=runtime
-                )
-                # The checkpoint is torch + a runtime-local file, neither reachable from
-                # the torch-free CPU entry; the GPU runtime inspects it, PUTs the weights
-                # to the presigned URL, and returns the signature + hashes, so nothing
-                # large or torch-dependent crosses the entry.
-                info = await runtime.prepare_contribution(
-                    session_id, w_url, model_type=model_type
-                )
-                await _complete_weights(
-                    am,
-                    w_url,
-                    info.get("weights_upload"),
-                    artifact_id=pool_artifact_id,
-                )
-                signature = info["architecture_signature"]
-                if index is None:
-                    # A fine-tune preserves the parameter layout, so the first
-                    # contribution's signature is the pool's reference signature
-                    # (equals stock cpsam). The pool artifact itself must already
-                    # exist (created out-of-band with the pool_token's scope).
-                    #
-                    # The base commitment is written HERE, once, at pool
-                    # creation. It is built on the runtime because a commitment needs
-                    # the base's state_dict and this entry is torch-free; passing it
-                    # through is what makes the pool mergeable at all, since
-                    # assert_base_commitment refuses a pool that records none and has
-                    # deliberately no fallback. A bootstrap that omitted it produced a
-                    # pool that could never merge.
-                    index = pool.empty_index(
-                        model_type, signature, info.get("base_commitment")
+                try:
+                    index = await self._read_pool_index(am, pool_artifact_id)
+                except FileNotFoundError:
+                    index = (
+                        None  # uninitialized pool: the first contribution bootstraps it
                     )
-                else:
-                    pool.assert_compatible(
-                        index, model_type=model_type, signature=signature
+                async with self._staged(am, pool_artifact_id):
+                    w_url = await _weights_target(
+                        am, paths["weights"], artifact_id=pool_artifact_id, near=runtime
                     )
+                    # The checkpoint is torch + a runtime-local file, neither reachable from
+                    # the torch-free CPU entry; the GPU runtime inspects it, PUTs the weights
+                    # to the presigned URL, and returns the signature + hashes, so nothing
+                    # large or torch-dependent crosses the entry.
+                    info = await runtime.prepare_contribution(
+                        session_id, w_url, model_type=model_type
+                    )
+                    await _complete_weights(
+                        am,
+                        w_url,
+                        info.get("weights_upload"),
+                        artifact_id=pool_artifact_id,
+                    )
+                    signature = info["architecture_signature"]
+                    if index is None:
+                        # A fine-tune preserves the parameter layout, so the first
+                        # contribution's signature is the pool's reference signature
+                        # (equals stock cpsam). The pool artifact itself must already
+                        # exist (created out-of-band with the pool_token's scope).
+                        #
+                        # The base commitment is written HERE, once, at pool
+                        # creation. It is built on the runtime because a commitment needs
+                        # the base's state_dict and this entry is torch-free; passing it
+                        # through is what makes the pool mergeable at all, since
+                        # assert_base_commitment refuses a pool that records none and has
+                        # deliberately no fallback. A bootstrap that omitted it produced a
+                        # pool that could never merge.
+                        index = pool.empty_index(
+                            model_type, signature, info.get("base_commitment")
+                        )
+                    else:
+                        pool.assert_compatible(
+                            index, model_type=model_type, signature=signature
+                        )
 
-                # Earliest point a re-deposit is knowable: the digest is computed
-                # from the bytes by prepare_contribution, which has already PUT
-                # them. Identity is the digest alone — see
-                # pool.find_contribution_by_digest for why metadata is not part of
-                # it, and why decided_contribution_ids is not consulted. Leaving by
-                # raise, never by return: see _RecognisedRedeposit.
-                existing = pool.find_contribution_by_digest(
-                    index, info["weights_sha256"]
-                )
-                if existing is not None:
-                    raise _RecognisedRedeposit(existing)
+                    # Earliest point a re-deposit is knowable: the digest is computed
+                    # from the bytes by prepare_contribution, which has already PUT
+                    # them. Identity is the digest alone — see
+                    # pool.find_contribution_by_digest for why metadata is not part of
+                    # it, and why decided_contribution_ids is not consulted. Leaving by
+                    # raise, never by return: see _RecognisedRedeposit.
+                    existing = pool.find_contribution_by_digest(
+                        index, info["weights_sha256"]
+                    )
+                    if existing is not None:
+                        raise _RecognisedRedeposit(existing)
 
-                metadata = pool.build_contribution_metadata(
-                    contribution_id=cid,
-                    model_type=model_type,
-                    app_version=app_version,
-                    cellpose_version=info["cellpose_version"],
-                    architecture_signature=signature,
-                    base_checkpoint_id=base_checkpoint_id,
-                    base_checkpoint_sha256=info["base_checkpoint_sha256"],
-                    samples_seen=samples_seen,
-                    training_params=params,
-                    l2_from_base=info["l2_from_base"],
-                    # .get, not ["…"]: an older runtime replica that predates
-                    # the label still answers this call, and it should write a null
-                    # label — which reads as undetermined — rather than raise.
-                    l2_from_base_basis=info.get("l2_from_base_basis"),
-                    dataset_fingerprint=dataset_fingerprint,
-                    solo_val_metric=solo_val_metric,
-                    weights_sha256=info["weights_sha256"],
-                    uploaded_at=uploaded_at,
-                )
-                m_url = await am.put_file(pool_artifact_id, file_path=paths["metadata"])
-                (
-                    await self._http_retry(
-                        "PUT",
-                        m_url,
-                        content=json.dumps(metadata).encode("utf-8"),
-                        timeout=120.0,
+                    metadata = pool.build_contribution_metadata(
+                        contribution_id=cid,
+                        model_type=model_type,
+                        app_version=app_version,
+                        cellpose_version=info["cellpose_version"],
+                        architecture_signature=signature,
+                        base_checkpoint_id=base_checkpoint_id,
+                        base_checkpoint_sha256=info["base_checkpoint_sha256"],
+                        samples_seen=samples_seen,
+                        training_params=params,
+                        l2_from_base=info["l2_from_base"],
+                        # .get, not ["…"]: an older runtime replica that predates
+                        # the label still answers this call, and it should write a null
+                        # label — which reads as undetermined — rather than raise.
+                        l2_from_base_basis=info.get("l2_from_base_basis"),
+                        dataset_fingerprint=dataset_fingerprint,
+                        solo_val_metric=solo_val_metric,
+                        weights_sha256=info["weights_sha256"],
+                        uploaded_at=uploaded_at,
                     )
-                ).raise_for_status()
-                pool.append_contribution(
-                    index,
-                    {
-                        "contribution_id": cid,
-                        "weights_path": paths["weights"],
-                        "metadata_path": paths["metadata"],
-                        "weights_sha256": info["weights_sha256"],
-                        "architecture_signature": signature,
-                        "samples_seen": samples_seen,
-                        "n_train_images": int(n_inputs),
-                        "n_bytes": int(info["n_bytes"]),
-                        "uploaded_at": uploaded_at,
-                        # Here too, because a merge of one round reads the index only.
-                        "base_checkpoint_id": base_checkpoint_id,
-                        "seed": params.get("seed"),
-                    },
-                )
-                i_url = await am.put_file(pool_artifact_id, file_path=pool.POOL_INDEX)
-                (
-                    await self._http_retry(
-                        "PUT",
-                        i_url,
-                        content=json.dumps(index).encode("utf-8"),
-                        timeout=120.0,
+                    m_url = await am.put_file(
+                        pool_artifact_id, file_path=paths["metadata"]
                     )
-                ).raise_for_status()
-                await self._commit_with_retry(am, pool_artifact_id)
-        except _RecognisedRedeposit as recognised:
-            # _staged has already discarded the stage on the way out, so the pool
-            # is left exactly as it was found: same members, no open edit, and no
-            # index PUT ever issued.
-            redeposited = recognised.existing
-        finally:
-            try:
-                await asyncio.wait_for(client.disconnect(), timeout=2.0)
-            except Exception:
-                pass
+                    (
+                        await self._http_retry(
+                            "PUT",
+                            m_url,
+                            content=json.dumps(metadata).encode("utf-8"),
+                            timeout=120.0,
+                        )
+                    ).raise_for_status()
+                    pool.append_contribution(
+                        index,
+                        {
+                            "contribution_id": cid,
+                            "weights_path": paths["weights"],
+                            "metadata_path": paths["metadata"],
+                            "weights_sha256": info["weights_sha256"],
+                            "architecture_signature": signature,
+                            "samples_seen": samples_seen,
+                            "n_train_images": int(n_inputs),
+                            "n_bytes": int(info["n_bytes"]),
+                            "uploaded_at": uploaded_at,
+                            # Here too, because a merge of one round reads the index only.
+                            "base_checkpoint_id": base_checkpoint_id,
+                            "seed": params.get("seed"),
+                        },
+                    )
+                    i_url = await am.put_file(
+                        pool_artifact_id, file_path=pool.POOL_INDEX
+                    )
+                    (
+                        await self._http_retry(
+                            "PUT",
+                            i_url,
+                            content=json.dumps(index).encode("utf-8"),
+                            timeout=120.0,
+                        )
+                    ).raise_for_status()
+                    await self._commit_with_retry(am, pool_artifact_id)
+            except _RecognisedRedeposit as recognised:
+                # _staged has already discarded the stage on the way out, so the pool
+                # is left exactly as it was found: same members, no open edit, and no
+                # index PUT ever issued.
+                redeposited = recognised.existing
+            finally:
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=2.0)
+                except Exception:
+                    pass
 
         if redeposited is not None:
             # The bytes did cross the wire — prepare_contribution PUT them before
@@ -6396,6 +6579,15 @@ class EntryApp:
             "used. Contributions trained from another model are left out and named in "
             "not_this_round.",
         ),
+        mailboxes: Optional[List[str]] = Field(
+            None,
+            description="Artifacts of single contributors, to collect contributions from "
+            "before the merge. Each was filled with `contribute`, with the mailbox as "
+            "its pool_artifact_id. Contributors who write to a mailbox of their own can "
+            "send at the same time, and need no right to write the pool. pool_token must "
+            "be able to read them. One without a contribution yet is no error and is "
+            "named in empty_mailboxes; one that cannot be read refuses the merge.",
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Coordinator-only greedy merge — grow the community soup by full-weight
@@ -6438,8 +6630,10 @@ class EntryApp:
         re-reads them, and a run killed mid-merge pays only for the passes it lost
         rather than starting over. ``resumed_passes`` in the result reports how many
         were reused; anything else — different splits, a different ``diam_mean``, a
-        schema bump — discards the journal and scores from scratch."""
-        import pool
+        schema bump — discards the journal and scores from scratch.
+
+        A merge goes on when the call that started it ends with a timeout after ten
+        minutes. Call again with the same arguments to wait for the same merge."""
         import training
 
         # FIRST, before any pool I/O, any GPU reservation and any scoring pass.
@@ -6454,6 +6648,48 @@ class EntryApp:
             _POOL_COORDINATORS,
             pool_artifact_id=pool_artifact_id,
         )
+
+        asked = dict(
+            pool_artifact_id=pool_artifact_id,
+            pool_token=pool_token,
+            gate_val_images=gate_val_images,
+            gate_val_labels=gate_val_labels,
+            witness_val_images=witness_val_images,
+            witness_val_labels=witness_val_labels,
+            gate_split=gate_split,
+            witness_split=witness_split,
+            eps=eps,
+            max_batch=max_batch,
+            min_members=min_members,
+            diam_mean=diam_mean,
+            rule=rule,
+            mailboxes=mailboxes,
+        )
+        return await carry_on.carry_on(
+            self,
+            await asyncio.to_thread(carry_on.key_of, "aggregate", asked),
+            lambda: __class__._aggregate(self, **asked),
+        )
+
+    async def _aggregate(
+        self,
+        pool_artifact_id: str,
+        pool_token: str,
+        gate_val_images: List[Union[np.ndarray, str]],
+        gate_val_labels: List[Union[np.ndarray, str]],
+        witness_val_images: List[Union[np.ndarray, str]],
+        witness_val_labels: List[Union[np.ndarray, str]],
+        gate_split: Dict[str, Any],
+        witness_split: Dict[str, Any],
+        eps: float,
+        max_batch: int,
+        min_members: Optional[int],
+        diam_mean: float,
+        rule: Literal["gated", "round_average"],
+        mailboxes: Optional[List[str]],
+    ) -> Dict[str, Any]:
+        import pool
+        import training
 
         model_type = "cpsam"
         await self._check_runtime_available(model_type)
@@ -6471,7 +6707,7 @@ class EntryApp:
         # the head it read before waiting, and committing that would drop the merge
         # that ran while it waited. Serialised, the second caller re-reads the index
         # and weighs what is genuinely still undecided.
-        lock = self._pool_locks.setdefault(pool_artifact_id, asyncio.Lock())
+        lock = _pool_lock(self, pool_artifact_id)
         if lock.locked():
             logger.info(
                 f"aggregate() is waiting: another merge holds '{pool_artifact_id}'. "
@@ -6480,7 +6716,9 @@ class EntryApp:
         await lock.acquire()
         self._merges_in_flight += 1
         try:
-            index = await self._read_pool_index(am, pool_artifact_id)
+            index, empty_mailboxes, doubles = await _pool_and_mailboxes(
+                self, am, pool_artifact_id, mailboxes
+            )
             if index.get("model_type") != model_type:
                 raise ValueError(
                     f"aggregate() is cpsam-only; pool model_type is '{index.get('model_type')}'."
@@ -6526,7 +6764,7 @@ class EntryApp:
                 for p in paths:
                     if p not in url_cache:
                         url_cache[p] = await pool_links.get(
-                            am, pool_artifact_id, p, near=runtime
+                            am, *pool.where_is(p, pool_artifact_id), near=runtime
                         )
                     spec = {"key": p, "url": url_cache[p]}
                     recorded = sha_by_path.get(p)
@@ -6863,6 +7101,8 @@ class EntryApp:
                     else None
                 ),
                 "not_this_round": not_this_round,
+                "empty_mailboxes": empty_mailboxes,
+                "same_weights_again": doubles,
             }
             changed = bool(admitted)
             baseline_version = (

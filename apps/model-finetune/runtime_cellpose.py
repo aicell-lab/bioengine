@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 
 import bioengine
 import busy
+import carry_on
 import cellpose_weights
 import pool_links
 import trainers
@@ -702,19 +703,21 @@ class CellposeRuntime:
     def _upload_weights(url: str, path: Path, timeout: float = 600.0) -> None:
         """PUT a weights file to a presigned URL, retrying transient failures.
 
-        The body is re-read per attempt so a retry sends a fresh copy. Callers run
-        this in a thread; it blocks.
+        The file is opened per attempt so a retry sends all of it. Callers run this
+        in a thread; it blocks. The FILE is the body, not its bytes: a socket allows
+        *timeout* for all of one `sendall`, so 1.2 GB of bytes had to be through in ten
+        minutes. A file goes in small blocks, and only one that is stuck ends it.
         """
         from urllib.error import HTTPError, URLError
         from urllib.request import Request, urlopen
 
         for attempt in range(_WEIGHTS_PUT_ATTEMPTS):
             try:
-                data = path.read_bytes()
-                with urlopen(
-                    Request(url, data=data, method="PUT"), timeout=timeout
-                ) as r:
-                    r.read()
+                with path.open("rb") as body:
+                    size = {"Content-Length": str(path.stat().st_size)}
+                    ask = Request(url, data=body, headers=size, method="PUT")
+                    with urlopen(ask, timeout=timeout) as r:
+                        r.read()
                 return
             except HTTPError as e:
                 if not (e.code in (408, 429) or e.code >= 500):
@@ -1038,7 +1041,7 @@ class CellposeRuntime:
             n_bytes = path.stat().st_size
 
             try:
-                sent = await asyncio.to_thread(self._send_weights, put_url, path)
+                sent = await carry_on.long_wait(self._send_weights, put_url, path)
             finally:
                 path.unlink()
             return {
@@ -1193,7 +1196,7 @@ class CellposeRuntime:
         weights_sha256 = await asyncio.to_thread(pool.sha256_file, ckpt)
         n_bytes = Path(ckpt).stat().st_size
 
-        sent = await asyncio.to_thread(self._send_weights, weights_put_url, Path(ckpt))
+        sent = await carry_on.long_wait(self._send_weights, weights_put_url, Path(ckpt))
 
         try:
             import importlib.metadata as _im
@@ -1257,7 +1260,7 @@ class CellposeRuntime:
         export_dir.mkdir(parents=True)  # raises if it exists: never share a folder
         (export_dir / "request.json").write_text(json.dumps(request))
 
-        proc = await asyncio.to_thread(
+        proc = await carry_on.long_wait(
             self._run_export_subprocess, session_id, str(export_dir)
         )
         res_path = export_dir / "export_result.json"
@@ -1308,7 +1311,7 @@ class CellposeRuntime:
                 n_epochs=params.get("n_epochs"),
                 device=self._device(),
             )
-            rc, tail, stopped = await asyncio.to_thread(
+            rc, tail, stopped = await carry_on.long_wait(
                 self._run_train_subprocess, session_id
             )
 

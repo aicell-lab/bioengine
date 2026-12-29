@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional
 
 import bioengine
 import busy
+import carry_on
 import numpy as np
 
 logger = bioengine.logger
@@ -813,6 +814,7 @@ class RuntimeApp:
                 f" (finetuned: {checkpoint})" if checkpoint else ""
             )
             logger.info(f"🔄 Loading μSAM model '{label}' on {device}...")
+            has_decoder = True
             if checkpoint is None and _generalist_uses_registry(model_type):
                 # MIRRORED GENERALIST: let micro-sam resolve the model from its
                 # OWN registry, which `ensure_base_checkpoint` has already
@@ -856,14 +858,37 @@ class RuntimeApp:
                     state=state,
                     segmentation_mode=None,
                 )
+            elif checkpoint is not None:
+                # As get_predictor_and_segmenter does it, with two differences: a
+                # published generalist has its decoder in a file beside the weights,
+                # and whether there is a decoder at all is remembered.
+                import training
+                from micro_sam.util import get_sam_model
+
+                beside = Path(checkpoint).with_name(training.DECODER_FILE)
+                predictor, state = get_sam_model(
+                    model_type=model_type,
+                    checkpoint_path=checkpoint,
+                    decoder_path=str(beside) if beside.exists() else None,
+                    device=device,
+                    return_state=True,
+                )
+                has_decoder = "decoder_state" in state
+                predictor, segmenter = get_predictor_and_segmenter(
+                    model_type=model_type,
+                    device=device,
+                    predictor=predictor,
+                    state=state,
+                    segmentation_mode=None,
+                )
             else:
                 predictor, segmenter = get_predictor_and_segmenter(
                     model_type=model_type,
-                    checkpoint=checkpoint,
                     device=device,
                     # None → μSAM auto-selects AIS when the model ships a decoder.
                     segmentation_mode=None,
                 )
+            self._checkpoint_has_decoder = has_decoder
             self._predictor = predictor
             self._segmenter = segmenter
             self._loaded_key = key
@@ -890,6 +915,15 @@ class RuntimeApp:
         from micro_sam.automatic_segmentation import automatic_instance_segmentation
 
         predictor, segmenter = self._ensure_model(model_type, checkpoint)
+        if not self._checkpoint_has_decoder:
+            # micro-SAM would try prompts on a grid instead, which often finds
+            # nothing and then looks like an image without objects.
+            raise ValueError(
+                "This micro-SAM model has no segmentation decoder, so it cannot find "
+                "the objects of an image by itself. It works with prompts, for example "
+                "in an annotation tool. For automatic segmentation use a model with a "
+                "decoder, such as model_type='vit_b_lm'."
+            )
         image = self._to_image_format(image)
         labels = automatic_instance_segmentation(
             predictor=predictor,
@@ -1307,7 +1341,7 @@ class RuntimeApp:
         export_dir.mkdir(parents=True)  # raises if it exists: never share a folder
         (export_dir / "request.json").write_text(json.dumps(request))
 
-        proc = await asyncio.to_thread(
+        proc = await carry_on.long_wait(
             self._run_export_subprocess, session_id, str(export_dir)
         )
         res_path = export_dir / "export_result.json"
@@ -1363,7 +1397,7 @@ class RuntimeApp:
                 n_epochs=params.get("n_epochs"),
                 device=self._device(),
             )
-            rc, tail, stopped = await asyncio.to_thread(
+            rc, tail, stopped = await carry_on.long_wait(
                 self._run_train_subprocess, session_id
             )
 

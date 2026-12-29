@@ -291,5 +291,5 @@ def test_there_is_NO_SECOND_WAY_for_weights_in_the_entry():
                 found[f.name] = "pool_links.way_of(url)" in ast.unparse(f)
     # `_download` of a merge reads the manifest of a version, a small text.
     assert found.pop("_download") is False
-    found.pop("aggregate", None)
+    found.pop("_aggregate", None)
     assert found == {"_start_weights": True, "_weights_from": True}
