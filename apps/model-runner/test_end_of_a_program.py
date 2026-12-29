@@ -5,6 +5,7 @@ programs here are real ones; only the model is a stand-in.
 """
 
 import asyncio
+import json
 import logging
 import os
 import signal
@@ -260,7 +261,7 @@ def requests(spawn, tmp_path, monkeypatch):
         r._evict_warm()
         monkeypatch.setattr(runtime, "_WARM_CHILD_SCRIPT", _CHILD.format(how=how))
         monkeypatch.setattr(subprocess, "Popen", _Seen)
-        r._gpu_lock, r._part = runtime.Turns(), None
+        r._gpu_lock, r._part = runtime.Turns(), "x"
         r._get_memory_usage = lambda: (0, 0)
 
         async def ask(number):
@@ -275,6 +276,11 @@ def requests(spawn, tmp_path, monkeypatch):
         return r, ask, programs
 
     return start
+
+
+def _on_board(r):
+    file = r._inference_dir().parent / r._PARTS_DIR_NAME / "x.json"
+    return json.loads(file.read_text())["model_key"]
 
 
 async def _cancelled_after(call, ready):
@@ -300,6 +306,7 @@ def test_after_a_cancelled_call_the_same_model_answers(requests, how):
         await _cancelled_after(ask(1), ready)
         assert [p.poll() for p in programs] == [-9], "nothing is left on the GPU"
         assert r._warm is None and r._gpu_lock.loaded is None
+        assert _on_board(r) is None, "the entry must not send its calls here"
         return await asyncio.wait_for(ask(2), 20)
 
     assert asyncio.run(run()) == programs[1].pid and len(programs) == 2
@@ -325,6 +332,79 @@ def test_a_call_cancelled_before_its_program_starts_leaves_none(requests, monkey
     assert asyncio.run(run()) == programs[-1].pid
     assert [p.poll() for p in programs[:-1]] == [-9] * (len(programs) - 1)
     assert r._warm["proc"] is programs[-1]
+    r._evict_warm()
+
+
+@pytest.fixture
+def copying(monkeypatch):
+    """The results are copied slowly; filled when that begins."""
+    begun, take = [], runtime._ModelProgram.take
+
+    def slow(self, *args):
+        begun.append(1)
+        time.sleep(0.6)
+        take(self, *args)
+
+    monkeypatch.setattr(runtime._ModelProgram, "take", slow)
+    return begun
+
+
+def test_a_program_that_has_answered_stays(requests, copying):
+    """Cancelled while the results are copied: the program has nothing to do with it."""
+    r, ask, programs = requests("listens")
+
+    async def run():
+        await ask(0)
+        copying.clear()
+        await _cancelled_after(ask(1), lambda: copying)
+        assert r._gpu_lock.loaded == _on_board(r) is not None
+        return await ask(2)
+
+    assert asyncio.run(run()) == programs[0].pid and len(programs) == 1
+    r._evict_warm()
+
+
+def test_a_program_that_is_slow_to_go_is_not_used_again(requests, copying, monkeypatch):
+    """With much memory it lives on for a moment. Here the kill comes just when it has
+    answered, so nobody else has seen it end."""
+    r, ask, programs = requests("listens")
+    kill = os.killpg
+
+    def late(*args):
+        threading.Timer(1.5, kill, args).start()
+
+    async def run():
+        cancelled = asyncio.create_task(ask(1))
+        while not copying:
+            await asyncio.sleep(0.005)
+        monkeypatch.setattr(r._warm["watch"], "resting", lambda: False)
+        monkeypatch.setattr(os, "killpg", late)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert programs[0].poll() == -9 and r._warm is None
+        assert r._gpu_lock.loaded is _on_board(r) is None
+        monkeypatch.setattr(os, "killpg", kill)
+        return await ask(2)
+
+    assert asyncio.run(run()) == programs[1].pid
+    r._evict_warm()
+
+
+def test_cancelled_again_and_again(requests):
+    r, ask, programs = requests("slow load")
+
+    async def run():
+        call = asyncio.create_task(ask(1))
+        while not r._warm:
+            await asyncio.sleep(0.005)
+        while not call.done():
+            call.cancel()
+            await asyncio.sleep(0.002)
+        assert call.cancelled() and [p.poll() for p in programs] == [-9]
+        return await ask(2)
+
+    assert asyncio.run(run()) == programs[1].pid
     r._evict_warm()
 
 
