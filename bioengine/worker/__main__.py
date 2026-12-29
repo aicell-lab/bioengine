@@ -152,6 +152,14 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "service that any logged-in caller on the Hypha server can invoke.",
     )
     core_group.add_argument(
+        "--no-location-lookup",
+        action="store_false",
+        dest="location_lookup",
+        help="Do not ask public web services (ipwho.is, then others) for the region of "
+        "this computer. The worker then reports no location. By default it asks once "
+        "at the start, and again until it gets an answer.",
+    )
+    core_group.add_argument(
         "--service-visibility",
         type=str,
         choices=["public", "protected"],
@@ -404,6 +412,14 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         metavar="GB",
         help="Size limit in GB for Ray runtime environment pip package cache. "
         "Larger cache improves environment setup time.",
+    )
+    ray_cluster_group.add_argument(
+        "--runtime-env-setup-timeout-seconds",
+        type=int,
+        metavar="SECONDS",
+        help="How long the installation of the packages of an application may take on one "
+        "node. Ray ends a longer one, removes what is there and starts from nothing. "
+        "Default 3600. Raise it where the connection is slow or packages are large.",
     )
     ray_cluster_group.add_argument(
         "--no-ray-cleanup",
