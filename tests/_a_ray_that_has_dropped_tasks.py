@@ -76,6 +76,7 @@ class Cluster(RayCluster):
         self.census_stale_after_seconds, self.max_status_history_length = 1, 10
         self.cluster_status_history = OrderedDict()
         self.head_geo_location = {"country_name": "x"}
+        self.location_lookup = True
         self.slurm_workers = Slurm(self)
 
     @property

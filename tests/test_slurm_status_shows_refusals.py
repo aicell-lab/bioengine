@@ -234,6 +234,7 @@ async def test_a_worker_without_a_reading_has_the_same_fields(tmp_path, slurm):
     cluster.start_time = None
     cluster.mode = "slurm"
     cluster.head_geo_location = None
+    cluster.location_lookup = True
 
     empty = cluster.status["slurm_jobs"]
     assert empty == await _workers(tmp_path).get_job_status()
