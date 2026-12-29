@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import time
 
 import numpy as np
 import pytest
@@ -370,7 +371,7 @@ def _with_runs(ct_module, n, state="completed", uid="user-a"):
 def test_a_run_that_would_remove_a_completed_one_is_refused_with_its_name(ct_module):
     t, oh = _with_runs(ct_module, 21)
     with pytest.raises(ValueError, match=r"job-000000000000 \(film 0, 7 frames, 20"):
-        run(t._runs_that_go(oh, False))
+        run(t._runs_that_go(oh, []))
     assert len(run(t._store.list_metas(oh))) == 21  # nothing went
     marked = [j for j in run(t.list_jobs(context=_ctx("user-a")))]
     assert [j["job_id"] for j in marked if j["removed_by_next_run"]] == [
@@ -380,7 +381,7 @@ def test_a_run_that_would_remove_a_completed_one_is_refused_with_its_name(ct_mod
 
 def test_twenty_runs_start_the_next_one_without_a_question(ct_module):
     t, oh = _with_runs(ct_module, 20)
-    assert run(t._runs_that_go(oh, False)) == []
+    assert run(t._runs_that_go(oh, [])) == []
     assert not any(
         j["removed_by_next_run"] for j in run(t.list_jobs(context=_ctx("user-a")))
     )
@@ -388,12 +389,12 @@ def test_twenty_runs_start_the_next_one_without_a_question(ct_module):
 
 def test_failed_runs_go_without_a_question(ct_module):
     t, oh = _with_runs(ct_module, 21, state="failed")
-    assert run(t._runs_that_go(oh, False)) == ["job-000000000000"]
+    assert run(t._runs_that_go(oh, [])) == ["job-000000000000"]
 
 
 def test_after_a_yes_exactly_the_named_run_is_removed(ct_module):
     t, oh = _with_runs(ct_module, 21)
-    names = run(t._runs_that_go(oh, True))
+    names = run(t._runs_that_go(oh, ["job-000000000000"]))
     assert names == ["job-000000000000"]
     # another run finishes between the start and the removal: it stays
     more, _ = _with_runs(ct_module, 23)
@@ -423,12 +424,12 @@ def test_start_tracking_asks_before_it_removes(ct_module):
             **kw,
         )
 
-    with pytest.raises(ValueError, match="remove_oldest=true"):
+    with pytest.raises(ValueError, match="job-000000000000 .*remove_runs"):
         run(go())
     assert not t._jobs
 
     async def yes():
-        out = await go(remove_oldest=True)
+        out = await go(remove_runs=["job-000000000000"])
         job = t._jobs[out["job_id"]]
         t._job_tasks[out["job_id"]].cancel()
         return job["_removes"]
@@ -3046,3 +3047,240 @@ def test_an_x_first_output_of_another_shape_is_refused_not_guessed():
     # y before x: leading axes may be dropped, as before
     spec["output_axes"] = ["batch", "channel", "y", "x"]
     assert core.output_to_labels(np.ones((8, 8), np.uint16), spec, (8, 8)).max() == 1
+
+
+# ------------------------------------------- consent by name, storage that was away
+def _meta(i, oh, now):
+    return {
+        "job_id": f"job-{i:012x}",
+        "owner_hash": oh,
+        "state": "completed",
+        "dataset": f"film {i}",
+        "n_frames": 7,
+        "submitted_at": now - 9000 + i,
+        "completed_at": now - 8000 + i,
+    }
+
+
+def test_consent_covers_only_the_runs_it_names(ct_module):
+    t, oh = _with_runs(ct_module, 21)
+    t._hypha = FakeHypha()
+    c = _ctx("user-a")
+    jobs = run(t.list_jobs(context=c))
+    named = [j["job_id"] for j in jobs if j["removed_by_next_run"]]
+    new = "job-000000000001"
+
+    async def go(finishes, names):
+        ds = (await t.create_dataset(name="new", context=c))["dataset_id"]
+        img = _tif(np.ones((40, 40), np.uint16))
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        if finishes:  # another run finishes during the upload
+            await t._store.put_meta(oh, _meta(21, oh, time.time()))
+        out = await t.start_tracking(
+            ds,
+            model_id="passionate-bug",
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            remove_runs=names,
+            context=c,
+        )
+        t._job_tasks[out["job_id"]].cancel()
+        return t._jobs[out["job_id"]]["_removes"]
+
+    with pytest.raises(ValueError, match=new):
+        run(go(True, named))
+    assert len(run(t._store.list_metas(oh))) == 22  # nothing went
+    assert sorted(run(go(False, named + [new]))) == named + [new]
+
+
+def _seg_fail(ct_module, monkeypatch, exc, calls):
+    t = ct_module.CellTracker()
+    real = asyncio.sleep
+    monkeypatch.setattr(ct_module.asyncio, "sleep", lambda s: real(0))
+
+    class R(_UploadRunner):
+        async def get_upload_url(self, file_type):
+            calls.append(1)
+            raise exc
+
+    mr = R()
+    mr.shape = (1, 1, 1000, 1000)
+    with pytest.raises(RuntimeError) as e:
+        run(t._segment_frame(mr, "m", np.ones((1000, 1000), np.uint16), dict(_UP_SPEC)))
+    return ct_module._user_error(e.value)
+
+
+def test_message_when_the_address_never_comes(ct_module, monkeypatch):
+    calls = []
+    m = _seg_fail(ct_module, monkeypatch, asyncio.TimeoutError(), calls)
+    print("\nMESSAGE", repr(m), len(calls))
+    assert "upload" in m
+
+
+def test_failed_run_of_the_outage_is_released(ct_module):
+    t = ct_module.CellTracker()
+    oh = store.owner_hash("user-a")
+    big = 900 * 2**20
+    im = [np.ones((8, 8), np.uint16)]
+    for k, st in (("job-aaaaaaaaaaaa", "failed"), ("job-bbbbbbbbbbbb", "cancelled")):
+        t._jobs[k] = {
+            "job_id": k,
+            "owner": "user-a",
+            "owner_hash": oh,
+            "state": "queued",
+            "phase": "",
+            "model_id": "m",
+            "model_runner": "x/y",
+            "model_spec": None,
+            "n_frames": 1,
+            "frames_segmented": 0,
+            "params": {},
+            "mem_bytes": big,
+            "_images": im,
+        }
+
+        async def svc(s, st=st):
+            raise (
+                asyncio.CancelledError()
+                if st == "cancelled"
+                else RuntimeError("no runner")
+            )
+
+        t._svc = svc
+        run(t._run(k, save_inputs=True))
+        assert t._jobs[k]["state"] == st
+    t._store = store.JobStore(MemBackend(), root="r")
+    run(t._store_held_jobs())
+    t._trim_cache()
+    print(
+        "\nHELD",
+        {k: (j["state"], j.get("_stored"), "_images" in j) for k, j in t._jobs.items()},
+        "room for 100 MB:",
+        t._make_room(100 * 2**20),
+    )
+    assert t._make_room(100 * 2**20)
+
+
+def test_a_held_run_that_fails_to_save_once_is_tried_again(ct_module, monkeypatch):
+    t = ct_module.CellTracker()
+    oh = store.owner_hash("user-a")
+    im = [np.ones((8, 8), np.uint16)]
+    k = "job-bbbbbbbbbbbb"
+    t._jobs[k] = {
+        "job_id": k,
+        "owner": "user-a",
+        "owner_hash": oh,
+        "state": "completed",
+        "_images": im,
+        "_masks": im,
+        "_ctc": im,
+        "_cells": [],
+        "_tracks": [],
+        "_segments": [],
+        "_ctc_tracks": [],
+        "_res_track": "",
+    }
+    kept = store.JobStore(MemBackend(), root="r")
+    real_put = kept.put_inputs
+    n = []
+
+    async def put(*a):
+        n.append(1)
+        if len(n) == 1:
+            raise RuntimeError("503")
+        return await real_put(*a)
+
+    kept.put_inputs = put
+
+    async def open_store():
+        t._store = kept
+        return True
+
+    monkeypatch.setattr(t, "_open_store", open_store)
+    real = asyncio.sleep
+    naps = []
+
+    async def sleep(s):
+        naps.append(s)
+        if len(naps) > 8:
+            raise asyncio.CancelledError
+        await real(0)
+
+    monkeypatch.setattr(ct_module.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        run(t._resume_loop())
+    print("\nTRIES", len(n), "stored", t._jobs[k].get("_stored"))
+    assert t._jobs[k].get("_stored")
+
+
+def test_own_running_job_is_listed_without_storage(ct_module):
+    t = ct_module.CellTracker()
+    oh = store.owner_hash("user-a")
+    k = "job-cccccccccccc"
+    t._jobs[k] = {
+        "job_id": k,
+        "owner": "user-a",
+        "owner_hash": oh,
+        "state": "running",
+        "submitted_at": 1,
+    }
+    assert run(t.get_job(job_id=k, context=_ctx("user-a")))["state"] == "running"
+    run(t.list_jobs(context=_ctx("user-a")))
+
+
+def test_storage_comes_back_in_the_middle(ct_module, monkeypatch):
+    masks = _fixture_masks()
+    t = ct_module.CellTracker()
+    oh = store.owner_hash("user-a")
+    kept = store.JobStore(MemBackend(), root="r")
+
+    async def svc(s):
+        return object()
+
+    t._svc = svc
+    it = iter(masks)
+    n = []
+
+    async def seg(*a, **k):
+        n.append(1)
+        if len(n) == 2:
+            t._store = kept
+            await t._store_held_jobs()
+            await t._resume_stale()
+        return next(it)
+
+    monkeypatch.setattr(t, "_segment_frame", seg)
+    k = "job-dddddddddddd"
+    t._jobs[k] = {
+        "job_id": k,
+        "owner": "user-a",
+        "owner_hash": oh,
+        "state": "queued",
+        "phase": "",
+        "model_id": "m",
+        "model_runner": ct_module.MODEL_RUNNER_ID,
+        "model_spec": None,
+        "n_frames": len(masks),
+        "frames_segmented": 0,
+        "frames_linked": 0,
+        "submitted_at": time.time(),
+        "dataset": "d",
+        "frame_names": ["a"],
+        "_removes": [],
+        "params": {
+            "tracker": "lap",
+            "max_link_distance": 12.0,
+            "max_frame_gap": 2,
+            "allow_splitting": True,
+        },
+        "_images": [np.full(m.shape, 10, np.uint16) for m in masks],
+    }
+    run(t._run(k, save_inputs=True))
+    assert t._jobs[k]["state"] == "completed", t._jobs[k]["error"]
+    t._jobs.clear()
+    d = run(t._done(k, "user-a"))
+    assert len(d["_masks"]) == len(masks) == len(d["_images"])
+    assert run(kept.list_pending()) == []

@@ -711,9 +711,14 @@ def build_lineage(
 # Until 1.5.1 there was a minimum distance between the daughters instead, 0.8 D, taken
 # from seven pairs of nuclei. In masks of whole cells fresh daughters lie closer: with
 # it, 1 of 105 true divisions was found in 13 phase-contrast movies of four cell lines
-# (LFCT). On these movies the division F1 with the search on, at 25 px, is 0.169 with the
-# two rules, 0.008 with the old one and 0.125 with the search off; on HeLa nuclei
-# (Fluo-N2DL-HeLa 01) 0.577, 0.544 and 0.500. Settings nearby score alike.
+# (LFCT). Division F1 on these movies and on HeLa nuclei (Fluo-N2DL-HeLa 01):
+#   link distance 25 px: LFCT 0.169 with the two rules, 0.008 with the old one, 0.125
+#     with the search off; HeLa 0.577, 0.544, 0.500.
+#   link distance 40 px: LFCT 0.161 with the two rules, 0.203 with the search OFF (23
+#     against 28 true divisions of 105); HeLa 0.585 against 0.530, but 43 against 57
+#     true ones of 94. A wide link distance finds them by itself, and the rules cost some.
+# The settings were chosen on these movies. A true division is also taken out when the
+# mother's own track broke within SWALLOW_FRAMES before it.
 DIVISION_RADIUS_PER_DIAMETER = 1.0
 SWALLOW_FRAMES = 10
 MIN_DAUGHTER_FRAMES = 2
@@ -1492,8 +1497,8 @@ async def _upload_large(
     for name, a in inputs.items():
         if a.nbytes <= UPLOAD_ABOVE_BYTES:
             continue
-        slot = dict(await asyncio.wait_for(mr.get_upload_url(file_type=".npy"), 60))
         try:
+            slot = dict(await asyncio.wait_for(mr.get_upload_url(file_type=".npy"), 60))
             await loop.run_in_executor(
                 None, _put_npy, slot["upload_url"], a, allowed_host
             )
@@ -1502,7 +1507,7 @@ async def _upload_large(
         except Exception as e:
             raise RuntimeError(
                 "a frame could not be uploaded to the Model Runner: "
-                f"{type(e).__name__}: {str(e)[:200]}"
+                f"{type(e).__name__}: {str(e)[:200] or 'no answer in time'}"
             ) from e
         out[name] = slot["file_path"]
     return out

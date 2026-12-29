@@ -145,7 +145,7 @@
         <div><label class="f" for="splitChk">Divisions</label>
           <label style="display:flex;gap:.4rem;align-items:center;padding:.4rem 0;font-size:.85rem"><input type="checkbox" id="splitChk" checked /> detect</label></div>
         <div><label class="f" for="divSearchChk">Division search</label>
-          <label style="display:flex;gap:.4rem;align-items:center;padding:.4rem 0;font-size:.85rem" title="Search divisions with their own limits, set from the cell size the app measures (LAP with divisions only)"><input type="checkbox" id="divSearchChk" /> separate, from cell size</label></div>
+          <label style="display:flex;gap:.4rem;align-items:center;padding:.4rem 0;font-size:.85rem" title="Search divisions with their own limits, set from the cell size the app measures (LAP with divisions only). Tested at a link distance of 25; at 40 it found fewer true divisions than linking alone."><input type="checkbox" id="divSearchChk" /> separate, from cell size</label></div>
       </div>
       <div id="runSettingsNote" class="hint" hidden></div>
       <div style="margin-top:.8rem;display:flex;gap:.5rem">
@@ -434,8 +434,8 @@ $("runBtn").onclick = async () => {
     $("uploadProg").hidden = false; $("uploadLbl").textContent = "Uploading";
     // storage keeps the 20 newest finished runs; none goes without the user's yes, asked before the upload
     const goes = (await svc.list_jobs({ _rkwargs: true }).catch(() => [])).filter(j => j.removed_by_next_run);
-    const agreed = goes.length > 0;
-    if (agreed && !askRemoval(goes.map(j => `${j.job_id} (${j.dataset}, ${j.n_frames} frames)`))) return;
+    let agreed = goes.map(j => j.job_id); // the service removes no completed run outside this list
+    if (goes.length && !askRemoval(goes.map(j => `${j.job_id} (${j.dataset}, ${j.n_frames} frames)`))) return;
     const { dataset_id } = await svc.create_dataset({ name: files[0].name.replace(/\.[^.]+$/, ""), _rkwargs: true });
     const total = files.reduce((s, f) => s + f.size, 0);
     let sent = 0, nFrames = 0;
@@ -486,14 +486,15 @@ $("runBtn").onclick = async () => {
     const cal = calibrationInput();
     if (cal.pixel_size_um) args.pixel_size_um = cal.pixel_size_um;       // each sent only when given
     if (cal.frame_interval_min) args.frame_interval_min = cal.frame_interval_min;
-    if (agreed) args.remove_oldest = true;
     let r;
-    try { r = await svc.start_tracking(args); }
-    catch (e) {
-      const m = /This run would remove: ([^]*?)\. Download what you need/.exec(String(e));
-      if (!m) throw e; // another run finished during the upload
-      if (!askRemoval(m[1].split("; "))) return;
-      r = await svc.start_tracking({ ...args, remove_oldest: true });
+    while (!r) {
+      try { r = await svc.start_tracking(agreed.length ? { ...args, remove_runs: agreed } : args); }
+      catch (e) {
+        const m = /This run would remove: ([^]*?)\. Download what you need/.exec(String(e));
+        if (!m) throw e; // another run finished during the upload: ask again, with its name
+        if (!askRemoval(m[1].split("; "))) return;
+        agreed = m[1].match(/job-[0-9a-f]{12}/g) || [];
+      }
     }
     await pollJob(r.job_id);
   } catch (e) {
@@ -542,7 +543,9 @@ async function refreshJobs() {
     return;
   }
   if (!jobs.length) { $("jobsList").innerHTML = '<div class="empty">No runs yet.</div>'; return; }
-  $("jobsList").innerHTML = `<table class="mini">` + jobs.sort((a, b) => b.submitted_at - a.submitted_at).map(j =>
+  const away = jobs.some(j => j.note); // the storage is away: only runs in memory are listed
+  if (away) setTimeout(() => refreshJobs().catch(() => {}), 60000);
+  $("jobsList").innerHTML = (away ? '<div class="empty" id="noStorage">Your stored runs cannot be read at the moment. They are not lost. This list is loaded again in a minute.</div>' : "") + `<table class="mini">` + jobs.sort((a, b) => b.submitted_at - a.submitted_at).map(j =>
     `<tr><td>${esc(j.dataset)}<br><span class="muted">${esc(j.model_id)}, ${j.n_frames} frames</span></td><td>${esc(j.state)}</td>
      <td>${j.state === "completed" ? `<button data-job="${esc(j.job_id)}">Open</button>` : (j.state === "running" || j.state === "queued") ? `<button data-poll="${esc(j.job_id)}">Watch</button> <button data-cancel="${esc(j.job_id)}">Cancel</button>` : ""}</td></tr>`).join("") + `</table>`;
   $("jobsList").querySelectorAll("button[data-job]").forEach(b => b.onclick = () => openJob(b.dataset.job).catch(e => showError("Could not open run", "", e)));
