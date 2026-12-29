@@ -20,6 +20,7 @@ doesn't talk to directly.
 """
 
 import asyncio
+import contextlib
 import ipaddress
 import json
 import logging
@@ -45,6 +46,12 @@ AS_IT_IS = {"Accept-Encoding": "identity"}
 
 # httpx writes the whole address of each request, and those of the store are signed.
 logging.getLogger("httpx").setLevel(logging.WARNING)
+
+#: How old the mark of somebody who uses a model may be. After that he has crashed.
+IN_USE_S = 600.0
+
+#: How long a new copy of a model waits for those who use the old one.
+WAIT_FOR_USERS_S = 120.0
 
 #: How often a request that waits for another one's download looks again.
 DOWNLOAD_POLL_S = 2.0
@@ -231,6 +238,8 @@ class ModelCache:
             logger.warning(f"⚠️ Error reading cache directory: {e}")
             return
 
+        await asyncio.to_thread(self._remove_old_copies)
+
         # Check for any stale temporary directories
         all_temp_dirs = await asyncio.to_thread(
             lambda: list(self.cache_dir.glob(".temp_*"))
@@ -250,6 +259,50 @@ class ModelCache:
                 logger.warning(
                     f"⚠️ Failed to clean up stale temporary directory {temp_dir}: {e}"
                 )
+
+    @staticmethod
+    def _marks(folder: Path) -> List[tuple]:
+        """The marks of those who use a model (``BioimageioPackage``), with their age."""
+        marks = []
+        for mark in folder.glob(".in_use_*"):
+            try:  # .in_use_<replica>_<microseconds>
+                marks.append(
+                    (mark, time.time() - int(mark.name.rsplit("_", 1)[-1]) / 1e6)
+                )
+            except ValueError:
+                logger.warning(f"⚠️ Ignoring a mark of use without a time: {mark.name}")
+        return marks
+
+    async def _wait_for_users(self, folder: Path, renew_claim) -> List[Path]:
+        """Wait until nobody uses ``folder``, but not for ever: a run reads its files
+        by their path, and may only read those of the folder it has started with.
+        The answer is the marks of those who are still there."""
+        give_up_at = monotonic() + WAIT_FOR_USERS_S
+        while True:
+            marks = await asyncio.to_thread(self._marks, folder)
+            users = [mark for mark, age in marks if age < IN_USE_S]
+            if not users:
+                return []
+            if monotonic() > give_up_at:
+                logger.warning(
+                    f"⚠️ '{folder.name}' is still used after {WAIT_FOR_USERS_S:.0f} s; "
+                    "its new copy takes its place all the same."
+                )
+                return users
+            await renew_claim()
+            await asyncio.sleep(min(1.0, DOWNLOAD_POLL_S))
+
+    def _remove_old_copies(self) -> None:
+        """Copies that were moved away. On a network disk a folder cannot be removed
+        while somebody has a file of it open; then a later call does it."""
+        for kind in (".backup_*", ".removing_*"):
+            for folder in self.cache_dir.glob(kind):
+                try:
+                    shutil.rmtree(folder)
+                except FileNotFoundError:
+                    pass  # somebody else was faster
+                except OSError as e:
+                    logger.warning(f"⚠️ {folder.name} is removed later: {e}")
 
     @staticmethod
     def _last_growth(*paths: Path) -> float:
@@ -698,34 +751,14 @@ class ModelCache:
                     except (ValueError, FileNotFoundError, OSError, IOError):
                         last_access = 0
 
-                # A model is locked if any non-stale per-use lock file exists
-                # (created by BioimageioPackage.__aenter__, removed by __aexit__).
-                # Lock files older than 10 minutes are treated as stale (e.g. from
-                # a crashed replica) and ignored to prevent indefinite eviction block.
-                in_use_lock_max_age_s = 600  # 10 minutes
-                in_use_files = await asyncio.to_thread(
-                    lambda: list(item.glob(".in_use_*"))
-                )
+                # A model is locked while somebody uses it. What a crash has left is
+                # ignored after ten minutes, and removed after a day.
                 is_locked = False
-                for lock_file in in_use_files:
-                    try:
-                        # Filename format: .in_use_{replica_id}_{token_microseconds}
-                        token_us = int(lock_file.name.rsplit("_", 1)[-1])
-                        age_s = time.time() - token_us / 1_000_000
-                        if age_s < in_use_lock_max_age_s:
-                            is_locked = True
-                            break
-                        else:
-                            logger.warning(
-                                f"⚠️ Ignoring stale in-use lock '{lock_file.name}' "
-                                f"({age_s:.0f}s old > {in_use_lock_max_age_s}s limit)"
-                            )
-                    except (ValueError, IndexError):
-                        # Unrecognised filename format – ignore
-                        logger.warning(
-                            f"⚠️ Ignoring in-use lock file with unrecognised format: '{lock_file.name}'"
-                        )
-                        continue
+                for mark, age_s in await asyncio.to_thread(self._marks, item):
+                    if age_s < IN_USE_S:
+                        is_locked = True
+                    elif age_s > 86400:
+                        await asyncio.to_thread(mark.unlink, True)
 
                 # Get download time from file metadata
                 download_time = 0
@@ -807,7 +840,12 @@ class ModelCache:
                 delay = retry_delay + random.uniform(0, 2)
                 await asyncio.sleep(delay)
 
-            models_info = await self._get_cached_models_info()
+            # Not the old copy of this model: the new one takes its place.
+            models_info = [
+                model
+                for model in await self._get_cached_models_info()
+                if model["model_id"] != model_id
+            ]
 
             # Calculate current cache size in bytes.
             current_size_bytes = sum(model["size_bytes"] for model in models_info)
@@ -1058,13 +1096,17 @@ class ModelCache:
             "skipped": list(remote_file_names - {name for name, _ in results}),
         }
 
-    async def _create_package(self, model_id: str, stage: bool) -> None:
+    async def _create_package(
+        self, model_id: str, stage: bool, anew: bool = False
+    ) -> None:
         """
         Create or update a model package in the cache directory.
 
         Downloads all files of a model artifact from the bioimage.io workspace.
         If files already exist, they are updated where the date of a file differs.
         Uses atomic operations to prevent conflicts between replicas.
+        ``anew``: every file is downloaded, whatever is there. The old copy stays
+        until the new one is complete, for those who use it.
         """
         import aiofiles
 
@@ -1090,7 +1132,7 @@ class ModelCache:
         )
 
         # Check if model already exists
-        if await asyncio.to_thread(package_dir.exists):
+        if not anew and await asyncio.to_thread(package_dir.exists):
             logger.info(
                 f"💾 Model '{model_id}' already exists, checking for updates..."
             )
@@ -1184,7 +1226,7 @@ class ModelCache:
                 logger.info(f"🔒 Claimed download for model '{model_id}'.")
                 try:
                     await self._download_package(
-                        model_id, stage, file_list, model_size_bytes, claim
+                        model_id, stage, file_list, model_size_bytes, claim, anew
                     )
                     return
                 except _ClaimLost:
@@ -1222,6 +1264,7 @@ class ModelCache:
         file_list: List[dict],
         model_size_bytes: int,
         claim: dict,
+        anew: bool = False,
     ) -> None:
         """Download the model under ``claim`` and move it into place.
 
@@ -1247,7 +1290,7 @@ class ModelCache:
             )
 
             # If updating an existing package, copy existing files to temp directory first
-            if await asyncio.to_thread(package_dir.exists):
+            if not anew and await asyncio.to_thread(package_dir.exists):
                 logger.info(
                     f"📋 Copying existing files to temporary directory for update..."
                 )
@@ -1256,9 +1299,11 @@ class ModelCache:
                     for item in await asyncio.to_thread(
                         lambda: list(package_dir.iterdir())
                     ):
-                        if await asyncio.to_thread(item.is_file) and item.name not in [
-                            ".last_access"
-                        ]:
+                        if item.name == ".last_access" or item.name.startswith(
+                            ".in_use_"
+                        ):
+                            continue
+                        if await asyncio.to_thread(item.is_file):
                             dest_file = temp_download_dir / item.name
                             await asyncio.to_thread(
                                 dest_file.parent.mkdir, parents=True, exist_ok=True
@@ -1301,25 +1346,19 @@ class ModelCache:
             # Before the move: from here until the claim is released there is no
             # download folder that a waiting request could see grow.
             await renew_claim()
+            # Who uses it for longer than we wait keeps his mark.
+            for mark in await self._wait_for_users(package_dir, renew_claim):
+                await asyncio.to_thread((temp_download_dir / mark.name).touch)
 
-            # Atomically move to final location (handle existing directory)
-            if await asyncio.to_thread(package_dir.exists):
-                # For updates: move existing dir away, move temp dir to final location, then remove old dir
-                backup_dir = (
-                    self.cache_dir / f".backup_{model_id}_{int(time.time() * 1000000)}"
-                )
+            # Move the old one away, the new one to its place, then remove the old.
+            backup_dir = (
+                self.cache_dir / f".backup_{model_id}_{int(time.time() * 1000000)}"
+            )
+            with contextlib.suppress(FileNotFoundError):  # a new model, or evicted
                 await asyncio.to_thread(package_dir.rename, backup_dir)
-                await asyncio.to_thread(temp_download_dir.rename, package_dir)
-                await asyncio.to_thread(shutil.rmtree, backup_dir)
-                logger.info(
-                    f"🔄 Atomically updated model '{model_id}' in final location."
-                )
-            else:
-                # For new models: simple rename
-                temp_download_dir.rename(package_dir)
-                logger.info(
-                    f"🔄 Atomically moved model '{model_id}' to final location."
-                )
+            await asyncio.to_thread(temp_download_dir.rename, package_dir)
+            await asyncio.to_thread(self._remove_old_copies)
+            logger.info(f"🔄 Atomically moved model '{model_id}' to final location.")
 
             # Create last access file (file metadata is already created by self._download_model_files)
             current_time = time.time()
@@ -1433,19 +1472,16 @@ class ModelCache:
             await self._check_model_published_status(model_id, stage=stage)
 
         package_path = self.cache_dir / model_id
-        if cache == "skip" and await asyncio.to_thread(package_path.exists):
-            await self._remove_package(package_path)
-
         # "reuse" skips the remote file-list fetch when a local copy exists;
         # "skip"/"check" both go through _create_package (which fetches the
-        # remote listing and updates stale files).
+        # remote listing, and downloads everything or the stale files).
         if cache == "reuse" and await asyncio.to_thread(package_path.exists):
             logger.info(
                 f"♻️ Reusing cached package for '{model_id}' without a "
                 f"freshness check (cache='reuse')"
             )
         else:
-            await self._create_package(model_id, stage=stage)
+            await self._create_package(model_id, stage=stage, anew=cache == "skip")
             if not allow_unpublished:  # else nobody asked whether it is published
                 self._looked_at[model_id] = now
 
