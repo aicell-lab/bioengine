@@ -90,6 +90,10 @@ class _Entry:
     )
 
     _is_anonymous = False
+    _DIRECT_RESULT_MAX_BYTES = _ENTRY_CLS._DIRECT_RESULT_MAX_BYTES
+    _read_outputs = _ENTRY_CLS._read_outputs
+    _fail_infer_result = _ENTRY_CLS._fail_infer_result
+    _NO_OUTPUTS = _ENTRY_CLS._NO_OUTPUTS
 
     def __init__(self, tmp):
         self._inference_dir = tmp
@@ -688,6 +692,9 @@ def test_the_served_text_agrees_with_the_shipped_limit():
         f"served text offers {wrong} as the boundary but the shipped limit is "
         f"{limit}: a caller would size their result against the wrong number"
     )
+
+    direct = {int(n) << 20 for n in re.findall(r"up to\s+(\d+) MB", text)}
+    assert direct == {_ENTRY_CLS._DIRECT_RESULT_MAX_BYTES}
 
     lowered = text.lower()
     for promise in ("always come back as presigned", "always returned as url"):
