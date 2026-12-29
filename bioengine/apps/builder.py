@@ -47,6 +47,7 @@ from bioengine._app.bootstrap import (
     introspect_app_in_ray_task,
     validate_kwargs_against_spec,
 )
+from bioengine._app.replica_init import TASK_SYNCS_ITSELF
 from bioengine._app.errors import BioEngineUserError
 from bioengine._app.mixin import PROXY_TOKEN_KEY
 from bioengine.apps.proxy_deployment import ProxyDeployment
@@ -485,7 +486,7 @@ class AppBuilder:
         }
         return {
             "pip": base_pip,
-            "env_vars": task_env,
+            "env_vars": {**task_env, TASK_SYNCS_ITSELF: "1"},
             # Only small packages, and the worker deploys nothing else meanwhile: a hang
             # here must end sooner than the installation of an application may take.
             "config": {

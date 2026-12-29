@@ -31,6 +31,7 @@ from bioengine.apps.app_claims import (
     WORKER_SILENT_AFTER_S,
     AppClaims,
 )
+from bioengine._app.replica_init import FILES_ARE_OTHERS
 from bioengine._app.mixin import (
     OF_THE_FRAMEWORK,
     PROXY_ACTOR_NAME_PREFIX,
@@ -1782,6 +1783,7 @@ class AppsManager:
 
             # Mark the application as deployed
             self._deployed_applications[application_id]["is_deployed"].set()
+            self._deployed_applications[application_id]["files_refused"] = None
 
             # Keep the deployment task running until cancelled
             event = asyncio.Event()
@@ -1794,6 +1796,10 @@ class AppsManager:
         except Exception as e:
             self.logger.error(
                 f"Failed to deploy application '{application_id}' with error: {e}"
+            )
+            info = self._deployed_applications.get(application_id) or {}
+            info["files_refused"] = next(
+                (line for line in str(e).splitlines() if FILES_ARE_OTHERS in line), None
             )
             try:
                 serve_status = await self.ray_cluster.call_with_reconnect(serve.status)
@@ -3448,9 +3454,21 @@ class AppsManager:
                 application_id, application_details, version
             )
         files_changed = None
+        refused = application_info.get("files_refused")
         if status == "RUNNING":
             files_changed = application_info.get("published_files_changed")
-        if files_changed:
+        elif not application_details and refused:
+            files_changed = True
+            message = (f"{message} " if message else "") + (
+                f"The last try to deploy it failed: {refused}"
+            )
+        elif any(
+            FILES_ARE_OTHERS in str(info.get("message"))
+            for info in deployments.values()
+            if isinstance(info, dict)
+        ):
+            files_changed = True
+        if files_changed and status == "RUNNING":
             message = (f"{message} " if message else "") + (
                 "The published files of this version have changed since the deployment; "
                 "the application runs from its own copy. If the change is wanted, deploy "

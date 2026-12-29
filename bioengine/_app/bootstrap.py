@@ -560,7 +560,7 @@ def build_and_run_application(
     from ray import cloudpickle as ray_cloudpickle
     from ray import serve
 
-    from bioengine._app.replica_init import _ensure_source
+    from bioengine._app.replica_init import TASK_SYNCS_ITSELF, _ensure_source
     from bioengine.apps.proxy_deployment import ProxyDeployment
 
     # Re-apply env_vars from the task's runtime_env so the source loader
@@ -575,14 +575,26 @@ def build_and_run_application(
     # line. Deliberately added after the loop above: this build task imports
     # the user module but is not itself a replica, and claiming otherwise
     # would be a lie the accessor believes.
-    replica_env_vars = {**replica_env_vars, "BIOENGINE_REPLICA": "1"}
+    #
+    # Ray hands the variables of this task on to the replicas. They have to fetch and
+    # compare their source at the start of their process, so that one is emptied.
+    replica_env_vars = {
+        **replica_env_vars,
+        "BIOENGINE_REPLICA": "1",
+        TASK_SYNCS_ITSELF: "",
+    }
 
     head_app_dir = Path(replica_env_vars["BIOENGINE_APP_DIR"])
     head_version = replica_env_vars.get("BIOENGINE_ARTIFACT_VERSION") or spec.get(
         "version", ""
     )
+    # A repair may use the copy of the deployment. After a ``deploy_app`` the first look
+    # has just fetched the files, so the copy is what was published then.
     head_source = _ensure_source(
-        head_app_dir, head_version, logging.getLogger("ray.serve")
+        head_app_dir,
+        head_version,
+        logging.getLogger("ray.serve"),
+        copy_will_do="BIOENGINE_SOURCE_DIGEST" in replica_env_vars,
     )
     src_str = str(head_source)
     if src_str not in sys.path:

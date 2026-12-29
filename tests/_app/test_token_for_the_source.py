@@ -129,12 +129,35 @@ def test_not_from_another_version(replica, monkeypatch):
         replica_init.setup_replica_environment()
 
 
-def test_not_from_a_copy_that_an_update_left_half_done(replica, monkeypatch):
+def test_a_download_that_breaks_off_leaves_the_copy_as_it_is(replica, monkeypatch):
     replica_init.setup_replica_environment()
     monkeypatch.setenv("BIOENGINE_ARTIFACT_VERSION", "2")
     replica.answers = "breaks off"
     with pytest.raises(OSError):
         replica_init.setup_replica_environment()
+    monkeypatch.setenv("BIOENGINE_ARTIFACT_VERSION", "1")
+    replica.answers = False
+    replica_init.setup_replica_environment()
+
+
+def test_not_from_a_copy_that_an_update_left_half_done(replica, monkeypatch, tmp_path):
+    replica_init.setup_replica_environment()
+    monkeypatch.setenv("BIOENGINE_ARTIFACT_VERSION", "2")
+
+    def full(*args):
+        raise OSError("no space left")
+
+    with monkeypatch.context() as disk:
+        disk.setattr(replica_init.os, "replace", full)
+        with pytest.raises(OSError, match="no space left"):
+            replica_init._sync_source_from_hypha(
+                "url",
+                "2",
+                TOKEN,
+                tmp_path / "source",
+                tmp_path / ".source_snapshot.json",
+                LOGGER,
+            )
     monkeypatch.setenv("BIOENGINE_ARTIFACT_VERSION", "1")
     replica.answers = False
     with pytest.raises(OSError):

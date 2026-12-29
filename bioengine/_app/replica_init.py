@@ -193,13 +193,20 @@ def source_digest(files: Dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
-class SourceChanged(RuntimeError):
+#: The status of an application looks for these words: an error loses its class on its way.
+FILES_ARE_OTHERS = (
+    "the published files of this version are not those that the application was deployed "
+    "with"
+)
+
+
+class SourceChangedError(RuntimeError):
     """The published files are not those that the application was deployed with."""
 
 
 #: Set when this process was refused the files. The import hook that starts the setup has
 #: to go on after an error, so ``bioengine._app.mixin`` asks here before a part starts.
-REFUSED: Optional[SourceChanged] = None
+REFUSED: Optional[SourceChangedError] = None
 
 #: Whether this process runs from the copy on the disk because the published files have
 #: changed since the deployment. The replica reports it, and the status shows it.
@@ -223,7 +230,7 @@ def _sync_source_from_hypha(
 
     ``BIOENGINE_SOURCE_DIGEST`` is the :func:`source_digest` of the deployment. If it is
     set, ``source/`` is changed only if it then holds exactly these files. Raises
-    :class:`SourceChanged` otherwise.
+    :class:`SourceChangedError` otherwise.
     """
     expected = os.environ.get("BIOENGINE_SOURCE_DIGEST")
     remote = _list_source_files(files_url, version, token, logger)
@@ -263,6 +270,7 @@ def _sync_source_from_hypha(
             for relpath in remote
         }
 
+    untouched = True  # source/ holds what the marker said.
     try:
         changed = [
             relpath
@@ -276,16 +284,21 @@ def _sync_source_from_hypha(
             download([relpath for relpath in remote if relpath not in changed])
             found = after_the_sync()
             if source_digest(found) != expected:
-                if marked is not None:  # What is on the disk is as it was.
-                    marker.write_text(marked)
-                raise SourceChanged(_what_changed(source.parent, found))
+                raise SourceChangedError(_what_changed(source.parent, expected, found))
+        if expected:
+            (source.parent / _DEPLOYED_FILES).write_text(json.dumps(after_the_sync()))
 
+        untouched = False
         downloaded = 0
         for relpath in remote:
             if (incoming / relpath).is_file():
                 (source / relpath).parent.mkdir(parents=True, exist_ok=True)
                 os.replace(incoming / relpath, source / relpath)
                 downloaded += 1
+    except Exception:
+        if untouched and marked is not None:
+            marker.write_text(marked)
+        raise
     finally:
         shutil.rmtree(incoming, ignore_errors=True)
 
@@ -308,25 +321,42 @@ def _sync_source_from_hypha(
     )
 
 
-#: The files of the last deployment with the checksum of each, written by the worker's
-#: first look at an application. Only to name what differs; the digest decides.
+#: The files of the last deployment with the checksum of each. The worker's first look at an
+#: application writes it, and each complete sync, so every computer of the app has it.
 _DEPLOYED_FILES = ".deployed_files.json"
 
 
-def _what_changed(app_dir: Path, found: Dict[str, str]) -> str:
+def _files_of(app_dir: Path, digest: str) -> Dict[str, str]:
+    """The files of the deployment with this digest, empty if they are not known here."""
     try:
-        deployed = json.loads((app_dir / _DEPLOYED_FILES).read_text())
-        names = sorted(
-            name
-            for name in deployed.keys() | found.keys()
-            if deployed.get(name) != found.get(name)
-        )
-    except (OSError, ValueError, AttributeError):
-        names = []
+        files = json.loads((app_dir / _DEPLOYED_FILES).read_text())
+        return files if source_digest(files) == digest else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _holds_the_files_of(app_dir: Path, digest: str) -> bool:
+    """Whether ``source/`` holds the files of a deployment. An app may add its own."""
+    source = app_dir / "source"
+    files = _files_of(app_dir, digest)
+    if not files:
+        return source_digest(source_files(source)) == digest
+    return all(
+        (source / name).is_file() and _sha256(source / name) == checksum
+        for name, checksum in files.items()
+    )
+
+
+def _what_changed(app_dir: Path, digest: str, found: Dict[str, str]) -> str:
+    deployed = _files_of(app_dir, digest)
+    names = sorted(
+        name
+        for name in deployed.keys() | found.keys()
+        if deployed and deployed.get(name) != found.get(name)
+    )
     which = f" ({', '.join(names[:5])}{', ...' if names[5:] else ''})" if names else ""
     return (
-        "the published files of this version are not those that the application was "
-        f"deployed with{which}. No replica starts with them. If the change is wanted, "
+        f"{FILES_ARE_OTHERS}{which}. No replica starts with them. If the change is wanted, "
         "deploy the application again"
     )
 
@@ -751,7 +781,7 @@ def _ensure_source(
     expected = os.environ.get("BIOENGINE_SOURCE_DIGEST")
 
     def is_as_deployed() -> bool:
-        return not expected or source_digest(source_files(source)) == expected
+        return not expected or _holds_the_files_of(app_dir, expected)
 
     if local_root_env and artifact_id:
         alias = artifact_id.split("/")[-1]
@@ -821,7 +851,7 @@ def _ensure_source(
                 and is_as_deployed()
             ):
                 raise exc
-            if isinstance(exc, SourceChanged):
+            if isinstance(exc, SourceChangedError):
                 global RUNS_FROM_ITS_COPY
                 RUNS_FROM_ITS_COPY = True
                 logger.error(
@@ -845,6 +875,11 @@ def _ensure_source(
             logger.warning(
                 f"BioEngine: could not release the source claim {claim.path}: {exc}"
             )
+
+
+#: Set for the two tasks of the worker. They fetch the source themselves, once they have
+#: all variables: the start of their process does not know the digest of the deployment.
+TASK_SYNCS_ITSELF = "BIOENGINE_TASK_SYNCS_ITSELF"
 
 
 def setup_replica_environment() -> None:
@@ -889,10 +924,13 @@ def setup_replica_environment() -> None:
     os.environ["TMP"] = str(tmp)
     os.environ["TEMP"] = str(tmp)
 
+    if os.environ.get(TASK_SYNCS_ITSELF):
+        return
+
     global REFUSED
     try:
         source = _ensure_source(app_dir, version, logger, copy_will_do=True)
-    except SourceChanged as exc:
+    except SourceChangedError as exc:
         REFUSED = exc
         raise
 
