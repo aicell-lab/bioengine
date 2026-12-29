@@ -1040,3 +1040,46 @@ def test_a_RE_PROBE_that_RAISES_after_seeding_leaves_the_run_REFUSED_not_crashed
         "not read as the base-checkpoint refusal: %r" % (ei.value,)
     )
     assert calls["n"] >= 2, "the re-probe was never attempted"
+
+
+@pytest.mark.parametrize("card_mb, starts", [(12282, True), (11264, False)])
+def test_a_card_with_12_GB_may_train_CELLPOSE_SAM_and_a_smaller_one_not(
+    monkeypatch, card_mb, starts
+):
+    """Through start_training's own check. A training with all the app holds beside it
+    peaked at 9,374 MB. 12,282 MB is what a card sold with 12 GB reports."""
+    import entry
+    import trainers
+
+    cls = getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
+    inst = object.__new__(cls)
+    inst._enabled_backends = {"microsam", "cellpose"}
+
+    async def nothing(*a, **k):
+        return None
+
+    async def gpu(*a, **k):
+        return {"available": True, "total_mb": card_mb, "device_name": "a card"}
+
+    class _Beyond(Exception):
+        """The card was accepted: the next step is reached."""
+
+    def beyond(*a, **k):
+        raise _Beyond
+
+    inst._check_runtime_available = inst._refuse_unavailable_base_checkpoint = nothing
+    inst._runtime_gpu_memory = gpu
+    monkeypatch.setattr(entry.training_length, "training_images", beyond)
+    with pytest.raises(_Beyond if starts else trainers.TrainingRequestRefused) as told:
+        asyncio.run(
+            cls.start_training(
+                inst,
+                train_images=["a.tif"],
+                train_labels=["b.tif"],
+                model_type="cpsam",
+                context={"user": {"id": "u1", "is_anonymous": False}},
+            )
+        )
+    if not starts:
+        assert told.value.code == trainers.RefusalCode.INSUFFICIENT_GPU_MEMORY
+        assert "11500 MB" in str(told.value) and "11264 MB" in str(told.value)

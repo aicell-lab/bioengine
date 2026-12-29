@@ -344,7 +344,11 @@ def validate_metrics(metrics: Optional[List[str]]) -> List[str]:
 # batch_size=1). The training gate compares detected device VRAM against this to
 # offer/reject a model per-hardware — it does NOT bound n_objects_per_batch, which
 # stays user-tunable. Anchored empirically on deNBI's T4 (~14.9 GiB usable): ViT-L
-# OOMs there, ViT-B/T fit. cpsam/cpdino tiers set from the same calibration sweep;
+# OOMs there, ViT-B/T fit. The cpdino tiers were set from the same calibration sweep.
+# cpsam: a training and all the app holds beside it took 9,374 MB at the peak for images
+# of 1024 pixels a side and 9,858 MB for 4096, measured with the app held at 11,264 MB. So
+# it fits a card of 12 GB, which reports about 12,280 MB, also when that card drives a
+# screen. Images of 8192 pixels a side did not fit: Cellpose turns a whole image on the card;
 # vit_h has no cluster that fits it, which the gate should reflect.
 MODEL_TRAIN_VRAM_MB = {
     "vit_t_lm": 6000,
@@ -356,7 +360,7 @@ MODEL_TRAIN_VRAM_MB = {
     "vit_l_em_organelles": 24000,
     "vit_l": 24000,
     "vit_h": 40000,
-    "cpsam": 14000,
+    "cpsam": 11500,
     "cpdino": 14000,
     "cpdino-vitb": 10000,
 }
