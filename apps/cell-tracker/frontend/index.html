@@ -493,7 +493,9 @@ $("runBtn").onclick = async () => {
         const m = /This run would remove: ([^]*?)\. Download what you need/.exec(String(e));
         if (!m) throw e; // another run finished during the upload: ask again, with its name
         if (!askRemoval(m[1].split("; "))) return;
-        agreed = m[1].match(/job-[0-9a-f]{12}/g) || [];
+        const more = m[1].match(/job-[0-9a-f]{12}/g);
+        if (!more) throw e;
+        agreed = agreed.concat(more); // the refusal names at most three runs not agreed to yet
       }
     }
     await pollJob(r.job_id);
@@ -531,6 +533,8 @@ async function pollJobInner(jobId) {
   }
 }
 
+let runsTimer = null; // one at a time, however often the list is loaded by hand
+function loadRunsLater() { clearTimeout(runsTimer); runsTimer = setTimeout(() => refreshJobs().catch(() => {}), 60000); }
 async function refreshJobs() {
   if (!svc) return;
   let jobs;
@@ -539,12 +543,12 @@ async function refreshJobs() {
     if (!/Stored runs cannot be read/.test(String(e))) throw e;
     // the service tries its storage again every minute; an empty list would read as "my runs are gone"
     $("jobsList").innerHTML = '<div class="empty" id="noStorage">Your stored runs cannot be read at the moment. They are not lost. This list is loaded again in a minute.</div>';
-    setTimeout(() => refreshJobs().catch(() => {}), 60000);
+    loadRunsLater();
     return;
   }
   if (!jobs.length) { $("jobsList").innerHTML = '<div class="empty">No runs yet.</div>'; return; }
   const away = jobs.some(j => j.note); // the storage is away: only runs in memory are listed
-  if (away) setTimeout(() => refreshJobs().catch(() => {}), 60000);
+  if (away) loadRunsLater();
   $("jobsList").innerHTML = (away ? '<div class="empty" id="noStorage">Your stored runs cannot be read at the moment. They are not lost. This list is loaded again in a minute.</div>' : "") + `<table class="mini">` + jobs.sort((a, b) => b.submitted_at - a.submitted_at).map(j =>
     `<tr><td>${esc(j.dataset)}<br><span class="muted">${esc(j.model_id)}, ${j.n_frames} frames</span></td><td>${esc(j.state)}</td>
      <td>${j.state === "completed" ? `<button data-job="${esc(j.job_id)}">Open</button>` : (j.state === "running" || j.state === "queued") ? `<button data-poll="${esc(j.job_id)}">Watch</button> <button data-cancel="${esc(j.job_id)}">Cancel</button>` : ""}</td></tr>`).join("") + `</table>`;

@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import re
 import time
 
 import numpy as np
@@ -3096,6 +3097,24 @@ def test_consent_covers_only_the_runs_it_names(ct_module):
     assert sorted(run(go(False, named + [new]))) == named + [new]
 
 
+def test_the_question_is_whole_with_many_runs_and_long_names(ct_module):
+    t, oh = _with_runs(ct_module, 25)
+    for m in run(t._store.list_metas(oh)):
+        run(t._store.put_meta(oh, {**m, "dataset": "x" * 250}))
+    agreed, asked = [], 0
+    while True:
+        try:
+            gone = run(t._runs_that_go(oh, agreed))
+            break
+        except ValueError as e:
+            text = ct_module._user_error(e)
+        assert text.endswith("to remove_runs."), text
+        named = re.findall(r"job-[0-9a-f]{12}", text)
+        assert named and not set(named) & set(agreed)
+        agreed, asked = agreed + named, asked + 1
+    assert asked == 2 and sorted(gone) == sorted(agreed) and len(gone) == 5
+
+
 def _seg_fail(ct_module, monkeypatch, exc, calls):
     t = ct_module.CellTracker()
     real = asyncio.sleep
@@ -3152,6 +3171,7 @@ def test_failed_run_of_the_outage_is_released(ct_module):
         t._svc = svc
         run(t._run(k, save_inputs=True))
         assert t._jobs[k]["state"] == st
+    assert "_images" not in t._jobs["job-aaaaaaaaaaaa"]  # freed during the outage
     t._store = store.JobStore(MemBackend(), root="r")
     run(t._store_held_jobs())
     t._trim_cache()

@@ -650,17 +650,22 @@ class CellTracker:
             _log(f"could not read which runs go: {e}")
             return []
         lost = [m for m in many if m.get("state") == "completed"]
-        if any(m["job_id"] not in agreed for m in lost):
+        ask = [m for m in lost if m["job_id"] not in agreed]
+        if ask:
+            # an error is cut at 500 characters: three runs with short names fit, the
+            # others are named by the next refusal
             names = "; ".join(
-                f"{m['job_id']} ({m.get('dataset')}, {m.get('n_frames')} frames, "
+                f"{m['job_id']} ({str(m.get('dataset'))[:30]}, {m.get('n_frames')} frames, "
                 f"{time.strftime('%Y-%m-%d', time.gmtime(m.get('submitted_at') or 0))})"
-                for m in lost
+                for m in ask[:3]
             )
+            if len(ask) > 3:
+                names += f" and {len(ask) - 3} more"
             raise ValueError(
                 f"Storage keeps your {KEEP_JOBS_PER_USER} newest finished runs. This "
                 f"run would remove: {names}. Download what you need with "
-                "get_results_zip, then call start_tracking again with these ids in "
-                "remove_runs."
+                "get_results_zip, then call start_tracking again with these ids added "
+                "to remove_runs."
             )
         return [m["job_id"] for m in many]
 
