@@ -92,7 +92,7 @@ class _Entry:
         for name in (
             "_dispatch_predict",
             "_choose_part",
-            "_ask",
+            "_send_to",
             "_really_on",
             "_test_on_a_part",
             "_loaded_models",
@@ -379,6 +379,21 @@ def test_tests_go_to_the_part_with_the_fewest_calls():
         chosen.append(calls.choose(_state(x="a", y="b"), None))
         calls.given(chosen[-1], None)
     assert chosen == ["y", "x", "y", "x", "y", "x"]
+
+
+@pytest.mark.parametrize("model", ["c", None])
+def test_an_empty_gpu_is_used_before_one_with_a_model(model):
+    """As after a test, which was the last to use it."""
+    now = time.time()
+    assert parts.Calls().choose(_state(x="a", used=(now - 60, now)), model) == "y"
+
+
+def test_a_test_does_not_wait_behind_another_one():
+    calls = parts.Calls()
+    calls.given("x", None)
+    calls.given("y", "b")
+    calls.given("y", "b")
+    assert calls.choose(_state(), None) == "y"
 
 
 def test_a_model_does_not_go_home_behind_a_test():

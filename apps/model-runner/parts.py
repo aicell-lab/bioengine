@@ -206,17 +206,16 @@ class Calls:
             return parts[part].get("used") or 0
 
         def order(part: str) -> tuple:
-            # The fewest calls, then the one whose model was used longest ago.
-            return self.open(part), used(part)
+            # The fewest calls, then an empty one, then the one whose model was used
+            # longest ago.
+            return self.open(part), bool(parts[part].get("model_key")), used(part)
 
         def has(part: str) -> Optional[str]:
             # With calls under way it is the model of the last one.
             calls = self._open.get(part)
             return calls[-1] if calls else parts[part].get("model_key")
 
-        if model is None:
-            return min(parts, key=order)
-        # A test may take minutes, and nothing that waits behind it is loaded yet.
+        # A test may take minutes, and what waits behind it is not loaded yet.
         parts = {
             p: s for p, s in parts.items() if None not in self._open.get(p, ())
         } or (parts)

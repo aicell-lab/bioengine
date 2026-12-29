@@ -239,7 +239,7 @@ class _Harness:
             "_execute_test",
             "_test_on_a_part",
             "_choose_part",
-            "_ask",
+            "_send_to",
             "_new_test_job",
             "_sweep_expired_test_jobs",
             "_update_test_job",

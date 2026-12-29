@@ -150,7 +150,7 @@ class _Entry:
         for name in (
             "_dispatch_predict",
             "_choose_part",
-            "_ask",
+            "_send_to",
             "_really_on",
             "_queue_snapshot",
             "_runtime_has_received",

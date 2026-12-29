@@ -5755,7 +5755,7 @@ class EntryDeployment:
         model = identity(call_kwargs)
         part = await self._choose_part(model)
         call = asyncio.ensure_future(
-            self._ask(
+            self._send_to(
                 part,
                 lambda runtime, **only_on: runtime.predict_from_disk(
                     request_id=request_id, **only_on, **call_kwargs
@@ -5809,7 +5809,7 @@ class EntryDeployment:
         self._calls.given(part, model)
         return part
 
-    async def _ask(self, part: Optional[str], send: Any) -> Any:
+    async def _send_to(self, part: Optional[str], send: Any) -> Any:
         """``send`` a call to the chosen replica, or to any when there is none.
 
         For Ray Serve the name is a wish: when many calls come at once, some reach
@@ -5836,7 +5836,7 @@ class EntryDeployment:
         """``runtime.test``, counted like an inference. It leaves no model loaded."""
         part = await self._choose_part(None)
         try:
-            return await self._ask(
+            return await self._send_to(
                 part, lambda runtime, **only_on: runtime.test(**only_on, **call_kwargs)
             )
         finally:
