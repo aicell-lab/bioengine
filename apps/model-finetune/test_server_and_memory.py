@@ -13,28 +13,39 @@ HERE = Path(__file__).parent
 PUBLIC = "https://hypha.aicell.io"
 
 
+INSIDE = "http://hypha-server.hypha.svc.cluster.local:9520"
+
+
 @pytest.mark.parametrize(
-    "given, server, host",
+    "given, server, own",
     [
         (None, PUBLIC, "hypha.aicell.io"),
         ("", PUBLIC, "hypha.aicell.io"),
         (PUBLIC + "/", PUBLIC, "hypha.aicell.io"),
         ("https://mine.example", "https://mine.example", "mine.example"),
-        ("http://10.0.0.5:9520", "http://10.0.0.5:9520", "10.0.0.5:9520"),
+        # Beside the server, by an address that no link carries.
+        (INSIDE, INSIDE, "hypha.aicell.io"),
+        (INSIDE, INSIDE, "public.example"),
     ],
 )
-def test_the_server_is_the_one_the_WORKER_names(given, server, host):
+def test_it_connects_to_the_server_the_WORKER_names_and_knows_its_LINKS(
+    given, server, own
+):
     env = {k: v for k, v in os.environ.items() if k != "HYPHA_SERVER_URL"}
     if given is not None:
         env["HYPHA_SERVER_URL"] = given
-    code = (
-        "import pool_links as p; print(p.SERVER_URL, p.HYPHA, "
-        "p.way_of(p.SERVER_URL + '/s3/w.pt'), p.way_of('https://store.example/w'))"
-    )
+    links = [
+        f"https://{own}/s3/bucket/w.pt?X-Amz-Signature=S",
+        "https://hypha.aicell.io/s3/bucket/w.pt?X-Amz-Signature=S",
+        "https://hypha.aicell.io/ws/artifacts/a/files/w.pt",
+        "https://s3.store.example/bucket/w.pt?X-Amz-Signature=S",
+    ]
+    code = f"import pool_links as p; print(p.SERVER_URL, *map(p.way_of, {links!r}))"
     out = subprocess.run(
         [sys.executable, "-c", code], cwd=HERE, env=env, capture_output=True, text=True
     )
-    assert out.stdout.split() == [server, host, "server", "direct"], out.stderr
+    want = [server, "server", "server", "server", "direct"]
+    assert out.stdout.split() == want, out.stderr
 
 
 def test_the_entry_connects_to_NO_OTHER_server():

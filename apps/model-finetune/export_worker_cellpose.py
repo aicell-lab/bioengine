@@ -68,9 +68,9 @@ def _to_chw3(image: np.ndarray) -> np.ndarray:
 
 
 def _all_grayscale(train_images) -> bool:
-    """Were all images of the training grayscale? Of many, the first ones are read, as
-    for the sample. An unreadable one makes it False: then nothing is assumed."""
-    images = list(train_images or [])[:SAMPLE_MAX_IMAGES]
+    """Were ALL images of the training grayscale? It stops at the first that is not. An
+    unreadable one makes it False: then nothing is assumed."""
+    images = list(train_images or [])
     try:
         return bool(images) and all(
             np.squeeze(_load_array(i)).ndim == 2 for i in images
@@ -78,6 +78,28 @@ def _all_grayscale(train_images) -> bool:
     except Exception as e:
         print(f"the channels of a training image could not be read: {e}", flush=True)
         return False
+
+
+def _wrapper_kwargs(params, model_type, diam_mean) -> dict:
+    """What the package's model is built with: here for its sample, and in its rdf.yaml by
+    whoever loads it. ONE dict for both, so that they cannot differ."""
+    return {
+        "model_type": model_type,
+        "diam_mean": float(diam_mean),
+        "cp_batch_size": 8,
+        "channels": [0, 0],
+        "flow_threshold": 0.4,
+        "cellprob_threshold": 0.0,
+        "stitch_threshold": 0.0,
+        "estimate_diam": False,
+        "normalize": True,
+        "do_3D": False,
+        # CPU + float32 so bioimageio.core reproduces the packaged
+        # output_sample deterministically; GPU serving bypasses the RDF.
+        "gpu": False,
+        "use_bfloat16": False,
+        "trained_on_grayscale": _all_grayscale(params.get("train_images")),
+    }
 
 
 def _center_crop(chw: np.ndarray, size: int = 256) -> np.ndarray:
@@ -463,7 +485,7 @@ def _build_rdf(
     provenance,
     model_type="cpsam",
     cell_diameters=None,
-    grayscale=False,
+    wrapper_kwargs=None,
 ):
     import torch
 
@@ -514,23 +536,8 @@ def _build_rdf(
                 "architecture": {
                     "source": "model.py",
                     "callable": "CellposeSAMWrapper",
-                    "kwargs": {
-                        "model_type": model_type,
-                        "diam_mean": float(diam_mean),
-                        "cp_batch_size": 8,
-                        "channels": [0, 0],
-                        "flow_threshold": 0.4,
-                        "cellprob_threshold": 0.0,
-                        "stitch_threshold": 0.0,
-                        "estimate_diam": False,
-                        "normalize": True,
-                        "do_3D": False,
-                        # CPU + float32 so bioimageio.core reproduces the packaged
-                        # output_sample deterministically; GPU serving bypasses the RDF.
-                        "gpu": False,
-                        "use_bfloat16": False,
-                        "trained_on_grayscale": bool(grayscale),
-                    },
+                    "kwargs": wrapper_kwargs
+                    or _wrapper_kwargs({}, model_type, diam_mean),
                 },
                 "pytorch_version": str(torch.__version__),
             }
@@ -670,22 +677,9 @@ def main(session_id: str, export_dir: str) -> None:
     sys.path.insert(0, str(HERE))
     from cellpose_model import CellposeSAMWrapper
 
-    grayscale = _all_grayscale(params.get("train_images"))
-    wrapper = CellposeSAMWrapper(
-        model_type=model_type,
-        diam_mean=diam_mean,
-        cp_batch_size=8,
-        channels=[0, 0],
-        flow_threshold=0.4,
-        cellprob_threshold=0.0,
-        stitch_threshold=0.0,
-        estimate_diam=False,
-        normalize=True,
-        do_3D=False,
-        gpu=False,
-        use_bfloat16=False,
-        trained_on_grayscale=grayscale,
-    )
+    wrapper_kwargs = _wrapper_kwargs(params, model_type, diam_mean)
+    grayscale = wrapper_kwargs["trained_on_grayscale"]
+    wrapper = CellposeSAMWrapper(**wrapper_kwargs)
     wrapper.load_state_dict(torch.load(str(ckpt), map_location="cpu"))
     wrapper.eval()
 
@@ -714,7 +708,7 @@ def main(session_id: str, export_dir: str) -> None:
         provenance,
         model_type=model_type,
         cell_diameters=cell_diameters,
-        grayscale=grayscale,
+        wrapper_kwargs=wrapper_kwargs,
     )
     if license_files:
         rdf["attachments"] = license_files

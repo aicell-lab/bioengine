@@ -60,54 +60,53 @@ def test_a_GRAYSCALE_image_leaves_two_channels_EMPTY():
         assert np.array_equal(got[0], G) and not got[1:].any()
 
 
-@pytest.fixture
-def wrapper(monkeypatch):
-    """The model.py of an exported package, without a network."""
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("cellpose")
-    import cellpose_model
+def _package_rule():
+    """``three_channels`` out of the package's own file, which needs PyTorch and Cellpose
+    to be imported. The function needs neither."""
+    import ast
+    from pathlib import Path
 
-    seen = []
-
-    def make(**kwargs):
-        one = object.__new__(cellpose_model.CellposeSAMWrapper)
-        torch.nn.Module.__init__(one)
-        for name, value in dict(
-            channel_axis=None,
-            diam_mean=30.0,
-            flow_threshold=0.4,
-            cellprob_threshold=0.0,
-            stitch_threshold=0.0,
-            cp_batch_size=8,
-            normalize=True,
-            do_3D=False,
-            **kwargs,
-        ).items():
-            object.__setattr__(one, name, value)
-
-        def evaluate(images, **_):
-            seen.extend(images)
-            return [np.zeros(i.shape[:2]) for i in images], None, None
-
-        object.__setattr__(one, "eval", evaluate)
-        return lambda chw: one.forward(torch.from_numpy(chw[None].astype("float32")))
-
-    return make, seen
+    tree = ast.parse(Path(training.__file__).with_name("cellpose_model.py").read_text())
+    wanted = [n for n in tree.body if getattr(n, "name", "") == "three_channels"]
+    space = {"np": np}
+    exec(compile(ast.Module(wanted, []), "cellpose_model.py", "exec"), space)
+    uses = [
+        ast.unparse(node)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "three_channels"
+    ]
+    assert uses == ["three_channels(img_np, self.trained_on_grayscale)"]
+    return lambda chw, gray: np.moveaxis(
+        space["three_channels"](np.moveaxis(chw, 0, -1), gray), -1, 0
+    )
 
 
 @pytest.mark.parametrize("gray_model", [True, False])
-def test_a_PACKAGE_of_a_grayscale_model_takes_three_equal_channels_for_ONE(
-    wrapper, gray_model
-):
-    make, seen = wrapper
-    run = make(trained_on_grayscale=gray_model)
-    run(np.stack([G, G, G]))
-    run(np.moveaxis(RGB, -1, 0))
-    run(G[None])
-    equal, color, one = (np.moveaxis(i, -1, 0) for i in seen)
-    assert np.array_equal(equal, _trained(G) if gray_model else np.stack([G] * 3))
-    assert np.array_equal(color, np.moveaxis(RGB, -1, 0))
-    assert np.array_equal(one, _trained(G))
+def test_the_PACKAGE_feeds_it_too_and_takes_three_equal_channels_for_ONE(gray_model):
+    rule = _package_rule()
+    color, copies = np.moveaxis(RGB, -1, 0), np.stack([G, G, G])
+    assert np.array_equal(rule(G[None], gray_model), _trained(G))
+    assert np.array_equal(rule(color[:2], gray_model), _trained(color[:2]))
+    assert np.array_equal(rule(color, gray_model), color)
+    assert np.array_equal(
+        rule(copies, gray_model), _trained(G) if gray_model else copies
+    )
+
+
+def test_the_rule_is_CELLPOSES_OWN():
+    """``_trained`` against the installed Cellpose, for training and for use. Skipped
+    where Cellpose is not installed."""
+    train = pytest.importorskip("cellpose.train")
+    from cellpose import transforms
+
+    for image in (G, RGB, RGB[..., :2]):
+        ours = _trained(image)
+        assert np.array_equal(train._reshape_norm([np.moveaxis(ours, 0, -1)])[0], ours)
+        given = image if image.ndim == 2 else np.moveaxis(image, -1, 0)
+        assert np.array_equal(train._reshape_norm([given])[0], ours)
+        # In use Cellpose keeps the channels it is given and leaves out the others.
+        used = np.moveaxis(transforms.convert_image(image), -1, 0)
+        assert np.array_equal(used, ours[: len(used)]) and not ours[len(used) :].any()
 
 
 def test_the_export_knows_whether_ALL_images_were_grayscale(tmp_path):
@@ -117,7 +116,9 @@ def test_the_export_knows_whether_ALL_images_were_grayscale(tmp_path):
     np.save(tmp_path / "c.npy", RGB)
     g, c = str(tmp_path / "g.npy"), str(tmp_path / "c.npy")
     assert ewc._all_grayscale([g, g]) is True
-    for images in ([g, c], [c], [], None, [g, str(tmp_path / "gone.npy")]):
+    assert ewc._all_grayscale([g] * 60) is True
+    late = [g] * 50 + [c]
+    for images in ([g, c], late, [c], [], None, [g, str(tmp_path / "gone.npy")]):
         assert ewc._all_grayscale(images) is False
 
 
@@ -129,3 +130,36 @@ def test_the_package_SAYS_it_in_its_text(gray):
     assert f"trained_on_grayscale={gray}" in text
     assert ("trained on grayscale images" in text) is gray
     assert ("other two EMPTY" in text) is not gray
+
+
+@pytest.mark.parametrize("gray", [True, False])
+def test_the_rdf_of_the_package_CARRIES_it(monkeypatch, tmp_path, gray):
+    import sys
+    import types
+
+    import export_worker_cellpose as ewc
+
+    torch = types.ModuleType("torch")
+    torch.__version__ = "2.7.1"
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    np.save(tmp_path / "i.npy", G if gray else RGB)
+    kwargs = ewc._wrapper_kwargs(
+        {"train_images": [str(tmp_path / "i.npy")]}, "cpsam", 30.0
+    )
+    assert kwargs["trained_on_grayscale"] is gray
+    rdf = ewc._build_rdf(
+        "n", "d", None, "BSD-3-Clause", 30.0, None, wrapper_kwargs=kwargs
+    )
+    written = rdf["weights"]["pytorch_state_dict"]["architecture"]["kwargs"]
+    assert written == kwargs
+
+
+def test_the_export_builds_its_model_and_its_rdf_from_ONE_dict():
+    from pathlib import Path
+
+    source = Path(training.__file__).with_name("export_worker_cellpose.py").read_text()
+    main = source[source.index("def main(") :]
+    made = "wrapper_kwargs = _wrapper_kwargs(params, model_type, diam_mean)"
+    for part in (made, "CellposeSAMWrapper(**wrapper_kwargs)"):
+        assert main.count(part) == 1
+    assert main.count("wrapper_kwargs=wrapper_kwargs,") == 1
