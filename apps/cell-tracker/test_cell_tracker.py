@@ -3402,3 +3402,28 @@ def test_the_kept_records_are_bounded(ct_module, monkeypatch):
     for _ in range(2):
         assert len(run(t._store.list_metas(oh))) == 9
     assert len(t._store._completed) == 5
+
+
+# ----------------------------------------------- how often the app looks for a result
+@pytest.mark.parametrize(
+    "ready,by,most", [(3.0, 4.0, 4), (6.1, 7.1, 8), (119, 124, 41)]
+)
+def test_a_result_is_fetched_soon_after_it_is_ready(monkeypatch, ready, by, most):
+    clock, asked = [0.0], []
+
+    async def sleep(s):
+        clock[0] += s
+
+    class Runner:
+        async def infer(self, **k):
+            return "r"
+
+        async def get_infer_status(self, **k):
+            asked.append(clock[0])
+            done = clock[0] >= ready
+            return {"state": "completed" if done else "running", "result": {"y": "u"}}
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    res = run(core._infer_once(Runner(), "m", {"x": np.zeros((2, 2))}))
+    assert res == {"y": "u"} and asked[-1] <= by and len(asked) <= most

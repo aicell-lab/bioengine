@@ -1513,6 +1513,12 @@ async def _upload_large(
     return out
 
 
+def _next_look(waited: float) -> float:
+    """Seconds until the next question for a result. A warm model has a frame ready after
+    about 3 s, so the first questions come every second; a cold start takes minutes."""
+    return 1.0 if waited < 10 else 2.0 if waited < 40 else 5.0
+
+
 async def _infer_once(
     mr,
     model_id: str,
@@ -1525,10 +1531,9 @@ async def _infer_once(
 
     sent = await _upload_large(mr, inputs, allowed_host)
     rid = await mr.infer(model_id=model_id, inputs=sent, return_download_url=True)
-    t0, delay = time.time(), 2
+    t0 = time.time()
     while True:
-        await asyncio.sleep(delay)
-        delay = min(10, delay * 2)
+        await asyncio.sleep(_next_look(time.time() - t0))
         st = await asyncio.wait_for(mr.get_infer_status(request_id=rid), 60)
         if st.get("completed_at") is not None or st["state"] in (
             "completed",
