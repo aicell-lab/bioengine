@@ -208,6 +208,7 @@ class _BuilderStub:
 
     def __init__(self, logger):
         self.logger = logger
+        self.setup_timeout_seconds = 3600
         self._unconfirmed_build_cancellations: set[str] = set()
 
     async def _store_replica_secrets(self, application_id, secrets):
