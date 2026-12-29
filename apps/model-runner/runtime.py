@@ -34,7 +34,17 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, Iterable, Iterator, List, Literal, Optional, Union
+from typing import (
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    TypeVar,
+    Union,
+)
 
 import bioengine
 
@@ -1982,43 +1992,32 @@ try:
 except OSError as e:
     print(f"libcuda.so.1 not loadable: {e}"); sys.exit(4)
 dev, ctx = ctypes.c_int(), ctypes.c_void_p()
-def free_by_the_driver():
-    # From outside, without opening the GPU. None when nobody can say.
-    try:
-        n, gpu = ctypes.CDLL("libnvidia-ml.so.1"), ctypes.c_void_p()
-        bus, memory = ctypes.create_string_buffer(64), (ctypes.c_uint64 * 3)()
-        if (c.cuDeviceGetPCIBusId(bus, 64, dev) or n.nvmlInit_v2()
-                or n.nvmlDeviceGetHandleByPciBusId_v2(bus, ctypes.byref(gpu))
-                or n.nvmlDeviceGetMemoryInfo(gpu, memory)):
-            return None
-        return memory[1] >> 20
-    except (OSError, AttributeError):
-        return None
-def ck(name, rc, mb=0):
-    if not rc:
-        return
-    said = f"{name} failed with CUDA error {rc}"
-    if rc == 2:
-        # Out of memory: a full GPU is a healthy one. Opening it takes some too.
-        free_now = free_by_the_driver()
-        if free_now is None or free_now < mb + 1024:
-            print(f"{said}, {free_now} MiB are free"); sys.exit(5)
-        said += f", although {free_now} MiB are free"
-    print(said); sys.exit(3)
+def ck(name, rc):
+    if rc:
+        print(f"{name} failed with CUDA error {rc}"); sys.exit(3)
 ck("cuInit", c.cuInit(0))
 ck("cuDeviceGet", c.cuDeviceGet(ctypes.byref(dev), 0))
-ck("cuCtxCreate", c.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev))
+rc = c.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev)
+if rc == 2:  # out of memory: from here nobody can see whether it is full
+    print("cuCtxCreate failed with CUDA error 2"); sys.exit(5)
+ck("cuCtxCreate", rc)
 free, total = ctypes.c_size_t(), ctypes.c_size_t()
-ck("cuMemGetInfo", c.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total)))
+def free_mb():
+    # Not the driver's count (NVML): on a virtual GPU that can be hours old.
+    ck("cuMemGetInfo", c.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total)))
+    return free.value >> 20
 def take(mb):
     ptr = ctypes.c_uint64()
-    ck(f"cuMemAlloc of {mb} MiB after {taken} MiB",
-       c.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(mb << 20)), mb)
+    rc = c.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(mb << 20))
+    if rc == 2 and free_mb() < mb + 512:
+        print("the GPU is full"); sys.exit(0)
+    ck(f"cuMemAlloc of {mb} MiB after {taken} MiB, with {free.value >> 20} MiB free,", rc)
     ck("cuMemsetD8", c.cuMemsetD8_v2(ptr, ctypes.c_ubyte(1), ctypes.c_size_t(mb << 20)))
+most = free_mb() * 3 // 4
 taken = 0
 take(64)
 # Not all of it: another program may take some in the meantime.
-while "much" in sys.argv and (taken + 512) << 20 <= free.value * 3 // 4:
+while "much" in sys.argv and taken + 512 <= most:
     take(512)
     taken += 512
 ck("cuCtxSynchronize", c.cuCtxSynchronize())
@@ -2036,12 +2035,30 @@ _GPU_SUSPECT_MARKERS = (
 )
 
 
+#: More than this is enough to open a GPU; it takes 0.3 to 0.5 GB.
+_MB_TO_OPEN_A_GPU = 1536
 #: How long the look at the GPU may take. On a healthy one it is 0.2 s.
 _GPU_PROBE_S = 30.0
 
 
+T = TypeVar("T")
+
+
+def _answer_in_time(ask: Callable[[], T], seconds: float) -> Optional[T]:
+    """``ask()``, or ``None`` when it takes too long. Its thread is then left behind:
+    a call that hangs in the driver of a GPU can not be ended."""
+    answer: List[T] = []
+    thread = threading.Thread(target=lambda: answer.append(ask()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return answer[0] if answer else None
+
+
 def _probe_gpu(
-    attempts: int = 2, pause_s: float = 3.0, much: bool = True
+    attempts: int = 2,
+    pause_s: float = 3.0,
+    much: bool = True,
+    free_mb: Optional[Callable[[], int]] = None,
 ) -> Optional[str]:
     """Why a new process cannot use this replica's GPU, or ``None``.
 
@@ -2049,10 +2066,12 @@ def _probe_gpu(
     that is going gave 5 GB and refused the next 0.8 GB with 10 GB free (2026-12-29).
     Not while a model runs, which may need that memory.
 
+    ``free_mb``: asked when the GPU cannot be opened for want of memory. A full GPU is
+    a healthy one, and only who has it open already can see which it is. Without it,
+    as beside a model that runs, there is no verdict then.
+
     A replica is only ever taken out of service on a failure the driver reported, or
     when it gave no answer at all, and only when that was so ``attempts`` times.
-    "Out of memory" is such a failure only when the driver, asked from outside, says
-    that there is enough: a model may fill its GPU, and another program may as well.
     ``None`` also when the probe cannot tell (no driver).
 
     The process has the rights of a model's program. If a driver needs more than
@@ -2085,9 +2104,14 @@ def _probe_gpu(
             reason = f"it gave no answer for {_GPU_PROBE_S:.0f} s"
             logger.warning(f"⚠️ [gpu] {reason}")
             continue
-        if process.returncode != 3:
-            return None
         reason = said.strip()[:200]
+        if process.returncode == 5 and free_mb:
+            free = _answer_in_time(free_mb, _GPU_PROBE_S)
+            if free is not None and free < _MB_TO_OPEN_A_GPU:
+                return None
+            reason += f", although {'?' if free is None else free} MiB are free"
+        elif process.returncode != 3:
+            return None
     return reason
 
 
@@ -2331,6 +2355,22 @@ class RuntimeDeployment:
                 "service; please submit the request again."
             )
 
+    def _free_gpu_mb(self) -> Optional[Callable[[], int]]:
+        """The free memory as this replica sees it, which has the GPU open."""
+        sampler = getattr(self, "_bioengine_gpu_sampler", None)
+        if sampler is None:
+            return None
+
+        def ask() -> int:
+            try:
+                used, total = sampler.sample()
+            except RuntimeError as e:
+                logger.warning(f"⚠️ [gpu] It does not say what is free: {e}")
+                return _MB_TO_OPEN_A_GPU  # no reason to call it full
+            return (total - used) >> 20
+
+        return ask
+
     def _gpu_look(self) -> Optional[Callable[[], Optional[str]]]:
         """What asks after the GPU while a model's program runs, if there is one."""
         if not getattr(self, "_bioengine_has_gpu", False):
@@ -2364,7 +2404,7 @@ class RuntimeDeployment:
             m in error_text.lower() for m in _GPU_SUSPECT_MARKERS
         ):
             return
-        reason = _probe_gpu()
+        reason = _probe_gpu(free_mb=self._free_gpu_mb())
         if reason is None:
             if error_text is not None:  # it was an error of the GPU all the same
                 self._failed_at = time.time()
@@ -3142,7 +3182,7 @@ class RuntimeDeployment:
 
         interpreter = self._interpreter(python_env)
         env = self._inference_child_env(python_env)
-        program = _ModelProgram(rdf_path)
+        program = _ModelProgram(rdf_path, self._gpu_look())
         env = program.environment(env)
         r_fd, w_fd = os.pipe()
         tail = collections.deque(maxlen=40)

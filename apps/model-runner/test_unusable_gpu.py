@@ -35,7 +35,7 @@ def _replica(has_gpu=True):
     return r
 
 
-def _probe(monkeypatch, *codes):
+def _probe(monkeypatch, *codes, much=True):
     """Make the probe process exit with each of ``codes`` in turn; count runs."""
     runs, left = [], list(codes)
 
@@ -43,7 +43,8 @@ def _probe(monkeypatch, *codes):
 
     class _Process:
         def __init__(self, cmd, **kw):
-            assert cmd[-3:] == ["-c", runtime._GPU_PROBE_SCRIPT, "much"]
+            asked = ["-c", runtime._GPU_PROBE_SCRIPT, *["much"] * much]
+            assert cmd[-len(asked) :] == asked
             assert cmd[3] == str(runtime._STARTER), "with the rights of a model"
             runs.append(cmd)
             self.returncode = left.pop(0)
@@ -151,9 +152,7 @@ class _Function:
     def __call__(self, *a):
         global used
         if self.name == "cuMemGetInfo_v2":
-            a[0]._obj.value, a[1]._obj.value = FREE << 20, 16384 << 20
-        if self.name == "nvmlDeviceGetMemoryInfo":
-            a[1][1] = max(0, OUTSIDE - used) << 20
+            a[0]._obj.value, a[1]._obj.value = max(0, FREE - used) << 20, 16384 << 20
         if self.name == "cuCtxCreate_v2" and GIVES < 300:
             return 2
         if self.name == "cuMemAlloc_v2":
@@ -165,17 +164,16 @@ class _Function:
 class _Library:
     def __getattr__(self, name): return _Function(name)
 def _open(name):
-    if "nvidia-ml" in name and OUTSIDE is None:
-        raise OSError(name)
+    assert "cuda" in name, "NVML is not to be asked, see gpu_memory.py"
     return _Library()
 used = 0
 ctypes.CDLL = _open
 """
 
 
-def _run_probe(much=True, free=16000, gives=16000, outside=16000, sync=0):
-    """The real script; free and outside: what the GPU and the driver call free."""
-    given = f"FREE, GIVES, OUTSIDE, SYNC = {free}, {gives}, {outside}, {sync}\n"
+def _run_probe(much=True, free=16000, gives=16000, sync=0):
+    """The real script. free: what the GPU calls free; gives: what it really gives."""
+    given = f"FREE, GIVES, SYNC = {free}, {gives}, {sync}\n"
     command = [sys.executable, "-c", given + _FAKE_CUDA + runtime._GPU_PROBE_SCRIPT]
     done = subprocess.run(
         command + ["much"] * much, capture_output=True, text=True, timeout=30
@@ -190,27 +188,59 @@ def _run_probe(much=True, free=16000, gives=16000, outside=16000, sync=0):
         (16000, True, 0, 11840),  # healthy: three quarters are taken
         (5200, True, 3, 5184),  # it calls 16 GB free and gives 5
         (5200, False, 0, 64),  # beside a model only a little is taken
-        (0, True, 3, 0),  # it cannot even be opened, although it is empty
-        (0, False, 3, 0),
+        (0, True, 5, 0),  # it cannot be opened: who has it open has to say why
+        (0, False, 5, 0),
     ],
 )
 def test_the_probe_takes_what_the_gpu_calls_free(gives, much, code, took):
     got = _run_probe(much, gives=gives)
     assert got[:2] == (code, took), got
-    if code:
-        assert "CUDA error 2, although" in got[2]
+    if code == 3:
+        assert "with 10816 MiB free, failed with CUDA error 2" in got[2]
 
 
 @pytest.mark.parametrize("much", [True, False])
-@pytest.mark.parametrize("free", [0, 40, 300, 700])
+@pytest.mark.parametrize("free", [0, 40, 300, 340, 700])
 def test_a_full_gpu_is_a_healthy_one(free, much):
     """A model may fill its GPU, and the look comes beside it."""
-    code, _, said = _run_probe(much, free=free, gives=free, outside=free)
+    code, _, said = _run_probe(much, free=free, gives=free)
     assert code in (0, 5), said
 
 
-def test_when_nobody_can_say_how_much_is_free_there_is_no_verdict():
-    assert _run_probe(gives=0, outside=None)[0] == 5
+@pytest.mark.parametrize(
+    "free, broken",
+    [(21, False), (1000, False), (15000, True), ("error", True), ("silent", True)],
+)
+def test_a_gpu_that_cannot_be_opened_is_full_or_broken(monkeypatch, free, broken):
+    """Decided by the replica itself, which has had it open since its start."""
+    monkeypatch.setattr(runtime, "_GPU_PROBE_S", 0.2)
+    r = _replica()
+
+    class _Sampler:
+        def sample(self):
+            if free == "error":
+                raise RuntimeError("cuMemGetInfo failed with CUDA error 999")
+            if free == "silent":
+                threading.Event().wait(3)
+            return (16384 << 20) - (
+                (free if type(free) is int else 0) << 20
+            ), 16384 << 20
+
+    r._bioengine_gpu_sampler = _Sampler()
+    _probe(monkeypatch, 5, 5)
+    reason = runtime._probe_gpu(free_mb=r._free_gpu_mb())
+    assert bool(reason) == broken
+    _probe(monkeypatch, 5, 5, much=False)
+    assert runtime._probe_gpu(much=False) is None  # beside a model: no verdict
+
+
+def test_the_replica_asks_itself_after_an_error(monkeypatch):
+    r = _replica()
+    r._bioengine_gpu_sampler = types.SimpleNamespace(sample=lambda: (0, 16384 << 20))
+    _probe(monkeypatch, 5, 5)
+    with pytest.raises(RuntimeError, match="fault of the server"):
+        r._raise_if_gpu_unusable(_REAL_ERROR)
+    assert "although 16384 MiB are free" in r._gpu_unusable
 
 
 def test_the_probe_waits_until_the_gpu_has_done_it():
@@ -274,6 +304,14 @@ def test_the_test_of_a_model_is_watched_as_well(monkeypatch, tmp_path):
     with runtime._ModelProgram(str(tmp_path / "m" / "rdf.yaml"), look) as program:
         assert program.run(["true"], dict(os.environ), []).returncode == 0
     assert given == [look]
+
+
+def test_each_program_of_a_model_is_given_the_look():
+    """Read in the source: these start only with a real model."""
+    source = Path(runtime.__file__).read_text()
+    made = [line for line in source.splitlines() if "_ModelProgram(" in line]
+    assert len(made) == 4
+    assert all("_ModelProgram(rdf_path, self._gpu_look())" in line for line in made)
 
 
 # --- a program that waits for the GPU for ever --------------------------------
@@ -430,7 +468,7 @@ def test_a_child_that_dies_while_loading_condemns_the_gpu(monkeypatch, tmp_path)
         "_WARM_CHILD_SCRIPT",
         "print('RuntimeError: CUDA error: out of memory'); raise SystemExit(1)",
     )
-    monkeypatch.setattr(runtime, "_probe_gpu", lambda: "cuInit failed")
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda **_: "cuInit failed")
     r = _replica()
     r._interpreter = lambda env: sys.executable
     r._inference_child_env = lambda env: dict(os.environ)
@@ -438,7 +476,7 @@ def test_a_child_that_dies_while_loading_condemns_the_gpu(monkeypatch, tmp_path)
         r._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
     assert r._gpu_unusable == "cuInit failed" and r._warm is None
 
-    monkeypatch.setattr(runtime, "_probe_gpu", lambda: None)
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda **_: None)
     healthy = _replica()
     healthy._interpreter, healthy._inference_child_env = (
         r._interpreter,
@@ -466,7 +504,7 @@ def test_the_last_lines_of_a_dead_child_are_never_missed(monkeypatch, tmp_path, 
         (ready if dies == "during a prediction" else "")
         + "print('RuntimeError: the reason'); raise SystemExit(1)",
     )
-    monkeypatch.setattr(runtime, "_probe_gpu", lambda: None)
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda **_: None)
     r = _replica()
     r._interpreter = lambda env: sys.executable
     r._inference_child_env = lambda env: dict(os.environ)
@@ -497,7 +535,7 @@ def test_requests_already_waiting_do_not_load_on_a_condemned_replica(
     rdf = tmp_path / "rdf.yaml"
     rdf.write_text("")
     loads = []
-    monkeypatch.setattr(runtime, "_probe_gpu", lambda: "cuInit failed")
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda **_: "cuInit failed")
 
     def spawn(*args):
         loads.append(args)
@@ -534,7 +572,7 @@ _SMOKE_OK = {"status": "passed", "error": None}
 
 def _test_run(monkeypatch, tmp_path, report, smoke, gpu):
     probes = []
-    monkeypatch.setattr(runtime, "_probe_gpu", lambda: probes.append(1) or gpu)
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda **_: probes.append(1) or gpu)
     r = _worker(tmp_path)
     rdf = tmp_path / "rdf.yaml"
     rdf.write_text("weights: {}\n")
