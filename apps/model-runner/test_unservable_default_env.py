@@ -1146,11 +1146,13 @@ class _InferHarness:
 
     async def _execute_infer(self, **kwargs) -> None:
         self.executed.append(kwargs["model_id"])
+        self.in_its_own_environment = kwargs["custom_environment"]
 
 
-def _call_infer(harness) -> str:
+def _call_infer(harness, **more) -> str:
     return asyncio.run(
         harness.infer(
+            **more,
             model_id="stupendous-sheep",
             inputs=np.zeros((1, 1, 256, 256), dtype=np.float32),
             weights_format=None,
@@ -1186,6 +1188,31 @@ def test_infer_queues_the_job_when_nothing_refuses_it(tmp_path):
     request_id = _call_infer(harness)
     assert request_id.startswith("ij-")
     assert harness.executed == ["stupendous-sheep"]
+    assert harness.in_its_own_environment is False
+
+
+def test_infer_runs_a_refused_model_in_its_own_environment(tmp_path):
+    harness = _InferHarness(tmp_path, refusal="no", rdf=_rdf_dict(declares_env=True))
+    asked = []
+    harness._own_environment_possible = asked.append
+    _call_infer(harness, custom_environment=True)
+    assert asked == ["stupendous-sheep"]
+    assert harness.executed == ["stupendous-sheep"]
+    assert harness.in_its_own_environment is True
+    with pytest.raises(ValueError, match="no"):
+        _call_infer(harness, custom_environment=False)
+
+
+def test_infer_says_at_once_that_it_cannot_build_an_environment(tmp_path):
+    harness = _InferHarness(tmp_path, refusal=None, rdf=_rdf_dict(declares_env=True))
+
+    def cannot(model_id):
+        raise RuntimeError("no conda here")
+
+    harness._own_environment_possible = cannot
+    with pytest.raises(RuntimeError, match="no conda here"):
+        _call_infer(harness, custom_environment=True)
+    assert harness.executed == [] and harness._infer_jobs == {}
 
 
 # ============================================================================

@@ -184,6 +184,15 @@ the loaded model go first, and nobody waits longer than 60 s behind them. So sen
 one model before the next model. `(await svc.get_status())["gpus"]` names the model that each GPU
 has loaded.
 
+### A model with its own environment
+
+Most models run without this, also those that name an environment of their own. When a package
+is missing here, `infer` says so, for example `No module named 'sam3'`. Then
+`custom_environment=True` runs the model in the conda environment that its weights name. The
+first use builds that environment, which can take many minutes; `state` is `env_setup`
+meanwhile. It is removed when nobody has used it for a week, or when the disk space for these
+environments is used up.
+
 ### Adjusting pre/postprocessing
 
 `infer` takes `preprocessing` and `postprocessing` as `{op_id: {kwarg: value}}`, patching
