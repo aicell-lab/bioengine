@@ -186,9 +186,9 @@ has loaded.
 
 ### A model with its own environment
 
-Some models need packages that this runner does not have, for example `micro_sam`. `infer`
-then says so. `custom_environment=True` runs the model in the conda environment that its
-weights name. The first use builds that environment, which can take many minutes; `state` is
+Most models run without this, also those that name an environment of their own. When a package
+is missing here, `infer` says so, for example `No module named 'sam3'`. Then
+`custom_environment=True` runs the model in the conda environment that its weights name. The first use builds that environment, which can take many minutes; `state` is
 `env_setup` meanwhile. After that it is kept.
 
 ### Adjusting pre/postprocessing

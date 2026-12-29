@@ -546,6 +546,27 @@ def test_the_replica_says_which_environment_is_loaded(replica, tmp_path):
     assert replica.board.read()["x"]["python_env"] is None
 
 
+def test_an_environment_is_in_use_from_the_start_of_the_load(replica, tmp_path):
+    """A load can take minutes, and a cancelled request no longer protects it."""
+    replica._ensure_alt_venv = lambda name: "/python"
+    load, seen = replica._spawn_warm, []
+
+    def spawn(*args):
+        seen.append(replica.board.read()["x"]["python_env"])
+        load(*args)
+
+    replica._spawn_warm = spawn
+
+    async def go():
+        await replica.infer("r1", "sheep")
+        rdf = str(tmp_path / "models" / "sheep" / "rdf.yaml")
+        (tmp_path / _RUNTIME._INFERENCE_DIR_NAME / "r2" / "input").mkdir(parents=True)
+        await replica.predict_from_disk("r2", rdf, python_env="own:abc")
+
+    asyncio.run(go())
+    assert seen == [None, "own:abc"]
+
+
 def test_the_replica_runs_the_waiting_calls_of_its_model_first(replica):
     async def go():
         calls = []

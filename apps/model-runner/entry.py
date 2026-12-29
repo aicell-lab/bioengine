@@ -5532,8 +5532,9 @@ class EntryDeployment:
         custom_environment: Optional[bool] = Field(
             False,
             description="If True, the model runs in the conda environment that its own "
-            "weights name, and not in the one of this runner. For models that need "
-            "other packages, for example micro_sam. The first use builds that "
+            "weights name, and not in the one of this runner. Most models run without "
+            "it, also those that name one: use it when infer says that a package is "
+            "missing, for example \"No module named 'sam3'\". The first use builds that "
             "environment, which can take many minutes (state 'env_setup'); it is then "
             "kept, also for test(custom_environment=True). An error when the model "
             "names no environment.",

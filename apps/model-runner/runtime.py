@@ -3571,7 +3571,11 @@ class RuntimeDeployment:
                     )
                 await asyncio.to_thread(self._evict_warm)
                 self._gpu_lock.loaded = None
-                await asyncio.to_thread(self._write_board, None, time.time())
+                # Before the load, which can take minutes: the environment is in use
+                # from now on, also when the caller cancels.
+                await asyncio.to_thread(
+                    self._write_board, None, time.time(), python_env
+                )
                 load_params: Dict[str, object] = {
                     "weights_format": weights_format,
                     "default_blocksize_parameter": default_blocksize_parameter,
