@@ -153,7 +153,9 @@ class _Function:
         global used
         if self.name == "cuMemGetInfo_v2":
             a[0]._obj.value, a[1]._obj.value = max(0, FREE - used) << 20, 16384 << 20
-        if self.name == "cuCtxCreate_v2" and GIVES < 300:
+        if self.name == "cuCtxDestroy_v2":
+            print("given back", file=sys.stderr)
+        if self.name == "cuCtxCreate_v2" and GIVES < OPENS:
             return 2
         if self.name == "cuMemAlloc_v2":
             if used + (a[1].value >> 20) > GIVES:
@@ -171,14 +173,17 @@ ctypes.CDLL = _open
 """
 
 
-def _run_probe(much=True, free=16000, gives=16000, sync=0):
-    """The real script. free: what the GPU calls free; gives: what it really gives."""
-    given = f"FREE, GIVES, SYNC = {free}, {gives}, {sync}\n"
+def _run_probe(much=True, free=16000, gives=16000, sync=0, opens=300):
+    """The real script. free: what the GPU calls free; gives: what it really gives;
+    opens: with how much it can be opened."""
+    given = f"FREE, GIVES, SYNC, OPENS = {free}, {gives}, {sync}, {opens}\n"
     command = [sys.executable, "-c", given + _FAKE_CUDA + runtime._GPU_PROBE_SCRIPT]
     done = subprocess.run(
         command + ["much"] * much, capture_output=True, text=True, timeout=30
     )
-    took = [line.split()[-1] for line in done.stderr.splitlines()]
+    lines = done.stderr.splitlines()
+    assert ("given back" in lines) == (done.returncode == 0), "it closes the GPU"
+    took = [line.split()[-1] for line in lines if line.startswith("took")]
     return done.returncode, int((took or [0])[-1]), done.stdout
 
 
@@ -205,6 +210,11 @@ def test_a_full_gpu_is_a_healthy_one(free, much):
     """A model may fill its GPU, and the look comes beside it."""
     code, _, said = _run_probe(much, free=free, gives=free)
     assert code in (0, 5), said
+
+
+def test_full_only_after_it_was_opened():
+    assert _run_probe(free=40, gives=40, opens=0) == (0, 0, "the GPU is full\n")
+    assert _run_probe(free=700, gives=0, opens=0)[0] == 3, "700 free, 64 refused"
 
 
 @pytest.mark.parametrize(

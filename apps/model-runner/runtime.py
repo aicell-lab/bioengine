@@ -503,6 +503,12 @@ for line in sys.stdin:
         _respond({"status": "ok"})
     except Exception as e:
         _respond({"status": "error", "message": repr(e)})
+
+# The input was closed: give the model back and end, see ``end_program_at_rest``.
+try:
+    pipeline.unload()
+except Exception as e:
+    print("The model could not be given back:", repr(e), flush=True)
 """
 
 
@@ -873,6 +879,9 @@ class _Watch:
         """Nothing to do for now; waiting is not limited."""
         self._until = float("inf")
 
+    def resting(self) -> bool:
+        return self._until == float("inf") and not self.reason
+
     def _look_at_gpu(self, gpu: Callable[[], Optional[str]], every_s: float) -> None:
         """A program can wait for ever for a GPU that is broken, without an error."""
         due = every_s
@@ -994,6 +1003,27 @@ def end_group(process: "subprocess.Popen") -> None:
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(process.pid, signal.SIGKILL)
     process.wait()
+
+
+#: How long a program without work may take to end by itself.
+_END_S = 10.0
+
+
+def end_program_at_rest(process: "subprocess.Popen") -> None:
+    """Close the input of a program that waits for its next task, so that it gives
+    the GPU back and ends by itself. One that does not is ended like any other."""
+    began = time.monotonic()
+    with contextlib.suppress(OSError, ValueError):
+        process.stdin.close()
+    try:
+        code = process.wait(_END_S)
+        logger.info(
+            f"👋 The program of a model ended by itself in "
+            f"{time.monotonic() - began:.1f} s, exit code {code}"
+        )
+    except Exception:  # subprocess.TimeoutExpired
+        logger.warning(f"⚠️ The program of a model did not end in {_END_S:.0f} s")
+    end_group(process)  # also what it has started
 
 
 #: Put before every script that loads a model. ``bioimageio.spec`` asks GitHub
@@ -2006,11 +2036,14 @@ def free_mb():
     # Not the driver's count (NVML): on a virtual GPU that can be hours old.
     ck("cuMemGetInfo", c.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total)))
     return free.value >> 20
+def close():
+    # Give back what was taken before the end, not by the end.
+    ck("cuCtxDestroy", c.cuCtxDestroy_v2(ctx))
 def take(mb):
     ptr = ctypes.c_uint64()
     rc = c.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(mb << 20))
     if rc == 2 and free_mb() < mb + 512:
-        print("the GPU is full"); sys.exit(0)
+        close(); print("the GPU is full"); sys.exit(0)
     ck(f"cuMemAlloc of {mb} MiB after {taken} MiB, with {free.value >> 20} MiB free,", rc)
     ck("cuMemsetD8", c.cuMemsetD8_v2(ptr, ctypes.c_ubyte(1), ctypes.c_size_t(mb << 20)))
 most = free_mb() * 3 // 4
@@ -2021,6 +2054,7 @@ while "much" in sys.argv and taken + 512 <= most:
     take(512)
     taken += 512
 ck("cuCtxSynchronize", c.cuCtxSynchronize())
+close()
 """
 
 #: Text in a child's error that makes the GPU itself a suspect.
@@ -2214,6 +2248,8 @@ class RuntimeDeployment:
     _INFERENCE_DIR_NAME = ".model-runner-inference"
     # Which model each replica has loaded; the entry reads it to choose one.
     _PARTS_DIR_NAME = ".model-runner-parts"
+    # The resident child, see ``__init__``.
+    _warm: Optional[dict] = None
     # When a model last failed here with an error of the GPU; 0 after one that did not.
     _failed_at: float = 0.0
     # Name of this replica on that board. ``None`` until it is known.
@@ -3306,17 +3342,24 @@ class RuntimeDeployment:
             shutil.rmtree(given, ignore_errors=True)
             shutil.rmtree(made, ignore_errors=True)
 
+    def __del__(self) -> None:
+        """Ray Serve calls this when it replaces the replica, after the last call.
+        Without it the kernel would end the child together with the replica."""
+        self._evict_warm()
+
     def _evict_warm(self) -> None:
-        """Kill the resident inference child and reap it — reclaiming its
-        VRAM. Safe to call when no child is resident.
+        """End the resident inference child and reap it — reclaiming its VRAM.
+        Without work it is asked to end by itself; in the middle of a load or a
+        run it is killed. Safe to call when no child is resident.
         """
         warm = self._warm
         if warm is None:
             return
         self._warm = None
         proc = warm["proc"]
+        end = end_program_at_rest if warm["watch"].resting() else end_group
         try:
-            end_group(proc)
+            end(proc)
         except Exception:
             pass
         for stream in ("stdin", "resp"):
