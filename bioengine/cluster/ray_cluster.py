@@ -46,6 +46,9 @@ from bioengine.utils import (
 # evicted by a single deploy.
 DEFAULT_RUNTIME_ENV_PIP_CACHE_SIZE_GB = 30
 
+#: The packages of an application may take an hour to install. Ray itself allows 600 s.
+DEFAULT_RUNTIME_ENV_SETUP_TIMEOUT_SECONDS = 3600
+
 # The modes in which this process starts Ray, and therefore the only modes in which exporting
 # RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB here can reach the Ray processes that read it.
 SELF_STARTED_MODES = ("single-machine", "slurm")
@@ -212,6 +215,7 @@ class RayCluster:
         runtime_env_pip_cache_size_gb: Optional[
             int
         ] = None,  # Ray's own default is 10 GB
+        runtime_env_setup_timeout_seconds: Optional[int] = None,
         force_clean_up: bool = True,
         enable_container_runtime: bool = False,
         # SLURM Worker Configuration parameters
@@ -269,6 +273,8 @@ class RayCluster:
                 memory reservation plus the memory already held by other tenants of the
                 host may occupy before a startup warning is logged. Default 0.9. Set to
                 0 to disable the check. Never blocks startup.
+            runtime_env_setup_timeout_seconds: How long the packages of an application may
+                take to install on one node, in every mode. Default 3600.
             runtime_env_pip_cache_size_gb: Size of pip cache for runtime environments in GB.
                 Applied by exporting RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB, which Ray reads PER NODE
                 out of each runtime_env agent's own environment. So which nodes it reaches depends
@@ -413,6 +419,13 @@ class RayCluster:
         #
         # Only a PASSED value is validated: `None` is "not passed", and the default below is this
         # module's own, never the caller's mistake.
+        if runtime_env_setup_timeout_seconds is None:
+            runtime_env_setup_timeout_seconds = (
+                DEFAULT_RUNTIME_ENV_SETUP_TIMEOUT_SECONDS
+            )
+        if runtime_env_setup_timeout_seconds <= 0:
+            raise ValueError("runtime_env_setup_timeout_seconds must be greater than 0")
+        self.runtime_env_setup_timeout_seconds = int(runtime_env_setup_timeout_seconds)
         self._runtime_env_pip_cache_requested = runtime_env_pip_cache_size_gb
         if runtime_env_pip_cache_size_gb is not None:
             if runtime_env_pip_cache_size_gb <= 0:

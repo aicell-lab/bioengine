@@ -245,6 +245,11 @@ docker run -d --restart on-failure --name bioengine-worker -e HYPHA_TOKEN ... \
 | `--service-visibility` | `public` | `public` or `protected` — see [Who can see the worker](#who-can-see-the-worker) |
 | `--enable-access-requests` | off | Let non-admins ask to become admins — see [Letting users ask for access](#letting-users-ask-for-access) |
 | `--client-id` | auto | Unique service identifier |
+| `--runtime-env-setup-timeout-seconds` | 3600 | How long the packages of one application may take to install, in every mode |
+
+The packages of an application are installed at its first start on a computer. If that takes longer
+than the limit, Ray removes what is there and starts from nothing, and `get_app_status` says so after
+the third try. Raise the limit where the connection is slow.
 
 The workspace directory defaults to `~/.bioengine` and is mounted into the container at `/.bioengine`.
 

@@ -406,6 +406,14 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "Larger cache improves environment setup time.",
     )
     ray_cluster_group.add_argument(
+        "--runtime-env-setup-timeout-seconds",
+        type=int,
+        metavar="SECONDS",
+        help="How long the installation of the packages of an application may take on one "
+        "node. Ray ends a longer one, removes what is there and starts from nothing. "
+        "Default 3600. Raise it where the connection is slow or packages are large.",
+    )
+    ray_cluster_group.add_argument(
         "--no-ray-cleanup",
         action="store_false",
         dest="force_clean_up",

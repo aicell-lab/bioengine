@@ -1133,6 +1133,7 @@ class AppsManager:
             log_file=log_file,
             proxy_actor_name=self.ray_cluster.proxy_actor_name,
             elastic_gpu_cluster=self.ray_cluster.mode == "slurm",
+            setup_timeout_seconds=self.ray_cluster.runtime_env_setup_timeout_seconds,
             debug=debug,
         )
 
@@ -3106,6 +3107,7 @@ class AppsManager:
 
     _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
     _EXCEPTION_LINE = re.compile(r"^[\w.]*(?:Error|Exception)(?::|$)")
+    _INSTALL_LIMIT = re.compile(r"within the timeout of (\d+) seconds")
 
     @classmethod
     def _failed_deployment_cause(cls, message: str, max_chars: int = 300) -> str:
@@ -3114,8 +3116,15 @@ class AppsManager:
         Serve's message for a deployment that failed to start is a summary line
         followed by a traceback, and the cause is the exception it ends with --
         thousands of characters in. The last exception line is taken; failing
-        that, the last non-empty line.
+        that, the last non-empty line. An installation that Ray has ended at its limit
+        ends with a bare "TimeoutError", so that one is said in words.
         """
+        if limit := cls._INSTALL_LIMIT.search(message or ""):
+            return (
+                f"its packages were not installed within {limit[1]} s. Ray then removes "
+                "them and starts from nothing. The worker's option "
+                "--runtime-env-setup-timeout-seconds allows more time"
+            )
         lines = [
             line.strip()
             for line in cls._ANSI_ESCAPE.sub("", message or "").splitlines()
@@ -3133,7 +3142,7 @@ class AppsManager:
 
     @classmethod
     def _with_failed_deployment_causes(
-        cls, message: str, deployments: Dict[str, Any]
+        cls, message: str, deployments: Dict[str, Any], again: bool = False
     ) -> str:
         """Append each failing deployment's cause to a DEPLOY_FAILED message.
 
@@ -3143,12 +3152,17 @@ class AppsManager:
         ``deployments.<name>.message``, at the end of a traceback. A caller or
         dashboard that reads the top-level message alone sees no cause and guesses
         one. The full message stays where it was.
+
+        An application that is deployed again after its packages were not installed in
+        time shows that cause too: until the next try has ended, nothing else says it.
         """
         causes = []
         for name, info in (deployments or {}).items():
             if not isinstance(info, dict):
                 continue
             if info.get("status") not in ("DEPLOY_FAILED", "UNHEALTHY"):
+                continue
+            if again and not cls._INSTALL_LIMIT.search(info.get("message") or ""):
                 continue
             cause = cls._failed_deployment_cause(info.get("message") or "")
             if not cause or cause in (message or ""):
@@ -3251,8 +3265,10 @@ class AppsManager:
                 death_causes=death_causes,
                 death_cause_query_failed=death_cause_query_failed,
             )
-            if status == "DEPLOY_FAILED":
-                message = self._with_failed_deployment_causes(message, deployments)
+            if status in ("DEPLOY_FAILED", "DEPLOYING"):
+                message = self._with_failed_deployment_causes(
+                    message, deployments, again=status == "DEPLOYING"
+                )
         else:
             if application_info["is_deployed"].is_set() and handed_over_to:
                 status = "DEPLOYING"

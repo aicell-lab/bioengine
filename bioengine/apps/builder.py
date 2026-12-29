@@ -197,6 +197,7 @@ class AppBuilder:
         log_file: Optional[str] = None,
         proxy_actor_name: Optional[str] = None,
         elastic_gpu_cluster: bool = False,
+        setup_timeout_seconds: int = 3600,
         debug: bool = False,
     ) -> None:
         self.logger = create_logger(
@@ -210,6 +211,9 @@ class AppBuilder:
         self.worker_service_id: Optional[str] = None
         self.proxy_actor_name: Optional[str] = proxy_actor_name
         self.elastic_gpu_cluster: bool = elastic_gpu_cluster
+        # Ray ends an installation after 600 s if nobody says otherwise, and then starts
+        # from nothing: an application with large packages would never get ready.
+        self.setup_timeout_seconds: int = setup_timeout_seconds
         self.server_url: str = server_url
         self.data_server_url: Optional[str] = None
         # Application ids whose cancelled build task was NOT confirmed finished. Such a task
@@ -478,6 +482,7 @@ class AppBuilder:
         return {
             "pip": base_pip,
             "env_vars": task_env,
+            "config": {"setup_timeout_seconds": self.setup_timeout_seconds},
         }
 
     async def _introspect_via_ray_task(
@@ -1235,6 +1240,7 @@ class AppBuilder:
             built_app.proxy_memory_in_gb,
             _ensure_jsonable(built_app.scaling),
             _ensure_jsonable(built_app.proxy_placement),
+            self.setup_timeout_seconds,
         )
         try:
             await asyncio.to_thread(ray.get, ref)
