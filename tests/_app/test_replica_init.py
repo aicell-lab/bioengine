@@ -309,6 +309,9 @@ def test_artifact_url_public_no_token() -> None:
 @pytest.fixture
 def deployed(replica_env, fake_hypha, monkeypatch):
     """An application after its deployment: the files are there, their digest is known."""
+    # What a process notes about itself; put back at the end.
+    monkeypatch.setattr(replica_init, "REFUSED", None)
+    monkeypatch.setattr(replica_init, "RUNS_FROM_ITS_COPY", False)
     app_dir, _ = replica_env
     source = replica_init._ensure_source(app_dir, "1.2.0", logging.getLogger())
     files = replica_init.source_files(source)
@@ -574,3 +577,52 @@ def test_the_build_of_a_repair_may_use_the_copy(monkeypatch, tmp_path, known) ->
         os.environ.clear()
         os.environ.update(before)
     assert asked.value.args == (known,)
+
+
+@pytest.fixture
+def first_look(deployed, monkeypatch):
+    """The first look of a worker at the app, after a file of its version has changed."""
+    app_dir, source = deployed
+    digest = os.environ["BIOENGINE_SOURCE_DIGEST"]
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(bootstrap, "introspect_app", lambda entry_id: {})
+    env = {
+        name: os.environ[name]
+        for name in os.environ
+        if name.startswith("BIOENGINE_") and name != "BIOENGINE_SOURCE_DIGEST"
+    }
+
+    def look(**more):
+        monkeypatch.delenv("BIOENGINE_SOURCE_DIGEST", raising=False)
+        return bootstrap.introspect_app_in_ray_task("entry:main", {**env, **more})
+
+    return look, digest
+
+
+def test_a_restarting_worker_builds_from_the_copy(
+    deployed, first_look, fake_hypha
+) -> None:
+    _, source = deployed
+    look, digest = first_look
+    before = look()
+    (source / "cache.json").write_text("{}")  # Of the app itself.
+    _publish(fake_hypha, "changed")
+    assert look(BIOENGINE_SOURCE_DIGEST=digest) == before
+    assert (source / "entry.py").read_bytes() == _ARTIFACT["entry.py"][0]
+
+
+def test_without_a_copy_it_builds_nothing(deployed, first_look, fake_hypha) -> None:
+    _, source = deployed
+    look, digest = first_look
+    shutil.rmtree(source)
+    _publish(fake_hypha, "changed")
+    with pytest.raises(replica_init.SourceChangedError):
+        look(BIOENGINE_SOURCE_DIGEST=digest)
+
+
+def test_a_deploy_app_takes_the_new_files(deployed, first_look, fake_hypha) -> None:
+    _, source = deployed
+    look, digest = first_look
+    _publish(fake_hypha, "changed")
+    assert look()["source_digest"] != digest
+    assert (source / "entry.py").read_bytes() == b"other = 1\n"

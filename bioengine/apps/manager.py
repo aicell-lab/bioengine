@@ -3999,6 +3999,7 @@ class AppsManager:
                     "artifact_id": app_data["artifact_id"],
                     "version": app_data["version"],
                     "source_signature": app_data.get("source_signature"),
+                    "source_digest": app_data.get("source_digest"),
                     "framework_id": app_data.get("framework_id"),
                     "settings_fingerprint": app_data.get("settings_fingerprint"),
                     "token_dates": app_data.get("token_dates"),
@@ -6502,6 +6503,16 @@ class AppsManager:
             # registration below the application is tracked nowhere else.
             mark_deploying(application_id, version)
 
+            # A pin of the start whose version runs already keeps the files of that
+            # deployment, also under a new worker. Only a deploy_app takes others.
+            keeps = (
+                _PIN_OF_THE_START.get()
+                and is_update
+                and existing_app["recovered_app"]
+                and (artifact_id, version)
+                == (existing_app["artifact_id"], existing_app["version"])
+            )
+
             # Build the application first to validate format and catch errors early
             app = await self.app_builder.build(
                 application_id=application_id,
@@ -6524,6 +6535,7 @@ class AppsManager:
                 admin_users=self.admin_users,
                 scaling=scaling,
                 runs_as=runs_as,
+                source_digest=existing_app.get("source_digest") if keeps else None,
             )
 
             # Validate scaling map against the user @bioengine.app classes the
@@ -6690,6 +6702,7 @@ class AppsManager:
                 "artifact_id": artifact_id,
                 "version": app.metadata["version"],
                 "source_signature": app.metadata.get("source_signature"),
+                "source_digest": app.metadata.get("source_digest"),
                 "framework_id": app.metadata.get("framework_id"),
                 "settings_fingerprint": app.metadata.get("settings_fingerprint"),
                 "token_dates": app.metadata.get("token_dates"),

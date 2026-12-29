@@ -79,20 +79,23 @@ def _purge_stale_source_modules(source_root: str) -> None:
     importlib.invalidate_caches()
 
 
-def hash_source_tree(source: Path) -> str:
+def hash_source_tree(source: Path, names: Optional[Dict[str, str]] = None) -> str:
     """Content hash of a materialised app source tree (bytecode caches excluded).
 
     A version string can't distinguish same-version-different-content; this can.
     The submit task bakes it onto each user class as ``code_hash`` so a running
     replica reports the code it actually loaded, and the introspect task returns
     it so the worker can tell a real content change from an unchanged redeploy.
-    Both must hash the same way for those two values to be comparable.
+    Both must hash the same way for those two values to be comparable. Of the files in
+    ``names`` only, if given: an app may add some of its own.
     """
     import hashlib
 
     hasher = hashlib.md5()
     for path in sorted(source.rglob("*")):
         if path.is_file() and "__pycache__" not in path.parts:
+            if names and path.relative_to(source).as_posix() not in names:
+                continue
             hasher.update(path.relative_to(source).as_posix().encode())
             hasher.update(path.read_bytes())
     return hasher.hexdigest()[:16]
@@ -175,6 +178,7 @@ def introspect_app_in_ray_task(
     from bioengine._app.replica_init import (
         _DEPLOYED_FILES,
         _ensure_source,
+        _files_of,
         source_digest,
         source_files,
     )
@@ -196,9 +200,12 @@ def introspect_app_in_ray_task(
         )
 
     logger = logging.getLogger("ray.serve")
-    source = _ensure_source(app_dir, version, logger)
+    # A restarting worker knows the files of an app that runs already in the version of its
+    # start list. It keeps them, so a change of the published ones is not taken.
+    expected = env_vars.get("BIOENGINE_SOURCE_DIGEST")
+    source = _ensure_source(app_dir, version, logger, copy_will_do=bool(expected))
     # The replicas start only with exactly these files, see ``_sync_source_from_hypha``.
-    files = source_files(source)
+    files = (expected and _files_of(app_dir, expected)) or source_files(source)
     (app_dir / _DEPLOYED_FILES).write_text(json.dumps(files))
 
     src_str = str(source)
@@ -214,7 +221,7 @@ def introspect_app_in_ray_task(
     # method body leaves qualnames and schemas identical.
     return {
         "spec": spec,
-        "source_signature": hash_source_tree(source),
+        "source_signature": hash_source_tree(source, files),
         "source_digest": source_digest(files),
     }
 
@@ -560,7 +567,11 @@ def build_and_run_application(
     from ray import cloudpickle as ray_cloudpickle
     from ray import serve
 
-    from bioengine._app.replica_init import TASK_SYNCS_ITSELF, _ensure_source
+    from bioengine._app.replica_init import (
+        TASK_SYNCS_ITSELF,
+        _ensure_source,
+        _files_of,
+    )
     from bioengine.apps.proxy_deployment import ProxyDeployment
 
     # Re-apply env_vars from the task's runtime_env so the source loader
@@ -601,7 +612,10 @@ def build_and_run_application(
         sys.path.insert(0, src_str)
     _purge_stale_source_modules(src_str)
 
-    source_hash = hash_source_tree(head_source)
+    digest = replica_env_vars.get("BIOENGINE_SOURCE_DIGEST")
+    source_hash = hash_source_tree(
+        head_source, _files_of(head_app_dir, digest) if digest else None
+    )
     head_artifact_id = replica_env_vars.get("BIOENGINE_ARTIFACT_ID")
 
     handles: Dict[str, Any] = {}
