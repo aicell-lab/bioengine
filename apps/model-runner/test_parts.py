@@ -530,6 +530,22 @@ def test_the_replica_says_what_it_has_and_which_call_is_there(replica, tmp_path)
     assert json.loads((folder / "state.json").read_text())["part"] == "x"
 
 
+def test_the_replica_says_which_environment_is_loaded(replica, tmp_path):
+    """The entry must not remove it. After the model it is free again."""
+    replica._ensure_alt_venv = lambda name: "/python"
+
+    async def go():
+        await replica.infer("r1", "sheep")
+        rdf = str(tmp_path / "models" / "sheep" / "rdf.yaml")
+        (tmp_path / _RUNTIME._INFERENCE_DIR_NAME / "r2" / "input").mkdir(parents=True)
+        await replica.predict_from_disk("r2", rdf, python_env="own:abc")
+        assert replica.board.read()["x"]["python_env"] == "own:abc"
+        await replica.infer("r3", "sheep")
+
+    asyncio.run(go())
+    assert replica.board.read()["x"]["python_env"] is None
+
+
 def test_the_replica_runs_the_waiting_calls_of_its_model_first(replica):
     async def go():
         calls = []
