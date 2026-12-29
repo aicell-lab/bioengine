@@ -20,6 +20,7 @@ doesn't talk to directly.
 """
 
 import asyncio
+import contextlib
 import ipaddress
 import json
 import logging
@@ -237,6 +238,8 @@ class ModelCache:
             logger.warning(f"⚠️ Error reading cache directory: {e}")
             return
 
+        await asyncio.to_thread(self._remove_old_copies)
+
         # Check for any stale temporary directories
         all_temp_dirs = await asyncio.to_thread(
             lambda: list(self.cache_dir.glob(".temp_*"))
@@ -270,21 +273,36 @@ class ModelCache:
                 logger.warning(f"⚠️ Ignoring a mark of use without a time: {mark.name}")
         return marks
 
-    async def _wait_for_users(self, folder: Path, renew_claim) -> None:
+    async def _wait_for_users(self, folder: Path, renew_claim) -> List[Path]:
         """Wait until nobody uses ``folder``, but not for ever: a run reads its files
-        by their path, and may only read those of the folder it has started with."""
+        by their path, and may only read those of the folder it has started with.
+        The answer is the marks of those who are still there."""
         give_up_at = monotonic() + WAIT_FOR_USERS_S
-        while any(
-            age < IN_USE_S for _, age in await asyncio.to_thread(self._marks, folder)
-        ):
+        while True:
+            marks = await asyncio.to_thread(self._marks, folder)
+            users = [mark for mark, age in marks if age < IN_USE_S]
+            if not users:
+                return []
             if monotonic() > give_up_at:
                 logger.warning(
                     f"⚠️ '{folder.name}' is still used after {WAIT_FOR_USERS_S:.0f} s; "
                     "its new copy takes its place all the same."
                 )
-                return
+                return users
             await renew_claim()
             await asyncio.sleep(min(1.0, DOWNLOAD_POLL_S))
+
+    def _remove_old_copies(self) -> None:
+        """Copies that were moved away. On a network disk a folder cannot be removed
+        while somebody has a file of it open; then a later call does it."""
+        for kind in (".backup_*", ".removing_*"):
+            for folder in self.cache_dir.glob(kind):
+                try:
+                    shutil.rmtree(folder)
+                except FileNotFoundError:
+                    pass  # somebody else was faster
+                except OSError as e:
+                    logger.warning(f"⚠️ {folder.name} is removed later: {e}")
 
     @staticmethod
     def _last_growth(*paths: Path) -> float:
@@ -822,7 +840,12 @@ class ModelCache:
                 delay = retry_delay + random.uniform(0, 2)
                 await asyncio.sleep(delay)
 
-            models_info = await self._get_cached_models_info()
+            # Not the old copy of this model: the new one takes its place.
+            models_info = [
+                model
+                for model in await self._get_cached_models_info()
+                if model["model_id"] != model_id
+            ]
 
             # Calculate current cache size in bytes.
             current_size_bytes = sum(model["size_bytes"] for model in models_info)
@@ -1323,29 +1346,19 @@ class ModelCache:
             # Before the move: from here until the claim is released there is no
             # download folder that a waiting request could see grow.
             await renew_claim()
-            await self._wait_for_users(package_dir, renew_claim)
+            # Who uses it for longer than we wait keeps his mark.
+            for mark in await self._wait_for_users(package_dir, renew_claim):
+                await asyncio.to_thread((temp_download_dir / mark.name).touch)
 
-            # Atomically move to final location (handle existing directory)
-            if await asyncio.to_thread(package_dir.exists):
-                # For updates: move existing dir away, move temp dir to final location, then remove old dir
-                backup_dir = (
-                    self.cache_dir / f".backup_{model_id}_{int(time.time() * 1000000)}"
-                )
-                # Who uses it for longer than we wait keeps his mark.
-                for mark, _ in await asyncio.to_thread(self._marks, package_dir):
-                    await asyncio.to_thread((temp_download_dir / mark.name).touch)
+            # Move the old one away, the new one to its place, then remove the old.
+            backup_dir = (
+                self.cache_dir / f".backup_{model_id}_{int(time.time() * 1000000)}"
+            )
+            with contextlib.suppress(FileNotFoundError):  # a new model, or evicted
                 await asyncio.to_thread(package_dir.rename, backup_dir)
-                await asyncio.to_thread(temp_download_dir.rename, package_dir)
-                await asyncio.to_thread(shutil.rmtree, backup_dir)
-                logger.info(
-                    f"🔄 Atomically updated model '{model_id}' in final location."
-                )
-            else:
-                # For new models: simple rename
-                temp_download_dir.rename(package_dir)
-                logger.info(
-                    f"🔄 Atomically moved model '{model_id}' to final location."
-                )
+            await asyncio.to_thread(temp_download_dir.rename, package_dir)
+            await asyncio.to_thread(self._remove_old_copies)
+            logger.info(f"🔄 Atomically moved model '{model_id}' to final location.")
 
             # Create last access file (file metadata is already created by self._download_model_files)
             current_time = time.time()

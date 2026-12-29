@@ -201,3 +201,69 @@ def test_the_mark_is_the_one_of_the_package(tmp_path):
                 assert 0 <= age < 5
 
     _run(go())
+
+
+def test_an_old_copy_that_cannot_be_removed_is_removed_later(tmp_path, monkeypatch):
+    """On a network disk, while somebody still has a file of it open."""
+    remove, stuck = cache_module.shutil.rmtree, [True]
+
+    def rmtree(folder, *args, **kwargs):
+        if stuck[0] and ".backup_" in str(folder):
+            raise OSError(39, "Directory not empty", str(folder))
+        remove(folder, *args, **kwargs)
+
+    monkeypatch.setattr(cache_module.shutil, "rmtree", rmtree)
+
+    async def go():
+        async with _Server(chunks=2, pause=0) as server:
+            cache = _replica(tmp_path, server)
+            await cache.get_model_package("m", False, False)
+            await cache.get_model_package("m", False, False, cache="skip")
+            assert _whole(tmp_path, server) and server.requests == 2
+            assert [name.split("_")[0] for name in _left(tmp_path)] == [".backup"]
+            await cache._scan_cache_dir()
+            assert len(_left(tmp_path)) == 1, "a start does not fail either"
+            stuck[0] = False
+            await cache._scan_cache_dir()
+            assert _left(tmp_path) == []
+
+    _run(go())
+
+
+def test_the_old_copy_needs_no_room(tmp_path, monkeypatch):
+    """The new one takes its place. Else a fetch waits a minute, or throws out others."""
+
+    async def go():
+        async with _Server(chunks=2, pause=0) as server:
+            cache = _replica(tmp_path, server)
+            for model in ("other", "m"):
+                await cache.get_model_package(model, False, False)
+            size = server.chunks * len(CHUNK)
+            cache.cache_size_bytes = int(size * 2.5)
+            began = time.monotonic()
+            await cache.get_model_package("m", False, False, cache="skip")
+            assert time.monotonic() - began < 3 and (tmp_path / "other").exists()
+            cache.cache_size_bytes = int(size * 1.5)
+            await cache.get_model_package("m", False, False, cache="skip")
+            assert not (tmp_path / "other").exists() and _whole(tmp_path, server)
+
+    _run(go())
+
+
+def test_the_old_copy_may_be_gone_when_the_wait_is_over(tmp_path):
+    """Another model needed its room as soon as nobody used it any more."""
+
+    async def go():
+        async with _Server(chunks=2, pause=0) as server:
+            cache = _replica(tmp_path, server)
+            await cache.get_model_package("m", False, False)
+
+            async def wait(folder, renew_claim):
+                await _replica(tmp_path, server, "b")._remove_package(folder)
+                return []
+
+            cache._wait_for_users = wait
+            await cache.get_model_package("m", False, False, cache="skip")
+            assert _whole(tmp_path, server) and _left(tmp_path) == []
+
+    _run(go())
