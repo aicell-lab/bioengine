@@ -1565,6 +1565,8 @@ async def _upload_large(
 # What a lost connection looks like; it comes as different types, also from the far side.
 _AWAY = (
     "failed to send the request",
+    "method call timed out",
+    "no answer in time",  # _upload_large
     "websocket",
     "connection closed",
     "connection lost",
@@ -1584,7 +1586,26 @@ def connection_lost(e: BaseException) -> bool:
     """True when the server or the service at its other end is away, not when a call
     was answered with an error."""
     text = str(e).lower()
+    if isinstance(e, TimeoutError) and not text:
+        return True  # one of the short calls hung; a slow model has a text of its own
     return isinstance(e, ConnectionError) or any(k in text for k in _AWAY)
+
+
+def answered(e: BaseException) -> bool:
+    """True when the server itself answered: the connection to it is well, only the
+    service that was asked for is not there or not allowed."""
+    text = str(e).lower()
+    return any(
+        k in text
+        for k in (
+            "service not found",
+            "client not found",
+            "not connected",
+            "client disconnected",
+            "permission",
+            "not authorized",
+        )
+    )
 
 
 def _next_look(waited: float) -> float:

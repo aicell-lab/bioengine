@@ -3116,9 +3116,18 @@ def test_the_question_is_whole_with_many_runs_and_long_names(ct_module):
 
 
 def _seg_fail(ct_module, monkeypatch, exc, calls):
-    t = ct_module.CellTracker()
-    real = asyncio.sleep
-    monkeypatch.setattr(ct_module.asyncio, "sleep", lambda s: real(0))
+    t, clock, real = ct_module.CellTracker(), [0.0], asyncio.sleep
+
+    async def sleep(s):
+        clock[0] += s
+        await real(0)
+
+    async def svc(sid):
+        return mr
+
+    t._svc = svc
+    monkeypatch.setattr(ct_module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: clock[0])
 
     class R(_UploadRunner):
         async def get_upload_url(self, file_type):
@@ -3748,3 +3757,165 @@ def test_an_error_of_the_model_still_ends_after_three_times(ct_module, monkeypat
         (TimeoutError("m: no result after 1800s"), False),
     ):
         assert core.connection_lost(e) is away
+
+
+# ------------------------------------------- an upload that stood still, or broke off
+def _film_in_chunks(ct_module, t, c, pause=None):
+    """Three files of ten frames, each in four chunks, as the page sends them."""
+    films = [_tif(np.full((10, 60, 60), i, np.uint16)) for i in range(1, 4)]
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        for i, b in enumerate(films):
+            k = -(-len(b) // 4)
+            for q in range(4):
+                if pause == (i, q):
+                    for d in t._datasets.values():
+                        for p in d["parts"].values():
+                            p["at"] -= ct_module.PARTS_IDLE_S + 60
+                r = await t.add_file_chunk(
+                    ds,
+                    name=f"part{i}.tif",
+                    index=q,
+                    total=4,
+                    data=b[q * k : (q + 1) * k],
+                    context=c,
+                )
+        return ds, r
+
+    return go
+
+
+def test_a_late_chunk_of_a_dropped_file_is_refused(ct_module):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    ds, r = run(_film_in_chunks(ct_module, t, c)())
+    assert r["n_frames"] == 30
+    with pytest.raises(ValueError, match="part1.tif: .*Upload the film again"):
+        run(_film_in_chunks(ct_module, t, c, pause=(1, 3))())
+    ds = list(t._datasets)[-1]
+    assert len(t._datasets[ds]["frames"]) == 10
+
+
+@pytest.mark.parametrize("how", ["dropped", "still arriving"])
+def test_a_film_with_a_hole_is_not_tracked(ct_module, how):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    t._hypha = FakeHypha()
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        img = _tif(np.ones((40, 40), np.uint16))
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        await t.add_file_chunk(
+            ds, name="b.tif", index=0, total=2, data=img[:50], context=c
+        )
+        if how == "dropped":
+            t._datasets[ds]["parts"]["b.tif"]["at"] -= ct_module.PARTS_IDLE_S + 1
+            t._drop_idle_parts()
+            assert not t._datasets[ds]["parts"]
+        await t.start_tracking(
+            ds,
+            model_id="passionate-bug",
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            context=c,
+        )
+
+    with pytest.raises(ValueError, match="not complete: b.tif did not arrive whole"):
+        run(go())
+    assert not t._jobs
+
+
+def test_a_new_try_replaces_the_upload_that_broke_off(ct_module, monkeypatch):
+    monkeypatch.setattr(ct_module, "PARTS_PER_USER", 700)
+    monkeypatch.setattr(ct_module, "MAX_FILE_BYTES", 700)
+    t, a, b = ct_module.CellTracker(), _ctx("user-a"), _ctx("user-b")
+
+    async def send(c, name="film.tif"):
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        await t.add_file_chunk(
+            ds, name=name, index=0, total=2, data=b"x" * 600, context=c
+        )
+
+    run(send(a))
+    run(send(b))
+    run(send(a))  # pressed Run again: not refused, and it holds one file, not two
+    assert t._parts_bytes("user-a") == 600 and t._parts_bytes("user-b") == 600
+
+
+# ------------------------------------------------------- connections do not pile up
+class _Link:
+    opened, closed = 0, 0
+
+    def __init__(self, error=None):
+        type(self).opened += 1
+        self.error, self.open = error, True
+
+    async def get_service(self, sid):
+        if self.error:
+            raise self.error
+        return f"{sid} by {id(self)}"
+
+    async def disconnect(self):
+        type(self).closed += 1
+        self.open = False
+
+
+def _linked(ct_module, monkeypatch, first, later=None):
+    import sys
+    import types
+
+    class Link(_Link):
+        opened, closed = 0, 0
+
+    rpc = types.ModuleType("hypha_rpc")
+
+    async def connect_to_server(cfg):
+        return Link(later)
+
+    rpc.connect_to_server = connect_to_server
+    monkeypatch.setitem(sys.modules, "hypha_rpc", rpc)
+    t = ct_module.CellTracker()
+    t._token = "x"
+    t._hypha = Link(first)
+    return t, Link
+
+
+GONE = Exception("KeyError: 'Service not found: a/b@*'")
+
+
+def test_a_runner_that_stays_away_opens_no_connection(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, GONE)
+    clock = [0.0]
+
+    async def sleep(s):
+        clock[0] += s
+
+    async def lost(*a, **k):
+        raise LOST
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(core, "segment_frame", lost)
+
+    async def two():
+        a = [t._segment_frame("old", "m", np.ones((4, 4))) for _ in range(2)]
+        return await asyncio.gather(*a, return_exceptions=True)
+
+    assert all("15 minutes" in str(e) for e in run(two()))
+    assert (Link.opened, Link.closed) == (1, 0)
+
+
+def test_a_dead_connection_is_replaced_and_closed(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+    old, t._store = t._hypha, store.JobStore(store.S3Backend("old"), root="r")
+
+    async def s3():
+        return "new"
+
+    monkeypatch.setattr(t, "_s3", s3)
+    assert run(t._svc("a/b")).startswith("a/b by")
+    assert (Link.opened, Link.closed) == (2, 1) and not old.open and t._hypha.open
+    assert t._store.b.s3 == "new"  # the storage does not hold on to the old one

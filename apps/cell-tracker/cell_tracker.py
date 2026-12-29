@@ -205,11 +205,7 @@ class CellTracker:
         import store
 
         try:
-            s3 = await bioengine.reconnecting_service(
-                self._hypha,
-                "public/s3-storage",
-                repeatable=("put_file", "get_file", "list_files"),
-            )
+            s3 = await self._s3()
             # A test deployment sets CELL_TRACKER_STORE to its own prefix, so it never
             # resumes or prunes the production instance's jobs.
             root = os.getenv("CELL_TRACKER_STORE") or "apps/cell-tracker"
@@ -269,16 +265,35 @@ class CellTracker:
         return task
 
     async def _svc(self, sid: str):
+        """A service of the server. When the connection itself is gone, a new one takes
+        its place, for the job storage too, and the old one is closed."""
+        import core
+
         try:
             return await self._hypha.get_service(sid)
-        except Exception:
+        except Exception as e:
+            if core.answered(e):
+                raise
             from hypha_rpc import connect_to_server
 
             _log("reconnecting to Hypha")
-            self._hypha = await connect_to_server(
+            old, self._hypha = self._hypha, await connect_to_server(
                 {"server_url": SERVER_URL, "token": self._token}
             )
+            if self._store is not None:
+                self._store.b.s3 = await self._s3()
+            try:
+                await old.disconnect()
+            except Exception as e:
+                _log(f"the old connection did not close: {type(e).__name__}")
             return await self._hypha.get_service(sid)
+
+    async def _s3(self):
+        return await bioengine.reconnecting_service(
+            self._hypha,
+            "public/s3-storage",
+            repeatable=("put_file", "get_file", "list_files"),
+        )
 
     @bioengine.smoke_test
     async def _smoke(self) -> None:
@@ -367,6 +382,7 @@ class CellTracker:
             "name": str(name),
             "frames": {},
             "parts": {},
+            "dropped": set(),  # files that began to arrive and never came whole
             "created": time.time(),
             "used": time.time(),
             "owner": uid,
@@ -416,6 +432,17 @@ class CellTracker:
         old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
         self._check_room(uid, name, len(data) - old)
         self._drop_idle_parts()
+        if index == 0:  # the file is sent (again) from its start
+            ds["dropped"].discard(name)
+            for d in self._datasets.values():  # a new try replaces one that broke off
+                if d is not ds and d["owner"] == uid and d["parts"].pop(name, None):
+                    d["dropped"].add(name)
+        if name in ds["dropped"]:
+            raise ValueError(
+                f"{name}: the upload of this file stood still for too long, and the part "
+                "that had arrived is gone. Upload the film again."
+            )
+        old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
         more = len(data) - old
         if self._parts_bytes(uid) + more > max(PARTS_PER_USER, MAX_FILE_BYTES):
             raise ValueError(
@@ -457,6 +484,17 @@ class CellTracker:
             **self._dataset_summary(ds, len(added)),
         }
 
+    @staticmethod
+    def _check_whole(ds) -> None:
+        """A film with a hole in it must not be tracked as if it were whole."""
+        missing = sorted(set(ds["parts"]) | ds["dropped"])
+        if missing:
+            raise ValueError(
+                f"The film is not complete: {', '.join(missing[:3])}"
+                f"{' and more' if len(missing) > 3 else ''} did not arrive whole. "
+                "Upload the film again."
+            )
+
     def _drop_idle_parts(self) -> None:
         """Forget files that stopped arriving, so a broken upload blocks nobody."""
         now = time.time()
@@ -467,6 +505,7 @@ class CellTracker:
                 if now - p.get("at", now) > PARTS_IDLE_S
             ]:
                 d["parts"].pop(name)
+                d["dropped"].add(name)
 
     def _add_file(self, ds, uid: str, name: str, data: bytes) -> List[str]:
         import core
@@ -585,6 +624,7 @@ class CellTracker:
         ds = self._own_dataset(dataset_id, uid)
         if not ds["frames"]:
             raise ValueError("The dataset has no frames.")
+        self._check_whole(ds)
         if tracker not in ("lap", "simple_lap", "kalman"):
             raise ValueError("tracker must be lap, simple_lap or kalman")
         if not isinstance(division_search, bool):
@@ -609,6 +649,7 @@ class CellTracker:
         # memory checks below still hold when the job is counted.
         spec = await self._resolve_model(model_runner, model_id)
         ds = self._own_dataset(dataset_id, uid)  # it may have changed meanwhile
+        self._check_whole(ds)
         if not ds["frames"]:
             raise ValueError("The dataset has no frames.")
         shapes = {tuple(v.shape) for v in ds["frames"].values()}
@@ -1134,7 +1175,7 @@ class CellTracker:
         if away_since:
             raise RuntimeError(
                 f"Model Runner could not be reached for {OUTAGE_S // 60} minutes. "
-                "Start the run again."
+                f"Start the run again. (Last: {type(last).__name__}: {str(last)[:200]})"
             )
         raise RuntimeError(
             f"Model Runner failed 3 times: {type(last).__name__}: {last}"

@@ -461,6 +461,7 @@ $("runBtn").onclick = async () => {
           sent += data.length;
           if (r && r.n_frames != null) nFrames = r.n_frames;
           progress(`${f.name}: ${(sent / 1e6).toFixed(0)} / ${(total / 1e6).toFixed(0)} MB`);
+          if (c === n - 1 && !(r && r.n_frames != null)) throw new Error(`ValueError: ${f.name} did not arrive whole. Run again: the film is uploaded anew.`);
         }
         i++;
         continue;
