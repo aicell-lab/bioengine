@@ -998,14 +998,19 @@ class EntryDeployment:
     # onnx, tensorflow) — models that declare multiple torch weight
     # formats (pytorch_state_dict + torchscript) can have more.
     # ``CONDA_ENV_CACHE_MAX_GB`` (env var, default 30) is the soft
-    # ceiling. It covers the whole ``.bioengine-conda`` root —
-    # ``pkgs/`` as well as ``envs/`` — because the package cache is
-    # the term that grows with build history, and because an env's
-    # files are hardlinks into it, so the two cannot be sized apart.
+    # ceiling for all of them together, ``CONDA_ENV_MAX_GB`` (default 30)
+    # the hard one for a single build.
     # Minimum 30 so a single 3-env model always fits without evicting
     # envs it itself needs.
     _CONDA_ENV_CACHE_MIN_GB = 30
     _CONDA_ENV_MAX_AGE_DAYS = 7  # weekly age-based sweep
+    # Counted for an environment whose size is not written beside it: it is older than
+    # that, and to measure it takes minutes on a network disk.
+    _CONDA_ENV_UNKNOWN_GB = 10
+    # The hard limit for one environment, set from ``CONDA_ENV_MAX_GB``.
+    _conda_env_max_gb = 30.0
+    # Pause between two looks at the size of an environment that is being built.
+    _CONDA_ENV_LOOK_S = 10.0
 
     # Test reports are published to per-model child artifacts under this
     # collection. Writes require the app token to be scoped to this
@@ -1184,6 +1189,13 @@ class EntryDeployment:
                 f"apiece would evict envs it itself needs."
             )
         self._conda_env_cache_max_gb = configured
+        raw = os.getenv("CONDA_ENV_MAX_GB", str(self._conda_env_max_gb))
+        try:
+            self._conda_env_max_gb = float(raw)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"CONDA_ENV_MAX_GB must be a number, got {raw!r}"
+            ) from exc
 
         # Serializes ``mamba env create`` so only one custom-env test
         # can be building conda envs at a time on THIS replica. Two
@@ -1558,27 +1570,28 @@ class EntryDeployment:
     def _conda_envs_dir(self) -> Path:
         return self._conda_root_dir() / "envs"
 
-    async def _du_bytes(self, path: Path) -> Optional[int]:
-        """Compact wrapper around ``du -sk``.
+    async def _du_bytes(self, *paths: Any, changing: bool = False) -> Optional[int]:
+        """Compact wrapper around ``du -skc``, for all paths together.
 
         Walking a 10 GB tree with Python's ``rglob`` + ``stat`` takes
         several seconds; ``du`` finishes in ~100 ms. Returns ``None``
         when the size could not be measured — a fork failure, a
         non-zero ``du``, or unparseable output — so a caller cannot
-        mistake "could not measure" for "empty".
+        mistake "could not measure" for "empty". ``changing``: files may go while
+        they are counted, as in a build, and the sum of the others is good enough.
         """
         try:
             proc = await asyncio.create_subprocess_exec(
                 "du",
-                "-sk",
-                str(path),
+                "-skc",
+                *map(str, paths),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
             stdout, _ = await proc.communicate()
-            if proc.returncode != 0:
+            if proc.returncode != 0 and not changing:
                 return None
-            return int(stdout.decode().split()[0]) * 1024
+            return int(stdout.decode().splitlines()[-1].split()[0]) * 1024
         except Exception:
             return None
 
@@ -1624,6 +1637,8 @@ class EntryDeployment:
         The files only, without conda: that would run the scripts that packages
         bring for their removal, with the rights of this process.
         """
+        if self._env_is_ready(env_name) and env_name in self._inuse_env_names():
+            return  # taken since it was chosen
         try:
             self._finished_mark(env_name).unlink(missing_ok=True)
             env_dir = self._conda_envs_dir() / env_name
@@ -1738,19 +1753,9 @@ class EntryDeployment:
         current test needs) plus every env a concurrently running test is
         using (``_inuse_env_names``), so a running test never loses its env.
 
-        Measures the whole ``.bioengine-conda`` root in one ``du``, not
-        each env separately. Two reasons, both load-bearing: ``pkgs/``
-        grows with build history and is the term that actually
-        accumulates, and ``du`` only de-duplicates hardlinks within a
-        single invocation — per-env sizes would each re-count the
-        packages they share, overstating occupancy.
-
-        Reclaim is measured rather than accounted: each pass removes one
-        env, drops the packages it was the last to reference, and
-        re-measures. Removing an env without the clean frees almost
-        nothing, since its files are hardlinks into ``pkgs/``.
+        Adds up the sizes written at the builds. To measure the folder took 7
+        minutes on the network disk of a cluster (47 GB, 2026-12-29).
         """
-        root = self._conda_root_dir()
         envs_dir = self._conda_envs_dir()
         if not envs_dir.exists():
             return
@@ -1762,13 +1767,11 @@ class EntryDeployment:
         tried: set = set()
 
         while True:
-            total = await self._du_bytes(root)
-            if total is None:
-                logger.warning(
-                    "⚠️ Could not measure the conda cache — skipping eviction "
-                    "rather than deleting envs against an unknown size."
-                )
-                return
+            total = sum(
+                self._env_size(entry.name)
+                for entry in envs_dir.iterdir()
+                if entry.is_dir()
+            )
             if total <= max_bytes:
                 return
 
@@ -2570,11 +2573,22 @@ class EntryDeployment:
         env_vars = self._mamba_env_vars()
         needed_env_names = [name for _, name, _ in env_specs]
 
+        # What is there is not kept waiting for the build of somebody else. No ``await``
+        # between the look and the mark: a removal looks at the marks in the same way,
+        # so it comes before both or after both.
+        if all(self._env_is_ready(name) for name in needed_env_names):
+            self._acquire_inuse_envs(needed_env_names)
+            if job is not None and job["env_started_ts"] is None:
+                job["env_started_ts"] = time.time()
+            for name in needed_env_names:
+                self._touch_env(name)
+            for meta in env_meta.values():
+                meta["python"] = self._env_python_version(meta["env_name"])
+            logger.info(f"✅ The conda env(s) of '{model_id}' are there.")
+            return needed_env_names
+
         # ``_env_build_lock`` serializes env-build across concurrent
-        # ``test()`` calls on this Entry replica. Cache-hit path
-        # (all envs already exist) still holds the lock briefly, but
-        # that's OK — mamba probes take <1s and eviction/sweep are
-        # cheap when there's nothing to do.
+        # ``test()`` and ``infer()`` calls on this Entry replica.
         async with self._env_build_lock:
             # Lock acquired ⇒ this job is now at env-queue position #0 and
             # the build actually begins; stamp the execution-start.
@@ -2599,9 +2613,9 @@ class EntryDeployment:
                 logger.info(f"✅ Reusing cached conda env(s) for {cached}.")
 
             if to_create:
-                # Make room only now: to measure the folder takes minutes on a network
-                # disk, and an environment that is there needs none. Those of this
-                # model are marked as used first, so that neither step removes one.
+                # Make room only now: an environment that is there needs none. Those
+                # of this model are marked as used first, so that neither step
+                # removes one.
                 for (_, name, _), exists in zip(env_specs, exists_results):
                     if exists:
                         self._touch_env(name)
@@ -2673,8 +2687,15 @@ class EntryDeployment:
         also one from before builds were limited to their own folder."""
         return self._conda_root_dir() / f".built-{env_name}"
 
-    def _mark_env_complete(self, env_name: str) -> None:
-        self._finished_mark(env_name).touch()
+    def _mark_env_complete(self, env_name: str, size: Optional[int] = None) -> None:
+        self._finished_mark(env_name).write_text("" if size is None else str(size))
+
+    def _env_size(self, env_name: str) -> int:
+        """Bytes of an environment, as measured when it was built."""
+        try:
+            return int(self._finished_mark(env_name).read_text())
+        except (OSError, ValueError):
+            return self._CONDA_ENV_UNKNOWN_GB * 1024**3
 
     def _building_mark(self, env_name: str) -> Path:
         """Exists from before a build starts until it has finished.
@@ -2694,6 +2715,9 @@ class EntryDeployment:
         serving runtime's ``bioimageio``: the model is silently tested against
         the wrong stack and still reported as ``test_environment=custom``.
         """
+        return self._env_is_ready(env_name)
+
+    def _env_is_ready(self, env_name: str) -> bool:
         return (
             self._finished_mark(env_name).exists()
             and not self._building_mark(env_name).exists()
@@ -2749,8 +2773,13 @@ class EntryDeployment:
         return yaml.safe_dump({**spec, "dependencies": rest}).encode(), pip_lines
 
     @staticmethod
-    async def _run_build(cmd: List[str], env: Dict[str, str]) -> Tuple[int, bytes]:
-        """Run one step of a build: its exit code and the end of its stderr."""
+    async def _run_build(
+        cmd: List[str], env: Dict[str, str], too_large: Any = None
+    ) -> Tuple[int, bytes]:
+        """Run one step of a build: its exit code and the end of its stderr.
+
+        ``too_large()`` ends when the build has to be stopped for its size.
+        """
         with tempfile.TemporaryFile() as errors:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -2761,11 +2790,20 @@ class EntryDeployment:
                 start_new_session=True,
             )
             late = b""
+            waits = [asyncio.ensure_future(proc.wait())]
+            if too_large:
+                waits.append(asyncio.ensure_future(too_large()))
             try:
-                await asyncio.wait_for(proc.wait(), LONGEST_RUN_S)
-            except asyncio.TimeoutError:
-                late = b"\nThe build was stopped, it took more than an hour."
+                done, _ = await asyncio.wait(
+                    waits, timeout=LONGEST_RUN_S, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    late = b"\nThe build was stopped, it took more than an hour."
+                elif waits[0] not in done:
+                    await waits[1]  # its own error, if it has one
             finally:
+                for wait in waits[1:]:
+                    wait.cancel()
                 # Also when the test is cancelled: end the build and everything
                 # it started before its folder is removed. The mark of an
                 # unfinished build stays, so the next test discards the
@@ -2819,6 +2857,17 @@ class EntryDeployment:
             await self._mamba_env_remove(env_name, env_vars)
 
         logger.info(f"🐍 {conda_bin} env create ({wf!r}) → {env_name}")
+        grown: List[int] = []
+
+        async def too_large() -> None:
+            while not grown:
+                await asyncio.sleep(self._CONDA_ENV_LOOK_S)
+                size = await self._du_bytes(
+                    env_dir, *([own] if own else []), changing=True
+                )
+                if (size or 0) > self._conda_env_max_gb * 1024**3:
+                    grown.append(size)
+
         create = [conda_bin, "env", "create", "--yes", f"--name={env_name}"]
         ahead = await asyncio.to_thread(clock_ahead, building.parent)
         first, pip_lines = self._split_pip(yaml_bytes) if ahead > 1 else (b"", [])
@@ -2856,7 +2905,7 @@ class EntryDeployment:
             await asyncio.to_thread(spec.write_bytes, first or yaml_bytes)
             create.append(f"--file={spec}")
             if not pip_lines:
-                returncode, stderr = await self._run_build(create, build_env)
+                returncode, stderr = await self._run_build(create, build_env, too_large)
             else:
                 # The file server's clock runs ahead, so the python that conda
                 # has just installed is dated in the future, and a package that
@@ -2870,7 +2919,7 @@ class EntryDeployment:
                 )
                 pip_part = Path(own, "pip.txt")
                 await asyncio.to_thread(pip_part.write_text, "\n".join(pip_lines))
-                returncode, stderr = await self._run_build(create, build_env)
+                returncode, stderr = await self._run_build(create, build_env, too_large)
                 if returncode == 0:
                     await asyncio.to_thread(date_back, env_dir)
                     returncode, stderr = await self._run_build(
@@ -2879,11 +2928,22 @@ class EntryDeployment:
                         + ["install", "--no-input", "-r", str(pip_part)]
                         + (["-U"] if Path(conda_bin).name == "conda" else []),
                         build_env,
+                        too_large,
                     )
         finally:
             if own:
                 await asyncio.to_thread(shutil.rmtree, own, ignore_errors=True)
             await asyncio.to_thread(build.__exit__, None, None, None)
+        size = None if grown or returncode != 0 else await self._du_bytes(env_dir)
+        if grown or (size or 0) > self._conda_env_max_gb * 1024**3:
+            await self._mamba_env_remove(env_name, env_vars)
+            raise EnvBuildError(
+                f"The environment that the {wf!r} weights name is larger than "
+                f"{self._conda_env_max_gb:g} GB, the limit of this server for one "
+                "environment. Its build was stopped, and nothing of it is kept.",
+                weight_format=wf,
+                env_name=env_name,
+            )
         if returncode != 0:
             text = (stderr or b"").decode(errors="replace")
             # Match on the FULL stderr, not the tail below: a noisy build
@@ -2895,7 +2955,7 @@ class EntryDeployment:
                 weight_format=wf,
                 env_name=env_name,
             )
-        self._mark_env_complete(env_name)
+        self._mark_env_complete(env_name, size)
         building.unlink(missing_ok=True)
         logger.info(f"✅ Built conda env for {wf!r}: {env_name}")
 
