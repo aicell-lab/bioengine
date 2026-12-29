@@ -423,7 +423,7 @@ class CellposeRuntime:
 
         Missing channels are EMPTY, as Cellpose's own training and stock Cellpose have
         them: a grayscale image is (g, 0, 0). Filled with copies it is another input
-        than the one the model was trained on, and F1 drops: by 0.029 on average on
+        than the one the model was trained on, and F1 can drop: by 0.029 on average on
         electron microscopy of kidney, in 18 of 18 trained models."""
         if not isinstance(array, np.ndarray):
             array = np.asarray(array)
