@@ -1327,6 +1327,29 @@ def test_curated_models_are_fed_exactly_as_before():
         assert np.array_equal(a[k], b[k])
 
 
+def test_cellpose_gets_a_grayscale_frame_in_the_first_channel_only():
+    img = np.arange(1, 65 * 64 + 1, dtype=np.uint16).reshape(65, 64)
+    for mid in ("passionate-bug", "famous-sheep", "idealistic-eagle"):
+        a = core.prepare_input(img, mid)[0]["input"]
+        assert a.shape[1] == 3 and np.array_equal(a[0, 0, :65, :64], img)
+        assert not a[0, 1:].any()
+
+
+@pytest.mark.parametrize("tags,filled", [(["Cellpose", "2d"], 1), (["micro-sam"], 3)])
+def test_a_zoo_model_is_fed_as_its_family_wants_it(tags, filled):
+    names = [{"type": "channel", "channel_names": ["r", "g", "b"]}]
+    space = [{"type": "space", "id": k, "size": {"min": 8, "step": 8}} for k in "yx"]
+    out = [{"type": "channel", "channel_names": ["labels"]}]
+    rdf = {
+        "type": "model",
+        "tags": tags,
+        "inputs": [{"id": "in", "axes": [{"type": "batch"}] + names + space}],
+        "outputs": [{"id": "labels", "axes": [{"type": "batch"}] + out + space}],
+    }
+    a = core.prepare_input(np.ones((16, 16)), core.spec_from_rdf("m", rdf))[0]["in"]
+    assert a.shape == (1, 3, 16, 16) and a[0].any(axis=(1, 2)).sum() == filled
+
+
 def test_a_probability_map_becomes_instances():
     p = np.zeros((40, 40), np.float32)
     p[2:10, 2:10] = 0.9
@@ -3313,3 +3336,43 @@ def test_the_description_fits_the_hypha_server():
 
     m = yaml.safe_load((Path(core.__file__).parent / "manifest.yaml").read_text())
     assert len(m["description"]) <= 1024
+
+
+# ------------------------------------------- the list of runs reads each record once
+def test_the_list_fetches_a_finished_record_once(ct_module):
+    t, oh = _with_runs(ct_module, 16)
+    c = _ctx("user-a")
+    fetched, get = [], t._store.b.get
+
+    async def counted(path):
+        fetched.append(path)
+        return await get(path)
+
+    t._store.b.get = counted
+    first = run(t.list_jobs(context=c))
+    assert len(first) == 16 and len(fetched) == 16  # was 32
+    assert run(t.list_jobs(context=c)) == first and len(fetched) == 16
+
+
+def test_the_kept_records_follow_the_storage(ct_module):
+    t, oh = _with_runs(ct_module, 3, state="running")
+    s, k = t._store, [f"job-{i:012x}" for i in range(4)]
+    states = lambda: {m["job_id"]: m["state"] for m in run(s.list_metas(oh))}
+    assert set(states().values()) == {"running"}
+    other = store.JobStore(s.b, root=s.root)  # a second instance on the same storage
+    run(other.put_meta(oh, {"job_id": k[0], "owner_hash": oh, "state": "completed"}))
+    run(other.put_meta(oh, {"job_id": k[3], "owner_hash": oh, "state": "failed"}))
+    now = states()
+    assert (now[k[0]], now[k[3]], len(now)) == ("completed", "failed", 4)
+    run(other.delete_job(oh, k[0]))
+    assert k[0] not in states()
+    run(s.put_meta(oh, {"job_id": k[3], "owner_hash": oh, "state": "completed"}))
+    assert states()[k[3]] == "completed"
+
+
+def test_the_kept_records_are_bounded(ct_module, monkeypatch):
+    monkeypatch.setattr(store, "KEPT_RECORDS", 5)
+    t, oh = _with_runs(ct_module, 9)
+    for _ in range(2):
+        assert len(run(t._store.list_metas(oh))) == 9
+    assert len(t._store._finished) == 5

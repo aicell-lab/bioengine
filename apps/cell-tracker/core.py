@@ -22,6 +22,11 @@ import numpy as np
 # instance labels. "labels" = the model already returns an instance mask;
 # "fg_boundary" = a 2-channel (foreground, boundary) probability map that we
 # split into instances ourselves (seeds = fg & ~boundary, grown back into fg).
+# "gray": "first" = the frame goes into the first of three channels and the others stay
+# empty, as Cellpose itself does. Without it the frame is copied into every channel.
+# On most images the two ways give the same masks. On some unstained cells the copy cost
+# Cellpose-SAM and Cellpose-DINO ViT-L 0.03 to 0.13 F1, while micro-SAM needs it
+# (18 image sets, untouched models). ViT-B was not measured: it follows its family.
 MODEL_SPECS: Dict[str, Dict[str, Any]] = {
     "passionate-bug": {
         "input": "input",
@@ -31,6 +36,7 @@ MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "output": "labels",
         "kind": "labels",
         "label": "CellposeDINO ViT-B (default)",
+        "gray": "first",
     },
     "famous-sheep": {
         "input": "input",
@@ -40,6 +46,7 @@ MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "output": "labels",
         "kind": "labels",
         "label": "CellposeDINO ViT-L",
+        "gray": "first",
     },
     "idealistic-eagle": {
         "input": "input",
@@ -49,6 +56,7 @@ MODEL_SPECS: Dict[str, Dict[str, Any]] = {
         "output": "labels",
         "kind": "labels",
         "label": "Cellpose-SAM",
+        "gray": "first",
     },
     "famous-fish": {
         "input": "input",
@@ -164,7 +172,7 @@ def spec_from_rdf(model_id: str, rdf: Dict[str, Any]) -> Dict[str, Any]:
     if channels > 3:
         raise UnsupportedModel(
             f"{model_id} expects {channels} input channels; Cell Tracker feeds one "
-            "grayscale channel (copied to at most 3)."
+            "grayscale image (into at most 3 channels)."
         )
     size = {a["name"]: a["size"] for a in ia}
     step, mins, tile = [], [], None
@@ -240,6 +248,9 @@ def spec_from_rdf(model_id: str, rdf: Dict[str, Any]) -> Dict[str, Any]:
     }
     if tile:
         spec["tile"] = list(tile)
+    tags = {str(t).lower() for t in rdf.get("tags") or []}
+    if channels == 3 and "cellpose" in tags:
+        spec["gray"] = "first"  # see MODEL_SPECS
     return spec
 
 
@@ -280,6 +291,8 @@ def prepare_input(
     if (H, W) != (h, w):
         img = np.pad(img, ((0, H - h), (0, W - w)), mode="reflect")
     arr = np.repeat(img[None, None], spec["channels"], axis=1)  # (b, c, y, x)
+    if spec.get("gray") == "first":
+        arr[:, 1:] = 0
     axes = spec.get("axes")
     if axes and list(axes) != ["batch", "channel", "y", "x"]:
         have = ["batch", "channel", "y", "x"]
