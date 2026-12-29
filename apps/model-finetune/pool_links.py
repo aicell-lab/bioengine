@@ -23,8 +23,6 @@ from urllib.parse import urlsplit
 
 ENV_VAR = "MODEL_FINETUNE_POOL_LINKS"
 AUTO, SERVER, DIRECT = "auto", "server", "direct"
-#: Its links can point to itself, whatever was asked for.
-HYPHA = "hypha.aicell.io"
 #: For every download. httpx asks for gzip by itself. Weights do not get smaller by
 #: packing, and a packed body has no length that a cut one could be told by.
 NOT_PACKED = {"Accept-Encoding": "identity"}
@@ -38,6 +36,15 @@ def _host(link: str) -> str:
     host = (parts.hostname or "").rstrip(".")
     usual = {"https": 443, "http": 80}.get(parts.scheme)
     return host if parts.port in (None, usual) else f"{host}:{parts.port}"
+
+
+#: The Hypha server this app belongs to. The worker names its own to every app.
+SERVER_URL = (os.getenv("HYPHA_SERVER_URL") or "https://hypha.aicell.io").rstrip("/")
+#: What its links can name as their host. NOT only the address above: a worker beside the
+#: server connects to it by an address inside the cluster, and the links carry the public
+#: one. Links can point to the server whatever was asked for.
+HYPHA = "hypha.aicell.io"
+SERVER_HOSTS = frozenset({HYPHA, _host(SERVER_URL)})
 
 
 def parse(raw: Optional[str]) -> Tuple[str, Optional[str]]:
@@ -92,7 +99,7 @@ def failed(url: str, error: BaseException, doing: str) -> PoolLinkFailed:
             f"{DIRECT}). The app does not send the weights through the Hypha server "
             f"by itself; where the store cannot be reached, set {ENV_VAR}={SERVER}"
         )
-    elif LINKS == AUTO and _host(url) != HYPHA:
+    elif LINKS == AUTO and way_of(url) != SERVER:
         message += (
             ". The store had answered a short try before. To send the weights through "
             f"the Hypha server instead, set {ENV_VAR}={SERVER}"
@@ -101,7 +108,11 @@ def failed(url: str, error: BaseException, doing: str) -> PoolLinkFailed:
 
 
 def way_of(link: str) -> str:
-    return SERVER if _host(link) == HYPHA else DIRECT
+    """Whether *link* goes through the Hypha server or straight to a store. The server is
+    known by its host, and by the path under which it passes on what its store holds: a
+    server of one's own can have a public address that nobody told this process."""
+    through = _host(link) in SERVER_HOSTS or urlsplit(link).path.startswith("/s3/")
+    return SERVER if through else DIRECT
 
 
 #: A try of the store: seconds for one, and how often. Both numbers bound what a site
@@ -141,7 +152,7 @@ async def _reason_against(
     any_store: bool = False,
 ) -> Optional[str]:
     """Why the weights cannot go straight to *host*, or None."""
-    if host == HYPHA:
+    if host in SERVER_HOSTS:
         return "Hypha gives no link to a store of its own"
     if STORE and host != STORE and not any_store:
         return f"Hypha gave a link to {host}, and {ENV_VAR} allows only {STORE}"
@@ -187,7 +198,7 @@ async def _link(ask, near=None, through_server=None) -> Any:
         )
         return await through_server()
     host = _host(link)
-    if host == HYPHA:
+    if way_of(link) == SERVER:
         return await through_server()
     reason = await _reason_against(
         host,
@@ -205,7 +216,7 @@ def _checked(link: str) -> str:
     """*link*, if it goes where the setting says. A direct link to the Hypha server would
     send the weights through the server, which is what the setting is there to avoid."""
     host = _host(link)
-    if host != STORE if STORE else host == HYPHA:
+    if host != STORE if STORE else way_of(link) == SERVER:
         raise PoolLinkFailed(
             f"the weights were not sent or fetched: {ENV_VAR} asks for a link straight "
             f"to the store{' ' + STORE if STORE else ''}, and Hypha gave one to {host}"
@@ -227,7 +238,11 @@ async def model_file(am, artifact_id: str, path: str, **which: Any) -> str:
         except Exception as e:
             why = f"Hypha gave no link: {type(e).__name__}: {redact(e)}"
         else:
-            why = await _reason_against(_host(link), "here", _here, any_store=True)
+            why = (
+                "Hypha gives no link to a store of its own"
+                if way_of(link) == SERVER
+                else await _reason_against(_host(link), "here", _here, any_store=True)
+            )
             if why is None:
                 return link
         bioengine.logger.info(f"{path} comes through the Hypha server ({why})")
@@ -295,10 +310,15 @@ async def describe(link: str, near) -> Dict[str, Any]:
     its host is used, and it is not in the answer."""
     host = _host(link)
     _ANSWERS.clear()  # an answer of some minutes ago is not a try
-    against = {
-        "contribute": await _reason_against(host, "runtime", near.store_unreachable),
-        "start_from_pool": await _reason_against(host, "here", _here),
-    }
+    if way_of(link) == SERVER:
+        no_store = "Hypha gives no link to a store of its own"
+        against = {"contribute": no_store, "start_from_pool": no_store}
+    else:
+        ask = near.store_unreachable
+        against = {
+            "contribute": await _reason_against(host, "runtime", ask),
+            "start_from_pool": await _reason_against(host, "here", _here),
+        }
     ways = {
         what: LINKS if LINKS != AUTO else (SERVER if reason else DIRECT)
         for what, reason in against.items()

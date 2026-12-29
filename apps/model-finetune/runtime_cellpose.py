@@ -357,6 +357,8 @@ class CellposeRuntime:
         the NODE's total, so fitting the declaration is necessary and not
         sufficient — a co-tenant can still take the node over the threshold.
         """
+        if not self._soup_sem.locked():
+            await asyncio.to_thread(self._give_memory_back)
         rss = None
         try:
             with open("/proc/self/statm") as fh:
@@ -371,6 +373,19 @@ class CellposeRuntime:
             "rss_bytes": self._soup_idle_rss if in_flight else rss,
             "soup_in_flight": in_flight,
         }
+
+    @staticmethod
+    def _give_memory_back() -> None:
+        """Return what is freed but still held by the C library. Each merge and each
+        contribution frees gigabytes of tensors, and without this the process keeps
+        them: after some merges it held 9.2 GiB and the next one was refused."""
+        gc.collect()
+        try:
+            import ctypes
+
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass  # not glibc: nothing to do
 
     async def gpu_memory_info(self) -> Dict[str, Any]:
         """Total/free VRAM of this runtime's GPU, for the entry's training gate
@@ -404,19 +419,23 @@ class CellposeRuntime:
 
     @staticmethod
     def _to_hwc3(array: np.ndarray) -> np.ndarray:
-        """Coerce input to HxWx3 float32 (cellpose normalizes internally)."""
+        """Coerce input to HxWx3 float32 (cellpose normalizes internally).
+
+        Missing channels are EMPTY, as Cellpose's own training and stock Cellpose have
+        them: a grayscale image is (g, 0, 0). Filled with copies it is another input
+        than the one the model was trained on, and F1 can drop: by 0.029 on average on
+        electron microscopy of kidney, in 18 of 18 trained models."""
         if not isinstance(array, np.ndarray):
             array = np.asarray(array)
         if array.ndim == 2:
-            array = np.stack([array, array, array], axis=-1)
-        elif array.ndim == 3:
-            if array.shape[0] in (1, 3, 4) and array.shape[-1] not in (1, 3):
+            array = array[..., None]
+        if array.ndim == 3:
+            # The rule of the training (training._to_hwc_or_hw), so both see one image.
+            if array.shape[0] < min(array.shape[1:]):
                 array = np.transpose(array, (1, 2, 0))  # CHW -> HWC
-            if array.shape[-1] == 1:
-                array = np.concatenate([array, array, array], axis=-1)
-            elif array.shape[-1] == 2:
-                array = np.concatenate([array, array[..., :1]], axis=-1)
             array = array[..., :3]
+            empty = np.zeros((*array.shape[:2], 3 - array.shape[-1]), array.dtype)
+            array = np.concatenate([array, empty], axis=-1)
         else:
             raise ValueError(
                 f"Invalid input image of shape {array.shape}. Expected 2D (HxW) or "

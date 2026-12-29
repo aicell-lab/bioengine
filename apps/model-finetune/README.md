@@ -884,6 +884,20 @@ Every code in that last group also carries `[feature:ignore_mask]`, and so does 
 
 `trainer_lost_run`, `trainer_status_invalid`, `trainer_no_checkpoint` and `ignore_mask_not_applied` are not raised by `start_training`. They appear in a run's `message` (`get_training_status`), where the same pattern finds them.
 
+### Grayscale images and Cellpose
+
+A Cellpose model takes three channels. In a training a grayscale image is the first one and
+the other two are empty, as in Cellpose itself, and since 0.30.95 the app gives an image to a
+Cellpose model in the same way: with `infer`, for the metrics of a pool and in an export.
+Before, it filled all three channels with the image, another input than the model was
+trained on. How much that changes the masks depends on the images: often little, on some
+image sets several hundredths of F1. An image with two channels has an empty third one. Color images are as before.
+
+An exported package knows whether its model was trained on grayscale images only
+(`trained_on_grayscale`). Then it takes three equal channels for one, because tools fill the
+channels of a package that way. Packages exported before 0.30.95 do not; export them again,
+or give them the image as the first channel with the other two empty.
+
 ### Where Cellpose's starting weights come from
 
 A training reads its starting weights in 32 bits, exactly as they are stored: the published

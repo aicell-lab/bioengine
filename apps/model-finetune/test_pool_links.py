@@ -101,7 +101,7 @@ def test_a_MISSPELT_setting_fails_the_deployment(raw):
 def test_the_server_is_the_one_the_app_connects_to():
     import entry
 
-    assert entry.SERVER_URL == f"https://{pool_links.HYPHA}"
+    assert pool_links.SERVER_URL == f"https://{pool_links.HYPHA}"
 
 
 @pytest.mark.asyncio
