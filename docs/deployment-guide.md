@@ -455,12 +455,32 @@ Start it once from that folder with `sbatch bioengine-head.sh`.
 
 - A worker that fails in its first ten minutes gets no successor, so a wrong option does not start jobs without end.
 - SLURM copies the script when it is submitted. A change to the file, such as a new image version, takes effect with the next job that is queued after it.
+- Set `--image` to stay on one version. Without it, each new job may take a newer one.
 - **At the change, all apps stop and their GPU jobs end.** The worker is away until SLURM starts the next job. Apps from `--startup-applications` are deployed again. Deploy the others yourself, and let long runs save checkpoints.
 - The worker must find its token without asking, see [Supplying the token](#supplying-the-token). The token must stay valid for all the jobs that follow.
 
-**To stop the worker for good:** `touch bioengine-head.stop`, cancel the queued successor, then the running job. A successor that is still queued starts as soon as the running job is cancelled. Remove the file before you start the worker again.
+**To stop the worker for good,** look up the two jobs, the running one and its successor, and end them in this order:
 
-**To replace a running worker early,** for example for a new version, first ask SLURM when a new job would start: `sbatch --test-only bioengine-head.sh`. If that is hours away, do not cancel the running job. The worker would be gone until then.
+```bash
+touch bioengine-head.stop
+squeue -u $USER -n bioengine-head
+scancel SUCCESSOR
+scancel --batch --signal=TERM RUNNING
+```
+
+The last line sends the end signal to the script, so the worker has time to cancel its GPU jobs; the job then ends by itself. A plain `scancel` leaves it only as long as the site allows, often 30 seconds. Cancel the successor first, or it starts as soon as the running job ends. Remove `bioengine-head.stop` before you start the worker again.
+
+**To replace a running worker early,** for example with a new version, change `bioengine-head.sh` first. The successor that waits already holds the old script, so it has to be replaced too:
+
+```bash
+sbatch --test-only bioengine-head.sh
+squeue -u $USER -n bioengine-head
+scancel SUCCESSOR
+sbatch --dependency=afterany:RUNNING bioengine-head.sh
+scancel --batch --signal=TERM RUNNING
+```
+
+The first line submits nothing. It tells when SLURM expects to start such a job. This is an estimate and can be much too late, but if it is hours away, better wait with the other lines: the worker is gone until the new job starts.
 
 #### When an idle worker job is released
 
