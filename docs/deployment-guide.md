@@ -414,7 +414,7 @@ Reasons are given in SLURM's own words. A text that is not SLURM's own, such as 
 
 SLURM ends a worker job at `--default-time-limit`, also while an application is working in it. The worker does not move the work and cannot save it. A long run, such as a training, has to fit into the time that is left in its job, or has to save checkpoints that it can continue from. The application itself starts again in a new job.
 
-If the worker itself runs in a SLURM job, that job has a time limit too. At its end the launcher script cancels the worker jobs, and by default SLURM allows only 30 seconds for that. Ask for the end signal earlier, here 3 minutes before the limit, and pass it on to the launcher:
+If the worker itself runs in a SLURM job, that job has a time limit too; the [next section](#keeping-the-worker-running-beyond-its-own-time-limit) shows how the worker continues in a new job. At its end the launcher script cancels the worker jobs, and by default SLURM allows only 30 seconds for that. Ask for the end signal earlier, here 3 minutes before the limit, and pass it on to the launcher:
 
 ```bash
 #SBATCH --signal=B:TERM@180
@@ -424,6 +424,63 @@ launcher=$!
 trap 'kill -TERM $launcher; wait $launcher' TERM
 wait $launcher
 ```
+
+#### Keeping the worker running beyond its own time limit
+
+A worker that runs in a SLURM job ends with that job. To keep it running, let each job queue its successor. Save this as `bioengine-head.sh` beside `start_hpc_worker.sh` and add your own SLURM and worker options:
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=bioengine-head
+#SBATCH --time=24:00:00
+#SBATCH --cpus-per-task=4
+#SBATCH --signal=B:TERM@180
+
+bash start_hpc_worker.sh --mode slurm ... &
+launcher=$!
+trap 'kill -TERM $launcher; wait $launcher' TERM
+
+# After ten minutes, queue the next job. It starts when this one has ended.
+(
+  sleep 600
+  if [ ! -e bioengine-head.stop ]; then
+    sbatch --dependency=afterany:$SLURM_JOB_ID bioengine-head.sh
+  fi
+) &
+
+wait $launcher
+```
+
+Start it once from that folder with `sbatch bioengine-head.sh`.
+
+- A worker that fails in its first ten minutes gets no successor, so a wrong option does not start jobs without end.
+- SLURM copies the script when it is submitted. A change to the file, such as a new image version, takes effect with the next job that is queued after it.
+- Set `--image` to stay on one version. Without it, each new job may take a newer one.
+- **At the change, all apps stop and their GPU jobs end.** The worker is away until SLURM starts the next job. Apps from `--startup-applications` are deployed again. Deploy the others yourself, and let long runs save checkpoints.
+- The worker must find its token without asking, see [Supplying the token](#supplying-the-token). The token must stay valid for all the jobs that follow.
+
+**To stop the worker for good,** look up the two jobs, the running one and its successor, and end them in this order:
+
+```bash
+touch bioengine-head.stop
+squeue -u $USER -n bioengine-head
+scancel SUCCESSOR
+scancel --batch --signal=TERM RUNNING
+```
+
+The last line sends the end signal to the script, so the worker has time to cancel its GPU jobs; the job then ends by itself. A plain `scancel` leaves it only as long as the site allows, often 30 seconds. Cancel the successor first, or it starts as soon as the running job ends. Remove `bioengine-head.stop` before you start the worker again.
+
+**To replace a running worker early,** for example with a new version, change `bioengine-head.sh` first. The successor that waits already holds the old script, so it has to be replaced too:
+
+```bash
+sbatch --test-only bioengine-head.sh
+squeue -u $USER -n bioengine-head
+scancel SUCCESSOR
+sbatch --dependency=afterany:RUNNING bioengine-head.sh
+scancel --batch --signal=TERM RUNNING
+```
+
+The first line submits nothing. It tells when SLURM expects to start such a job. This is an estimate and can be much too late, but if it is hours away, better wait with the other lines: the worker is gone until the new job starts.
 
 #### When an idle worker job is released
 
