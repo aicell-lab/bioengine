@@ -41,16 +41,24 @@ def _probe(monkeypatch, *codes):
 
     monkeypatch.setattr(runtime, "why_rights_stay", lambda: None)
 
-    def run(cmd, **kw):
-        assert cmd[-2:] == ["-c", runtime._GPU_PROBE_SCRIPT]
-        assert cmd[3] == str(runtime._STARTER), "with the rights of a model"
-        runs.append(cmd)
-        code = left.pop(0)
-        if isinstance(code, Exception):
-            raise code
-        return subprocess.CompletedProcess(cmd, code, "cuCtxCreate failed: 2\n", "")
+    class _Process:
+        def __init__(self, cmd, **kw):
+            assert cmd[-3:] == ["-c", runtime._GPU_PROBE_SCRIPT, "much"]
+            assert cmd[3] == str(runtime._STARTER), "with the rights of a model"
+            runs.append(cmd)
+            self.returncode = left.pop(0)
+            if isinstance(self.returncode, OSError):
+                raise self.returncode
 
-    monkeypatch.setattr(subprocess, "run", run)
+        def communicate(self, timeout):
+            if isinstance(self.returncode, Exception):
+                raise self.returncode
+            return "cuCtxCreate failed: 2\n", None
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", _Process)
     monkeypatch.setattr(runtime.time, "sleep", lambda s: None)
     return runs
 
@@ -105,11 +113,189 @@ def test_an_error_reported_by_a_living_child_is_checked_too(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "codes", [(3, 0), (4,), (subprocess.TimeoutExpired("p", 10),), (OSError("x"),)]
+    "codes", [(3, 0), (4,), (subprocess.TimeoutExpired("p", 10), 0), (OSError("x"),)]
 )
 def test_only_a_repeated_answer_from_the_driver_condemns_a_gpu(monkeypatch, codes):
     _probe(monkeypatch, *codes)
     assert runtime._probe_gpu() is None
+
+
+def test_a_gpu_that_gives_no_answer_twice_is_condemned(monkeypatch):
+    silent = subprocess.TimeoutExpired("p", 10)
+    _probe(monkeypatch, silent, silent)
+    assert "no answer" in runtime._probe_gpu()
+    _probe(monkeypatch, silent, 3)
+    assert "cuCtxCreate" in runtime._probe_gpu()
+
+
+def test_a_probe_that_hangs_does_not_hold_the_replica(monkeypatch):
+    """A real process that ignores what it can; one in the driver ignores all."""
+    script = "import signal, time; print('x', flush=True); time.sleep(60)"
+    monkeypatch.setattr(runtime, "_GPU_PROBE_SCRIPT", script)
+    monkeypatch.setattr(runtime, "_GPU_PROBE_S", 0.5)
+    monkeypatch.setattr(runtime, "why_rights_stay", lambda: "not here")
+
+    def wait(self, *_, **__):
+        raise AssertionError("waited for a process that may never end")
+
+    monkeypatch.setattr(subprocess.Popen, "wait", wait)
+    began = time.monotonic()
+    assert "no answer" in runtime._probe_gpu(pause_s=0)
+    assert time.monotonic() - began < 10
+
+
+_FAKE_CUDA = """
+import ctypes, sys
+class _Function:
+    def __init__(self, name): self.name = name
+    def __call__(self, *a):
+        global used
+        if self.name == "cuMemGetInfo_v2":
+            a[0]._obj.value, a[1]._obj.value = FREE << 20, 16384 << 20
+        if self.name == "cuMemAlloc_v2":
+            used += a[1].value >> 20
+            print("took", used, file=sys.stderr)
+            return 2 if used > GIVES else 0
+        return SYNC if self.name == "cuCtxSynchronize" else 0
+class _Cuda:
+    def __getattr__(self, name): return _Function(name)
+used = 0
+ctypes.CDLL = lambda name: _Cuda()
+"""
+
+
+@pytest.mark.parametrize(
+    "free, gives, much, code, took",
+    [
+        (16000, 16000, True, 0, 11840),  # healthy: three quarters are taken
+        (16000, 5200, True, 3, 5696),  # it calls 16 GB free and gives 5
+        (16000, 5200, False, 0, 64),  # beside a model only a little is taken
+        (300, 300, True, 0, 64),  # somebody else has nearly all: no fault
+    ],
+)
+def test_the_probe_takes_what_the_gpu_calls_free(free, gives, much, code, took):
+    fake = f"FREE, GIVES, SYNC = {free}, {gives}, 0\n{_FAKE_CUDA}"
+    command = [sys.executable, "-c", fake + runtime._GPU_PROBE_SCRIPT]
+    done = subprocess.run(
+        command + ["much"] * much, capture_output=True, text=True, timeout=30
+    )
+    assert done.returncode == code, done.stdout + done.stderr
+    assert done.stderr.split()[-1] == str(took)
+    if code:
+        assert "cuMemAlloc of 512 MiB, with 5120 MiB taken and 16000 MiB" in done.stdout
+
+
+def test_the_probe_waits_until_the_gpu_has_done_it():
+    """Taking and writing only put work in the queue of the GPU."""
+    fake = f"FREE, GIVES, SYNC = 999, 999, 700\n{_FAKE_CUDA}"
+    command = [sys.executable, "-c", fake + runtime._GPU_PROBE_SCRIPT]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stdout.split()[0]) == (3, "cuCtxSynchronize")
+
+
+@pytest.mark.parametrize("has_gpu", [True, False])
+def test_a_load_is_watched_with_a_probe_that_takes_little(
+    monkeypatch, tmp_path, has_gpu
+):
+    """Beside a model that runs, which may need the memory itself."""
+    given = {}
+
+    class _Seen(Exception):
+        pass
+
+    def watch(process, **how):
+        given.update(how)
+        process.kill()
+        raise _Seen
+
+    monkeypatch.setattr(runtime, "_Watch", watch)
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda **how: how)
+    r = _replica(has_gpu)
+    r._interpreter = lambda env: sys.executable
+    r._inference_child_env = lambda env: dict(os.environ)
+    with pytest.raises(_Seen):
+        r._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
+    assert (given["gpu"] and given["gpu"]()) == ({"much": False} if has_gpu else None)
+
+
+# --- a program that waits for the GPU for ever --------------------------------
+
+
+def _watched(answers, every=0.05):
+    """A real program that never ends, under the real watch."""
+    program = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    asked = []
+
+    def gpu():
+        asked.append(1)
+        return answers.pop(0) if answers else None
+
+    return program, runtime._Watch(program, gpu=gpu, gpu_every_s=every), asked
+
+
+def test_a_program_that_hangs_on_a_broken_gpu_is_ended():
+    program, watch, asked = _watched([None, None, "cuCtxCreate failed"])
+    assert program.wait(20) != 0
+    assert len(asked) == 3
+    assert "the GPU of this server does not work: cuCtxCreate failed" in watch.note()
+
+
+def test_a_long_run_on_a_working_gpu_is_left_alone():
+    program, watch, asked = _watched([])
+    time.sleep(0.6)
+    assert program.poll() is None and len(asked) >= 3
+    program.kill()
+
+
+def test_nobody_asks_while_the_program_has_nothing_to_do():
+    program, watch, asked = _watched(["broken"] * 9)
+    watch.rest()
+    time.sleep(0.3)
+    assert program.poll() is None and not asked
+    program.kill()
+
+
+def test_a_run_that_ended_while_the_gpu_was_asked_is_not_punished():
+    program = subprocess.Popen(["sleep", "60"], start_new_session=True)
+
+    def gpu():
+        watch.rest()
+        return "broken"
+
+    watch = runtime._Watch(program, gpu=gpu, gpu_every_s=0.05)
+    time.sleep(0.4)
+    assert program.poll() is None and not watch.reason
+    program.kill()
+
+
+def test_the_end_of_a_hanging_load_condemns_the_replica(monkeypatch):
+    r = _replica()
+    _probe(monkeypatch, 3, 3)
+    said = "\nThe model was stopped: the GPU of this server does not work: x."
+    with pytest.raises(RuntimeError, match="fault of the server"):
+        r._raise_if_gpu_unusable(said)
+    assert r._gpu_unusable
+
+
+# --- a part on which a model has failed ---------------------------------------
+
+
+def test_the_board_says_when_a_model_failed_for_the_gpu(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    r = _replica()
+    r._part, r._gpu_lock = "x", runtime.Turns()
+    board = runtime.Board(tmp_path / _CLS._PARTS_DIR_NAME)
+    failed = lambda: board.read()["x"]["failed_at"]
+    _probe(monkeypatch, 0, 0)
+    r._raise_if_gpu_unusable()  # after a failed test, whatever it was
+    r._write_board(None, 1.0)
+    assert failed() == 0
+    r._raise_if_gpu_unusable(_REAL_ERROR)
+    assert time.time() - failed() < 60
+    r._write_board(None, 2.0)  # the next load begins
+    assert failed() > 0
+    r._write_board("sheep", 3.0)  # and is good
+    assert failed() == 0
 
 
 def test_a_failure_that_is_not_about_the_gpu_is_not_probed(monkeypatch):

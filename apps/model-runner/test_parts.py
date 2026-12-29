@@ -397,6 +397,19 @@ def test_a_test_does_not_wait_behind_another_one():
     assert calls.choose(_state(), None) == "y"
 
 
+def test_a_part_on_which_models_fail_is_not_the_first_to_be_chosen():
+    """It is always empty, so each new model would go there."""
+    now, calls = time.time(), parts.Calls()
+    state = _state(y="b", used=(now, now))
+    state["x"]["failed_at"] = now - 10
+    for _ in range(parts.FAILED_CALLS):
+        assert calls.choose(state, "new") == "y"
+        calls.given("y", "b")
+    assert calls.choose(state, "new") == "x"  # it is not left out for good
+    state["x"]["failed_at"] = now - parts.FAILED_S - 1
+    assert parts.Calls().choose(state, "new") == "x"
+
+
 def test_a_model_does_not_go_home_behind_a_test():
     calls = parts.Calls()
     calls.given("x", "a")
