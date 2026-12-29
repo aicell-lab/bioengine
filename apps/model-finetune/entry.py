@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 
 import bioengine
+import availability
 import busy
 import carry_on
 import httpx
@@ -1087,7 +1088,11 @@ async def _complete_weights(
     num_cpus=1,
     memory_mb=4 * 1024,
     pip=_read_pip("requirements-entry.txt"),
-    max_ongoing_requests=10,
+    # Twice what the worker lets into an app at once (ten, unless it was deployed with
+    # another number), because this deployment also calls itself: `stay_awake` holds a
+    # place for 15 s. With ten here, it once took the last one, and the question how far
+    # a training is waited 9 s.
+    max_ongoing_requests=20,
     # Scales to zero so an idle deployment holds nothing on an HPC login node;
     # the proxy stays up and serves the service either way. Held at one replica
     # because the training/export task maps and the GPU semaphore are
@@ -1634,14 +1639,25 @@ class EntryApp:
             )
 
     async def _check_runtime_available(self, model_type: Optional[str] = None) -> None:
-        runtime = self._runtime_for(model_type)
-        try:
-            await asyncio.wait_for(runtime.ping(), timeout=2.0)
-        except Exception as e:
-            raise trainers.TrainerUnavailable(
-                "GPU runtime is not available yet — inference, embedding, ONNX "
-                "export, and training are unavailable until it starts."
-            ) from e
+        # Each call is a task of its own, and here for the GPU until that task ends.
+        calls = vars(self).setdefault("_gpu_calls", set())
+        me = asyncio.current_task()
+        calls.add(me)
+        me.add_done_callback(calls.discard)
+        await availability.check(
+            self._runtime_for(model_type), self._trainings_now, lambda: len(calls)
+        )
+
+    def _trainings_now(self) -> Dict[str, int]:
+        """The trainings of this instance that hold the card and that wait for it."""
+        import training
+
+        count = {"running": 0, "waiting": 0}
+        for session_id, task in list(self._training_tasks.items()):
+            if not task.done():
+                status = training.read_status(session_id).get("status")
+                count["running" if status == "TRAINING" else "waiting"] += 1
+        return count
 
     async def _runtime_store(self, model_type: Optional[str] = None) -> Dict[str, Any]:
         """The store verdict of the RUNTIME that would serve *model_type*.
