@@ -23,8 +23,6 @@ from urllib.parse import urlsplit
 
 ENV_VAR = "MODEL_FINETUNE_POOL_LINKS"
 AUTO, SERVER, DIRECT = "auto", "server", "direct"
-#: Its links can point to itself, whatever was asked for.
-HYPHA = "hypha.aicell.io"
 #: For every download. httpx asks for gzip by itself. Weights do not get smaller by
 #: packing, and a packed body has no length that a cut one could be told by.
 NOT_PACKED = {"Accept-Encoding": "identity"}
@@ -38,6 +36,12 @@ def _host(link: str) -> str:
     host = (parts.hostname or "").rstrip(".")
     usual = {"https": 443, "http": 80}.get(parts.scheme)
     return host if parts.port in (None, usual) else f"{host}:{parts.port}"
+
+
+#: The Hypha server this app belongs to. The worker names its own to every app.
+SERVER_URL = (os.getenv("HYPHA_SERVER_URL") or "https://hypha.aicell.io").rstrip("/")
+#: Its links can point to itself, whatever was asked for.
+HYPHA = _host(SERVER_URL)
 
 
 def parse(raw: Optional[str]) -> Tuple[str, Optional[str]]:
