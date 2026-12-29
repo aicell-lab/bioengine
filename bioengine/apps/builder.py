@@ -182,6 +182,10 @@ _GPU_FRACTION_GRACE = 0.1
 _BUILD_CANCEL_WAIT_SECONDS = 30.0
 
 
+#: The limit for the packages that the worker needs to look at an application.
+FIRST_LOOK_TIMEOUT_SECONDS = 600
+
+
 class AppBuilder:
     """Build BioEngine apps from artifact storage for Ray Serve.
 
@@ -482,7 +486,13 @@ class AppBuilder:
         return {
             "pip": base_pip,
             "env_vars": task_env,
-            "config": {"setup_timeout_seconds": self.setup_timeout_seconds},
+            # Only small packages, and the worker deploys nothing else meanwhile: a hang
+            # here must end sooner than the installation of an application may take.
+            "config": {
+                "setup_timeout_seconds": min(
+                    self.setup_timeout_seconds, FIRST_LOOK_TIMEOUT_SECONDS
+                )
+            },
         }
 
     async def _introspect_via_ray_task(

@@ -6,6 +6,7 @@ Measured with a package server that needs 900 s: before, the app never got ready
 import importlib
 import os
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -74,10 +75,12 @@ def test_no_limit_below_one_second(limit):
         _cluster(runtime_env_setup_timeout_seconds=limit)
 
 
-def test_the_first_look_at_an_app_has_the_limit():
-    builder = SimpleNamespace(setup_timeout_seconds=7200)
+@pytest.mark.parametrize("limit, first_look", [(7200, 600), (60, 60)])
+def test_the_first_look_at_an_app_ends_after_ten_minutes(limit, first_look):
+    """It installs small packages only, and no other app is deployed meanwhile."""
+    builder = SimpleNamespace(setup_timeout_seconds=limit)
     environment = AppBuilder._build_submit_runtime_env(builder, {})
-    assert environment["config"] == {"setup_timeout_seconds": 7200}
+    assert environment["config"] == {"setup_timeout_seconds": first_look}
 
 
 @pytest.fixture
@@ -159,7 +162,9 @@ def test_what_the_author_of_the_app_says_counts(parts):
 
 def test_the_status_names_the_limit_and_the_option():
     failed = {"Main": {"status": "DEPLOY_FAILED", "message": TOO_LONG}}
-    message = AppsManager._with_failed_deployment_causes("It failed.", failed)
+    message = AppsManager._with_failed_deployment_causes(
+        "It failed.", failed, install_limit=25
+    )
     assert "Main: its packages were not installed within 25 s" in message
     assert "--runtime-env-setup-timeout-seconds" in message
     assert "TimeoutError" not in message
@@ -198,3 +203,47 @@ async def test_an_app_that_is_deployed_again_says_it_in_its_status():
         logs_tail=0,
     )
     assert "Main: its packages were not installed within 25 s" in status["message"]
+
+
+def test_a_limit_of_the_app_itself_is_not_blamed_on_the_worker():
+    failed = {"Main": {"status": "DEPLOY_FAILED", "message": TOO_LONG}}
+    message = AppsManager._with_failed_deployment_causes("", failed, install_limit=3600)
+    assert "within 25 s" in message and "The application itself sets" in message
+    assert "--runtime-env-setup-timeout-seconds" not in message
+
+
+#: What Ray Serve says from 30 s on, also after Ray has ended the first installation.
+WAITS = (
+    "Deployment 'Main' in application 'app' has 1 replicas that have taken more than 30s "
+    "to be scheduled. This may be due to waiting for the cluster to auto-scale or for a "
+    "runtime environment to be installed."
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "serve_status, waited, says",
+    [("DEPLOYING", 70, True), ("DEPLOYING", 50, False), ("RUNNING", 70, False)],
+)
+async def test_the_status_says_it_from_the_first_limit_on(serve_status, waited, says):
+    manager = failed_app._manager()
+    manager.ray_cluster.runtime_env_setup_timeout_seconds = 3600
+    manager._deployed_applications[failed_app.APP_ID]["last_updated_at"] = (
+        time.time() - waited * 60
+    )
+    parts = {
+        "Main": {"status": "UPDATING", "message": WAITS},
+        "Proxy": {"status": "HEALTHY", "message": ""},
+    }
+    manager._get_deployment_status = AsyncMock(return_value=parts)
+    status = await manager._get_app_status(
+        application_id=failed_app.APP_ID,
+        instance_details={
+            "applications": {failed_app.APP_ID: {"status": serve_status, "message": ""}}
+        },
+        n_previous_replica=0,
+        logs_tail=0,
+    )
+    assert ("Main: not started after 70 min" in status["message"]) is says
+    assert ("the limit of 3600 s was reached" in status["message"]) is says
+    assert "Proxy" not in status["message"]

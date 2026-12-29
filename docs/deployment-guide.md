@@ -248,8 +248,9 @@ docker run -d --restart on-failure --name bioengine-worker -e HYPHA_TOKEN ... \
 | `--runtime-env-setup-timeout-seconds` | 3600 | How long the packages of one application may take to install, in every mode |
 
 The packages of an application are installed at its first start on a computer. If that takes longer
-than the limit, Ray removes what is there and starts from nothing, and `get_app_status` says so after
-the third try. Raise the limit where the connection is slow.
+than the limit, Ray removes what is there and starts from nothing, three times in all; with the
+default that is three hours. `get_app_status` says from the first limit on that the parts wait for
+longer than that, and names the cause after the third. Raise the limit where the connection is slow.
 
 The workspace directory defaults to `~/.bioengine` and is mounted into the container at `/.bioengine`.
 
