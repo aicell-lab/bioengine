@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import io
 import time
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 import numpy as np
 
@@ -120,19 +120,12 @@ def _fit_len(n: int, size: Any) -> int:
     return n
 
 
-def fit_to_axes(
-    image: np.ndarray, axes: list, first_channel_only: bool = False
-) -> np.ndarray:
+def fit_to_axes(image: np.ndarray, axes: list) -> np.ndarray:
     """Shape a 2D (Y, X) or (C, Y, X) image to a bioimage.io input's axes.
 
     Adds the batch axis, repeats a grayscale image over the channels the
     model declares, and pads y/x (reflect) up to the nearest size the model
     accepts. The caller crops the output back to the image size.
-
-    ``first_channel_only``: a grayscale image goes into the first channel and
-    the others stay empty, as Cellpose itself does. On some unstained cells the
-    repeated image cost Cellpose-SAM and Cellpose-DINO 0.03 to 0.13 F1, while
-    micro-SAM needs it (18 image sets, untouched models).
     """
     img = np.asarray(image)
     if img.ndim == 2:
@@ -166,8 +159,6 @@ def fit_to_axes(
         if c != 1:
             raise ValueError(f"the model takes {want_c} channels and the image has {c}")
         src = np.repeat(img, want_c, axis=0)
-        if first_channel_only:
-            src[1:] = 0
     parts = []
     for a in axes:
         k = a.get("id") or a.get("type")
@@ -261,9 +252,7 @@ class SegmentationClient:
                 kw[k] = spec[k]
         return kw
 
-    async def _input_axes(self, svc, model_id: str) -> Tuple[Optional[list], bool]:
-        """The axes of the model's input, and whether it is a Cellpose model (see
-        ``first_channel_only`` of fit_to_axes)."""
+    async def _input_axes(self, svc, model_id: str) -> Optional[list]:
         key = f"rdf:{model_id}"
         if key not in self._services:
             rdf = await svc.get_model_rdf(model_id=model_id)
@@ -274,12 +263,9 @@ class SegmentationClient:
                 else None
             )
             self._services[key] = (
-                (
-                    axes
-                    if isinstance(axes, list) and all(isinstance(a, dict) for a in axes)
-                    else None
-                ),
-                "cellpose" in {str(t).lower() for t in rdf.get("tags") or []},
+                axes
+                if isinstance(axes, list) and all(isinstance(a, dict) for a in axes)
+                else None
             )
         return self._services[key]
 
@@ -287,9 +273,9 @@ class SegmentationClient:
         h, w = np.squeeze(image).shape[-2:]
         x = image
         if spec.get("fit_input", True):
-            axes, cellpose = await self._input_axes(svc, spec["model_id"])
+            axes = await self._input_axes(svc, spec["model_id"])
             if axes is not None:
-                x = fit_to_axes(np.squeeze(image), axes, first_channel_only=cellpose)
+                x = fit_to_axes(np.squeeze(image), axes)
         request_id = await svc.infer(
             model_id=spec["model_id"], inputs=x, **spec["kwargs"]
         )

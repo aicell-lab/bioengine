@@ -1327,29 +1327,6 @@ def test_curated_models_are_fed_exactly_as_before():
         assert np.array_equal(a[k], b[k])
 
 
-def test_cellpose_gets_a_grayscale_frame_in_the_first_channel_only():
-    img = np.arange(1, 65 * 64 + 1, dtype=np.uint16).reshape(65, 64)
-    for mid in ("passionate-bug", "famous-sheep", "idealistic-eagle"):
-        a = core.prepare_input(img, mid)[0]["input"]
-        assert a.shape[1] == 3 and np.array_equal(a[0, 0, :65, :64], img)
-        assert not a[0, 1:].any()
-
-
-@pytest.mark.parametrize("tags,filled", [(["Cellpose", "2d"], 1), (["micro-sam"], 3)])
-def test_a_zoo_model_is_fed_as_its_family_wants_it(tags, filled):
-    names = [{"type": "channel", "channel_names": ["r", "g", "b"]}]
-    space = [{"type": "space", "id": k, "size": {"min": 8, "step": 8}} for k in "yx"]
-    out = [{"type": "channel", "channel_names": ["labels"]}]
-    rdf = {
-        "type": "model",
-        "tags": tags,
-        "inputs": [{"id": "in", "axes": [{"type": "batch"}] + names + space}],
-        "outputs": [{"id": "labels", "axes": [{"type": "batch"}] + out + space}],
-    }
-    a = core.prepare_input(np.ones((16, 16)), core.spec_from_rdf("m", rdf))[0]["in"]
-    assert a.shape == (1, 3, 16, 16) and a[0].any(axis=(1, 2)).sum() == filled
-
-
 def test_a_probability_map_becomes_instances():
     p = np.zeros((40, 40), np.float32)
     p[2:10, 2:10] = 0.9
