@@ -47,6 +47,7 @@ from bioengine._app.bootstrap import (
     introspect_app_in_ray_task,
     validate_kwargs_against_spec,
 )
+from bioengine._app.replica_init import TASK_SYNCS_ITSELF
 from bioengine._app.errors import BioEngineUserError
 from bioengine._app.mixin import PROXY_TOKEN_KEY
 from bioengine.apps.proxy_deployment import ProxyDeployment
@@ -485,7 +486,7 @@ class AppBuilder:
         }
         return {
             "pip": base_pip,
-            "env_vars": task_env,
+            "env_vars": {**task_env, TASK_SYNCS_ITSELF: "1"},
             # Only small packages, and the worker deploys nothing else meanwhile: a hang
             # here must end sooner than the installation of an application may take.
             "config": {
@@ -899,11 +900,13 @@ class AppBuilder:
         admin_users: Optional[List[str]] = None,
         scaling: Optional[Dict[str, Dict[str, Any]]] = None,
         runs_as: str = "caller",
+        source_digest: Optional[str] = None,
     ) -> "BuiltApp":
         """Construct the Ray Serve application for a v0.6.0 BioEngine app.
 
         ``runs_as`` says whose ``hypha_token`` it is: "worker" if the worker made it for
-        an application of its start, else "caller".
+        an application of its start, else "caller". ``source_digest``: build from the
+        files with this digest and no others.
         """
         self.logger.info(
             f"Building application '{application_id}' from artifact "
@@ -952,11 +955,14 @@ class AppBuilder:
         # source from Hypha and walks the @bioengine.app composition. Returns
         # the spec plus a content hash of the synced source; replicas sync their
         # own source per file from Hypha.
+        if source_digest:
+            env_vars["BIOENGINE_SOURCE_DIGEST"] = source_digest
         introspect_result = await self._introspect_via_ray_task(
             entry_id, env_vars, runtime_env
         )
         spec = introspect_result["spec"]
         source_signature = introspect_result.get("source_signature")
+        env_vars["BIOENGINE_SOURCE_DIGEST"] = introspect_result["source_digest"]
         self.logger.info(f"Introspect task returned for '{application_id}'")
 
         # Sanity check: format_version round-trip.
@@ -1050,6 +1056,7 @@ class AppBuilder:
             "entry": entry_id,
             "spec_hash": spec_hash,
             "source_signature": source_signature,
+            "source_digest": introspect_result["source_digest"],
             "framework_id": framework,
             "settings_fingerprint": fingerprint,
             "token_dates": dates_of_tokens,
@@ -1113,6 +1120,7 @@ class AppBuilder:
             "description": manifest["description"],
             "version": version,
             "source_signature": source_signature,
+            "source_digest": introspect_result["source_digest"],
             "resources": required_resources,
             "authorized_users": effective_authorized_users,
             "available_methods": available_methods,

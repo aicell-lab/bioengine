@@ -146,6 +146,12 @@ def test_every_part_has_the_limit(parts):
         assert environment["config"] == {"setup_timeout_seconds": 7200}
 
 
+def test_every_part_fetches_its_source_at_its_start(parts):
+    """Ray hands the variables of the build task on, also the one that says not to."""
+    for environment in parts(7200):
+        assert environment["env_vars"]["BIOENGINE_TASK_SYNCS_ITSELF"] == ""
+
+
 def test_a_part_with_an_image_of_its_own_has_it_too(parts):
     _, entry = parts(7200, by_the_author=", container_image='example.org/a:1'")
     assert entry["config"] == {"setup_timeout_seconds": 7200}

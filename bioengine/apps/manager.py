@@ -31,6 +31,7 @@ from bioengine.apps.app_claims import (
     WORKER_SILENT_AFTER_S,
     AppClaims,
 )
+from bioengine._app.replica_init import FILES_ARE_OTHERS
 from bioengine._app.mixin import (
     OF_THE_FRAMEWORK,
     PROXY_ACTOR_NAME_PREFIX,
@@ -682,6 +683,7 @@ PUBLIC_APP_STATUS_FIELDS = (
     "running_version",
     "version_verified",
     "code_verified",
+    "published_files_changed",
     "pinned_version",
     "recovered_app",
     "status",
@@ -1781,6 +1783,7 @@ class AppsManager:
 
             # Mark the application as deployed
             self._deployed_applications[application_id]["is_deployed"].set()
+            self._deployed_applications[application_id]["files_refused"] = None
 
             # Keep the deployment task running until cancelled
             event = asyncio.Event()
@@ -1793,6 +1796,10 @@ class AppsManager:
         except Exception as e:
             self.logger.error(
                 f"Failed to deploy application '{application_id}' with error: {e}"
+            )
+            info = self._deployed_applications.get(application_id) or {}
+            info["files_refused"] = next(
+                (line for line in str(e).splitlines() if FILES_ARE_OTHERS in line), None
             )
             try:
                 serve_status = await self.ray_cluster.call_with_reconnect(serve.status)
@@ -3050,7 +3057,8 @@ class AppsManager:
         Returns ``(running_version, version_verified, code_verified)``: the entry
         deployment's running replica version, whether every live replica booted
         the expected version, and whether every live replica booted the expected
-        source content. Each is ``None`` when it can't be determined, so the
+        source content. Notes in ``published_files_changed`` of the application whether
+        a part runs from its copy, see ``bioengine._app.replica_init``. Each is ``None`` when it can't be determined, so the
         caller never acts on partial data.
 
         ``code_verified`` catches the case a version string cannot: the same
@@ -3066,6 +3074,7 @@ class AppsManager:
         info = self._deployed_applications.get(application_id) or {}
         expected_signature = info.get("source_signature")
         entry_name = info.get("entry_deployment_name")
+        info["published_files_changed"] = None
         try:
             identities = await _read_proxy_actor(
                 self.ray_cluster,
@@ -3096,6 +3105,11 @@ class AppsManager:
                 checked += 1
                 if ident.get("version") != expected_version:
                     verified = False
+                changed = ident.get("published_files_changed")
+                if changed is not None:  # A part of an older worker does not say.
+                    info["published_files_changed"] = (
+                        changed or info["published_files_changed"] or False
+                    )
                 running_hash = ident.get("code_hash")
                 if expected_signature is not None and running_hash is not None:
                     code_verified = (running_hash == expected_signature) and (
@@ -3439,6 +3453,27 @@ class AppsManager:
             ) = await self._verify_running_identities(
                 application_id, application_details, version
             )
+        files_changed = None
+        refused = application_info.get("files_refused")
+        if status == "RUNNING":
+            files_changed = application_info.get("published_files_changed")
+        elif not application_details and refused:
+            files_changed = True
+            message = (f"{message} " if message else "") + (
+                f"The last try to deploy it failed: {refused}"
+            )
+        elif any(
+            FILES_ARE_OTHERS in str(info.get("message"))
+            for info in deployments.values()
+            if isinstance(info, dict)
+        ):
+            files_changed = True
+        if files_changed and status == "RUNNING":
+            message = (f"{message} " if message else "") + (
+                "The published files of this version have changed since the deployment; "
+                "the application runs from its own copy. If the change is wanted, deploy "
+                "it again."
+            )
         if version_kept:
             code_verified = None
             message = (f"{message} " if message else "") + (
@@ -3491,6 +3526,9 @@ class AppsManager:
             "running_version": running_version,
             "version_verified": version_verified,
             "code_verified": code_verified,
+            # True: the published files of this version are not those of the deployment any
+            # more, seen by a part that has started since. None if no part can say it.
+            "published_files_changed": files_changed,
             "pinned_version": pinned_version,
             "recovered_app": application_info["recovered_app"],
             # The version an in-flight deploy is heading for, or None when no deploy for
@@ -3961,6 +3999,7 @@ class AppsManager:
                     "artifact_id": app_data["artifact_id"],
                     "version": app_data["version"],
                     "source_signature": app_data.get("source_signature"),
+                    "source_digest": app_data.get("source_digest"),
                     "framework_id": app_data.get("framework_id"),
                     "settings_fingerprint": app_data.get("settings_fingerprint"),
                     "token_dates": app_data.get("token_dates"),
@@ -6464,6 +6503,16 @@ class AppsManager:
             # registration below the application is tracked nowhere else.
             mark_deploying(application_id, version)
 
+            # A pin of the start whose version runs already keeps the files of that
+            # deployment, also under a new worker. Only a deploy_app takes others.
+            keeps = (
+                _PIN_OF_THE_START.get()
+                and is_update
+                and existing_app["recovered_app"]
+                and (artifact_id, version)
+                == (existing_app["artifact_id"], existing_app["version"])
+            )
+
             # Build the application first to validate format and catch errors early
             app = await self.app_builder.build(
                 application_id=application_id,
@@ -6486,6 +6535,7 @@ class AppsManager:
                 admin_users=self.admin_users,
                 scaling=scaling,
                 runs_as=runs_as,
+                source_digest=existing_app.get("source_digest") if keeps else None,
             )
 
             # Validate scaling map against the user @bioengine.app classes the
@@ -6652,6 +6702,7 @@ class AppsManager:
                 "artifact_id": artifact_id,
                 "version": app.metadata["version"],
                 "source_signature": app.metadata.get("source_signature"),
+                "source_digest": app.metadata.get("source_digest"),
                 "framework_id": app.metadata.get("framework_id"),
                 "settings_fingerprint": app.metadata.get("settings_fingerprint"),
                 "token_dates": app.metadata.get("token_dates"),

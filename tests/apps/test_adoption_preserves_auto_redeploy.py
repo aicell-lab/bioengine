@@ -313,7 +313,17 @@ def test_the_WRITER_and_the_READER_agree_on_the_key_and_it_is_REQUIRED():
 
 
 async def _blob_from_the_real_builder(auto_redeploy, of_the_worker=None, **arguments):
-    """Run the real AppBuilder.build and return the app_data blob it produced.
+    """The app_data blob of :func:`_build_with_the_real_builder`."""
+    built = await _build_with_the_real_builder(
+        auto_redeploy, of_the_worker, **arguments
+    )
+    blob = built.proxy_args["app_data"]
+    assert isinstance(blob, dict), f"app_data is {type(blob).__name__}, not a dict"
+    return blob
+
+
+async def _build_with_the_real_builder(auto_redeploy, of_the_worker=None, **arguments):
+    """Run the real AppBuilder.build and return what it built.
 
     ``of_the_worker`` replaces attributes of the builder, ``arguments`` those of
     ``build``.
@@ -368,6 +378,7 @@ async def _blob_from_the_real_builder(auto_redeploy, of_the_worker=None, **argum
                 "format_version": builder_mod.SPEC_FORMAT_VERSION,
             },
             "source_signature": "sig-1",
+            "source_digest": "digest-1",
         }
     )
     b._build_env_vars = MagicMock(return_value={})
@@ -409,10 +420,7 @@ async def _blob_from_the_real_builder(auto_redeploy, of_the_worker=None, **argum
         admin_users=[],
         scaling=None,
     )
-    built = await b.build(**{**settings, **arguments})
-    blob = built.proxy_args["app_data"]
-    assert isinstance(blob, dict), f"app_data is {type(blob).__name__}, not a dict"
-    return blob
+    return await b.build(**{**settings, **arguments})
 
 
 @pytest.mark.asyncio

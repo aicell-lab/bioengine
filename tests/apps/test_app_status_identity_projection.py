@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -497,3 +498,82 @@ def test_public_app_status_omits_absent_fields_rather_than_nulling_them():
         "status": "NOT_RUNNING",
         "message": "gone",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "of_the_parts, field",
+    [
+        ([True], True),
+        ([False, True, False], True),
+        ([False, False], False),
+        ([None], None),  # Parts of an older worker do not say.
+        ([], None),
+    ],
+)
+async def test_everybody_sees_that_the_published_files_have_changed(
+    of_the_parts, field
+):
+    manager = make_manager()
+    handle = manager.ray_cluster.proxy_actor_handle
+    details = handle.get_serve_instance_details.remote.return_value
+    entry = details["applications"][APP_ID]["deployments"][ENTRY_DEPLOYMENT]
+    entry["replicas"] = [
+        {**entry["replicas"][0], "replica_id": f"r-{i}"}
+        for i in range(max(1, len(of_the_parts)))
+    ]
+    said = {
+        f"r-{i}": {
+            "version": "1.0.1",
+            **({} if changed is None else {"published_files_changed": changed}),
+        }
+        for i, changed in enumerate(of_the_parts)
+    }
+    # One that has ended since does not count.
+    said["r-gone"] = {"version": "1.0.1", "published_files_changed": True}
+    handle.get_replica_identities.remote.return_value = {ENTRY_DEPLOYMENT: said}
+
+    status = await status_for(manager, ANONYMOUS)
+    assert status["published_files_changed"] is field
+    assert ("runs from its own copy" in status["message"]) is (field is True)
+
+
+REFUSAL = (
+    "bioengine._app.replica_init.SourceChangedError: the published files of this version "
+    "are not those that the application was deployed with (helper.py)"
+)
+
+
+@pytest.mark.asyncio
+async def test_the_status_says_why_a_repair_was_refused():
+    """Then Ray Serve does not know the application, and nothing else says it."""
+    manager = make_manager()
+    manager._deploying_application_ids = {}
+    serve = manager.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote
+    serve.return_value = {"applications": {}}
+    app = manager._deployed_applications[APP_ID]
+    app["is_deployed"].clear()
+    app["built_app"] = SimpleNamespace(metadata={})
+    app["deployment_task"] = None
+    manager.app_claims = None
+
+    async def submit(*args):
+        # As it comes from Ray: the text of the error, without its class.
+        raise RuntimeError(REFUSAL.split(": ", 1)[1])
+
+    manager.app_builder = SimpleNamespace(submit=submit)
+    await manager._deploy_application(APP_ID)
+    status = await status_for(manager, ANONYMOUS)
+    assert "(helper.py)" in status["message"]
+    assert status["published_files_changed"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_part_that_was_refused_the_files_counts_as_a_change():
+    manager = make_manager()
+    serve = manager.ray_cluster.proxy_actor_handle.get_serve_instance_details.remote
+    app = serve.return_value["applications"][APP_ID]
+    app["status"] = "UNHEALTHY"
+    app["deployments"][ENTRY_DEPLOYMENT].update(status="UNHEALTHY", message=REFUSAL)
+    status = await status_for(manager, ANONYMOUS)
+    assert status["published_files_changed"] is True
