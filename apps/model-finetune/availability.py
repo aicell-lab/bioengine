@@ -97,11 +97,9 @@ _told: Dict[str, float] = {}
 async def check(
     runtime: Any,
     trainings: Callable[[], Dict[str, int]],
-    callers: Callable[[], int],
     states: Callable[[Any], Dict[str, int]] = replica_states,
 ) -> None:
-    """Returns when *runtime* can take a call; else TrainerUnavailable says which it is.
-    *callers* counts who is here for the GPU now, this one with them."""
+    """Returns when *runtime* answers; else TrainerUnavailable says busy or not there."""
 
     async def ask() -> Any:
         return await runtime.ping()
@@ -118,9 +116,18 @@ async def check(
             raise trainers.TrainerUnavailable(ABSENT) from cause
     finally:
         question.cancel()
+
+
+async def door(
+    place: Callable[[], int], trainings: Callable[[], Dict[str, int]]
+) -> None:
+    """Keeps the worker's last place at the door free while a training holds the card.
+    *place* is this caller's own, by order of arrival: 1 for the first. With the number of
+    all callers instead, ten that come in the same moment would all count ten and all be
+    refused."""
     now = time.monotonic()
     until = now + (0 if now - _told.get("at", -AGAIN_S) < AGAIN_S else SHORT_S)
-    while callers() > CROWD and trainings().get("running"):
+    while place() > CROWD and trainings().get("running"):
         if time.monotonic() >= until:
             _told["at"] = time.monotonic()
             raise trainers.TrainerUnavailable(busy_text(trainings()))

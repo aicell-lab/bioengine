@@ -537,16 +537,20 @@ async def _weights_from(app, url: str) -> bytes:
     return await app._get_verified(url, timeout=600.0)
 
 
-def _here_for_the_gpu(app) -> set:
-    """The callers that are here for the GPU, this one with them until its call ends.
-    Each call is a task of its own. Work that goes on after its call is not counted: it
-    takes no place at the worker's door."""
-    callers = vars(app).setdefault("_gpu_callers", set())
+async def _at_the_door(app) -> None:
+    """Counts this caller among those that are here for the GPU until its call ends, and
+    says "busy" to one too many. Each call is a task of its own. Work that goes on after
+    its call takes no place at the worker's door; its caller was asked before."""
+    if carry_on.is_carried():
+        return
+    callers = vars(app).setdefault("_gpu_callers", {})  # by order of arrival
     me = asyncio.current_task()
-    if not carry_on.is_carried():
-        callers.add(me)
-        me.add_done_callback(callers.discard)
-    return callers
+    if me not in callers:
+        callers[me] = True
+        me.add_done_callback(lambda task: callers.pop(task, None))
+    await availability.door(
+        lambda: list(callers).index(me) + 1, lambda: app._trainings_now()
+    )
 
 
 def _pool_lock(app, pool_artifact_id: str) -> asyncio.Lock:
@@ -1651,10 +1655,8 @@ class EntryApp:
             )
 
     async def _check_runtime_available(self, model_type: Optional[str] = None) -> None:
-        callers = _here_for_the_gpu(self)
-        await availability.check(
-            self._runtime_for(model_type), self._trainings_now, lambda: len(callers)
-        )
+        await availability.check(self._runtime_for(model_type), self._trainings_now)
+        await _at_the_door(self)
 
     def _trainings_now(self) -> Dict[str, int]:
         """The trainings of this instance that hold the card and that wait for it. One
@@ -6132,7 +6134,7 @@ class EntryApp:
             raise ValueError(
                 "contribute currently accepts cpsam (cellpose) sessions only."
             )
-        _here_for_the_gpu(self)
+        await _at_the_door(self)
         return await carry_on.carry_on(
             self,
             carry_on.key_of(
@@ -6692,7 +6694,7 @@ class EntryApp:
             rule=rule,
             mailboxes=mailboxes,
         )
-        _here_for_the_gpu(self)
+        await _at_the_door(self)
         return await carry_on.carry_on(
             self,
             await asyncio.to_thread(carry_on.key_of, "aggregate", asked),

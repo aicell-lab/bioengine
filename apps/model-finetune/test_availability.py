@@ -42,15 +42,16 @@ def short(monkeypatch):
     monkeypatch.setattr(availability, "_told", {})
 
 
-async def _ask(part, states=None, trainings=None, callers=1):
+async def _ask(part, states=None, trainings=None, place=1):
     async def none():
         return None
 
     await none()
     now = trainings if callable(trainings) else lambda: trainings or {}
-    count = callers if callable(callers) else lambda: callers
+    mine = place if callable(place) else lambda: place
     says = states if callable(states) else lambda r: states
-    return await availability.check(part, now, count, states=says)
+    await availability.check(part, now, states=says)
+    await availability.door(mine, now)
 
 
 def _said(*a, **k):
@@ -135,8 +136,8 @@ ONE = {"running": 1, "waiting": 2}
 
 
 def test_NINE_callers_wait_behind_a_training_and_the_tenth_is_told():
-    asyncio.run(_ask(_Part(), trainings=ONE, callers=9))
-    said = str(_said(_Part(), trainings=ONE, callers=10))
+    asyncio.run(_ask(_Part(), trainings=ONE, place=9))
+    said = str(_said(_Part(), trainings=ONE, place=10))
     assert "busy, not gone: 1 training running and 2 waiting" in said
     assert "Try again" in said
 
@@ -146,7 +147,7 @@ def test_after_one_was_told_the_next_hear_it_AT_ONCE(monkeypatch):
 
     def took():
         began = time.monotonic()
-        _said(_Part(), trainings=ONE, callers=10)
+        _said(_Part(), trainings=ONE, place=10)
         return time.monotonic() - began
 
     first, second = took(), took()
@@ -157,7 +158,7 @@ def test_after_one_was_told_the_next_hear_it_AT_ONCE(monkeypatch):
 
 
 def test_without_a_training_everybody_waits_for_the_quick_calls():
-    asyncio.run(_ask(_Part(), trainings={"running": 0, "waiting": 0}, callers=30))
+    asyncio.run(_ask(_Part(), trainings={"running": 0, "waiting": 0}, place=30))
 
 
 @pytest.mark.parametrize("what", ["a caller leaves", "the training ends"])
@@ -169,7 +170,7 @@ def test_a_SHORT_delay_refuses_nobody(what):
         _ask(
             _Part(),
             trainings=lambda: {"running": int(leaves or not over()), "waiting": 0},
-            callers=lambda: 9 if leaves and over() else 10,
+            place=lambda: 9 if leaves and over() else 10,
         )
     )
     assert over()
@@ -216,6 +217,73 @@ def test_the_entry_asks_for_its_calls_and_counts_its_callers(monkeypatch):
     assert not app._gpu_callers, "a call that has ended is not counted"
 
 
+@pytest.mark.parametrize("many, served", [(10, 9), (14, 9), (9, 9)])
+def test_callers_that_come_in_ONE_MOMENT_are_not_all_refused(monkeypatch, many, served):
+    """One script that sends ten images at once. When each counted all the others, each
+    was one too many, and nearly all were refused."""
+    cls, app = _entry()
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: _Part())
+    end = []
+    monkeypatch.setattr(cls, "_trainings_now", lambda self: {"running": int(not end)})
+
+    async def call():
+        await app._check_runtime_available("cpsam")
+        while not end:
+            await asyncio.sleep(0.01)
+
+    async def go():
+        jobs = [asyncio.create_task(call()) for _ in range(many)]
+        await asyncio.sleep(0.6)
+        end.append(1)
+        return await asyncio.gather(*jobs, return_exceptions=True)
+
+    said = asyncio.run(go())
+    assert [r is None for r in said] == [i < served for i in range(many)], "in order"
+
+
+def test_an_EARLY_caller_that_asks_again_keeps_its_turn(monkeypatch):
+    """One call may ask twice. Later callers must not make the first one too many."""
+    cls, app = _entry()
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: _Part())
+    monkeypatch.setattr(cls, "_trainings_now", lambda self: {"running": 1})
+
+    async def call(again):
+        await app._check_runtime_available("cpsam")
+        await asyncio.sleep(0.02)
+        if again:
+            began = time.monotonic()
+            await app._check_runtime_available("cpsam")
+            assert time.monotonic() - began < 0.1, "it stood in line with the last"
+        await asyncio.sleep(0.4)
+
+    async def go():
+        jobs = [asyncio.create_task(call(i == 0)) for i in range(12)]
+        return await asyncio.gather(*jobs, return_exceptions=True)
+
+    assert [r is None for r in asyncio.run(go())] == [True] * 9 + [False] * 3
+
+
+def test_the_entry_asks_whether_the_part_is_THERE(monkeypatch):
+    cls, app = _entry()
+    gone = _Part(error=OSError("it died"))
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: gone)
+    with pytest.raises(trainers.TrainerUnavailable, match="not available yet"):
+        asyncio.run(app._check_runtime_available("cpsam"))
+
+
+def test_a_carried_upload_is_not_asked_at_the_door_AGAIN(monkeypatch):
+    """Its caller was. Ten others may have come since."""
+    cls, app = _entry()
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: _Part())
+    monkeypatch.setattr(cls, "_trainings_now", lambda self: {"running": 1})
+
+    async def go():
+        app._gpu_callers = {i: True for i in range(12)}
+        await carry_on.carry_on(app, "k", lambda: app._check_runtime_available("cpsam"))
+
+    asyncio.run(go())
+
+
 def test_an_upload_without_its_caller_takes_no_place_at_the_door(monkeypatch):
     cls, app = _entry()
     monkeypatch.setattr(cls, "_runtime_for", lambda self, m: _Part())
@@ -232,7 +300,7 @@ def test_an_upload_without_its_caller_takes_no_place_at_the_door(monkeypatch):
         call.cancel()
         await asyncio.gather(call, return_exceptions=True)
         assert app._carry_on_tasks, "it goes on"
-        count = len(app._gpu_callers)
+        count = len(vars(app).get("_gpu_callers", ()))
         end.set()
         await asyncio.gather(*app._carry_on_tasks.values())
         return count
@@ -246,7 +314,7 @@ def test_a_caller_of_contribute_and_aggregate_is_counted():
     cls, _ = _entry()
     for name in ("contribute", "aggregate"):
         source = inspect.getsource(getattr(cls, name))
-        assert source.index("_here_for_the_gpu(self)") < source.index("carry_on(")
+        assert source.index("_at_the_door(self)") < source.index("carry_on(")
 
 
 def test_only_trainings_that_use_THIS_card_are_named(monkeypatch):
