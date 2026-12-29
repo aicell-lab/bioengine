@@ -3304,3 +3304,12 @@ def test_storage_comes_back_in_the_middle(ct_module, monkeypatch):
     d = run(t._done(k, "user-a"))
     assert len(d["_masks"]) == len(masks) == len(d["_images"])
     assert run(kept.list_pending()) == []
+
+
+def test_the_description_fits_the_hypha_server():
+    """A longer one registers no service: the app runs, but nobody can call it."""
+    import yaml
+    from pathlib import Path
+
+    m = yaml.safe_load((Path(core.__file__).parent / "manifest.yaml").read_text())
+    assert len(m["description"]) <= 1024
