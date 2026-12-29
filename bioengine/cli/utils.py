@@ -15,7 +15,6 @@ import os
 import re
 import sys
 from functools import wraps
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -198,37 +197,6 @@ def write_image(array: np.ndarray, path: str) -> None:
         raise
     except Exception as exc:
         raise click.ClickException(f"Failed to write image to '{path}': {exc}") from exc
-
-
-# ── Upload helper (for infer via HTTP path) ──────────────────────────────────
-
-
-async def upload_array(service, array: np.ndarray) -> str:
-    """
-    Upload a numpy array to BioEngine temporary S3 storage.
-
-    Returns the file_path string to pass to service.infer(inputs=...).
-    """
-    upload_info = await service.get_upload_url(file_type=".npy")
-    buf = BytesIO()
-    np.save(buf, array)
-
-    async with httpx.AsyncClient() as client:
-        resp = await client.put(upload_info["upload_url"], content=buf.getvalue())
-        resp.raise_for_status()
-
-    return upload_info["file_path"]
-
-
-# ── Download helper ───────────────────────────────────────────────────────────
-
-
-async def download_array(url: str) -> np.ndarray:
-    """Download a .npy file from a presigned S3 URL and return as numpy array."""
-    async with httpx.AsyncClient(follow_redirects=True) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-    return np.load(BytesIO(resp.content))
 
 
 # ── Output formatting ─────────────────────────────────────────────────────────

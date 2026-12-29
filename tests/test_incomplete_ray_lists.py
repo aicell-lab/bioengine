@@ -98,6 +98,7 @@ def _cluster(**slurm):
     cluster.cluster_status_history = OrderedDict()
     cluster.max_status_history_length = 10
     cluster.head_geo_location = {"country_name": "x"}
+    cluster.location_lookup = True
     cluster.slurm_workers = SimpleNamespace(
         get_job_status=AsyncMock(), check_scaling=AsyncMock(), **slurm
     )
