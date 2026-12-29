@@ -522,6 +522,7 @@ def test_a_time_lapse_that_is_too_long_is_told_its_size_and_what_to_do(ct_module
         "owner": "user-a",
         "frames": {"a": np.zeros((100, 1000, 1000), np.uint16)},
         "parts": {},
+        "dropped": {},
     }
     with pytest.raises(ValueError) as e:
         t._check_room("user-a", "film.tif", 900 * 2**20)
@@ -886,6 +887,7 @@ def test_layer_dataset_ids_must_have_the_apps_shape(ct_module):
         "owner": "user-b",
         "frames": {},
         "parts": {},
+        "dropped": {},
         "used": 0,
     }
     with pytest.raises(KeyError):
@@ -3851,12 +3853,17 @@ class _Link:
 
     def __init__(self, error=None):
         type(self).opened += 1
-        self.error, self.open = error, True
+        self.error, self.open, self.alive = error, True, error is None
 
     async def get_service(self, sid):
         if self.error:
             raise self.error
         return f"{sid} by {id(self)}"
+
+    async def echo(self, data):
+        if not self.alive:
+            raise ConnectionError("closed")
+        return data
 
     async def disconnect(self):
         type(self).closed += 1
@@ -3919,3 +3926,105 @@ def test_a_dead_connection_is_replaced_and_closed(ct_module, monkeypatch):
     assert run(t._svc("a/b")).startswith("a/b by")
     assert (Link.opened, Link.closed) == (2, 1) and not old.open and t._hypha.open
     assert t._store.b.s3 == "new"  # the storage does not hold on to the old one
+
+
+def test_calls_that_find_it_dead_together_open_one_connection(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+
+    async def four():
+        return await asyncio.gather(*[t._svc(f"a/{i}") for i in range(4)])
+
+    assert len(run(four())) == 4
+    assert (Link.opened, Link.closed) == (2, 1)
+
+
+def test_a_service_that_hangs_does_not_cost_the_others_their_connection(
+    ct_module, monkeypatch
+):
+    t, Link = _linked(ct_module, monkeypatch, asyncio.TimeoutError())
+    t._hypha.alive = True  # the server answers; only this service does not
+    with pytest.raises(asyncio.TimeoutError):
+        run(t._svc("somebody/runner"))
+    assert (Link.opened, Link.closed) == (1, 0)
+
+
+@pytest.mark.parametrize("again", [(3,), (3, 3), (2, 3)])
+def test_chunks_may_be_sent_again_also_the_last_one(ct_module, again):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    b = _tif(np.full((10, 60, 60), 7, np.uint16), metadata={"axes": "TYX"})
+    k = -(-len(b) // 4)
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        for q in (0, 1, 1, 2, 3) + again:
+            r = await t.add_file_chunk(
+                ds,
+                name="film.tif",
+                index=q,
+                total=4,
+                data=b[q * k : (q + 1) * k],
+                context=c,
+            )
+        return ds, r
+
+    ds, r = run(go())
+    assert r["n_frames"] == 10 and r["received"] == 4
+    t._check_whole(t._datasets[ds])  # start_tracking takes it
+
+
+def test_a_dropped_file_that_is_then_sent_whole_is_not_missing(ct_module):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        img = _tif(np.ones((40, 40), np.uint16))
+        await t.add_file_chunk(
+            ds, name="b.tif", index=0, total=2, data=img[:50], context=c
+        )
+        t._datasets[ds]["parts"]["b.tif"]["at"] -= ct_module.PARTS_IDLE_S + 1
+        t._drop_idle_parts()
+        await t.add_frames(ds, [{"name": "b.tif", "data": img}], context=c)
+        return t._datasets[ds]
+
+    t._check_whole(run(go()))
+
+
+def test_a_second_film_of_the_same_name_says_what_happened(ct_module):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+
+    async def go():
+        for name in ("one", "two"):
+            ds = (await t.create_dataset(name=name, context=c))["dataset_id"]
+            await t.add_file_chunk(
+                ds, name="film.tif", index=0, total=2, data=b"x", context=c
+            )
+        await t.add_file_chunk(
+            list(t._datasets)[0],
+            name="film.tif",
+            index=1,
+            total=2,
+            data=b"x",
+            context=c,
+        )
+
+    with pytest.raises(ValueError, match="newer upload of a file of this name began"):
+        run(go())
+
+
+def test_uploads_that_are_never_started_do_not_fill_the_disk(ct_module, monkeypatch):
+    t = ct_module.CellTracker()
+    img = _tif(np.ones((100, 100), np.uint16))  # 20 kB
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", 50_000)
+
+    async def upload(who):
+        c = _ctx(who)
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        return ds
+
+    first, second = run(upload("user-a")), run(upload("user-b"))
+    with pytest.raises(ValueError, match="holding too much data"):
+        run(upload("user-c"))
+    t._datasets[first]["used"] -= ct_module.UPLOAD_IDLE_S + 1
+    run(upload("user-c"))
+    assert first not in t._datasets and second in t._datasets

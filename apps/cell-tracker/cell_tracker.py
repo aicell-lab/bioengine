@@ -59,6 +59,7 @@ MEM_CACHE_JOBS = 2  # finished jobs cached in memory (least recently used droppe
 KEEP_JOBS_PER_USER = 20  # finished jobs kept in storage per user
 KEEP_DAYS = 14  # finished jobs older than this are deleted from storage
 HEARTBEAT_S = 30  # a running job refreshes its stored record this often
+UPLOAD_IDLE_S = 6 * 3600  # an upload that is not started for so long is dropped
 OUTAGE_S = 900  # a run waits so long for a server or a Model Runner that is away
 STALE_S = 180  # an unfinished job not refreshed for this long is resumed by any replica
 
@@ -164,7 +165,8 @@ class CellTracker:
         # so an upload during the slow load cannot take the same room.
         self._reserved = 0
         self._zip_lock = asyncio.Lock()  # one results zip is built at a time
-        self._svc_lock = asyncio.Lock()  # one reconnection at a time
+        self._svc_lock = asyncio.Lock()  # one frame asks for a new Model Runner handle
+        self._link_up = asyncio.Lock()  # one call replaces a dead connection
         self._runners: Dict[str, Any] = {}  # Model Runner id -> the newest handle
         self._link_lock = asyncio.Lock()  # one run links at a time (memory budget)
         here = Path(__file__).parent
@@ -269,24 +271,39 @@ class CellTracker:
         its place, for the job storage too, and the old one is closed."""
         import core
 
+        used = self._hypha
         try:
-            return await self._hypha.get_service(sid)
+            return await asyncio.wait_for(used.get_service(sid), 40)
         except Exception as e:
             if core.answered(e):
                 raise
-            from hypha_rpc import connect_to_server
+            async with self._link_up:  # whoever finds it dead first replaces it
+                if self._hypha is used:
+                    if await self._server_answers(used):
+                        raise  # only this service hangs; all runs share the connection
+                    await self._reconnect()
+            return await asyncio.wait_for(self._hypha.get_service(sid), 40)
 
-            _log("reconnecting to Hypha")
-            old, self._hypha = self._hypha, await connect_to_server(
-                {"server_url": SERVER_URL, "token": self._token}
-            )
-            if self._store is not None:
-                self._store.b.s3 = await self._s3()
-            try:
-                await old.disconnect()
-            except Exception as e:
-                _log(f"the old connection did not close: {type(e).__name__}")
-            return await self._hypha.get_service(sid)
+    @staticmethod
+    async def _server_answers(connection) -> bool:
+        try:
+            await asyncio.wait_for(connection.echo("cell-tracker"), 10)
+            return True
+        except Exception:
+            return False
+
+    async def _reconnect(self) -> None:
+        from hypha_rpc import connect_to_server
+
+        _log("reconnecting to Hypha")
+        new = await connect_to_server({"server_url": SERVER_URL, "token": self._token})
+        old, self._hypha = self._hypha, new
+        if self._store is not None:
+            self._store.b.s3 = await self._s3()
+        try:
+            await old.disconnect()
+        except Exception as e:
+            _log(f"the old connection did not close: {type(e).__name__}")
 
     async def _s3(self):
         return await bioengine.reconnecting_service(
@@ -382,7 +399,8 @@ class CellTracker:
             "name": str(name),
             "frames": {},
             "parts": {},
-            "dropped": set(),  # files that began to arrive and never came whole
+            "dropped": {},  # files that began to arrive and never came whole: why
+            "whole": {},  # files that arrived in chunks: their number of chunks
             "created": time.time(),
             "used": time.time(),
             "owner": uid,
@@ -432,15 +450,23 @@ class CellTracker:
         old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
         self._check_room(uid, name, len(data) - old)
         self._drop_idle_parts()
+        if index > 0 and ds["whole"].get(name) == total:
+            # its answer was lost and the chunk is sent again; the file is in place
+            return {
+                "received": total,
+                "total": total,
+                **self._dataset_summary(ds, 0),
+            }
         if index == 0:  # the file is sent (again) from its start
-            ds["dropped"].discard(name)
+            ds["dropped"].pop(name, None)
+            ds["whole"].pop(name, None)
             for d in self._datasets.values():  # a new try replaces one that broke off
                 if d is not ds and d["owner"] == uid and d["parts"].pop(name, None):
-                    d["dropped"].add(name)
+                    d["dropped"][name] = "a newer upload of a file of this name began"
         if name in ds["dropped"]:
             raise ValueError(
-                f"{name}: the upload of this file stood still for too long, and the part "
-                "that had arrived is gone. Upload the film again."
+                f"{name}: {ds['dropped'][name]}, so the part that had arrived is gone. "
+                "Upload the film again, one film at a time."
             )
         old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
         more = len(data) - old
@@ -478,6 +504,7 @@ class CellTracker:
             blob += part["chunks"].pop(i)
         blob = bytes(blob)
         added = self._add_file(ds, uid, name, blob)
+        ds["whole"][name] = total
         return {
             "received": total,
             "total": total,
@@ -487,7 +514,7 @@ class CellTracker:
     @staticmethod
     def _check_whole(ds) -> None:
         """A film with a hole in it must not be tracked as if it were whole."""
-        missing = sorted(set(ds["parts"]) | ds["dropped"])
+        missing = sorted(set(ds["parts"]) | set(ds["dropped"]))
         if missing:
             raise ValueError(
                 f"The film is not complete: {', '.join(missing[:3])}"
@@ -505,7 +532,7 @@ class CellTracker:
                 if now - p.get("at", now) > PARTS_IDLE_S
             ]:
                 d["parts"].pop(name)
-                d["dropped"].add(name)
+                d["dropped"][name] = "its upload stood still for too long"
 
     def _add_file(self, ds, uid: str, name: str, data: bytes) -> List[str]:
         import core
@@ -534,6 +561,8 @@ class CellTracker:
             for i, a in enumerate(arr if stack else [arr])
         }
         ds["frames"].update(new)
+        ds["parts"].pop(name, None)  # what had arrived of it in chunks is replaced
+        ds["dropped"].pop(name, None)
         return list(new)
 
     @staticmethod
@@ -921,8 +950,16 @@ class CellTracker:
         """Bytes that fit now, by DISK_BUDGET and by the disk itself."""
         return min(DISK_BUDGET - self._mem_total(), self._disk_left())
 
+    def _drop_forgotten(self) -> None:
+        """Uploads that nobody started for hours give their room back."""
+        now = time.time()
+        for k, d in list(self._datasets.items()):
+            if now - float(d.get("used") or now) > UPLOAD_IDLE_S:
+                self._datasets.pop(k)
+
     def _room_left(self) -> int:
         """Bytes that could be made free now, counting droppable cached jobs."""
+        self._drop_forgotten()
         cached = sum(
             int(self._jobs[k].get("mem_bytes") or 0) for k in self._droppable()
         )
@@ -930,6 +967,7 @@ class CellTracker:
 
     def _make_room(self, extra: int) -> bool:
         """Drop cached finished jobs until `extra` more bytes fit."""
+        self._drop_forgotten()
         for k in self._droppable():
             if extra <= self._fits():
                 break
@@ -944,8 +982,8 @@ class CellTracker:
         if ds is None or ds.get("owner") != uid:
             raise KeyError(
                 f"Unknown dataset_id {dataset_id!r}: it was never created, already "
-                f"started, or replaced by newer uploads of yours (at most "
-                f"{MAX_DATASETS_PER_USER} open at once)."
+                f"started, left alone for {UPLOAD_IDLE_S // 3600} hours, or replaced by "
+                f"newer uploads of yours (at most {MAX_DATASETS_PER_USER} open at once)."
             )
         ds["used"] = time.time()
         return ds
@@ -1164,9 +1202,7 @@ class CellTracker:
                 try:
                     async with self._svc_lock:
                         if self._runners.get(rid, mr) is mr:  # not renewed meanwhile
-                            self._runners[rid] = await asyncio.wait_for(
-                                self._svc(rid), 60
-                            )
+                            self._runners[rid] = await self._svc(rid)
                 except Exception as e:
                     _log(f"Model Runner is still away: {type(e).__name__}")
                 continue
