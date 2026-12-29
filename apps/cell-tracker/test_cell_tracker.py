@@ -3528,3 +3528,42 @@ def test_files_that_are_still_arriving_have_a_limit_of_their_own(
 
     with pytest.raises(ValueError, match="b.tif: .*too many large files at once"):
         run(go())
+
+
+# ------------------------------------------------------- the suggested link distance
+def _walk(step, area, n=6, frames=8, gap=120.0):
+    """Cells on a wide grid that move ``step`` px a frame."""
+    return [
+        {
+            "frame": t,
+            "centroid_y": gap * i,
+            "centroid_x": gap * k + step * t,
+            "area": area,
+        }
+        for t in range(frames)
+        for i in range(n)
+        for k in range(n)
+    ]
+
+
+@pytest.mark.parametrize(
+    "step,area,px",
+    [(2.0, 200, 25), (20.0, 200, 40), (1.0, 1200, 60), (0.0, 12, 10), (55, 90, 100)],
+    ids=["slow", "fast", "large cells", "never below 10", "never above 100"],
+)
+def test_the_suggestion_follows_step_and_size(step, area, px):
+    h = core.suggest_link_distance(_walk(step, area, gap=400.0))
+    assert h["px"] == px and h["step_95_px"] == step and h["steps"] == 7 * 36
+
+
+def test_no_suggestion_from_too_little():
+    assert core.suggest_link_distance([]) is None
+    assert core.suggest_link_distance(_walk(3, 200, n=2, frames=3)) is None
+    one = [c for c in _walk(3, 200, n=1, frames=30)]  # one cell: no second neighbour
+    assert core.suggest_link_distance(one)["steps"] == 29
+
+
+def test_crowded_cells_whose_steps_are_not_clear_do_not_count():
+    near = _walk(4.0, 60, gap=9.0)  # the second neighbour is not twice as far
+    h = core.suggest_link_distance(near)
+    assert h["steps"] == 7 * 6  # only those at the edge, which have none behind them

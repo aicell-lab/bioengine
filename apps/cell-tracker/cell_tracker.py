@@ -717,8 +717,10 @@ class CellTracker:
         """State of a job and its progress. ``state`` is queued, running, completed,
         failed or cancelled; the last three are final. ``error`` gives the reason of
         a failure, ``phase`` the current step, and ``frames_segmented`` and
-        ``frames_linked`` count towards ``n_frames``. The results are fetched with
-        the get_* methods, only when ``state`` is completed."""
+        ``frames_linked`` count towards ``n_frames``. A completed run can hold
+        ``suggested_link_distance``: ``px``, a max_link_distance read from how far the
+        cells moved and how large they are. Nothing uses it by itself. The results are
+        fetched with the get_* methods, only when ``state`` is completed."""
         uid = _caller(context)
         j = await self._own_job(job_id, uid)
         out = _public(j)
@@ -1348,6 +1350,9 @@ class CellTracker:
             for s in allseg
         ]
         stats = core.dataset_stats(cells, tracks, len(masks), branches)
+        hint = core.suggest_link_distance(cells)
+        if hint:  # a hint for the next run; it changes nothing in this one
+            j["suggested_link_distance"] = hint
         # intensity display range from the whole stack
         allpix = np.concatenate([np.asarray(im).ravel()[::97] for im in imgs])
         lo, hi = np.percentile(allpix, [0.5, 99.99])
