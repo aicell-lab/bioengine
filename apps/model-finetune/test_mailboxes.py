@@ -43,6 +43,9 @@ class _Boxes(q._Merging):
             raise FileNotFoundError(f"no index in {artifact}")
         return copy.deepcopy(found)
 
+    async def _next_free_community_version(self, am, pool_artifact_id, index):
+        return pool.next_community_version(index)
+
     async def _pool_service(self, pool_token):
         am, client = await super()._pool_service(pool_token)
         fetched = self.fetched
@@ -172,3 +175,35 @@ def test_an_entry_without_a_DIGEST_is_known_by_its_number():
     once = pool.collect_mailboxes(_box(), {LABS[0]: _box(bare), LABS[1]: _box(bare)})
     assert len(once["contributions"]) == 1
     assert pool.collect_mailboxes(once, {LABS[0]: _box(bare)}) == once
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", ["v1", "v2"])
+async def test_a_pool_with_a_HISTORY_that_shows_no_index_is_refused(last):
+    """A new index would start the pool again from round one, over all that was there."""
+    boxes = {b: _box(_entry(c)) for b, c in zip(LABS, "ab")}
+    stub = _Boxes(None, boxes)
+
+    async def free(am, pool_artifact_id, index):
+        return f"v{int(last[1:]) + 1}"
+
+    stub._next_free_community_version = free
+    with pytest.raises(RuntimeError, match=f"published version {last} but shows no"):
+        await q._merge(stub, rule="round_average", mailboxes=LABS[:2])
+    assert not stub.put and not stub.commits and not stub._runtime.averaged
+
+
+def test_one_NUMBER_for_two_different_weights_is_refused():
+    other = {**_entry("a"), "weights_sha256": "f" * 64}
+    boxes = {LABS[0]: _box(_entry("a")), LABS[1]: _box(other)}
+    with pytest.raises(ValueError, match="w/box-b.*'a' has other weights"):
+        pool.collect_mailboxes(_box(), boxes)
+
+
+@pytest.mark.asyncio
+async def test_the_same_WEIGHTS_twice_count_once_and_are_NAMED():
+    again = {**_entry("z"), "weights_sha256": _entry("a")["weights_sha256"]}
+    boxes = {LABS[0]: _box(_entry("a")), LABS[1]: _box(again)}
+    out = await q._merge(_Boxes(None, boxes), rule="round_average", mailboxes=LABS[:2])
+    assert out["admitted"] == ["a"]
+    assert out["same_weights_again"] == [{"contribution_id": "z", "mailbox": LABS[1]}]

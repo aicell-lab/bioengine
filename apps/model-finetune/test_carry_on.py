@@ -188,3 +188,15 @@ def test_every_wait_of_minutes_has_a_thread_of_its_own():
                 work,
                 passed,
             )
+
+
+def test_work_that_hangs_has_an_end(monkeypatch):
+    monkeypatch.setattr(carry_on, "LONGEST_S", 0.02)
+
+    async def go():
+        carry = _carrier()
+        with pytest.raises(asyncio.TimeoutError):
+            await carry("k", lambda: asyncio.sleep(60))
+        assert not carry.tasks()
+
+    asyncio.run(go())

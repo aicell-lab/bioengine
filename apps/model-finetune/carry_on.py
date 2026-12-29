@@ -76,8 +76,13 @@ async def carry_on(app: Any, key: str, work: Callable[[], Awaitable[Any]]) -> An
     return await asyncio.shield(task)
 
 
+#: No upload or merge takes this long. Without an end, work that hangs would be joined
+#: by every new call and never begin again.
+LONGEST_S = 12 * 3600.0
+
+
 async def _run(work: Callable[[], Awaitable[Any]]) -> Any:
-    return await work()
+    return await asyncio.wait_for(work(), LONGEST_S)
 
 
 def _over(tasks: Dict[str, asyncio.Task], key: str, task: asyncio.Task) -> None:

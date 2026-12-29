@@ -1645,14 +1645,21 @@ def where_is(path: str, pool_artifact_id: str) -> Tuple[str, str]:
 
 
 def collect_mailboxes(
-    index: Dict[str, Any], boxes: Dict[str, Dict[str, Any]]
+    index: Dict[str, Any],
+    boxes: Dict[str, Dict[str, Any]],
+    doubles: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """*index* with the contributions of the mailboxes, ``{artifact: its index}``. Their
     paths name the artifact. A contribution that is known already is left as it is, so
-    collecting twice changes nothing. A box of another model is refused."""
+    collecting twice changes nothing. A box of another model is refused, and so is a
+    number that stands for other weights than before: one of the two would be lost. New
+    numbers with weights that are known already count once and go into *doubles*."""
     if not boxes:
         return index
-    known = {c.get("contribution_id") for c in index.get("contributions", [])}
+    known = {
+        c.get("contribution_id"): c.get("weights_sha256")
+        for c in index.get("contributions", [])
+    }
     digests = {c.get("weights_sha256") for c in index.get("contributions", [])}
     new = []
     for artifact, box in boxes.items():
@@ -1666,9 +1673,19 @@ def collect_mailboxes(
             raise ValueError(f"mailbox '{artifact}': {e}") from None
         for entry in box.get("contributions", []):
             digest = entry.get("weights_sha256")
-            if entry.get("contribution_id") in known or (digest and digest in digests):
+            number = entry.get("contribution_id")
+            if number in known and digest and known[number] not in (None, digest):
+                raise ValueError(
+                    f"mailbox '{artifact}': contribution '{number}' has other weights "
+                    "than the one of this number that is known already"
+                )
+            if number in known:
                 continue
-            known.add(entry.get("contribution_id"))
+            if digest and digest in digests:
+                if doubles is not None:
+                    doubles.append({"contribution_id": number, "mailbox": artifact})
+                continue
+            known[number] = digest
             digests.add(digest)
             paths = {
                 key: f"{artifact}{IN_MAILBOX}{entry[key]}"

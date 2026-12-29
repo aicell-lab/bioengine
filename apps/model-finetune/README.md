@@ -954,8 +954,8 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
 
 A worker ends every call after ten minutes, and the weights are 1.2 GB. An upload by `contribute`
 and a merge by `aggregate` go on when their call has ended with a timeout. Call again with the same
-arguments: the call waits for the same work and does not start another. A redeploy of the app does
-end the work.
+arguments: the call waits for the same work and does not start another. Another contribution to the
+same pool waits until this one is through. A redeploy of the app does end the work.
 
 ### A mailbox for each contributor (`mailboxes`)
 
@@ -972,7 +972,8 @@ So give each contributor an artifact of its own, a mailbox:
 All contributors can send at the same time, and none needs the right to write the shared pool
 or the mailbox of another: reading the pool and writing the own mailbox is enough. The
 coordinator's token must be able to read all of them. `aggregate` names the mailboxes without
-a contribution yet in `empty_mailboxes`, and refuses if one cannot be read.
+a contribution yet in `empty_mailboxes`, those with weights that the pool has already in
+`same_weights_again`, and refuses if a mailbox cannot be read.
 
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 
