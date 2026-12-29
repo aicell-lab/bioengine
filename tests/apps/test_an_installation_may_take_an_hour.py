@@ -3,6 +3,7 @@
 Measured with a package server that needs 900 s: before, the app never got ready.
 """
 
+import asyncio
 import importlib
 import os
 import sys
@@ -220,22 +221,20 @@ WAITS = (
 )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "serve_status, waited, says",
-    [("DEPLOYING", 70, True), ("DEPLOYING", 50, False), ("RUNNING", 70, False)],
-)
-async def test_the_status_says_it_from_the_first_limit_on(serve_status, waited, says):
+def _waiting(**times):
     manager = failed_app._manager()
     manager.ray_cluster.runtime_env_setup_timeout_seconds = 3600
-    manager._deployed_applications[failed_app.APP_ID]["last_updated_at"] = (
-        time.time() - waited * 60
-    )
+    app = manager._deployed_applications[failed_app.APP_ID]
+    app.update({name: time.time() - minutes * 60 for name, minutes in times.items()})
     parts = {
         "Main": {"status": "UPDATING", "message": WAITS},
         "Proxy": {"status": "HEALTHY", "message": ""},
     }
     manager._get_deployment_status = AsyncMock(return_value=parts)
+    return manager, app
+
+
+async def _message(manager, serve_status="DEPLOYING"):
     status = await manager._get_app_status(
         application_id=failed_app.APP_ID,
         instance_details={
@@ -244,6 +243,43 @@ async def test_the_status_says_it_from_the_first_limit_on(serve_status, waited, 
         n_previous_replica=0,
         logs_tail=0,
     )
-    assert ("Main: not started after 70 min" in status["message"]) is says
-    assert ("the limit of 3600 s was reached" in status["message"]) is says
-    assert "Proxy" not in status["message"]
+    return status["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "serve_status, waited, says",
+    [("DEPLOYING", 70, True), ("DEPLOYING", 50, False), ("RUNNING", 70, False)],
+)
+async def test_the_status_says_it_from_the_first_limit_on(serve_status, waited, says):
+    manager, _ = _waiting(submitted_at=waited)
+    message = await _message(manager, serve_status)
+    assert ("Main: not started after 70 min" in message) is says
+    assert ("the limit of 3600 s was reached" in message) is says
+    assert "Proxy" not in message
+
+
+@pytest.mark.asyncio
+async def test_a_repair_after_days_starts_the_time_anew():
+    """The monitor deploys an app again that somebody deployed three days ago."""
+    manager, app = _waiting(last_updated_at=3 * 24 * 60, submitted_at=3 * 24 * 60)
+    app["built_app"] = SimpleNamespace(metadata={})
+    app["is_deployed"].set()
+    manager.app_claims = None
+    manager._is_left_to_another_worker = AsyncMock(return_value=False)
+    begun = asyncio.Event()
+
+    async def submit(*args):
+        begun.set()
+        await asyncio.Event().wait()
+
+    manager.app_builder = SimpleNamespace(submit=submit)
+    assert manager._fire_redeploy(failed_app.APP_ID, app, attempt=1, reason="a test")
+    try:
+        await asyncio.wait_for(begun.wait(), 10)
+        assert "not started after" not in await _message(manager)
+        app["submitted_at"] -= 70 * 60
+        assert "Main: not started after 70 min" in await _message(manager)
+    finally:
+        app["deployment_task"].cancel()
+        await asyncio.gather(app["deployment_task"], return_exceptions=True)

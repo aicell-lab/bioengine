@@ -1759,6 +1759,8 @@ class AppsManager:
                 await self.app_claims.claim(
                     application_id, "deploy", version, artifact_id
                 )
+            # Not last_updated_at: that is the last deploy_app, also after a repair.
+            self._deployed_applications[application_id]["submitted_at"] = time.time()
             await self.app_builder.submit(built_app, application_id)
             if repair:
                 # An application that was left alone runs with the tokens of this build now.
@@ -3205,9 +3207,10 @@ class AppsManager:
             return message
         return (f"{message} " if message else "") + (
             f"{', '.join(slow)}: not started after {round(waited / 60)} min. If the packages "
-            f"are still being installed, the limit of {limit} s was reached: Ray removes "
-            "them and starts from nothing, three times in all. The worker's option "
-            "--runtime-env-setup-timeout-seconds allows more time."
+            f"are still being installed, the limit of {limit} s was reached, unless the "
+            "application sets one of its own: Ray removes them and starts from nothing, "
+            "three times in all. The worker's option --runtime-env-setup-timeout-seconds "
+            "allows more time."
         )
 
     async def _get_app_status(
@@ -3313,7 +3316,7 @@ class AppsManager:
                 )
                 if status == "DEPLOYING":
                     now = time.time()
-                    waited = now - (application_info["last_updated_at"] or now)
+                    waited = now - (application_info.get("submitted_at") or now)
                     message = self._with_slow_installations(
                         message, deployments, waited, limit
                     )
