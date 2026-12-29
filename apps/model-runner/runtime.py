@@ -880,7 +880,7 @@ class _Watch:
         self._until = float("inf")
 
     def resting(self) -> bool:
-        return self._until == float("inf") and not self.reason
+        return self._until == float("inf")
 
     def _look_at_gpu(self, gpu: Callable[[], Optional[str]], every_s: float) -> None:
         """A program can wait for ever for a GPU that is broken, without an error."""
