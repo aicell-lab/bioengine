@@ -37,6 +37,7 @@ def builder(tmp_path, monkeypatch):
         pass
 
     monkeypatch.setattr(entry, "conda_cuda_version", lambda binary: None)
+    e._CONDA_BUILD_LEAVES_GB = 0  # whatever the machine of the test has
     e._mamba_clean, e.conda = no_cleaning, conda
     e.build = lambda: e._mamba_env_create("e", b"dependencies: []\n", e.vars, wf="onnx")
     return e
@@ -85,6 +86,14 @@ def test_the_packages_of_the_build_have_a_limit_too(builder):
     builder.conda('mkdir "$CONDA_PKGS_DIRS"; cd "$CONDA_PKGS_DIRS"; ' + _GROWS)
     with pytest.raises(entry.EnvBuildError, match="packages of more than 0.0390625 GB"):
         asyncio.run(asyncio.wait_for(builder.build(), 45))
+    assert not (builder._conda_envs_dir() / "e").exists()
+
+
+def test_a_build_ends_before_the_disk_is_full(builder):
+    builder._CONDA_BUILD_LEAVES_GB = 10**9
+    builder.conda("sleep 60")
+    with pytest.raises(entry.EnvBuildError, match="more room .* than this server has"):
+        asyncio.run(asyncio.wait_for(builder.build(), 30))
     assert not (builder._conda_envs_dir() / "e").exists()
 
 

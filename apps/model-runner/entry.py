@@ -1012,6 +1012,8 @@ class EntryDeployment:
     # Its packages lie in a folder of the build's own as well, on another disk mostly, so
     # that folder may take this many times the limit. It is gone after the build.
     _CONDA_BUILD_FACTOR = 2
+    # And a build ends when the disk of that folder has less than this left.
+    _CONDA_BUILD_LEAVES_GB = 10
     # Pause between two looks at the size of an environment that is being built. A look
     # itself takes a minute and more for a large one on a network disk, and what is
     # written meanwhile can go over the limit.
@@ -2880,6 +2882,10 @@ class EntryDeployment:
                     > most * self._CONDA_BUILD_FACTOR
                 ):
                     grown.append("build")
+                elif own and (
+                    shutil.disk_usage(own).free < self._CONDA_BUILD_LEAVES_GB * 1024**3
+                ):
+                    grown.append("disk")
 
         create = [conda_bin, "env", "create", "--yes", f"--name={env_name}"]
         ahead = await asyncio.to_thread(clock_ahead, building.parent)
@@ -2957,6 +2963,7 @@ class EntryDeployment:
                 "environment": f"is larger than {limit}",
                 "build": "needs packages of more than "
                 f"{self._conda_env_max_gb * self._CONDA_BUILD_FACTOR:g} GB for its build",
+                "disk": "needs more room for its build than this server has now",
             }[grown[0]]
             raise EnvBuildError(
                 f"The environment that the {wf!r} weights name {what}. The limit of "
