@@ -152,45 +152,71 @@ class _Function:
         global used
         if self.name == "cuMemGetInfo_v2":
             a[0]._obj.value, a[1]._obj.value = FREE << 20, 16384 << 20
+        if self.name == "nvmlDeviceGetMemoryInfo":
+            a[1][1] = max(0, OUTSIDE - used) << 20
+        if self.name == "cuCtxCreate_v2" and GIVES < 300:
+            return 2
         if self.name == "cuMemAlloc_v2":
+            if used + (a[1].value >> 20) > GIVES:
+                return 2
             used += a[1].value >> 20
             print("took", used, file=sys.stderr)
-            return 2 if used > GIVES else 0
         return SYNC if self.name == "cuCtxSynchronize" else 0
-class _Cuda:
+class _Library:
     def __getattr__(self, name): return _Function(name)
+def _open(name):
+    if "nvidia-ml" in name and OUTSIDE is None:
+        raise OSError(name)
+    return _Library()
 used = 0
-ctypes.CDLL = lambda name: _Cuda()
+ctypes.CDLL = _open
 """
 
 
-@pytest.mark.parametrize(
-    "free, gives, much, code, took",
-    [
-        (16000, 16000, True, 0, 11840),  # healthy: three quarters are taken
-        (16000, 5200, True, 3, 5696),  # it calls 16 GB free and gives 5
-        (16000, 5200, False, 0, 64),  # beside a model only a little is taken
-        (300, 300, True, 0, 64),  # somebody else has nearly all: no fault
-    ],
-)
-def test_the_probe_takes_what_the_gpu_calls_free(free, gives, much, code, took):
-    fake = f"FREE, GIVES, SYNC = {free}, {gives}, 0\n{_FAKE_CUDA}"
-    command = [sys.executable, "-c", fake + runtime._GPU_PROBE_SCRIPT]
+def _run_probe(much=True, free=16000, gives=16000, outside=16000, sync=0):
+    """The real script; free and outside: what the GPU and the driver call free."""
+    given = f"FREE, GIVES, OUTSIDE, SYNC = {free}, {gives}, {outside}, {sync}\n"
+    command = [sys.executable, "-c", given + _FAKE_CUDA + runtime._GPU_PROBE_SCRIPT]
     done = subprocess.run(
         command + ["much"] * much, capture_output=True, text=True, timeout=30
     )
-    assert done.returncode == code, done.stdout + done.stderr
-    assert done.stderr.split()[-1] == str(took)
+    took = [line.split()[-1] for line in done.stderr.splitlines()]
+    return done.returncode, int((took or [0])[-1]), done.stdout
+
+
+@pytest.mark.parametrize(
+    "gives, much, code, took",
+    [
+        (16000, True, 0, 11840),  # healthy: three quarters are taken
+        (5200, True, 3, 5184),  # it calls 16 GB free and gives 5
+        (5200, False, 0, 64),  # beside a model only a little is taken
+        (0, True, 3, 0),  # it cannot even be opened, although it is empty
+        (0, False, 3, 0),
+    ],
+)
+def test_the_probe_takes_what_the_gpu_calls_free(gives, much, code, took):
+    got = _run_probe(much, gives=gives)
+    assert got[:2] == (code, took), got
     if code:
-        assert "cuMemAlloc of 512 MiB, with 5120 MiB taken and 16000 MiB" in done.stdout
+        assert "CUDA error 2, although" in got[2]
+
+
+@pytest.mark.parametrize("much", [True, False])
+@pytest.mark.parametrize("free", [0, 40, 300, 700])
+def test_a_full_gpu_is_a_healthy_one(free, much):
+    """A model may fill its GPU, and the look comes beside it."""
+    code, _, said = _run_probe(much, free=free, gives=free, outside=free)
+    assert code in (0, 5), said
+
+
+def test_when_nobody_can_say_how_much_is_free_there_is_no_verdict():
+    assert _run_probe(gives=0, outside=None)[0] == 5
 
 
 def test_the_probe_waits_until_the_gpu_has_done_it():
     """Taking and writing only put work in the queue of the GPU."""
-    fake = f"FREE, GIVES, SYNC = 999, 999, 700\n{_FAKE_CUDA}"
-    command = [sys.executable, "-c", fake + runtime._GPU_PROBE_SCRIPT]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=30)
-    assert (done.returncode, done.stdout.split()[0]) == (3, "cuCtxSynchronize")
+    code, _, said = _run_probe(sync=700)
+    assert (code, said.split()[0]) == (3, "cuCtxSynchronize")
 
 
 @pytest.mark.parametrize("has_gpu", [True, False])
@@ -215,7 +241,39 @@ def test_a_load_is_watched_with_a_probe_that_takes_little(
     r._inference_child_env = lambda env: dict(os.environ)
     with pytest.raises(_Seen):
         r._spawn_warm(("k",), str(tmp_path / "rdf.yaml"), {})
-    assert (given["gpu"] and given["gpu"]()) == ({"much": False} if has_gpu else None)
+    assert bool(given["gpu"]) == has_gpu
+    if has_gpu:
+        assert given["gpu"]() == {"much": False}
+
+
+@pytest.mark.parametrize("said", ["broken", None])
+def test_a_broken_gpu_takes_the_replica_out_at_once(monkeypatch, said):
+    """The program may be stuck in the driver, and nothing after it ever runs."""
+    r = _replica()
+    monkeypatch.setattr(runtime, "_probe_gpu", lambda **how: said)
+    assert r._gpu_look()() == said
+    assert r._gpu_unusable == said
+    if said:
+        with pytest.raises(RuntimeError, match="fault of the server"):
+            r._raise_if_gpu_unusable("the program was killed")
+
+
+def test_the_test_of_a_model_is_watched_as_well(monkeypatch, tmp_path):
+    (tmp_path / "m").mkdir()
+    given = []
+    real = runtime._Watch
+
+    def watch(process, **how):
+        given.append(how["gpu"])
+        return real(process, **how)
+
+    monkeypatch.setattr(runtime, "_Watch", watch)
+    monkeypatch.setattr(runtime, "may_run", lambda *a: False)
+    monkeypatch.setattr(runtime, "_fetch_for", lambda *a: None)
+    look = lambda: None
+    with runtime._ModelProgram(str(tmp_path / "m" / "rdf.yaml"), look) as program:
+        assert program.run(["true"], dict(os.environ), []).returncode == 0
+    assert given == [look]
 
 
 # --- a program that waits for the GPU for ever --------------------------------

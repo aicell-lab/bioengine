@@ -1054,7 +1054,10 @@ class _ModelProgram:
     without being led to another file.
     """
 
-    def __init__(self, rdf_path: str):
+    def __init__(
+        self, rdf_path: str, gpu: Optional[Callable[[], Optional[str]]] = None
+    ):
+        self.gpu = gpu
         self.model_folder = Path(rdf_path).resolve().parent
         self.limited = may_run(self.model_folder.name)
         self.root = Path(tempfile.mkdtemp(prefix="mr-model-")).resolve()
@@ -1122,7 +1125,7 @@ class _ModelProgram:
                 stderr=err,
                 start_new_session=True,
             )
-            watch = _Watch(process)
+            watch = _Watch(process, gpu=self.gpu)
             try:
                 process.wait(timeout)
             finally:
@@ -1978,10 +1981,30 @@ try:
     c = ctypes.CDLL("libcuda.so.1")
 except OSError as e:
     print(f"libcuda.so.1 not loadable: {e}"); sys.exit(4)
-def ck(name, rc):
-    if rc:
-        print(f"{name} failed with CUDA error {rc}"); sys.exit(3)
 dev, ctx = ctypes.c_int(), ctypes.c_void_p()
+def free_by_the_driver():
+    # From outside, without opening the GPU. None when nobody can say.
+    try:
+        n, gpu = ctypes.CDLL("libnvidia-ml.so.1"), ctypes.c_void_p()
+        bus, memory = ctypes.create_string_buffer(64), (ctypes.c_uint64 * 3)()
+        if (c.cuDeviceGetPCIBusId(bus, 64, dev) or n.nvmlInit_v2()
+                or n.nvmlDeviceGetHandleByPciBusId_v2(bus, ctypes.byref(gpu))
+                or n.nvmlDeviceGetMemoryInfo(gpu, memory)):
+            return None
+        return memory[1] >> 20
+    except (OSError, AttributeError):
+        return None
+def ck(name, rc, mb=0):
+    if not rc:
+        return
+    said = f"{name} failed with CUDA error {rc}"
+    if rc == 2:
+        # Out of memory: a full GPU is a healthy one. Opening it takes some too.
+        free_now = free_by_the_driver()
+        if free_now is None or free_now < mb + 1024:
+            print(f"{said}, {free_now} MiB are free"); sys.exit(5)
+        said += f", although {free_now} MiB are free"
+    print(said); sys.exit(3)
 ck("cuInit", c.cuInit(0))
 ck("cuDeviceGet", c.cuDeviceGet(ctypes.byref(dev), 0))
 ck("cuCtxCreate", c.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev))
@@ -1989,8 +2012,8 @@ free, total = ctypes.c_size_t(), ctypes.c_size_t()
 ck("cuMemGetInfo", c.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total)))
 def take(mb):
     ptr = ctypes.c_uint64()
-    ck(f"cuMemAlloc of {mb} MiB, with {taken} MiB taken and {free.value >> 20} MiB "
-       "free at the start,", c.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(mb << 20)))
+    ck(f"cuMemAlloc of {mb} MiB after {taken} MiB",
+       c.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(mb << 20)), mb)
     ck("cuMemsetD8", c.cuMemsetD8_v2(ptr, ctypes.c_ubyte(1), ctypes.c_size_t(mb << 20)))
 taken = 0
 take(64)
@@ -2028,6 +2051,8 @@ def _probe_gpu(
 
     A replica is only ever taken out of service on a failure the driver reported, or
     when it gave no answer at all, and only when that was so ``attempts`` times.
+    "Out of memory" is such a failure only when the driver, asked from outside, says
+    that there is enough: a model may fill its GPU, and another program may as well.
     ``None`` also when the probe cannot tell (no driver).
 
     The process has the rights of a model's program. If a driver needs more than
@@ -2306,6 +2331,22 @@ class RuntimeDeployment:
                 "service; please submit the request again."
             )
 
+    def _gpu_look(self) -> Optional[Callable[[], Optional[str]]]:
+        """What asks after the GPU while a model's program runs, if there is one."""
+        if not getattr(self, "_bioengine_has_gpu", False):
+            return None
+
+        def look() -> Optional[str]:
+            reason = _probe_gpu(much=False)
+            if reason:
+                # At once, not when the program has ended: one that is stuck in the
+                # driver cannot be ended, and nothing after it would ever run.
+                self._gpu_unusable = reason
+                logger.error(f"❌ [gpu] Taking this replica out of service: {reason}")
+            return reason
+
+        return look
+
     def _raise_if_gpu_unusable(self, error_text: Optional[str] = None) -> None:
         """After a child failed: is it the GPU, and not the model?
 
@@ -2315,14 +2356,10 @@ class RuntimeDeployment:
         Called once the child is gone, so its own memory is free again. A model
         that is really too big leaves a GPU that passes the probe, and the
         caller raises its usual error. Blocking; every caller is in a thread.
-
-        A GPU that another process keeps completely full fails the probe like a
-        broken one. The app books its GPU in Ray as a whole, so that takes a
-        process outside Ray holding it through both attempts. The cost is one
-        replica replacement, and a new model could not have been loaded anyway.
         """
         if not getattr(self, "_bioengine_has_gpu", False):
             return
+        self._raise_if_condemned()  # found while the program ran
         if error_text is not None and not any(
             m in error_text.lower() for m in _GPU_SUSPECT_MARKERS
         ):
@@ -2628,7 +2665,7 @@ class RuntimeDeployment:
             mamba_env_vars = self._mamba_env_vars()
 
             solved_env_names = set()
-            program = _ModelProgram(rdf_path)
+            program = _ModelProgram(rdf_path, self._gpu_look())
             summary = program.own / "tests"
             conda_program = Path(shutil.which(conda_bin) or conda_bin)
             may_read = [conda_program.resolve().parent.parent]
@@ -2772,7 +2809,7 @@ class RuntimeDeployment:
             "    json.dump(summary.model_dump(mode='json'), f)\n"
         )
 
-        with _ModelProgram(rdf_path) as program:
+        with _ModelProgram(rdf_path, self._gpu_look()) as program:
             summary_path = str(program.own / "summary.json")
             logger.info(
                 f"🐍 [test] Spawning bioimageio subprocess for CUDA "
@@ -3043,7 +3080,7 @@ class RuntimeDeployment:
         )
         try:
             interpreter = self._interpreter(python_env)
-            with _ModelProgram(rdf_path) as program:
+            with _ModelProgram(rdf_path, self._gpu_look()) as program:
                 result = program.run(
                     [interpreter, "-c", _NO_NETWORK + script, rdf_path],
                     self._inference_child_env(python_env),
@@ -3154,14 +3191,7 @@ class RuntimeDeployment:
             "reader": reader,
             "tail": tail,
             "program": program,
-            "watch": _Watch(
-                proc,
-                gpu=(
-                    functools.partial(_probe_gpu, much=False)
-                    if getattr(self, "_bioengine_has_gpu", False)
-                    else None
-                ),
-            ),
+            "watch": _Watch(proc, gpu=self._gpu_look()),
         }
 
         ready = resp.readline(_MOST_TEXT)
