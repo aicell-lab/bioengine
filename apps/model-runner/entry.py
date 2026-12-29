@@ -6216,7 +6216,8 @@ class EntryDeployment:
           ndarray cannot be JSON-encoded at all. The service cannot detect the
           caller's transport, so it cannot choose this for you. That holds as well
           when the image was sent as an array and only this question comes over
-          plain HTTP: without the flag it is answered with an error 500.
+          plain HTTP: without the flag, a result of up to 4 MB is answered
+          with an error 500 (a larger one is links anyway).
 
         **A Model Runner deployed without a token** (``is_anonymous`` in
         ``get_status``) cannot give URLs. There a result over the limit
