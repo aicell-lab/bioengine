@@ -73,6 +73,15 @@ MODEL_SPECS: Dict[str, Dict[str, Any]] = {
 
 DEFAULT_MODEL = "passionate-bug"
 
+# Cellpose reads a grayscale image from the first channel. These two packages lost cells
+# on frames with a bright background when the other channels were empty, because they put
+# a border of 0 around the frame before they scale it. A package that clips after the
+# scaling has the repair. On three films (291 frames) one filled channel was then as good
+# as three copies (detection and links within 0.003, or better), and on 13 unstained image
+# sets better on average. Cellpose-SAM keeps the copies: its package has no repair, and
+# one channel cost it 0.013 of the links on a nuclei film.
+ONE_CHANNEL_IF_REPAIRED = ("famous-sheep", "passionate-bug")
+
 
 class UnsupportedModel(ValueError):
     """A zoo model whose inputs or outputs Cell Tracker cannot feed or read."""
@@ -243,6 +252,20 @@ def spec_from_rdf(model_id: str, rdf: Dict[str, Any]) -> Dict[str, Any]:
     return spec
 
 
+def clips_after_scaling(rdf: Any) -> bool:
+    """Whether a model's description clips the scaled image from below, which is the
+    repair that ONE_CHANNEL_IF_REPAIRED speaks of."""
+    try:
+        steps = rdf["inputs"][0].get("preprocessing") or []
+        names = [str(p.get("id") or p.get("name") or "") for p in steps]
+        for i, p in enumerate(steps):
+            if names[i] == "clip" and "scale_range" in names[:i]:
+                return (p.get("kwargs") or {}).get("min") is not None
+    except (KeyError, IndexError, TypeError, AttributeError):
+        pass
+    return False
+
+
 def _pair(v: Any) -> Tuple[int, int]:
     return (int(v[0]), int(v[1])) if isinstance(v, (list, tuple)) else (int(v), int(v))
 
@@ -280,6 +303,8 @@ def prepare_input(
     if (H, W) != (h, w):
         img = np.pad(img, ((0, H - h), (0, W - w)), mode="reflect")
     arr = np.repeat(img[None, None], spec["channels"], axis=1)  # (b, c, y, x)
+    if spec.get("gray") == "first":
+        arr[:, 1:] = 0
     axes = spec.get("axes")
     if axes and list(axes) != ["batch", "channel", "y", "x"]:
         have = ["batch", "channel", "y", "x"]

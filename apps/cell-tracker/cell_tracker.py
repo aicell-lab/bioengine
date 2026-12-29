@@ -1182,6 +1182,24 @@ class CellTracker:
             raise ValueError(f"Model {model_id!r}: {model_runner!r} returned no RDF.")
         return dict(core.spec_from_rdf(model_id, rdf), name=model_id)
 
+    async def _gray_way(self, mr, model_id: str, spec) -> Any:
+        """The spec with "gray": how the frames of this run are put into the channels.
+        Decided once, before the first frame, so that a film is never fed in two ways,
+        and kept in the run's record. "copies" when the description cannot be read:
+        that works with every version of the package."""
+        import core
+
+        if model_id not in core.ONE_CHANNEL_IF_REPAIRED:
+            return spec
+        way = "copies"
+        try:
+            rdf = await asyncio.wait_for(mr.get_model_rdf(model_id=model_id), 60)
+            if core.clips_after_scaling(rdf):
+                way = "first"
+        except Exception as e:
+            _log(f"{model_id}: description not read ({type(e).__name__}); copies")
+        return dict(spec or core.MODEL_SPECS[model_id], name=model_id, gray=way)
+
     async def _segment_frame(
         self, mr, model_id: str, image, spec=None, runner: Optional[str] = None
     ) -> Any:
@@ -1348,6 +1366,7 @@ class CellTracker:
                 # stored by a version before 1.5.1, resumed by this one
                 spec = await self._resolve_model(runner, j["model_id"])
                 j["model_spec"] = spec
+            spec = j["model_spec"] = await self._gray_way(mr, j["model_id"], spec)
             masks: List[Optional[Any]] = [None] * n
             sem = asyncio.Semaphore(SEG_CONCURRENCY)
 

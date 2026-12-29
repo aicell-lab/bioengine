@@ -2984,6 +2984,114 @@ def test_a_failed_run_stops_calling_the_model_runner(ct_module, monkeypatch):
     assert stopped_at_end == at_end - 1 > 0
 
 
+def _steps(*names, **clip):
+    return {
+        "inputs": [
+            {
+                "preprocessing": [
+                    {"id": n, "kwargs": clip if n == "clip" else {}} for n in names
+                ]
+            }
+        ]
+    }
+
+
+REPAIRED = _steps("ensure_dtype", "scale_range", "clip", "ensure_dtype", min=-1.0)
+UNREPAIRED = _steps("ensure_dtype", "scale_range", "ensure_dtype")
+
+
+def test_the_repair_of_a_package_is_read_from_its_steps():
+    assert core.clips_after_scaling(REPAIRED)
+    old = {"inputs": [{"preprocessing": [{"name": "scale_range"}]}]}
+    assert not core.clips_after_scaling(old)
+    old["inputs"][0]["preprocessing"].append({"name": "clip", "kwargs": {"min": -1}})
+    assert core.clips_after_scaling(old)  # format 0.4
+    for rdf in (
+        UNREPAIRED,
+        _steps("clip", "scale_range", min=0.0),  # before the scaling: no repair
+        _steps("scale_range", "clip", max=1.0),  # only from above: no repair
+        {"inputs": []},
+        {},
+        None,
+        "x",
+    ):
+        assert not core.clips_after_scaling(rdf), rdf
+
+
+@pytest.mark.parametrize(
+    "model, rdf, way",
+    [
+        ("passionate-bug", REPAIRED, "first"),
+        ("famous-sheep", REPAIRED, "first"),
+        ("passionate-bug", UNREPAIRED, "copies"),
+        ("passionate-bug", None, "copies"),  # the description cannot be read
+        ("idealistic-eagle", REPAIRED, None),  # Cellpose-SAM: always copies
+    ],
+)
+def test_one_filled_channel_only_for_a_repaired_package(
+    ct_module, monkeypatch, model, rdf, way
+):
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    sent, asked = [], []
+
+    class MR:
+        async def infer(self, model_id, inputs, return_download_url):
+            sent.append(next(iter(inputs.values())))
+            return "r1"
+
+        async def get_infer_status(self, **k):
+            out = sent[-1][:, :1].astype(np.float32)
+            return {"state": "completed", "completed_at": 1, "result": {"labels": out}}
+
+        async def get_model_rdf(self, model_id):
+            asked.append(model_id)
+            if rdf is None:
+                raise ConnectionError("away")
+            return rdf
+
+    async def svc(_):
+        return MR()
+
+    monkeypatch.setattr(ct_module, "SEG_CONCURRENCY", 1)
+    t = ct_module.CellTracker()
+    monkeypatch.setattr(t, "_svc", svc)
+    t._store = store.JobStore(SlowArrayBackend(), root="r")
+    jid = "job-dddddddddddd"
+    _stored_job(t, "user-a", jid, n=3, side=16, state="running")
+    ha = store.owner_hash("user-a")
+    frame = np.zeros((256, 256), np.uint16)
+    frame[20:40, 30:60] = 1
+    meta = run(t._store.get_meta(ha, jid))
+    meta.update(
+        model_id=model,
+        model_runner=ct_module.MODEL_RUNNER_ID,
+        model_spec=dict(core.MODEL_SPECS[model], name=model),
+        params={
+            "tracker": "lap",
+            "max_link_distance": 12.0,
+            "max_frame_gap": 2,
+            "allow_splitting": True,
+        },
+    )
+    run(t._store.put_meta(ha, meta))
+    run(t._store.put_inputs(ha, jid, [frame] * 3))
+
+    async def go():
+        await t._resume_stale()
+        await t._job_tasks[jid]
+
+    run(go())
+    j = t._jobs[jid]
+    assert j["state"] == "completed", j.get("error")
+    assert len(sent) == 3 and all(x.shape == (1, 3, 256, 256) for x in sent)
+    for x in sent:
+        assert np.array_equal(x[0, 0], frame)
+        for c in (1, 2):
+            assert np.array_equal(x[0, c], frame * (way != "first"))
+    assert j["model_spec"].get("gray") == way  # kept in the record of the run
+    assert asked == ([model] if way else [])  # asked once a run, not once a frame
+
+
 def test_a_run_stored_by_1_5_0_resumes_with_the_models_output_axes(
     ct_module, monkeypatch
 ):
