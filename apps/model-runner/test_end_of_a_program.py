@@ -8,10 +8,12 @@ import asyncio
 import logging
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
 
+import numpy as np
 import pytest
 
 import runtime
@@ -31,10 +33,14 @@ class pipeline:
         print("model given back", flush=True)
 atexit.register(lambda: print("last line", flush=True))
 if HOW == "load": time.sleep(600)
+if HOW == "slow load": time.sleep(1)
 say(status="ready")
 for line in sys.stdin:
     os.makedirs(json.loads(line).get("output_dir", "."), exist_ok=True)
     if HOW == "run": time.sleep(600)
+    if HOW == "slow run": time.sleep(1)
+    out = json.loads(line).get("output_dir")
+    if out: import numpy; numpy.save(out + "/pid.npy", os.getpid())
     say(status="ok" if HOW != "error" else "error", message="bad input")
 if HOW == "deaf": time.sleep(600)
 if HOW == "slow": time.sleep(1.5)
@@ -236,3 +242,97 @@ def test_the_log_does_not_call_a_kill_an_end_by_itself(spawn, caplog):
     with caplog.at_level(logging.INFO, "ray.serve"):
         r._evict_warm()
     assert "ended by force" in caplog.text and "by itself" not in caplog.text
+
+
+@pytest.fixture
+def requests(spawn, tmp_path, monkeypatch):
+    """Requests to the real ``predict_from_disk`` of one replica, and its programs."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    programs, popen = [], subprocess.Popen
+
+    class _Seen(popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            programs.append(self)
+
+    def start(how):
+        r, _ = spawn("listens")
+        r._evict_warm()
+        monkeypatch.setattr(runtime, "_WARM_CHILD_SCRIPT", _CHILD.format(how=how))
+        monkeypatch.setattr(subprocess, "Popen", _Seen)
+        r._gpu_lock, r._part = runtime.Turns(), None
+        r._get_memory_usage = lambda: (0, 0)
+
+        async def ask(number):
+            rdf = tmp_path / "models" / "a" / "rdf.yaml"
+            rdf.write_text("")
+            folder = r._inference_dir() / f"q{number}"
+            (folder / "input").mkdir(parents=True)
+            (folder / "input" / "x.npy").write_bytes(b"")
+            await r.predict_from_disk(f"q{number}", str(rdf))
+            return int(np.load(folder / "output" / "pid.npy"))
+
+        return r, ask, programs
+
+    return start
+
+
+async def _cancelled_after(call, ready):
+    task = asyncio.create_task(call)
+    while not ready():
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.parametrize("how", ["slow load", "slow run"])
+def test_after_a_cancelled_call_the_same_model_answers(requests, how):
+    r, ask, programs = requests(how)
+
+    async def run():
+        ready = lambda: r._warm and (  # noqa: E731
+            how == "slow load" or not r._warm["watch"].resting()
+        )
+        if how == "slow run":
+            await ask(0)
+        await _cancelled_after(ask(1), ready)
+        assert [p.poll() for p in programs] == [-9], "nothing is left on the GPU"
+        assert r._warm is None and r._gpu_lock.loaded is None
+        return await asyncio.wait_for(ask(2), 20)
+
+    assert asyncio.run(run()) == programs[1].pid and len(programs) == 2
+    assert programs[1].poll() is None
+    r._evict_warm()
+
+
+def test_a_call_cancelled_before_its_program_starts_leaves_none(requests, monkeypatch):
+    """The files of a model may be fetched first, and that takes a while."""
+    r, ask, programs = requests("listens")
+    fetching = []
+
+    def fetch(*args):
+        fetching.append(1)
+        time.sleep(0.6)
+
+    monkeypatch.setattr(runtime, "_fetch_for", fetch)
+
+    async def run():
+        await _cancelled_after(ask(1), lambda: fetching)
+        return await ask(2)
+
+    assert asyncio.run(run()) == programs[-1].pid
+    assert [p.poll() for p in programs[:-1]] == [-9] * (len(programs) - 1)
+    assert r._warm["proc"] is programs[-1]
+    r._evict_warm()
+
+
+def test_a_call_that_ends_well_leaves_its_program(requests):
+    r, ask, programs = requests("listens")
+
+    async def run():
+        return [await ask(1), await ask(2)]
+
+    assert asyncio.run(run()) == [programs[0].pid] * 2 and len(programs) == 1
+    r._evict_warm()

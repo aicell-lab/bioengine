@@ -3342,6 +3342,28 @@ class RuntimeDeployment:
             shutil.rmtree(given, ignore_errors=True)
             shutil.rmtree(made, ignore_errors=True)
 
+    async def _to_its_end(self, work: Callable[..., None], *args: object) -> None:
+        """``work`` with the program of a model, in a thread. When the call is
+        cancelled its program is ended, and the GPU is only given on when the thread
+        is through. It would otherwise read the answer to the next call, or start a
+        program that nobody knows of."""
+        thread = asyncio.ensure_future(asyncio.to_thread(work, *args))
+        try:
+            await asyncio.shield(thread)
+        except asyncio.CancelledError:
+            while not thread.done():
+                warm = self._warm
+                if warm is not None and warm["proc"].poll() is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(warm["proc"].pid, signal.SIGKILL)
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(0.05)
+            if not thread.cancelled() and thread.exception():
+                logger.info("🛑 [predict] The call was cancelled, its program ended")
+            if self._warm is None:
+                self._gpu_lock.loaded = None
+            raise
+
     def __del__(self) -> None:
         """Ray Serve calls this when it replaces the replica, after the last call.
         Without it the kernel would end the child together with the replica."""
@@ -3785,12 +3807,12 @@ class RuntimeDeployment:
                     "overrides": overrides or {},
                     "app_dir": str(Path(__file__).parent),
                 }
-                await asyncio.to_thread(
+                await self._to_its_end(
                     self._spawn_warm, key, rdf_path, load_params, python_env
                 )
                 self._gpu_lock.loaded = same_model
             try:
-                await asyncio.to_thread(
+                await self._to_its_end(
                     self._send_predict,
                     str(input_dir),
                     str(output_dir),
