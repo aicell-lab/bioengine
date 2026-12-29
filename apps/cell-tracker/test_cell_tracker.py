@@ -3313,3 +3313,92 @@ def test_the_description_fits_the_hypha_server():
 
     m = yaml.safe_load((Path(core.__file__).parent / "manifest.yaml").read_text())
     assert len(m["description"]) <= 1024
+
+
+# ------------------------------------------- the list of runs reads each record once
+def _counted(t):
+    fetched, get = [], t._store.b.get
+
+    async def counted(path):
+        fetched.append(path)
+        return await get(path)
+
+    t._store.b.get = counted
+    return fetched
+
+
+@pytest.mark.parametrize("state,second", [("completed", 0), ("running", 16)])
+def test_the_list_fetches_each_record_once(ct_module, state, second):
+    t, oh = _with_runs(ct_module, 16, state=state)
+    fetched, c = _counted(t), _ctx("user-a")
+    first = run(t.list_jobs(context=c))
+    assert len(first) == 16 and len(fetched) == 16  # was 32
+    assert run(t.list_jobs(context=c)) == first and len(fetched) == 16 + second
+
+
+def test_a_run_cancelled_here_that_completes_elsewhere_is_asked_about(ct_module):
+    t, oh = _with_runs(ct_module, 1, state="cancelled")
+    k, c = "job-000000000000", _ctx("user-a")
+    assert run(t.list_jobs(context=c))[0]["state"] == "cancelled"
+    other = store.JobStore(t._store.b, root=t._store.root)  # it still ran there
+    record = {**run(other.get_meta(oh, k)), "state": "completed"}
+    run(other.put_meta(oh, record))
+    assert run(t.list_jobs(context=c))[0]["state"] == "completed"
+    for i in range(1, 21):  # twenty newer ones
+        new = {"job_id": f"job-{i:012x}", "completed_at": time.time() + i}
+        run(other.put_meta(oh, {**record, **new}))
+    with pytest.raises(ValueError, match=k):
+        run(t._runs_that_go(oh, []))
+
+
+def test_the_kept_records_follow_the_storage(ct_module):
+    t, oh = _with_runs(ct_module, 3, state="running")
+    s, k = t._store, [f"job-{i:012x}" for i in range(4)]
+
+    def states():
+        return {m["job_id"]: m["state"] for m in run(s.list_metas(oh))}
+
+    assert set(states().values()) == {"running"}
+    other = store.JobStore(s.b, root=s.root)  # a second instance on the same storage
+    for i in (0, 3):
+        done = {"job_id": k[i], "owner_hash": oh, "state": "completed"}
+        run(other.put_meta(oh, done))
+    now = states()
+    assert (now[k[0]], now[k[3]], len(now)) == ("completed", "completed", 4)
+    run(other.delete_job(oh, k[0]))
+    assert k[0] not in states()
+    run(s.delete_job(oh, k[3]))
+    assert not s._completed.get((oh, k[3]))
+
+
+def test_a_list_during_a_write_does_not_keep_the_old_record(ct_module):
+    t, oh = _with_runs(ct_module, 1)
+    s, put = t._store, t._store.b.put
+
+    async def slow(path, data):
+        await s.list_metas(oh)  # reads and keeps the record of before
+        await put(path, data)
+
+    s.b.put = slow
+    m = {**run(s.get_meta(oh, "job-000000000000")), "dataset": "new"}
+    run(s.put_meta(oh, m))
+    assert run(s.list_metas(oh))[0]["dataset"] == "new"
+
+
+def test_kept_records_belong_to_their_user_and_are_not_handed_out(ct_module):
+    t, oh = _with_runs(ct_module, 1)
+    s, k, two = t._store, "job-000000000000", store.owner_hash("user-b")
+    run(s.put_meta(two, {"job_id": k, "state": "completed", "dataset": "of b"}))
+    assert run(s.list_metas(oh))[0]["dataset"] == "film 0"
+    got = run(s.list_metas(two))[0]
+    assert got["dataset"] == "of b"
+    got["dataset"] = "changed by the caller"
+    assert run(s.list_metas(two))[0]["dataset"] == "of b"
+
+
+def test_the_kept_records_are_bounded(ct_module, monkeypatch):
+    monkeypatch.setattr(store, "KEPT_RECORDS", 5)
+    t, oh = _with_runs(ct_module, 9)
+    for _ in range(2):
+        assert len(run(t._store.list_metas(oh))) == 9
+    assert len(t._store._completed) == 5

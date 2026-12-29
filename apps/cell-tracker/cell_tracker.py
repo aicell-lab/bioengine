@@ -743,9 +743,12 @@ class CellTracker:
                 | {"removed_by_next_run": False, "note": _NO_STORAGE}
                 for j in jobs.values()
             ]
-        for m in await self._store.list_metas(oh):
+        metas = await self._store.list_metas(oh)
+        for m in metas:
             jobs.setdefault(m["job_id"], m)
-        _, many = await self._store.to_drop(oh, KEEP_JOBS_PER_USER, KEEP_DAYS * 86400)
+        _, many = await self._store.to_drop(
+            oh, KEEP_JOBS_PER_USER, KEEP_DAYS * 86400, metas=metas
+        )
         goes = {m["job_id"] for m in many if m.get("state") == "completed"}
         return [
             {k: j.get(k) for k in keys} | {"removed_by_next_run": jid in goes}
