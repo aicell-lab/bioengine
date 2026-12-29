@@ -210,7 +210,9 @@ def test_a_complete_entry_still_hits(tmp_path: Path, monkeypatch) -> None:
     Without this, a gate that rejected everything would satisfy both miss tests below.
     """
     d = _write_entry(
-        tmp_path, WEIGHTS, {"model_type": "vit_b_lm", "bytes": len(WEIGHTS)}
+        tmp_path,
+        WEIGHTS,
+        {"model_type": "vit_b_lm", "bytes": len(WEIGHTS), "decoder_bytes": 0},
     )
     caller = _Caller()
 
@@ -232,7 +234,9 @@ def test_a_truncated_entry_with_well_formed_meta_is_a_miss(
     calls this committed. Only the recorded length says otherwise.
     """
     _write_entry(
-        tmp_path, WEIGHTS[:17], {"model_type": "vit_b_lm", "bytes": len(WEIGHTS)}
+        tmp_path,
+        WEIGHTS[:17],
+        {"model_type": "vit_b_lm", "bytes": len(WEIGHTS), "decoder_bytes": 0},
     )
 
     with pytest.raises(_FellThrough):
@@ -283,7 +287,11 @@ def test_the_writer_records_the_length_the_gate_checks(
         "model_type": "vit_b_lm",
     }
     on_disk = json.loads((_cache_dir(tmp_path) / "kwargs.json").read_text())
-    assert on_disk == {"model_type": "vit_b_lm", "bytes": len(WEIGHTS)}
+    assert on_disk == {
+        "model_type": "vit_b_lm",
+        "bytes": len(WEIGHTS),
+        "decoder_bytes": 0,
+    }
 
     reader = _Caller()
     assert _fetch(reader, tmp_path, monkeypatch) == first
@@ -299,7 +307,7 @@ def test_the_pre_fix_gate_accepts_both_bad_entries(tmp_path: Path, monkeypatch) 
     gone, this fails loudly instead of silently vacuously passing.
     """
     src = textwrap.dedent(inspect.getsource(_entry_class()._fetch_model_package))
-    marker = 'if meta.pop("bytes", None) == weights_path.stat().st_size:'
+    marker = "if whole:"
     assert src.count(marker) == 1, (
         "the length check this control mutates away is no longer in "
         "_fetch_model_package; the two miss tests above may be passing for another "
@@ -317,7 +325,11 @@ def test_the_pre_fix_gate_accepts_both_bad_entries(tmp_path: Path, monkeypatch) 
 
     short = tmp_path / "short"
     short.mkdir()
-    _write_entry(short, WEIGHTS[:17], {"model_type": "vit_b_lm", "bytes": len(WEIGHTS)})
+    _write_entry(
+        short,
+        WEIGHTS[:17],
+        {"model_type": "vit_b_lm", "bytes": len(WEIGHTS), "decoder_bytes": 0},
+    )
     caller = _Caller()
     assert _fetch(caller, short, monkeypatch, fetch=pre_fix)["model_type"] == "vit_b_lm"
     assert not caller.downloaded, "the pre-fix gate was expected to hit, not download"
@@ -330,3 +342,75 @@ def test_the_pre_fix_gate_accepts_both_bad_entries(tmp_path: Path, monkeypatch) 
         _fetch(caller, legacy, monkeypatch, fetch=pre_fix)["model_type"] == "vit_b_lm"
     )
     assert not caller.downloaded, "the pre-fix gate was expected to hit, not download"
+
+
+# A PUBLISHED GENERALIST: the decoder is an attachment, the model type names the size.
+
+PUBLISHED = {
+    "attachments": [{"source": "vit_t_decoder.pt"}, {"source": "notes.txt"}],
+    "weights": {
+        "pytorch_state_dict": {
+            "source": "vit_t.pt",
+            "architecture": {"kwargs": {"model_type": "vit_t"}},
+        }
+    },
+}
+
+
+class _Published(_Caller):
+    """Each file of the package has its own bytes."""
+
+    def __init__(self, rdf=PUBLISHED):
+        super().__init__(rdf=rdf)
+        self.fetched = []
+
+    async def _get_verified(self, url, timeout=None):
+        self.fetched.append(url.rsplit("/", 1)[-1])
+        return {"vit_t.pt": b"the encoder", "vit_t_decoder.pt": b"decoder"}[
+            self.fetched[-1]
+        ]
+
+
+def test_a_published_generalist_comes_WITH_its_decoder(tmp_path, monkeypatch):
+    caller = _Published()
+    first = _fetch(caller, tmp_path, monkeypatch)
+    assert first["model_type"] == "vit_t_lm", "a type the app serves"
+    assert caller.fetched == ["vit_t.pt", "vit_t_decoder.pt"]
+    weights = Path(first["weights_path"])
+    assert weights.read_bytes() == b"the encoder"
+    assert weights.with_name("decoder.pt").read_bytes() == b"decoder"
+
+    again = _Published()
+    assert _fetch(again, tmp_path, monkeypatch) == first
+    assert again.fetched == []
+
+
+@pytest.mark.parametrize("left", [None, b"dec"])
+def test_a_missing_or_cut_decoder_is_a_miss(tmp_path, monkeypatch, left):
+    first = _fetch(_Published(), tmp_path, monkeypatch)
+    decoder = Path(first["weights_path"]).with_name("decoder.pt")
+    decoder.unlink() if left is None else decoder.write_bytes(left)
+    again = _Published()
+    assert _fetch(again, tmp_path, monkeypatch) == first
+    assert decoder.read_bytes() == b"decoder"
+
+
+def test_an_entry_from_before_the_decoder_was_fetched_is_a_miss(tmp_path, monkeypatch):
+    """Such entries lie in the cache of every site that was asked for these models."""
+    _write_entry(tmp_path, b"the encoder", {"model_type": "vit_t", "bytes": 11})
+    out = _fetch(_Published(), tmp_path, monkeypatch)
+    assert out["model_type"] == "vit_t_lm"
+    assert Path(out["weights_path"]).with_name("decoder.pt").exists()
+
+
+def test_a_decoder_of_an_earlier_package_does_not_stay(tmp_path, monkeypatch):
+    first = _fetch(_Published(), tmp_path, monkeypatch)
+    decoder = Path(first["weights_path"]).with_name("decoder.pt")
+    (decoder.parent / "kwargs.json").unlink()
+    _fetch(_Published({**PUBLISHED, "attachments": None}), tmp_path, monkeypatch)
+    assert not decoder.exists()
+
+
+def test_the_type_of_a_package_without_an_attachment_is_kept(tmp_path, monkeypatch):
+    out = _fetch(_Published({**PUBLISHED, "attachments": []}), tmp_path, monkeypatch)
+    assert out["model_type"] == "vit_t"

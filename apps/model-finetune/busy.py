@@ -31,7 +31,7 @@ Two things this must not rely on, both measured on a live worker
 import asyncio
 import logging
 import time
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 
 class BusyLog:
@@ -88,3 +88,47 @@ class BusyLog:
                 self._logger.info(
                     f"BUSY {name} released after {now - self._since.pop(name):.0f}s"
                 )
+
+
+class StayAwake:
+    """Keep Ray Serve from switching a replica off while it has work of its own.
+
+    Serve counts open requests. A training run that waits for its turn and an export
+    that is being built are tasks of the replica: their caller got an answer at once and
+    may never ask again. After ``downscale_delay_s`` (ten minutes) without a request the
+    replica was stopped and the waiting run was gone, with no word in its record. So
+    while ``working()`` is true the replica calls itself, for a moment, well within
+    that time. The calls are short because a redeploy waits for open requests to end.
+
+    ``handle`` gives the replica's own deployment handle; its deployment has a method
+    ``stay_awake(seconds)``.
+    """
+
+    #: Serve looks at the mean of the last ten seconds (``look_back_period_s``).
+    CALL_S = 15.0
+
+    def __init__(
+        self,
+        working: Callable[[], bool],
+        handle: Callable[[], Any],
+        interval: float = 120.0,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
+        self._working = working
+        self._handle = handle
+        self._interval = interval
+        self._logger = logger or logging.getLogger("ray.serve")
+        self._task: Optional[asyncio.Task] = None
+
+    def start(self) -> None:
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+
+    async def _run(self) -> None:
+        while True:
+            await asyncio.sleep(self._interval)
+            try:
+                if self._working():
+                    await self._handle().stay_awake.remote(self.CALL_S)
+            except Exception as e:
+                self._logger.warning(f"The call that keeps the app awake failed: {e}")

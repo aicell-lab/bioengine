@@ -54,6 +54,15 @@ from model_cache.cache import (
     public_addresses,
     unknown_model_error,
 )
+from parts import (
+    ASK_AGAIN_S,
+    ELSEWHERE,
+    LIMIT_S,
+    At,
+    Board,
+    Calls,
+    identity,
+)
 from runtime import (
     CONDA_IMPLEMENTATIONS,
     LONGEST_RUN_S,
@@ -1046,6 +1055,9 @@ class EntryDeployment:
     #:     encoded ~262,467 bytes -> returns in 0.04 s
     #:     encoded ~263,486 bytes -> never returns (>60 s)
     #:     the same bytes over HTTP            -> 0.09 s
+    #:
+    #: Above it an answer goes in several messages. That the caller never got it was
+    #: probably his client, hypha_rpc 0.1.12: 0.20.47 and newer take 16 MB (2026-12-28).
     _RPC_WHOLE_MESSAGE_MAX_BYTES = 1024 * 256 + 1024  # CHUNK_SIZE + 1024 = 263,168
 
     #: Headroom for the two framings ``_encoded_progress_size`` cannot see.
@@ -1068,6 +1080,14 @@ class EntryDeployment:
     #: fails if it is moved out of it.
     _RPC_OUTER_FRAME_MARGIN_BYTES = 512
 
+    #: A result up to this size is in the answer itself when the image came as an
+    #: array, and not a link. hypha-rpc 0.20.47 and newer take an answer in several
+    #: messages (measured 2026-12-28 through the public server: 4 MB in 0.5 s, against
+    #: 0.9 s for a link and its file). JSON over HTTP can neither send an array nor
+    #: receive one, so its callers send an address or a path. (HTTP with msgpack can
+    #: do both.)
+    _DIRECT_RESULT_MAX_BYTES = 4 * 1024 * 1024
+
     # How long a presigned result URL lives. MEASURED 2026-12-01 against
     # ``public/s3-storage``: ``get_file(file_path=..., use_proxy=True)`` returns a
     # SigV4 link with ``X-Amz-Expires=3600``. It is NOT a default this app can
@@ -1086,6 +1106,10 @@ class EntryDeployment:
     # to ``output/<key>.npy``, and records state timestamps in
     # ``state.json``. Kept in sync with ``RuntimeDeployment._INFERENCE_DIR_NAME``.
     _INFERENCE_DIR_NAME = ".model-runner-inference"
+    # Kept in sync with ``RuntimeDeployment._PARTS_DIR_NAME``.
+    _PARTS_DIR_NAME = ".model-runner-parts"
+    # Set in ``_async_init``. Without it Ray Serve chooses the replica.
+    _board: Optional[Board] = None
 
     # What this runner has LEARNED it cannot serve: one record per model,
     # written the first time an ``infer`` run fails on a missing dependency in
@@ -1286,6 +1310,8 @@ class EntryDeployment:
         # are adopted into this replica's registry rather than reaped.
         self._inference_dir = Path(os.environ["HOME"]) / self._INFERENCE_DIR_NAME
         self._inference_dir.mkdir(parents=True, exist_ok=True)
+        self._board = Board(Path(os.environ["HOME"]) / self._PARTS_DIR_NAME)
+        self._calls = Calls()
         self._unservable_path = Path(os.environ["HOME"]) / self._UNSERVABLE_FILE_NAME
         await asyncio.to_thread(self._recover_infer_jobs)
 
@@ -1945,6 +1971,9 @@ class EntryDeployment:
             # never got a live execution stamp; fall back to its GPU-queue
             # entry mark so a terminal stage still reports a start.
             run_start = run_entry_ts
+        run_position = self._run_queue_position(job)
+        waits = job["state"] == "running" and run_start is None
+        waiting = {"others_first_max_s": LIMIT_S} if waits else {}
         return {
             "model_download": {
                 "start": download_ts,
@@ -1958,7 +1987,8 @@ class EntryDeployment:
             "run": {
                 "start": run_start,
                 "end": done_ts,
-                "queue_position": self._run_queue_position(job),
+                "queue_position": run_position,
+                **waiting,
             },
         }
 
@@ -2042,6 +2072,8 @@ class EntryDeployment:
             "job_id": request_id,
             "model_id": model_id,
             "return_download_url": return_download_url,
+            # The image came as an array, so the caller can take one too.
+            "sent_as_array": False,
             # Step timestamps that surface in the progress dict.
             # ``env_setup`` is never populated for infer (no per-model
             # env prebuild on the infer path) but is kept in the schema
@@ -2067,6 +2099,9 @@ class EntryDeployment:
             # poll on THIS replica has read the outputs into ``result``.
             # Not persisted — a fresh replica re-reads them off disk.
             "_result_materialized": False,
+            # A result of some MB is read again for each poll, not kept in memory:
+            # jobs live for an hour.
+            "_result_on_disk": False,
             # NOT underscore-prefixed, deliberately: ``_write_infer_job_file`` strips
             # every key starting with ``_``, and these two must SURVIVE a replica
             # replacement. The underscore marks per-replica state (``_task``,
@@ -2337,11 +2372,13 @@ class EntryDeployment:
         # a position-0 (executing) job with no start. Lazy-stamp it the first
         # time it's observed at the front of the GPU queue — mirrors the test
         # path (``_job_progress``) so a running job always carries a start and
-        # a queued one (position > 0) never does.
+        # a queued one (position > 0) never does. Not while a replica has it and says
+        # that it has not started: the GPU may wait for the caller of its loaded model.
         if (
             job["run_started_ts"] is None
             and job["state"] == "running"
             and self._run_queue_position(job) == 0
+            and self._runtime_phase(job["job_id"]) != "received"
         ):
             job["run_started_ts"] = time.time()
 
@@ -3310,6 +3347,12 @@ class EntryDeployment:
         ``queue["waiting_to_route"]`` counts jobs dispatched to the inference
         runtime that no replica has taken yet — work that no metric counted,
         while each job reported ``running`` regardless.
+
+        ``gpus`` names for each GPU the loaded ``model`` (``None``: none) and the number
+        of ``calls`` given to it. A GPU holds one model, and to load another one takes
+        10 to 30 s and more. A call goes to the GPU that has its model. Calls for the
+        loaded model go before a waiting call for another one, but not for longer than
+        ``others_first_max_s`` seconds after that call has come.
         """
         return {
             "workspace": self.hypha_client.config.workspace,
@@ -3318,6 +3361,8 @@ class EntryDeployment:
             "test_reports_writable": self._test_reports_writable,
             "queue": self._queue_snapshot(),
             "limits": self._limits_in_force(),
+            "gpus": await self._loaded_models(),
+            "others_first_max_s": LIMIT_S,
         }
 
     @staticmethod
@@ -4283,7 +4328,7 @@ class EntryDeployment:
                         )
 
                     self._update_test_job(job, state="running")
-                    test_report = await self.runtime.test(
+                    test_report = await self._test_on_a_part(
                         rdf_path=package.source,
                         custom_environment=custom_environment,
                         python_env=_python_env_for(model_id),
@@ -4309,7 +4354,7 @@ class EntryDeployment:
                                 "published verdict to zero — re-running once "
                                 "before publishing."
                             )
-                            test_report = await self.runtime.test(
+                            test_report = await self._test_on_a_part(
                                 rdf_path=package.source,
                                 custom_environment=custom_environment,
                                 python_env=_python_env_for(model_id),
@@ -4887,8 +4932,10 @@ class EntryDeployment:
             }
 
         ``queue_position`` inside a stage is non-None only while the job is
-        in that stage: 0 = executing, N = N jobs ahead (up to 2 GPU jobs
-        may run at once, so ``run`` can drop 2→0).
+        in that stage: 0 = executing or next, N = N jobs ahead (up to 2 GPU jobs
+        may run at once, so ``run`` can drop 2→0). It counts by arrival. While a
+        job waits for the GPU, ``run`` has ``others_first_max_s`` too: for so many
+        seconds at most, later calls for the loaded model go first.
 
         Runs are held for 24 hours after completion, then dropped. The
         registry is per-Entry replica and in-memory — a run started on
@@ -5435,7 +5482,7 @@ class EntryDeployment:
             False,
             description="If True, each array in the output is saved to a .npy file in S3 and the output value is a presigned download URL (str) instead of the raw np.ndarray. The URL is valid for 1 hour and is RE-SIGNED automatically if you poll after it expires, so a long-lived poll loop keeps working. "
             "RECOMMENDED FOR HTTP CALLERS: a raw ndarray cannot be JSON-encoded, so over the HTTP route an inline array result fails to encode; this flag is the documented way to get a result you can fetch. The service cannot tell an HTTP caller from an RPC one, so it cannot do this for you. "
-            "Leaving it False returns small arrays inline, unchanged. A result that would not fit in ONE RPC message is returned as URLs regardless of this flag, because an inline result that large does not come back over the RPC transport at all. The limit is hypha_rpc's: a message is sent whole only up to CHUNK_SIZE + 1024 = 263,168 bytes, and the encoded result has to fit inside that along with the message frame. "
+            "Left False, a result of up to 4 MB comes back as arrays when the image was sent as an array, and a larger one as URLs. When the image was sent as an address or a file path, the limit is one RPC message, about 260 kB. "
             "A Model Runner deployed without a token (`is_anonymous` in get_status) cannot give URLs: there True is refused, and a result over the limit makes the request `failed`.",
         ),
     ) -> str:
@@ -5462,14 +5509,14 @@ class EntryDeployment:
         A request is kept for 1 hour after completion, also across a restart of
         the service.
 
-        **How array outputs come back depends on their size.** A result that
-        fits in ONE RPC message is returned INLINE as ``{output_key: np.ndarray}``.
-        That is about one 256x256 float32 plane. A larger one is returned as
-        ``{output_key: presigned download URL}``, because an inline result that
-        large does not come back over the RPC transport at all. The size is the
-        result's real msgpack encoding, measured against
-        hypha_rpc's whole-message limit of 263,168 bytes less the frame the
-        transport wraps around it.
+        **How array outputs come back depends on their size,** and on how the image
+        came. When it was sent as an array, a result of up to 4 MB comes back as
+        ``{output_key: np.ndarray}``, and a larger one as ``{output_key: presigned
+        download URL}``. When it was sent as an address or a file path, the limit is
+        one RPC message, about 260 kB, because a caller over plain HTTP cannot be
+        given an array. So whoever sends an array and asks for the result over plain
+        HTTP has to pass ``return_download_url=True``. A client older than hypha-rpc 0.20.47 may wait for ever for an
+        answer above 260 kB: update it, or pass ``return_download_url=True``.
 
         ``return_download_url=True`` returns URLs at ANY size, and is the
         documented path for an HTTP caller: over HTTP an inline ndarray cannot
@@ -5497,10 +5544,13 @@ class EntryDeployment:
         if return_download_url and self._is_anonymous:
             raise ValueError(
                 "return_download_url=True needs a Model Runner that was deployed with "
-                "a token, and this one was not. Leave it out: a result of up to about "
-                "260 kB comes back directly."
+                "a token, and this one was not. Leave it out: a result of up to 4 MB "
+                "comes back directly when the image is sent as an array."
             )
         logger.info(f"🤖 Queuing inference for model '{model_id}'...")
+
+        sent = inputs.values() if isinstance(inputs, dict) else [inputs]
+        sent_as_array = any(isinstance(one, np.ndarray) for one in sent)
 
         # Resolve any URL or temporary file path strings to numpy
         # arrays BEFORE handing off — matches the user's spec ("save
@@ -5611,6 +5661,7 @@ class EntryDeployment:
         job = self._new_infer_job(
             model_id=model_id, return_download_url=bool(return_download_url)
         )
+        job["sent_as_array"] = sent_as_array
         # Attach BEFORE the first persist, so a replica replaced between here and
         # the caller's first poll still serves the fact that nothing was checked.
         if checks_skipped:
@@ -5701,12 +5752,21 @@ class EntryDeployment:
         # TypeError on every inference. No arm caught that until one asked the
         # runtime what it had RECEIVED, because the test double accepted
         # ``**kwargs`` and inspected nothing.
+        model = identity(call_kwargs)
+        part = await self._choose_part(model)
         call = asyncio.ensure_future(
-            self.runtime.predict_from_disk(request_id=request_id, **call_kwargs)
+            self._send_to(
+                part,
+                lambda runtime, **only_on: runtime.predict_from_disk(
+                    request_id=request_id, **only_on, **call_kwargs
+                ),
+            )
         )
         try:
             while True:
                 done, _ = await asyncio.wait({call}, timeout=_ROUTING_POLL_S)
+                if part:
+                    part = self._really_on(part, request_id, model)
                 if done:
                     break
                 # A replica has it: stop bounding, however long it now takes.
@@ -5725,8 +5785,76 @@ class EntryDeployment:
         except BackPressureError as exc:
             raise _busy_retry_later_error(request_id, time.time() - started) from exc
         finally:
+            if part:
+                self._calls.done(part, model)
             if not call.done():
                 call.cancel()
+
+    # === Which GPU replica takes a call ===
+
+    async def _choose_part(self, model: Optional[str]) -> Optional[str]:
+        """The replica that shall take a call, counted as given to it.
+
+        ``None`` when no replica has written its name: Ray Serve then chooses, as it
+        did before.
+        """
+        if self._board is None:
+            return None
+        try:
+            parts = await asyncio.to_thread(self._board.read)
+        except OSError as e:
+            logger.warning(f"Could not read which models are loaded: {e}")
+            return None
+        part = self._calls.choose(parts, model)
+        self._calls.given(part, model)
+        return part
+
+    async def _send_to(self, part: Optional[str], send: Any) -> Any:
+        """``send`` a call to the chosen replica, or to any when there is none.
+
+        For Ray Serve the name is a wish: when many calls come at once, some reach
+        another replica, which would throw out its model for them. It hands them back,
+        and they are sent again. A replica that is gone or full is no error: in the end
+        any other one takes the call.
+        """
+        for pause in ASK_AGAIN_S if part else ():
+            answer = await send(At(self.runtime, part), only_on=part)
+            if not (isinstance(answer, str) and answer == ELSEWHERE):
+                return answer
+            await asyncio.sleep(pause)
+        return await send(self.runtime)
+
+    def _really_on(self, part: str, request_id: str, model: str) -> str:
+        """The replica that has the request, when it is not the chosen one."""
+        real = (self._read_runtime_state_file(request_id) or {}).get("part")
+        if real is None or real == part:
+            return part
+        self._calls.moved(part, real, model)
+        return real
+
+    async def _test_on_a_part(self, **call_kwargs) -> dict:
+        """``runtime.test``, counted like an inference. It leaves no model loaded."""
+        part = await self._choose_part(None)
+        try:
+            return await self._send_to(
+                part, lambda runtime, **only_on: runtime.test(**only_on, **call_kwargs)
+            )
+        finally:
+            if part:
+                self._calls.done(part, None)
+
+    async def _loaded_models(self) -> List[Dict[str, Any]]:
+        """For ``get_status``: the model that each GPU replica has loaded."""
+        if self._board is None:
+            return []
+        try:
+            parts = await asyncio.to_thread(self._board.read)
+        except OSError:
+            return []
+        return [
+            {"model": state.get("model"), "calls": self._calls.open(part)}
+            for part, state in sorted(parts.items())
+        ]
 
     def _queue_snapshot(self) -> Dict[str, int]:
         """Service-level counts of unfinished work, split by what it waits on.
@@ -5970,8 +6098,18 @@ class EntryDeployment:
             msgpack.packb(_wire(self._infer_job_progress(job)), use_bin_type=True)
         )
 
+    _NO_OUTPUTS = (
+        "The result of this request is not there: the model wrote none, or its files "
+        "were removed. Please send the image again."
+    )
     #: Pause before a result is sent to the storage a second and last time.
     _UPLOAD_AGAIN_AFTER_S = 2.0
+
+    def _read_outputs(self, request_id: str) -> Dict[str, np.ndarray]:
+        """The arrays that the runtime has written for a request."""
+        folder = self._inference_dir / request_id / "output"
+        files = sorted(folder.glob("*.npy")) if folder.is_dir() else ()
+        return {file.stem: np.load(str(file)) for file in files}
 
     async def _materialize_infer_result(self, job: dict) -> None:
         """Read outputs off disk, apply ``return_download_url`` conversion
@@ -5985,30 +6123,11 @@ class EntryDeployment:
         on that path the arrays are dropped as soon as they are uploaded.
         """
         request_id = job["job_id"]
-        request_dir = self._inference_dir / request_id
-        output_dir = request_dir / "output"
-
-        def _load_outputs() -> Dict[str, np.ndarray]:
-            loaded: Dict[str, np.ndarray] = {}
-            if not output_dir.is_dir():
-                return loaded
-            for entry in sorted(output_dir.iterdir()):
-                if entry.is_file() and entry.suffix == ".npy":
-                    loaded[entry.stem] = np.load(str(entry))
-            return loaded
-
-        outputs = await asyncio.to_thread(_load_outputs)
+        output_dir = self._inference_dir / request_id / "output"
+        outputs = await asyncio.to_thread(self._read_outputs, request_id)
         if not outputs:
-            # Runtime completed the RPC without writing any output —
-            # surface as an error rather than an empty success.
-            job["result"] = {
-                "error": (
-                    f"Runtime returned no outputs for request {request_id!r}. "
-                    f"Expected .npy files under {output_dir}."
-                )
-            }
-            job["_result_materialized"] = True
-            await self._persist_infer_job(job)
+            # An error rather than an empty success.
+            await self._fail_infer_result(job, self._NO_OUTPUTS)
             return
 
         # WHEN A RESULT BECOMES URLS, AND WHY THE SIZE DECIDES IT.
@@ -6020,19 +6139,9 @@ class EntryDeployment:
         # unconditionally and justified it with "no working caller is changed",
         # which was false: it broke the shipped UI, the notebook and the README.
         #
-        # What cannot cross is a LARGE result. Measured on the live service with
-        # a payload of controlled size, read through this very method:
-        #
-        #     RPC response 262,467 bytes  ->  returns in 0.04 s
-        #     RPC response 263,486 bytes  ->  never returns (>60 s)
-        #     the same 263,491 bytes over HTTP  ->  0.09 s
-        #
-        # So the RPC transport has a CLIFF about a kilobyte wide, and one
-        # kilobyte past it the caller gets no answer at all rather than a slow
-        # one. The limit is therefore the LAST SIZE MEASURED TO WORK, not a
-        # round number below it: a margin would convert results that return
-        # inline today, which is exactly what a 128 KiB guess did to the
-        # documented tutorial example.
+        # A result above one RPC message goes into the answer only when the image came
+        # as an array, see ``_DIRECT_RESULT_MAX_BYTES``. Everybody else gets a link, as
+        # before: he may be a caller over plain HTTP.
         #
         # ``return_download_url=True`` still forces URLs whatever the size —
         # that is the documented request, and it stays the reliable path for an
@@ -6083,18 +6192,28 @@ class EntryDeployment:
             )
             return
 
+        direct = self._DIRECT_RESULT_MAX_BYTES if job["sent_as_array"] else 0
+        if raw_bytes <= direct and not job["return_download_url"]:
+            job["result"] = None
+            job["_result_on_disk"] = job["_result_materialized"] = True
+            job["_just_read"] = outputs
+            await self._persist_infer_job(job)
+            logger.info(
+                f"📤 The result of request {request_id!r} goes into the answer "
+                f"({size_note})."
+            )
+            return
+
         if over_threshold and not job["return_download_url"]:
             logger.info(
-                f"🔗 Result for request {request_id!r} is {size_note}, over the "
-                f"{budget}-byte budget for one whole RPC message, so it is "
-                f"returned as download URLs: an inline result this large does "
-                f"not come back over the RPC transport at all."
+                f"🔗 The result of request {request_id!r} is {size_note}, over the "
+                f"limit of {direct or budget} bytes for an answer: links instead."
             )
         if self._is_anonymous:
             await self._fail_infer_result(
                 job,
                 f"The result is too large to be sent directly ({raw_bytes} bytes, the "
-                f"limit is about {budget}), and this Model Runner cannot give a "
+                f"limit is about {direct or budget}), and this Model Runner cannot give a "
                 f"download link because it was deployed without a token. Send a "
                 f"smaller image, or deploy it with --hypha-token.",
             )
@@ -6174,6 +6293,12 @@ class EntryDeployment:
         cancellation ``error`` is the message, and otherwise it is ``None``.
         ``result`` is ``{"error": message}`` then, which has the form of an output.
 
+        **While a request waits for the GPU**, ``stages["run"]`` has
+        ``others_first_max_s`` too: a GPU holds one model, and for so many seconds at
+        most, later requests for the loaded model go before this one. So
+        ``queue_position``, which counts by arrival, can stay the same for a while.
+        Then its own model is loaded, which takes 10 to 30 s and more.
+
         ``checks_skipped`` is **absent** on the normal path and is never nested
         inside ``result``. ``infer`` checks before queueing that the input fits
         the model and that the model can return a result for an input of that
@@ -6191,39 +6316,32 @@ class EntryDeployment:
         are), and the output check passes any model that does not have exactly one
         input.
 
-        On the FIRST poll after ``result`` becomes available the
-        outputs are read off ``<request_id>/output/*.npy`` and cached.
-
         ``result`` holds EITHER the arrays or download URLs, decided by size:
 
-        * **small enough to be sent in one RPC message** (its real msgpack
-          encoding, plus the frame the transport adds, fits in 263,168 bytes)
-          -- the arrays are
-          returned inline, as ``{output_key: np.ndarray}``.
-        * **too large for one RPC message** -- ``{output_key: presigned download URL}``,
-          one ``.npy`` file per output (HTTP GET, then ``np.load``). Most
-          microscopy images give a result of this kind.
-          Not a preference: an inline result that large does not come back over
-          the RPC transport at all. Measured through this method, an RPC
-          response of 262,467 bytes returns in 0.04 s and one of 263,486 bytes
-          never returns, while HTTP serves the same bytes in 0.09 s.
+        * **up to 4 MB, when the image was sent as an array** -- the arrays, as
+          ``{output_key: np.ndarray}``. When it was sent as an address or a file
+          path, they have to fit into one RPC message, which holds up to
+          263,168 bytes with its frame.
+        * **larger** -- ``{output_key: presigned download URL}``, one ``.npy`` file
+          per output (HTTP GET, then ``np.load``).
         * ``return_download_url=True`` on submit -- URLs at ANY size, and the
           ``.npy`` files are then dropped because the URLs are the durable copy.
           This is the documented path for an HTTP caller, where an inline
           ndarray cannot be JSON-encoded at all. The service cannot detect the
-          caller's transport, so it cannot choose this for you.
+          caller's transport, so it cannot choose this for you. That holds as well
+          when the image was sent as an array and only this question comes over
+          plain HTTP: without the flag, a result of up to 4 MB is answered
+          with an error 500 (a larger one is links anyway).
 
         **A Model Runner deployed without a token** (``is_anonymous`` in
-        ``get_status``) cannot give URLs. There a result too large for one RPC
-        message makes the request ``failed``, and an HTTP caller cannot fetch
+        ``get_status``) cannot give URLs. There a result over the limit
+        makes the request ``failed``, and an HTTP caller cannot fetch
         arrays at all.
 
         Each URL is valid for one hour from minting. A poll at or near expiry
         re-mints the URLs for the same objects, so a later poll is handed a
         working URL rather than an expired one, and no array is uploaded twice.
-        Subsequent polls
-        return the cached result until the TTL (1 hour after completion)
-        sweeps it.
+        A result can be asked for again until one hour after completion.
 
         Requests are backed by the app's shared storage, so a request
         survives the Entry replica that ran it — including the replica
@@ -6243,10 +6361,8 @@ class EntryDeployment:
                 f"Start a fresh request via infer()."
             )
 
-        # Materialise the result on the first poll after completion —
-        # reading a completed job's outputs off disk exactly once, then
-        # holding them in memory. A ``failed`` state already has the
-        # error stored via ``_execute_infer``, so nothing to materialise.
+        # The first poll after completion decides how the result is handed over. A
+        # ``failed`` state already has its error, so there is nothing to do.
         # One poll at a time: two that send the same result could end differently.
         async with job.setdefault("_handing_over", asyncio.Lock()):
             if job["state"] == "completed" and not job["_result_materialized"]:
@@ -6256,4 +6372,14 @@ class EntryDeployment:
             # lifetime. Hand out fresh ones rather than expired ones.
             await self._resign_result_urls_if_stale(job)
 
-        return self._infer_job_progress(job)
+            arrays = job.pop("_just_read", None)
+            if job["_result_on_disk"] and arrays is None:
+                arrays = await asyncio.to_thread(self._read_outputs, request_id)
+                if not arrays:
+                    job["_result_on_disk"] = False
+                    await self._fail_infer_result(job, self._NO_OUTPUTS)
+
+        progress = self._infer_job_progress(job)
+        if arrays:
+            progress["result"] = arrays
+        return progress

@@ -187,8 +187,39 @@ def test_a_FINETUNED_checkpoint_is_untouched_by_this(stubbed, monkeypatch):
     cls._ensure_model(inst, MIRRORED, checkpoint="/runs/x/best.pt")
 
     assert stubbed.zoo_weights == []
-    asked = stubbed.get_predictor_and_segmenter[-1]
-    assert asked["checkpoint"] == "/runs/x/best.pt", asked
+    asked = stubbed.get_sam_model[-1]
+    assert asked["checkpoint_path"] == "/runs/x/best.pt", asked
+    assert asked["decoder_path"] is None, asked
+
+
+def test_a_decoder_BESIDE_the_weights_is_used(stubbed, monkeypatch, tmp_path):
+    """A published generalist: `weights.pt` alone has no decoder."""
+    cls, inst = _app(stubbed, monkeypatch)
+    (tmp_path / "decoder.pt").write_bytes(b"d")
+    weights = str(tmp_path / "weights.pt")
+
+    _, segmenter = cls._ensure_model(inst, MIRRORED, checkpoint=weights)
+
+    asked = stubbed.get_sam_model[-1]
+    assert asked["checkpoint_path"] == weights
+    assert asked["decoder_path"] == str(tmp_path / "decoder.pt")
+    assert segmenter.mode == "ais" and inst._checkpoint_has_decoder is True
+
+
+def test_a_checkpoint_WITHOUT_a_decoder_is_refused_not_an_empty_mask(
+    stubbed, monkeypatch
+):
+    cls, inst = _app(stubbed, monkeypatch)
+    sys.modules["micro_sam.automatic_segmentation"].automatic_instance_segmentation = (
+        lambda segmenter, **kw: [[segmenter.mode == "ais"]]
+    )
+    image = __import__("numpy").zeros((4, 4), "uint8")
+    monkeypatch.setattr(cls, "_to_image_format", lambda self, x: x, raising=False)
+    for _ in range(2):  # the second time the model is loaded already
+        with pytest.raises(ValueError, match="no segmentation decoder"):
+            cls._auto_segment(inst, "vit_b", image, {}, "/packages/x/weights.pt")
+    # The next model on the same replica is not held to that answer.
+    assert cls._auto_segment(inst, MIRRORED, image, {}, None).tolist() == [[1]]
 
 
 # --------------------------------------------------------------------------

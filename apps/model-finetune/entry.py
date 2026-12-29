@@ -1198,6 +1198,7 @@ class EntryApp:
         # own bounds, but neither sees that an aggregate is what is holding them.
         self._merges_in_flight = 0
         self._busy = busy.BusyLog({"aggregate": lambda: self._merges_in_flight > 0})
+        self._awake = busy.StayAwake(self._work_nobody_waits_for, self._own_handle)
         # One merge at a time per pool. aggregate() picks its community version by
         # probing which ones exist and then spends minutes building the soup before
         # publishing, so two overlapping calls both read the same free vN. Hypha does
@@ -1267,6 +1268,7 @@ class EntryApp:
         )
         self._http = httpx.AsyncClient(timeout=60.0, headers=pool_links.NOT_PACKED)
         self._busy.start()
+        self._awake.start()
         # Started here rather than in __init__ because it needs the connection
         # and the HTTP client this method builds. A restart re-runs _connect, so
         # the loop comes back with the replica.
@@ -1276,6 +1278,25 @@ class EntryApp:
         self._reattach_task = asyncio.create_task(self._reattach_remote_runs())
         logger.info(f"Connected to Hypha server at {pool_links.SERVER_URL}")
         self._log_gpu_placement()
+
+    def _work_nobody_waits_for(self) -> bool:
+        """Is there a training run or an export here that no open request holds?"""
+        return any(
+            not task.done()
+            for tasks in (self._training_tasks, self._export_tasks)
+            for task in list(tasks.values())
+        )
+
+    @staticmethod
+    def _own_handle():
+        from ray import serve
+
+        me = serve.get_replica_context()
+        return serve.get_deployment_handle(me.deployment, me.app_name)
+
+    async def stay_awake(self, seconds: float) -> None:
+        """An open request, which is all that Ray Serve counts. See busy.StayAwake."""
+        await asyncio.sleep(seconds)
 
     def _log_gpu_placement(self) -> None:
         """Say in the entry's own log whether the GPU runtimes can be placed.
@@ -2191,10 +2212,14 @@ class EntryApp:
         caller's draft/staged) into a shared HOME cache and return
         ``{weights_path, model_type}``. The package is a combined
         ``{model_state, decoder_state}`` checkpoint served through the same AIS
-        path as a fine-tuned session. ``model_token`` (the caller's own token)
+        path as a fine-tuned session. The published generalists ship the decoder as an
+        attachment of its own (``vit_b_decoder.pt``) and name no more than the size of
+        the network; that file goes beside the weights. ``model_token`` (the caller's own token)
         grants read access to a draft in their workspace; without it the app token
         is used, which only reaches published models.
         """
+        import training
+
         cache_dir = (
             Path.home()
             / ".bioengine"
@@ -2202,6 +2227,7 @@ class EntryApp:
             / re.sub(r"[^\w.-]", "_", model_id)
         )
         weights_path = cache_dir / "weights.pt"
+        decoder_path = weights_path.with_name(training.DECODER_FILE)
         meta_path = cache_dir / "kwargs.json"
         if weights_path.exists() and meta_path.exists():
             meta = json.loads(meta_path.read_text())
@@ -2210,7 +2236,14 @@ class EntryApp:
             # had ``_write_file_atomic``; versions before it wrote ``weights.pt`` in
             # place, and this cache lives in an app HOME that outlives any one version.
             # So an entry carrying no length is a MISS and re-downloads once.
-            if meta.pop("bytes", None) == weights_path.stat().st_size:
+            # An entry that does not say whether there is a decoder file is older than
+            # the question, and one of a published generalist lacks it.
+            size = decoder_path.stat().st_size if decoder_path.exists() else 0
+            whole = (
+                meta.pop("bytes", None) == weights_path.stat().st_size
+                and meta.pop("decoder_bytes", None) == size
+            )
+            if whole:
                 return {"weights_path": str(weights_path), **meta}
 
         caller_client = (
@@ -2242,6 +2275,18 @@ class EntryApp:
             rdf = yaml.safe_load(rdf_resp.text)
             ps = rdf["weights"]["pytorch_state_dict"]
             model_type = ps["architecture"]["kwargs"]["model_type"]
+            decoder = next(
+                (
+                    a["source"]
+                    for a in rdf.get("attachments") or []
+                    if str(a.get("source", "")).endswith("_decoder.pt")
+                ),
+                None,
+            )
+            if decoder and model_type.count("_") == 1:
+                # "vit_t" says the size only. The weights decide the rest, and every
+                # size has a model type "_lm" that this app serves.
+                model_type += "_lm"
 
             content = await pool_links.fetch_model_file(
                 am,
@@ -2249,15 +2294,33 @@ class EntryApp:
                 ps["source"],
                 lambda url: _weights_from(self, url),
             )
+            decoder_content = b""
+            if decoder:
+                decoder_content = await pool_links.fetch_model_file(
+                    am, model_id, decoder, lambda url: _weights_from(self, url)
+                )
             cache_dir.mkdir(parents=True, exist_ok=True)
             await asyncio.to_thread(_write_file_atomic, weights_path, content)
+            if decoder:
+                await asyncio.to_thread(
+                    _write_file_atomic, decoder_path, decoder_content
+                )
+            else:
+                decoder_path.unlink(missing_ok=True)
             meta = {"model_type": model_type}
             # kwargs.json is the commit marker for the pair above: the cache-hit branch
             # gates on both files existing, so it must appear whole or not at all — a
             # plain write_text makes it exist (empty) before it has content, and the
             # reader then json.loads("").
             _write_file_atomic(
-                meta_path, json.dumps({**meta, "bytes": len(content)}).encode()
+                meta_path,
+                json.dumps(
+                    {
+                        **meta,
+                        "bytes": len(content),
+                        "decoder_bytes": len(decoder_content),
+                    }
+                ).encode(),
             )
             return {"weights_path": str(weights_path), **meta}
         finally:

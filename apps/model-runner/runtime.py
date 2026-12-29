@@ -34,9 +34,11 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Literal, Optional
+from typing import Dict, Iterable, Iterator, List, Literal, Optional, Union
 
 import bioengine
+
+from parts import ELSEWHERE, Board, Turns, identity, model_name
 
 logger = logging.getLogger("ray.serve")
 logger.setLevel("INFO")
@@ -2082,6 +2084,10 @@ class RuntimeDeployment:
     # ``output/<key>.npy``, and records step timestamps in
     # ``state.json``. Kept in sync with ``EntryDeployment._INFERENCE_DIR_NAME``.
     _INFERENCE_DIR_NAME = ".model-runner-inference"
+    # Which model each replica has loaded; the entry reads it to choose one.
+    _PARTS_DIR_NAME = ".model-runner-parts"
+    # Name of this replica on that board. ``None`` until it is known.
+    _part: Optional[str] = None
 
     def __init__(self) -> None:
         # Serialises GPU work — predict + test both acquire this lock
@@ -2089,7 +2095,8 @@ class RuntimeDeployment:
         # ``max_ongoing_requests=10`` lets multiple RPCs reach the
         # replica. That extra queue is intentional: Ray Serve's
         # autoscaler needs to see it to scale up.
-        self._gpu_lock = asyncio.Lock()
+        # Calls for the loaded model go first, see ``parts.Turns``.
+        self._gpu_lock = Turns()
         # Only the entry talks to other services. This part runs models.
         for name in ("HYPHA_TOKEN", "HF_READ_TOKEN"):
             os.environ.pop(name, None)
@@ -2132,17 +2139,59 @@ class RuntimeDeployment:
     @bioengine.async_init
     async def _refuse_an_unusable_gpu(self) -> None:
         """Do not come into service on a GPU a new process cannot use."""
-        if not getattr(self, "_bioengine_has_gpu", False):
+        if getattr(self, "_bioengine_has_gpu", False):
+            reason = await asyncio.to_thread(_probe_gpu)
+            if reason:
+                raise RuntimeError(f"This replica's GPU is not usable: {reason}")
+        try:
+            await self._announce()
+        except Exception as e:
+            # The entry then leaves the choice to Ray Serve, as before.
+            logger.warning(f"Calls cannot be sent to this replica by name: {e}")
+
+    async def _announce(self) -> None:
+        """Let the entry send a call to exactly this replica.
+
+        Ray Serve can prefer the replicas that hold a certain model. The "model" that
+        this replica names is itself.
+        """
+        from ray import serve
+
+        part = serve.get_replica_context().replica_id.unique_id
+
+        @serve.multiplexed(max_num_models_per_replica=1)
+        async def named(part: str) -> str:
+            return part
+
+        await named(part)
+        self._named, self._part = named, part
+        await asyncio.to_thread(self._write_board)
+
+    def _write_board(self, model: Optional[str] = None, used: float = 0) -> None:
+        """Say which model is loaded here. Without arguments: the same as before."""
+        if self._part is None:
             return
-        reason = await asyncio.to_thread(_probe_gpu)
-        if reason:
-            raise RuntimeError(f"This replica's GPU is not usable: {reason}")
+        if used:
+            self._on_board = {
+                "model": model,
+                "model_key": self._gpu_lock.loaded,
+                "used": used,
+            }
+        try:
+            board = Board(Path(os.environ["HOME"]) / self._PARTS_DIR_NAME)
+            if self._gpu_unusable:
+                board.remove(self._part)
+            else:
+                board.write(self._part, **getattr(self, "_on_board", {}))
+        except OSError as e:
+            logger.warning(f"Could not write which model is loaded: {e}")
 
     @bioengine.health_check
     async def _report_an_unusable_gpu(self) -> None:
         """Fail once a load failure has been traced to the GPU, so Ray Serve
         stops routing here and replaces the replica. Reads a flag only: the
         probe itself runs where the failure happened, not every 30 s."""
+        await asyncio.to_thread(self._write_board)
         if self._gpu_unusable:
             raise RuntimeError(
                 f"This replica's GPU is not usable: {self._gpu_unusable}"
@@ -2668,8 +2717,9 @@ class RuntimeDeployment:
         rdf_path: str,
         custom_environment: bool = False,
         python_env: Optional[str] = None,
-    ) -> dict:
-        """Test model inference.
+        only_on: Optional[str] = None,
+    ) -> Union[dict, str]:
+        """Test model inference. ``only_on``: as in ``predict_from_disk``.
 
         When ``custom_environment=False`` (default), the test runs in
         the currently-active RuntimeDeployment venv — same interpreter that
@@ -2692,6 +2742,8 @@ class RuntimeDeployment:
         refuses a model ``infer()`` serves (live D3 run on #1102,
         famous-fish).
         """
+        if only_on and only_on != self._part:
+            return ELSEWHERE
         # Build the alternate venv BEFORE taking the lock, as ``infer`` does:
         # a multi-gigabyte build touches no GPU and must not hold it. A failed
         # build is NOT retried: the smoke test resolves its interpreter through
@@ -2711,7 +2763,7 @@ class RuntimeDeployment:
         # GPU serialisation: ``max_ongoing_requests=10`` allows requests
         # to queue at the replica so the autoscaler sees them, but only
         # one may hold the GPU at a time.
-        async with self._gpu_lock:
+        async with self._gpu_lock.turn():
             self._raise_if_condemned()
             cpu_before, gpu_before = self._get_memory_usage()
             logger.info(
@@ -2727,6 +2779,8 @@ class RuntimeDeployment:
             if self._warm is not None:
                 logger.info("🔄 [test] Evicting warm inference child before test")
             await asyncio.to_thread(self._evict_warm)
+            self._gpu_lock.loaded = None
+            await asyncio.to_thread(self._write_board, None, time.time())
 
             # Peak GPU memory is sampled across BOTH child runs below — the
             # test subprocess and the default-env inference smoke test. The
@@ -3306,9 +3360,13 @@ class RuntimeDeployment:
         force_reload: bool = False,
         overrides: Optional[Dict[str, Dict[str, Optional[dict]]]] = None,
         python_env: Optional[str] = None,
-    ) -> None:
+        only_on: Optional[str] = None,
+    ) -> Optional[str]:
         """Read inputs from disk, run inference in a subprocess, write
         outputs to disk.
+
+        ``only_on`` names the replica the call is meant for. Any other one does nothing
+        and answers ``ELSEWHERE``.
 
         Called by ``EntryDeployment._execute_infer`` after it has staged
         ``<inference_dir>/<request_id>/input/<key>.npy`` on the shared
@@ -3335,6 +3393,8 @@ class RuntimeDeployment:
         The entry's poll (``get_infer_status``) reads the outputs off
         disk and deletes the request dir after the caller collects them.
         """
+        if only_on and only_on != self._part:
+            return ELSEWHERE
         request_dir = self._inference_dir() / request_id
         input_dir = request_dir / "input"
         output_dir = request_dir / "output"
@@ -3363,7 +3423,9 @@ class RuntimeDeployment:
         #
         # The same dict is carried through the two later writes so neither drops
         # this key.
-        state: Dict[str, float] = {"runtime_received_at": time.time()}
+        state: Dict[str, object] = {"runtime_received_at": time.time()}
+        if self._part:
+            state["part"] = self._part
         await asyncio.to_thread(self._write_state_file, state_file, state)
 
         # Build the alternate venv BEFORE taking the lock. It touches no GPU,
@@ -3372,7 +3434,17 @@ class RuntimeDeployment:
         if python_env:
             await asyncio.to_thread(self._ensure_alt_venv, python_env)
 
-        async with self._gpu_lock:
+        same_model = identity(
+            {
+                "rdf_path": rdf_path,
+                "remote_modified": remote_modified,
+                "weights_format": weights_format,
+                "default_blocksize_parameter": default_blocksize_parameter,
+                "overrides": overrides,
+                "python_env": python_env,
+            }
+        )
+        async with self._gpu_lock.turn(same_model):
             self._raise_if_condemned()
             cpu_before, gpu_before = self._get_memory_usage()
             logger.info(
@@ -3446,6 +3518,8 @@ class RuntimeDeployment:
                         f"loading {rdf_path}"
                     )
                 await asyncio.to_thread(self._evict_warm)
+                self._gpu_lock.loaded = None
+                await asyncio.to_thread(self._write_board, None, time.time())
                 load_params: Dict[str, object] = {
                     "weights_format": weights_format,
                     "default_blocksize_parameter": default_blocksize_parameter,
@@ -3456,12 +3530,19 @@ class RuntimeDeployment:
                 await asyncio.to_thread(
                     self._spawn_warm, key, rdf_path, load_params, python_env
                 )
-            await asyncio.to_thread(
-                self._send_predict,
-                str(input_dir),
-                str(output_dir),
-                sample_id,
-            )
+                self._gpu_lock.loaded = same_model
+            try:
+                await asyncio.to_thread(
+                    self._send_predict,
+                    str(input_dir),
+                    str(output_dir),
+                    sample_id,
+                )
+            except Exception:
+                if self._warm is None:  # the child is gone, and the model with it
+                    self._gpu_lock.loaded = None
+                    await asyncio.to_thread(self._write_board, None, time.time())
+                raise
 
             # Free the input images now the child has consumed them.
             await asyncio.to_thread(shutil.rmtree, str(input_dir), ignore_errors=True)
@@ -3472,5 +3553,8 @@ class RuntimeDeployment:
                 f"GPU: {gpu_after / (1024 * 1024):.2f} MB"
             )
 
+            await asyncio.to_thread(
+                self._write_board, model_name(rdf_path), time.time()
+            )
             state["runtime_completed_at"] = time.time()
             await asyncio.to_thread(self._write_state_file, state_file, state)

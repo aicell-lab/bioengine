@@ -239,7 +239,7 @@ def test_the_last_lines_of_a_dead_child_are_never_missed(monkeypatch, tmp_path, 
 
 def _worker(tmp_path):
     r = _replica()
-    r._gpu_lock = asyncio.Lock()
+    r._gpu_lock = runtime.Turns()
     r._get_memory_usage = lambda: (0, 0)
     r._get_accelerator_name = lambda: None
     r._inference_dir = lambda: tmp_path
