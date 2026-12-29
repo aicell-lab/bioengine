@@ -9,6 +9,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import carry_on
 import numpy as np
@@ -122,3 +125,66 @@ def test_every_setting_of_a_call_is_in_its_name_and_reaches_the_work():
         ]
         for one in asked:
             assert call.count(one) >= 2, (name, one)
+
+
+def test_long_waits_leave_the_few_threads_of_a_replica_FREE():
+    """Six uploads once held all six, and the health check had none for 90 seconds."""
+
+    async def go():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+        gate = threading.Event()
+        waits = [
+            asyncio.create_task(carry_on.long_wait(gate.wait, 10)) for _ in "123456"
+        ]
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(asyncio.to_thread(int), 2)
+        gate.set()
+        assert await asyncio.gather(*waits) == [True] * 6
+
+    asyncio.run(go())
+
+
+def test_a_long_wait_gives_the_error_and_survives_a_caller_who_left():
+    async def go():
+        def refuse(why, *, code):
+            raise OSError(why, code)
+
+        with pytest.raises(OSError, match="full"):
+            await carry_on.long_wait(refuse, "full", code=1)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(carry_on.long_wait(time.sleep, 0.05), 0.01)
+        await asyncio.sleep(0.1)  # its answer finds nobody, and that is no error
+
+    problems = []
+
+    async def watched():
+        asyncio.get_running_loop().set_exception_handler(
+            lambda loop, what: problems.append(what)
+        )
+        await go()
+
+    asyncio.run(watched())
+    assert problems == []
+
+
+def test_every_wait_of_minutes_has_a_thread_of_its_own():
+    import re
+    from pathlib import Path
+
+    here = Path(carry_on.__file__).parent
+    for name, long in (
+        ("runtime.py", "_run_export_subprocess|_run_train_subprocess"),
+        (
+            "runtime_cellpose.py",
+            "_send_weights|_run_export_subprocess|_run_train_subprocess",
+        ),
+        ("entry.py", "in_pieces|put_parts"),
+    ):
+        source = (here / name).read_text()
+        for work in long.split("|"):
+            passed = re.findall(rf"await ([\w.]+)\(\s*[\w.]*\b{work},", source)
+            assert passed and set(passed) == {"carry_on.long_wait"}, (
+                name,
+                work,
+                passed,
+            )

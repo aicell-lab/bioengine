@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional
 
 import bioengine
 import busy
+import carry_on
 import numpy as np
 
 logger = bioengine.logger
@@ -1340,7 +1341,7 @@ class RuntimeApp:
         export_dir.mkdir(parents=True)  # raises if it exists: never share a folder
         (export_dir / "request.json").write_text(json.dumps(request))
 
-        proc = await asyncio.to_thread(
+        proc = await carry_on.long_wait(
             self._run_export_subprocess, session_id, str(export_dir)
         )
         res_path = export_dir / "export_result.json"
@@ -1396,7 +1397,7 @@ class RuntimeApp:
                 n_epochs=params.get("n_epochs"),
                 device=self._device(),
             )
-            rc, tail, stopped = await asyncio.to_thread(
+            rc, tail, stopped = await carry_on.long_wait(
                 self._run_train_subprocess, session_id
             )
 

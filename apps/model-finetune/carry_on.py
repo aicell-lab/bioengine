@@ -13,11 +13,40 @@ import contextvars
 import hashlib
 import json
 import logging
+import threading
 from typing import Any, Awaitable, Callable, Dict
 
 import numpy as np
 
 _log = logging.getLogger("ray.serve")
+
+
+async def long_wait(work: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """*work* in a thread of its own, for waits of minutes: an upload, a subprocess.
+
+    `asyncio.to_thread` takes one of the few threads that Ray Serve gives a replica, its
+    CPUs plus four. Six uploads at once held all six of them, the health check of the
+    worker got none for 90 seconds, and Serve ended the replica with the uploads in it.
+    """
+    loop, answer = asyncio.get_running_loop(), asyncio.Future()
+
+    def tell(set_it: Callable[[Any], None], what: Any) -> None:
+        if not answer.done():  # nobody waits any more
+            set_it(what)
+
+    def run() -> None:
+        try:
+            set_it, what = answer.set_result, work(*args, **kwargs)
+        except BaseException as e:  # noqa: BLE001 - it belongs to who waits
+            set_it, what = answer.set_exception, e
+        try:
+            loop.call_soon_threadsafe(tell, set_it, what)
+        except RuntimeError:
+            pass  # the replica is gone
+
+    name = getattr(work, "__name__", "work")
+    threading.Thread(target=run, name=f"long-{name}", daemon=True).start()
+    return await answer
 
 
 def key_of(*parts: Any) -> str:

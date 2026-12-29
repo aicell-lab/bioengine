@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 
 import bioengine
 import busy
+import carry_on
 import cellpose_weights
 import pool_links
 import trainers
@@ -1040,7 +1041,7 @@ class CellposeRuntime:
             n_bytes = path.stat().st_size
 
             try:
-                sent = await asyncio.to_thread(self._send_weights, put_url, path)
+                sent = await carry_on.long_wait(self._send_weights, put_url, path)
             finally:
                 path.unlink()
             return {
@@ -1195,7 +1196,7 @@ class CellposeRuntime:
         weights_sha256 = await asyncio.to_thread(pool.sha256_file, ckpt)
         n_bytes = Path(ckpt).stat().st_size
 
-        sent = await asyncio.to_thread(self._send_weights, weights_put_url, Path(ckpt))
+        sent = await carry_on.long_wait(self._send_weights, weights_put_url, Path(ckpt))
 
         try:
             import importlib.metadata as _im
@@ -1259,7 +1260,7 @@ class CellposeRuntime:
         export_dir.mkdir(parents=True)  # raises if it exists: never share a folder
         (export_dir / "request.json").write_text(json.dumps(request))
 
-        proc = await asyncio.to_thread(
+        proc = await carry_on.long_wait(
             self._run_export_subprocess, session_id, str(export_dir)
         )
         res_path = export_dir / "export_result.json"
@@ -1310,7 +1311,7 @@ class CellposeRuntime:
                 n_epochs=params.get("n_epochs"),
                 device=self._device(),
             )
-            rc, tail, stopped = await asyncio.to_thread(
+            rc, tail, stopped = await carry_on.long_wait(
                 self._run_train_subprocess, session_id
             )
 

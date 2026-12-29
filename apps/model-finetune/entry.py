@@ -518,7 +518,7 @@ async def _through_the_server(url: str) -> bytes:
 
     left = threading.Event()
     try:
-        return await asyncio.to_thread(
+        return await carry_on.long_wait(
             weights_download.in_pieces,
             url,
             log=lambda m: logger.warning(f"⚠️ Weights through the Hypha server: {m}"),
@@ -1900,7 +1900,7 @@ class EntryApp:
         size = await asyncio.to_thread(lambda: fpath.stat().st_size)
         target = await _weights_target(store, file_path, n_bytes=size, ttl=ttl)
         if weights_upload.is_multipart(target):
-            sent = await asyncio.to_thread(
+            sent = await carry_on.long_wait(
                 weights_upload.put_parts,
                 fpath,
                 target,
