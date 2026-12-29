@@ -1853,7 +1853,11 @@ class AnnotationBroker:
         failed: List[str] = []
 
         async def _rm_dir(dir_path: str) -> None:
-            entries = await self._list_files_safe(artifact_id, dir_path)
+            entries = await self._list_files_or_none(artifact_id, dir_path)
+            if entries is None:
+                # Not the same as an empty folder: nothing here was removed.
+                failed.append(f"{dir_path}/")
+                return
             for entry in entries:
                 n = entry.get("name") if isinstance(entry, dict) else str(entry)
                 if not n:
@@ -1870,6 +1874,10 @@ class AnnotationBroker:
                             artifact_id=artifact_id, file_path=path
                         )
                     except Exception as exc:
+                        # Committed by another call in the meantime: let
+                        # _ensure_staged reopen the artifact and start over.
+                        if core.is_stage_mode_error(exc):
+                            raise
                         failed.append(path)
                         logger.warning(
                             f"annotation-broker: failed to remove '{path}' from "
@@ -1877,6 +1885,7 @@ class AnnotationBroker:
                         )
 
         async def _do():
+            failed.clear()
             await _rm_dir(folder)
 
         await self._ensure_staged(artifact_id, _do)
@@ -1890,9 +1899,7 @@ class AnnotationBroker:
         # concurrent change outright. Re-reading and re-applying drops the label from
         # whatever is current.
         def _drop_the_label(record: Dict[str, Any]) -> None:
-            record["labels"] = [
-                l for l in record.get("labels", []) or [] if l.get("name") != name
-            ]
+            core.remove_label(record, name)
             # INVALIDATE, do not recompute: the folder just deleted contains
             # this label's `splits/`, so the last trained split of the dataset
             # may have gone with it and a cached `True` would outlive the
