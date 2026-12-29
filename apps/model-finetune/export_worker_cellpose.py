@@ -51,23 +51,55 @@ def _load_array(path: str) -> np.ndarray:
 
 
 def _to_chw3(image: np.ndarray) -> np.ndarray:
-    """Coerce an image to (3, H, W) float32."""
+    """Coerce an image to (3, H, W) float32. Missing channels are empty, as in the
+    training: a grayscale image is (g, 0, 0)."""
     img = np.asarray(image)
     if img.ndim == 2:
-        img = np.stack([img, img, img], axis=0)
-    elif img.ndim == 3:
-        if img.shape[0] in (1, 3, 4) and img.shape[-1] not in (1, 3):
-            pass  # already CHW
-        else:
+        img = img[None]
+    if img.ndim == 3:
+        if not img.shape[0] < min(img.shape[1:]):
             img = np.transpose(img, (2, 0, 1))  # HWC -> CHW
-        if img.shape[0] == 1:
-            img = np.concatenate([img, img, img], axis=0)
-        elif img.shape[0] == 2:
-            img = np.concatenate([img, img[:1]], axis=0)
         img = img[:3]
+        empty = np.zeros((3 - img.shape[0], *img.shape[1:]), img.dtype)
+        img = np.concatenate([img, empty], axis=0)
     else:
         raise ValueError(f"Unsupported image ndim {img.ndim} (shape {img.shape}).")
     return img.astype(np.float32)
+
+
+def _all_grayscale(train_images) -> bool:
+    """Were ALL images of the training grayscale? It stops at the first that is not. An
+    unreadable one makes it False: then nothing is assumed."""
+    images = list(train_images or [])
+    try:
+        return bool(images) and all(
+            np.squeeze(_load_array(i)).ndim == 2 for i in images
+        )
+    except Exception as e:
+        print(f"the channels of a training image could not be read: {e}", flush=True)
+        return False
+
+
+def _wrapper_kwargs(params, model_type, diam_mean) -> dict:
+    """What the package's model is built with: here for its sample, and in its rdf.yaml by
+    whoever loads it. ONE dict for both, so that they cannot differ."""
+    return {
+        "model_type": model_type,
+        "diam_mean": float(diam_mean),
+        "cp_batch_size": 8,
+        "channels": [0, 0],
+        "flow_threshold": 0.4,
+        "cellprob_threshold": 0.0,
+        "stitch_threshold": 0.0,
+        "estimate_diam": False,
+        "normalize": True,
+        "do_3D": False,
+        # CPU + float32 so bioimageio.core reproduces the packaged
+        # output_sample deterministically; GPU serving bypasses the RDF.
+        "gpu": False,
+        "use_bfloat16": False,
+        "trained_on_grayscale": _all_grayscale(params.get("train_images")),
+    }
 
 
 def _center_crop(chw: np.ndarray, size: int = 256) -> np.ndarray:
@@ -453,6 +485,7 @@ def _build_rdf(
     provenance,
     model_type="cpsam",
     cell_diameters=None,
+    wrapper_kwargs=None,
 ):
     import torch
 
@@ -503,22 +536,8 @@ def _build_rdf(
                 "architecture": {
                     "source": "model.py",
                     "callable": "CellposeSAMWrapper",
-                    "kwargs": {
-                        "model_type": model_type,
-                        "diam_mean": float(diam_mean),
-                        "cp_batch_size": 8,
-                        "channels": [0, 0],
-                        "flow_threshold": 0.4,
-                        "cellprob_threshold": 0.0,
-                        "stitch_threshold": 0.0,
-                        "estimate_diam": False,
-                        "normalize": True,
-                        "do_3D": False,
-                        # CPU + float32 so bioimageio.core reproduces the packaged
-                        # output_sample deterministically; GPU serving bypasses the RDF.
-                        "gpu": False,
-                        "use_bfloat16": False,
-                    },
+                    "kwargs": wrapper_kwargs
+                    or _wrapper_kwargs({}, model_type, diam_mean),
                 },
                 "pytorch_version": str(torch.__version__),
             }
@@ -553,7 +572,11 @@ def _family(model_type: str) -> str:
 
 
 def _doc(
-    name: str, session_id: str, diam_mean: float, model_type: str = "cpsam"
+    name: str,
+    session_id: str,
+    diam_mean: float,
+    model_type: str = "cpsam",
+    grayscale: bool = False,
 ) -> str:
     license_text = "BSD-3-Clause (Cellpose license)."
     if model_type in DINO_MODEL_TYPES:
@@ -562,6 +585,15 @@ def _doc(
             "starting weights are derived from DINOv3. Both texts are in `LICENSE.txt` "
             "and have to be passed on with the model."
         )
+    channels = (
+        "The model was trained on grayscale images. Give one as the first of the three "
+        "channels, with the other two empty, or as three equal channels: both are the "
+        "same to this package."
+        if grayscale
+        else "Give a color image as three channels. A grayscale image is the first "
+        "channel, with the other two EMPTY: three equal channels are another input to "
+        "Cellpose and can give worse masks."
+    )
     return f"""# {name}
 
 {_family(model_type)} model fine-tuned in BioEngine (session `{session_id}`).
@@ -576,11 +608,12 @@ def _doc(
 import torch
 from model import CellposeSAMWrapper
 
-model = CellposeSAMWrapper()
+model = CellposeSAMWrapper(trained_on_grayscale={bool(grayscale)})
 model.load_state_dict(torch.load("model_weights.pth"))
 model.eval()
 masks = model(input_tensor)  # (B, 3, H, W) -> (B, H, W) instance labels
 ```
+{channels}
 
 ## License
 {license_text}
@@ -594,6 +627,8 @@ def _cover(pkg_dir: Path, input_chw: np.ndarray, mask_hw: np.ndarray) -> None:
     import matplotlib.pyplot as plt
 
     disp = np.transpose(input_chw, (1, 2, 0))
+    if not disp[..., 1:].any():
+        disp = np.repeat(disp[..., :1], 3, axis=2)  # grayscale, and not red
     # np.ptp(disp), not disp.ptp(): NumPy 2.0 removed the ndarray method, and
     # this app has runtimes on both majors, so the free function is the only
     # form correct in every environment the bundle ships into. This line USED to
@@ -642,20 +677,9 @@ def main(session_id: str, export_dir: str) -> None:
     sys.path.insert(0, str(HERE))
     from cellpose_model import CellposeSAMWrapper
 
-    wrapper = CellposeSAMWrapper(
-        model_type=model_type,
-        diam_mean=diam_mean,
-        cp_batch_size=8,
-        channels=[0, 0],
-        flow_threshold=0.4,
-        cellprob_threshold=0.0,
-        stitch_threshold=0.0,
-        estimate_diam=False,
-        normalize=True,
-        do_3D=False,
-        gpu=False,
-        use_bfloat16=False,
-    )
+    wrapper_kwargs = _wrapper_kwargs(params, model_type, diam_mean)
+    grayscale = wrapper_kwargs["trained_on_grayscale"]
+    wrapper = CellposeSAMWrapper(**wrapper_kwargs)
     wrapper.load_state_dict(torch.load(str(ckpt), map_location="cpu"))
     wrapper.eval()
 
@@ -684,12 +708,13 @@ def main(session_id: str, export_dir: str) -> None:
         provenance,
         model_type=model_type,
         cell_diameters=cell_diameters,
+        wrapper_kwargs=wrapper_kwargs,
     )
     if license_files:
         rdf["attachments"] = license_files
     (pkg_dir / "rdf.yaml").write_text(yaml.safe_dump(rdf, sort_keys=False))
     (pkg_dir / "documentation.md").write_text(
-        _doc(name, session_id, diam_mean, model_type)
+        _doc(name, session_id, diam_mean, model_type, grayscale)
     )
     try:
         _cover(pkg_dir, input_chw, output_sample[0])

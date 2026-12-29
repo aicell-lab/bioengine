@@ -43,4 +43,4 @@ def test_the_package_states_what_was_found():
     source = Path(ewc.__file__).read_text()
     assert "license_files = _license_files(model_type, pkg_dir)" in source
     assert 'rdf["attachments"] = license_files' in source
-    assert "_doc(name, session_id, diam_mean, model_type)" in source
+    assert "_doc(name, session_id, diam_mean, model_type, grayscale)" in source

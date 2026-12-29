@@ -29,6 +29,17 @@ NON_WEIGHT_PARAMS = ("diam_labels", "diam_mean")
 cpmodels.CellposeModel.evaluate = cpmodels.CellposeModel.eval  # type: ignore
 
 
+def three_channels(image, trained_on_grayscale=False):
+    """``(H, W, C)`` as the network was trained: at most three channels, and missing ones
+    are EMPTY, so a grayscale image is (g, 0, 0). The input of a package has three
+    channels, so a tool gives a grayscale image as three equal ones; for a model that was
+    trained on grayscale images these count as one."""
+    image = image[:, :, :3]
+    if trained_on_grayscale and (image == image[:, :, :1]).all():
+        image = image[:, :, :1]
+    return np.pad(image, ((0, 0), (0, 0), (0, 3 - image.shape[2])))
+
+
 class CellposeSAMWrapper(nn.Module, cpmodels.CellposeModel):
     """Cellpose-SAM as a BioImage.IO-compatible ``nn.Module``."""
 
@@ -46,6 +57,7 @@ class CellposeSAMWrapper(nn.Module, cpmodels.CellposeModel):
         do_3D=False,
         gpu=True,
         use_bfloat16=True,
+        trained_on_grayscale=False,
     ):
         nn.Module.__init__(self)
 
@@ -60,6 +72,7 @@ class CellposeSAMWrapper(nn.Module, cpmodels.CellposeModel):
         self.normalize = normalize
         self.do_3D = do_3D
         self.use_bfloat16 = use_bfloat16
+        self.trained_on_grayscale = trained_on_grayscale
 
         self.device, self.gpu = assign_device(use_torch=True, gpu=gpu)
 
@@ -126,14 +139,7 @@ class CellposeSAMWrapper(nn.Module, cpmodels.CellposeModel):
         image_list = []
         for img in x:
             img_np = img.permute(1, 2, 0).cpu().float().numpy()
-            if img_np.shape[2] == 1:
-                img_np = np.concatenate([img_np, img_np, img_np], axis=2)
-            elif img_np.shape[2] == 2:
-                img_np = np.concatenate(
-                    [img_np, np.zeros_like(img_np[:, :, 0:1])], axis=2
-                )
-            elif img_np.shape[2] > 3:
-                img_np = img_np[:, :, :3]
+            img_np = three_channels(img_np, self.trained_on_grayscale)
             image_list.append(img_np)
 
         masks_list, flows_list, styles_list = self.eval(  # type: ignore

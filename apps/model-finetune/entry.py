@@ -163,7 +163,6 @@ if "cellpose" in _ENABLED_BACKENDS:
 
 logger = bioengine.logger
 
-SERVER_URL = "https://hypha.aicell.io"
 # Ceiling on the liveness call in `_health`. Must stay well under the
 # deployment's `health_check_timeout_s=30.0`, so a hung Hypha connection is reported
 # as UNHEALTHY by this check rather than timing the check itself out. Matches
@@ -1204,7 +1203,7 @@ class EntryApp:
         for name in ("httpx", "httpcore"):
             logging.getLogger(name).setLevel(logging.WARNING)
         self._hypha = await connect_to_server(
-            {"server_url": SERVER_URL, "token": self._hypha_token}
+            {"server_url": pool_links.SERVER_URL, "token": self._hypha_token}
         )
         # Resolved once per replica and cached for its whole life, so a plain
         # proxy pinned to a client id the server later forgets would hang every
@@ -1237,7 +1236,7 @@ class EntryApp:
         # Runs an external trainer is still doing outlive the replica that
         # started them; this one takes over recording their outcome.
         self._reattach_task = asyncio.create_task(self._reattach_remote_runs())
-        logger.info(f"Connected to Hypha server at {SERVER_URL}")
+        logger.info(f"Connected to Hypha server at {pool_links.SERVER_URL}")
         self._log_gpu_placement()
 
     def _log_gpu_placement(self) -> None:
@@ -2177,7 +2176,9 @@ class EntryApp:
                 return {"weights_path": str(weights_path), **meta}
 
         caller_client = (
-            await connect_to_server({"server_url": SERVER_URL, "token": model_token})
+            await connect_to_server(
+                {"server_url": pool_links.SERVER_URL, "token": model_token}
+            )
             if model_token
             else None
         )
@@ -5627,7 +5628,7 @@ class EntryApp:
                 "the pool artifact, not the app's own token."
             )
         client = await connect_to_server(
-            {"server_url": SERVER_URL, "token": pool_token}
+            {"server_url": pool_links.SERVER_URL, "token": pool_token}
         )
         am = await client.get_service("public/artifact-manager")
         return am, client
