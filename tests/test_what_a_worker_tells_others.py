@@ -9,9 +9,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import bioengine.worker.worker as worker_module
+from bioengine.cli.worker import _passthrough_env
 from bioengine.cluster.ray_cluster import RayCluster
 from bioengine.worker.__main__ import get_args_by_group, create_parser
 from bioengine.worker.worker import BioEngineWorker
+from tests import test_incomplete_ray_lists as other_lists
 
 NOWHERE = {"region": None, "country_name": None, "latitude": None, "longitude": None}
 
@@ -21,8 +23,9 @@ def test_ray_sends_no_reports_unless_the_site_wants_them(
     monkeypatch, of_the_site, reports
 ):
     monkeypatch.setenv("RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB", "30")
-    monkeypatch.setenv("RAY_USAGE_STATS_ENABLED", "x")  # Put back at the end.
-    monkeypatch.delenv("RAY_USAGE_STATS_ENABLED")
+    for name in ("RAY_USAGE_STATS_ENABLED", "RAY_USAGE_STATS_REPORT_URL"):
+        monkeypatch.setenv(name, "x")  # Put back at the end.
+        monkeypatch.delenv(name)
     if of_the_site is not None:
         monkeypatch.setenv("RAY_USAGE_STATS_ENABLED", of_the_site)
     with tempfile.TemporaryDirectory(dir="/tmp") as short:  # Ray needs a short path.
@@ -31,6 +34,9 @@ def test_ray_sends_no_reports_unless_the_site_wants_them(
     from ray._common.usage import usage_lib
 
     assert usage_lib.usage_stats_enabled() == (reports == "1")
+    # Switched off, Ray sends one empty report all the same.
+    leaves = usage_lib._usage_stats_report_url() == "https://usage-stats.ray.io/"
+    assert leaves == (reports == "1")
 
 
 @pytest.mark.parametrize("flags, asks", [([], True), (["--no-location-lookup"], False)])
@@ -87,3 +93,20 @@ def test_the_cluster_is_told(tmp_path, monkeypatch, asks):
             location_lookup=asks,
         )
     assert told.value.args == (asks,)
+
+
+@pytest.mark.parametrize("of_the_site", [None, "1"])
+def test_our_launcher_hands_on_what_the_site_says(monkeypatch, of_the_site):
+    monkeypatch.delenv("RAY_USAGE_STATS_ENABLED", raising=False)
+    if of_the_site:
+        monkeypatch.setenv("RAY_USAGE_STATS_ENABLED", of_the_site)
+    given = _passthrough_env("token", None)
+    assert given.get("RAY_USAGE_STATS_ENABLED") == of_the_site
+
+
+@pytest.mark.asyncio
+async def test_each_round_of_the_monitor_looks_for_the_head():
+    cluster = other_lists._cluster()
+    cluster._look_up_head_location = AsyncMock()
+    await cluster.monitor_cluster()
+    assert cluster._look_up_head_location.await_count == 1

@@ -53,6 +53,9 @@ DEFAULT_RUNTIME_ENV_SETUP_TIMEOUT_SECONDS = 3600
 # RAY_RUNTIME_ENV_PIP_CACHE_SIZE_GB here can reach the Ray processes that read it.
 SELF_STARTED_MODES = ("single-machine", "slurm")
 
+#: Where Ray sends its reports when they are switched off: to the discard port of this computer.
+NO_REPORTS_URL = "http://127.0.0.1:9/"
+
 # WHICH NODES that export actually reaches, which is NOT the same question as whether this
 # process starts Ray. Ray reads the cap per node, out of each runtime_env agent's own
 # environment, so exporting it here governs exactly the processes that inherit this environment:
@@ -545,6 +548,10 @@ class RayCluster:
             # Ray sends reports about its use to its makers unless it is told not to. A site
             # that wants them sets the variable to 1.
             os.environ.setdefault("RAY_USAGE_STATS_ENABLED", "0")
+            if os.environ["RAY_USAGE_STATS_ENABLED"] == "0":
+                # Ray still sends one empty report to say that they are off. This address
+                # is this computer itself, where nothing listens.
+                os.environ.setdefault("RAY_USAGE_STATS_REPORT_URL", NO_REPORTS_URL)
 
             # Set runtime environment pip cache size (validated above, for every mode). This is
             # the only place the value is applied, which is why it has no effect anywhere else.

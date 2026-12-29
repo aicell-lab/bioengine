@@ -625,8 +625,10 @@ These models then run with all rights of the server. `*` stands for all models: 
 - **Location.** At the start the worker asks a public web service (ipwho.is, then others) for the region
   of its computer, and shows it in its status. `--no-location-lookup` leaves that out.
 - **Reports of Ray.** Ray would send reports about its use to its makers. A worker that starts Ray itself
-  switches that off. Set `RAY_USAGE_STATS_ENABLED=1` to allow it. On an external cluster the setting
-  belongs to the head node of Ray.
+  switches that off, also the one empty report that Ray sends to say so. Set
+  `RAY_USAGE_STATS_ENABLED=1` to allow them: `bioengine worker start` and the SLURM script hand it on,
+  with a container of your own it belongs inside. On an external cluster set
+  `RAY_USAGE_STATS_ENABLED=0` and `RAY_USAGE_STATS_REPORT_URL=http://127.0.0.1:9/` on the head node of Ray.
 
 ## After deployment
 
