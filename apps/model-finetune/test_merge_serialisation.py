@@ -101,7 +101,7 @@ def _a_coordinator_is_configured(monkeypatch):
     )
 
 
-async def _merge(instance, pool_artifact_id: str) -> None:
+async def _merge(instance, pool_artifact_id: str, **more) -> None:
     """One aggregate call, swallowing the sentinel refusal it is steered into."""
     with pytest.raises(ValueError, match="cpsam-only"):
         await _aggregate_of(instance)(
@@ -114,6 +114,7 @@ async def _merge(instance, pool_artifact_id: str) -> None:
             gate_split={},
             witness_split={},
             context={"user": {"id": COORDINATOR, "is_anonymous": False}},
+            **more,
         )
 
 
@@ -133,7 +134,8 @@ async def test_two_merges_on_one_pool_do_not_overlap() -> None:
     log: List[Tuple[str, str]] = []
     stub = _Stub(log)
 
-    await asyncio.gather(_merge(stub, "ws/p"), _merge(stub, "ws/p"))
+    # Not the same question: the same one, asked twice, shares one merge (below).
+    await asyncio.gather(_merge(stub, "ws/p"), _merge(stub, "ws/p", eps=0.1))
 
     assert len(log) == 4, f"both merges must have run the span; got {log}"
     assert not _overlaps(log), f"two merges held one pool at once: {log}"
@@ -143,6 +145,16 @@ async def test_two_merges_on_one_pool_do_not_overlap() -> None:
         ("enter", "ws/p"),
         ("exit", "ws/p"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_the_same_merge_asked_twice_runs_once() -> None:
+    log: List[Tuple[str, str]] = []
+    stub = _Stub(log)
+
+    await asyncio.gather(_merge(stub, "ws/p"), _merge(stub, "ws/p"))
+
+    assert log == [("enter", "ws/p"), ("exit", "ws/p")]
 
 
 @pytest.mark.asyncio
