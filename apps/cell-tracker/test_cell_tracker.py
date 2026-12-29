@@ -522,10 +522,11 @@ def test_a_time_lapse_that_is_too_long_is_told_its_size_and_what_to_do(ct_module
         "owner": "user-a",
         "frames": {"a": np.zeros((100, 1000, 1000), np.uint16)},
         "parts": {},
+        "dropped": {},
     }
     with pytest.raises(ValueError) as e:
-        t._check_room("user-a", "film.tif", 230 * 2**20)
-    assert "takes 300 MB" in str(e.value) and "make it 421 MB" in str(e.value)
+        t._check_room("user-a", "film.tif", 900 * 2**20)
+    assert "takes 1024 MB" in str(e.value) and "make it 1091 MB" in str(e.value)
     assert "shorter parts" in str(e.value)
 
 
@@ -614,7 +615,7 @@ def test_inconsistent_chunk_totals_are_a_clear_error(ct_module):
 
 
 def test_uploads_of_all_users_together_are_capped(ct_module, monkeypatch):
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", 10)
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", 10)
     t = ct_module.CellTracker()
     for u in ("user-a", "user-b"):
         d = run(t.create_dataset(name="x", context=_ctx(u)))["dataset_id"]
@@ -804,7 +805,7 @@ def test_a_job_larger_than_one_run_may_use_is_refused(ct_module, monkeypatch):
 
 def test_active_jobs_fill_the_budget_and_the_next_one_waits(ct_module, monkeypatch):
     one = 4 * 64 * 64 * 2 * 3
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", int(one * 1.5))
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", int(one * 1.5))
     t = ct_module.CellTracker()
     _start(t, "user-a", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)
     with pytest.raises(RuntimeError, match="holding too much data"):
@@ -813,7 +814,7 @@ def test_active_jobs_fill_the_budget_and_the_next_one_waits(ct_module, monkeypat
 
 def test_cached_finished_jobs_are_dropped_to_make_room(ct_module, monkeypatch):
     one = 4 * 64 * 64 * 2 * 3
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", int(one * 1.5))
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", int(one * 1.5))
     t = ct_module.CellTracker()
     jid = _start(t, "user-a", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)[
         "job_id"
@@ -840,7 +841,7 @@ class FakeStore:
             "display": [0, 1],
         }
 
-    async def get_results(self, oh, job_id):
+    async def get_results(self, oh, job_id, keep=None):
         self.calls.append(("get_results", oh, job_id))
         raise LookupError("stop here")
 
@@ -886,6 +887,7 @@ def test_layer_dataset_ids_must_have_the_apps_shape(ct_module):
         "owner": "user-b",
         "frames": {},
         "parts": {},
+        "dropped": {},
         "used": 0,
     }
     with pytest.raises(KeyError):
@@ -971,11 +973,11 @@ def test_a_stored_run_being_opened_keeps_its_room_from_an_upload(
     t._store = store.JobStore(SlowArrayBackend(), root="r")
     jid = "job-aaaaaaaaaaaa"
     need = _stored_job(t, "user-a", jid, n=4, side=256, state="completed")
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", need + 2**19)  # room for 0.5 MiB
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", need + 2**19)  # room for 0.5 MiB
     err = _upload_during(t, lambda: t._done(jid, "user-a"))
-    assert isinstance(err, core.TooLarge)  # the upload saw the reserved room
+    assert "holding too much data" in str(err)  # the upload saw the reserved room
     assert "_masks" in t._jobs[jid]  # and the run did open
-    assert t._mem_total() <= ct_module.ARRAY_BUDGET
+    assert t._mem_total() <= ct_module.DISK_BUDGET
     assert t._reserved == 0
 
 
@@ -989,11 +991,11 @@ def test_a_run_being_resumed_keeps_its_room_from_an_upload(ct_module, monkeypatc
     monkeypatch.setattr(t, "_run", no_run)
     jid = "job-bbbbbbbbbbbb"
     need = _stored_job(t, "user-a", jid, n=4, side=256, state="running")
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", need + 2**19)
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", need + 2**19)
     err = _upload_during(t, t._resume_stale)
-    assert isinstance(err, core.TooLarge)
+    assert "holding too much data" in str(err)
     assert "_images" in t._jobs[jid]
-    assert t._mem_total() <= ct_module.ARRAY_BUDGET
+    assert t._mem_total() <= ct_module.DISK_BUDGET
     assert t._reserved == 0
 
 
@@ -3116,9 +3118,18 @@ def test_the_question_is_whole_with_many_runs_and_long_names(ct_module):
 
 
 def _seg_fail(ct_module, monkeypatch, exc, calls):
-    t = ct_module.CellTracker()
-    real = asyncio.sleep
-    monkeypatch.setattr(ct_module.asyncio, "sleep", lambda s: real(0))
+    t, clock, real = ct_module.CellTracker(), [0.0], asyncio.sleep
+
+    async def sleep(s):
+        clock[0] += s
+        await real(0)
+
+    async def svc(sid):
+        return mr
+
+    t._svc = svc
+    monkeypatch.setattr(ct_module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: clock[0])
 
     class R(_UploadRunner):
         async def get_upload_url(self, file_type):
@@ -3402,3 +3413,618 @@ def test_the_kept_records_are_bounded(ct_module, monkeypatch):
     for _ in range(2):
         assert len(run(t._store.list_metas(oh))) == 9
     assert len(t._store._completed) == 5
+
+
+# ----------------------------------------------- how often the app looks for a result
+@pytest.mark.parametrize(
+    "ready,by,most", [(3.0, 4.0, 4), (6.1, 7.1, 8), (119, 124, 41)]
+)
+def test_a_result_is_fetched_soon_after_it_is_ready(monkeypatch, ready, by, most):
+    clock, asked = [0.0], []
+
+    async def sleep(s):
+        clock[0] += s
+
+    class Runner:
+        async def infer(self, **k):
+            return "r"
+
+        async def get_infer_status(self, **k):
+            asked.append(clock[0])
+            done = clock[0] >= ready
+            return {"state": "completed" if done else "running", "result": {"y": "u"}}
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    res = run(core._infer_once(Runner(), "m", {"x": np.zeros((2, 2))}))
+    assert res == {"y": "u"} and asked[-1] <= by and len(asked) <= most
+
+
+# --------------------------------------------------- frames and masks on the disk
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int32, np.float32])
+def test_an_array_on_the_disk_is_the_same_array(dtype):
+    import scratch
+
+    a = (np.arange(60).reshape(5, 12) % 251).astype(dtype)
+    for given in (a, a[:, ::2], a.T):  # also one that is not contiguous
+        b = scratch.put(given)
+        assert b.dtype == given.dtype and np.array_equal(b, given)
+        assert np.array_equal(b[1:3], given[1:3]) and int(b.max()) == int(given.max())
+        with pytest.raises(ValueError):
+            b[0, 0] = 1
+
+
+def test_a_file_on_the_disk_has_no_name_and_goes_with_its_last_use(
+    monkeypatch, tmp_path
+):
+    import gc
+    import os
+    import scratch
+
+    monkeypatch.setattr(scratch, "_dir", str(tmp_path))
+
+    def mapped():
+        with open("/proc/self/maps") as fh:
+            return sum(str(tmp_path) in line for line in fh)
+
+    b = scratch.put(np.ones((300, 300)))
+    view = b[10:20]
+    assert os.listdir(tmp_path) == [] and mapped() == 1
+    del b
+    gc.collect()
+    assert mapped() == 1 and view.sum() == 3000  # a part of it is still in use
+    del view
+    gc.collect()
+    assert mapped() == 0
+
+
+def test_a_full_disk_is_said_before_anything_is_written(monkeypatch, tmp_path):
+    import scratch
+
+    monkeypatch.setattr(scratch, "_dir", str(tmp_path))
+    monkeypatch.setattr(scratch, "free_bytes", lambda: scratch.KEEP_FREE_BYTES + 10)
+    with pytest.raises(scratch.ScratchFull, match="no room for this film"):
+        scratch.put(np.ones(100))
+
+
+def test_the_computers_own_disk_comes_before_shared_storage(monkeypatch, tmp_path):
+    import scratch
+
+    monkeypatch.setattr(scratch, "_dir", None)
+    monkeypatch.setattr(scratch, "_is_unsuited", lambda p: p == "/tmp")
+    monkeypatch.delenv("CELL_TRACKER_SCRATCH", raising=False)
+    assert scratch.folder() == "/var/tmp"
+    monkeypatch.setattr(scratch, "_dir", None)
+    monkeypatch.setenv("CELL_TRACKER_SCRATCH", str(tmp_path))
+    assert scratch.folder() == str(tmp_path)
+
+
+def test_uploaded_frames_and_results_are_not_held_in_memory(ct_module):
+    import mmap
+
+    def on_disk(a):
+        while isinstance(a, np.ndarray):
+            a = a.base
+        return isinstance(a, (mmap.mmap, memoryview))
+
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+
+    async def go():
+        ds = (await t.create_dataset(name="film", context=c))["dataset_id"]
+        film = _tif(np.ones((3, 40, 50), np.uint16), metadata={"axes": "TYX"})
+        await t.add_frames(ds, [{"name": "a.tif", "data": film}], context=c)
+        return list(t._datasets[ds]["frames"].values())
+
+    frames = run(go())
+    assert len(frames) == 3 and all(on_disk(a) for a in frames)
+    s, oh = store.JobStore(MemBackend()), store.owner_hash("user-a")
+    run(s.put_inputs(oh, "job-aaaaaaaaaaaa", frames))
+    back = run(s.get_inputs(oh, "job-aaaaaaaaaaaa", ct_module._to_disk))
+    assert all(on_disk(a) and np.array_equal(a, 1 + 0 * a) for a in back)
+
+
+def test_files_that_are_still_arriving_have_a_limit_of_their_own(
+    ct_module, monkeypatch
+):
+    monkeypatch.setattr(ct_module, "PARTS_BUDGET", 1000)
+    t = ct_module.CellTracker()
+
+    async def go():
+        for who, name in (("user-a", "a.tif"), ("user-b", "b.tif")):
+            c = _ctx(who)
+            ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+            await t.add_file_chunk(
+                ds, name=name, index=0, total=2, data=b"x" * 600, context=c
+            )
+
+    with pytest.raises(ValueError, match="b.tif: .*too many large files at once"):
+        run(go())
+
+
+# ------------------------------------------------------- the suggested link distance
+def _walk(step, area, n=6, frames=8, gap=120.0):
+    """Cells on a wide grid that move ``step`` px a frame."""
+    return [
+        {
+            "frame": t,
+            "centroid_y": gap * i,
+            "centroid_x": gap * k + step * t,
+            "area": area,
+        }
+        for t in range(frames)
+        for i in range(n)
+        for k in range(n)
+    ]
+
+
+@pytest.mark.parametrize(
+    "step,area,px",
+    [(2.0, 200, 25), (20.0, 200, 60), (1.0, 1200, 60), (0.0, 12, 10), (55, 90, 100)],
+    ids=["slow", "fast", "large cells", "never below 10", "never above 100"],
+)
+def test_the_suggestion_follows_step_and_size(step, area, px):
+    h = core.suggest_link_distance(_walk(step, area, gap=400.0))
+    assert h["px"] == px and h["step_95_px"] == step and h["steps"] == 7 * 36
+
+
+def test_no_suggestion_from_too_little():
+    assert core.suggest_link_distance([]) is None
+    assert core.suggest_link_distance(_walk(3, 200, n=2, frames=3)) is None
+    one = [c for c in _walk(3, 200, n=1, frames=30)]  # one cell: no second neighbour
+    assert core.suggest_link_distance(one)["steps"] == 29
+
+
+def test_crowded_cells_whose_steps_are_not_clear_do_not_count():
+    near = _walk(4.0, 60, gap=9.0)  # the second neighbour is not twice as far
+    h = core.suggest_link_distance(near)
+    assert h["steps"] == 7 * 6  # only those at the edge, which have none behind them
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["one file a frame", "stack"])
+def test_a_film_above_the_limit_is_told_the_limit_and_its_size(
+    ct_module, monkeypatch, compressed
+):
+    monkeypatch.setattr(ct_module, "MAX_UPLOAD_BYTES_PER_USER", 4 * 2**20)
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    one = _tif(np.zeros((1024, 768), np.uint16))  # 1.5 MB
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        for i in range(2):
+            await t.add_frames(ds, [{"name": f"t{i}.tif", "data": one}], context=c)
+        stack = np.zeros((3, 1024, 768), np.uint16)
+        how = {"compression": "zlib", "metadata": {"axes": "TYX"}}
+        last = _tif(stack, **how) if compressed else one
+        await t.add_frames(ds, [{"name": "t2.tif", "data": last}], context=c)
+
+    with pytest.raises(ValueError) as e:
+        run(go())
+    text = str(e.value)
+    assert "takes 4 MB" in text and "shorter parts" in text
+    assert ("make it 8 MB" if compressed else "make it 4 MB") in text
+    assert "Split it into several files" not in text
+
+
+def test_uploads_that_broke_off_block_nobody(ct_module, monkeypatch):
+    monkeypatch.setattr(ct_module, "PARTS_BUDGET", 1000)
+    monkeypatch.setattr(ct_module, "PARTS_PER_USER", 700)
+    monkeypatch.setattr(ct_module, "MAX_FILE_BYTES", 700)
+    t = ct_module.CellTracker()
+
+    async def chunk(who, name, size):
+        c = _ctx(who)
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        await t.add_file_chunk(
+            ds, name=name, index=0, total=2, data=b"x" * size, context=c
+        )
+
+    run(chunk("user-a", "a.tif", 600))
+    with pytest.raises(ValueError, match="other files of yours are still arriving"):
+        run(chunk("user-a", "a2.tif", 200))  # one user cannot take it all
+    run(chunk("user-b", "b.tif", 300))
+    with pytest.raises(ValueError, match="too many large files at once"):
+        run(chunk("user-c", "c.tif", 300))
+    for d in t._datasets.values():
+        for p in d["parts"].values():
+            p["at"] -= ct_module.PARTS_IDLE_S + 1
+    run(chunk("user-c", "c.tif", 600))
+    assert t._parts_bytes() == 600
+
+
+def test_a_run_that_the_disk_cannot_hold_is_refused_at_the_start(
+    ct_module, monkeypatch
+):
+    import scratch
+
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    t._hypha = FakeHypha()
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        img = _tif(np.ones((500, 500), np.uint8))
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        room = scratch.KEEP_FREE_BYTES + 900_000  # its two masks need 1 MB
+        monkeypatch.setattr(scratch, "free_bytes", lambda: room)
+        await t.start_tracking(
+            ds,
+            model_id="passionate-bug",
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            context=c,
+        )
+
+    with pytest.raises(RuntimeError, match="try again in a few minutes"):
+        run(go())
+    assert not t._jobs
+
+
+def test_a_run_waits_for_room_on_the_disk_instead_of_failing(ct_module, monkeypatch):
+    import scratch
+
+    t, jid = ct_module.CellTracker(), "job-aaaaaaaaaaaa"
+    t._store = store.JobStore(MemBackend(), root="r")
+    _stored_job(t, "user-a", jid, n=4, side=64, state="running")
+    oh = store.owner_hash("user-a")
+    monkeypatch.setattr(scratch, "free_bytes", lambda: 0)
+    run(t._resume_stale())
+    full = scratch.ScratchFull("no room")
+
+    def put(a):  # the room was there at the check and gone at the write
+        raise full
+
+    monkeypatch.setattr(scratch, "free_bytes", lambda: 10**12)
+    monkeypatch.setattr(ct_module, "_to_disk", put)
+    run(t._resume_stale())
+    assert jid not in t._jobs and t._reserved == 0
+    assert run(t._store.get_meta(oh, jid))["state"] == "running"
+    assert [p["job_id"] for p in run(t._store.list_pending())] == [jid]
+
+
+def test_a_stack_is_added_whole_or_not_at_all(ct_module, monkeypatch):
+    import scratch
+
+    t, c, n = ct_module.CellTracker(), _ctx("user-a"), []
+
+    def put(a):
+        n.append(1)
+        if len(n) == 3:
+            raise scratch.ScratchFull("no room")
+        return a
+
+    monkeypatch.setattr(ct_module, "_to_disk", put)
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        film = _tif(np.ones((5, 40, 40), np.uint16), metadata={"axes": "TYX"})
+        try:
+            await t.add_frames(ds, [{"name": "a.tif", "data": film}], context=c)
+        finally:
+            assert t._datasets[ds]["frames"] == {}
+
+    with pytest.raises(RuntimeError, match="no room"):
+        run(go())
+
+
+# ------------------------------------------------- a server that is away for a moment
+def _outage(ct_module, monkeypatch, back_after, error):
+    clock, asked = [0.0], []
+
+    async def sleep(s):
+        clock[0] += s
+
+    async def segment(mr, *a, **k):
+        asked.append(mr)
+        if clock[0] < back_after:
+            raise error
+        return "mask"
+
+    t = ct_module.CellTracker()
+
+    async def svc(sid):
+        return f"handle {len(asked)}"
+
+    t._svc = svc
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(core, "segment_frame", segment)
+    return t, asked, lambda: run(t._segment_frame("old", "m", np.ones((4, 4))))
+
+
+LOST = Exception("Failed to send the request when calling method (x), error: WebSocket")
+
+
+def test_a_run_waits_out_a_restart_of_the_server(ct_module, monkeypatch):
+    t, asked, go = _outage(ct_module, monkeypatch, 300, LOST)
+    assert go() == "mask"
+    assert asked[0] == "old" and asked[-1] != "old"  # with a new handle
+    n = len(asked)
+    assert go() == "mask" and asked[n:] == [asked[n - 1]]  # the next frame has it too
+    t, asked, go = _outage(ct_module, monkeypatch, 5000, LOST)
+    with pytest.raises(RuntimeError, match="could not be reached for 15 minutes"):
+        go()
+
+
+def test_an_error_of_the_model_still_ends_after_three_times(ct_module, monkeypatch):
+    t, asked, go = _outage(ct_module, monkeypatch, 5000, RuntimeError("bad input"))
+    with pytest.raises(RuntimeError, match="failed 3 times: RuntimeError: bad input"):
+        go()
+    assert len(asked) == 3
+    for e, away in (
+        (ConnectionResetError("x"), True),
+        (Exception("KeyError: 'Service not found: a/b@*'"), True),
+        (Exception("CUDA out of memory"), False),
+        (TimeoutError("m: no result after 1800s"), False),
+    ):
+        assert core.connection_lost(e) is away
+
+
+# ------------------------------------------- an upload that stood still, or broke off
+def _film_in_chunks(ct_module, t, c, pause=None):
+    """Three files of ten frames, each in four chunks, as the page sends them."""
+    films = [_tif(np.full((10, 60, 60), i, np.uint16)) for i in range(1, 4)]
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        for i, b in enumerate(films):
+            k = -(-len(b) // 4)
+            for q in range(4):
+                if pause == (i, q):
+                    for d in t._datasets.values():
+                        for p in d["parts"].values():
+                            p["at"] -= ct_module.PARTS_IDLE_S + 60
+                r = await t.add_file_chunk(
+                    ds,
+                    name=f"part{i}.tif",
+                    index=q,
+                    total=4,
+                    data=b[q * k : (q + 1) * k],
+                    context=c,
+                )
+        return ds, r
+
+    return go
+
+
+def test_a_late_chunk_of_a_dropped_file_is_refused(ct_module):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    ds, r = run(_film_in_chunks(ct_module, t, c)())
+    assert r["n_frames"] == 30
+    with pytest.raises(ValueError, match="part1.tif: .*Upload the film again"):
+        run(_film_in_chunks(ct_module, t, c, pause=(1, 3))())
+    ds = list(t._datasets)[-1]
+    assert len(t._datasets[ds]["frames"]) == 10
+
+
+@pytest.mark.parametrize("how", ["dropped", "still arriving"])
+def test_a_film_with_a_hole_is_not_tracked(ct_module, how):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    t._hypha = FakeHypha()
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        img = _tif(np.ones((40, 40), np.uint16))
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        await t.add_file_chunk(
+            ds, name="b.tif", index=0, total=2, data=img[:50], context=c
+        )
+        if how == "dropped":
+            t._datasets[ds]["parts"]["b.tif"]["at"] -= ct_module.PARTS_IDLE_S + 1
+            t._drop_idle_parts()
+            assert not t._datasets[ds]["parts"]
+        await t.start_tracking(
+            ds,
+            model_id="passionate-bug",
+            model_runner=ct_module.MODEL_RUNNER_ID,
+            tracker="lap",
+            max_link_distance=25.0,
+            max_frame_gap=2,
+            allow_splitting=True,
+            context=c,
+        )
+
+    with pytest.raises(ValueError, match="not complete: b.tif did not arrive whole"):
+        run(go())
+    assert not t._jobs
+
+
+def test_a_new_try_replaces_the_upload_that_broke_off(ct_module, monkeypatch):
+    monkeypatch.setattr(ct_module, "PARTS_PER_USER", 700)
+    monkeypatch.setattr(ct_module, "MAX_FILE_BYTES", 700)
+    t, a, b = ct_module.CellTracker(), _ctx("user-a"), _ctx("user-b")
+
+    async def send(c, name="film.tif"):
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        await t.add_file_chunk(
+            ds, name=name, index=0, total=2, data=b"x" * 600, context=c
+        )
+
+    run(send(a))
+    run(send(b))
+    run(send(a))  # pressed Run again: not refused, and it holds one file, not two
+    assert t._parts_bytes("user-a") == 600 and t._parts_bytes("user-b") == 600
+
+
+# ------------------------------------------------------- connections do not pile up
+class _Link:
+    opened, closed = 0, 0
+
+    def __init__(self, error=None):
+        type(self).opened += 1
+        self.error, self.open, self.alive = error, True, error is None
+
+    async def get_service(self, sid):
+        if self.error:
+            raise self.error
+        return f"{sid} by {id(self)}"
+
+    async def echo(self, data):
+        if not self.alive:
+            raise ConnectionError("closed")
+        return data
+
+    async def disconnect(self):
+        type(self).closed += 1
+        self.open = False
+
+
+def _linked(ct_module, monkeypatch, first, later=None):
+    import sys
+    import types
+
+    class Link(_Link):
+        opened, closed = 0, 0
+
+    rpc = types.ModuleType("hypha_rpc")
+
+    async def connect_to_server(cfg):
+        return Link(later)
+
+    rpc.connect_to_server = connect_to_server
+    monkeypatch.setitem(sys.modules, "hypha_rpc", rpc)
+    t = ct_module.CellTracker()
+    t._token = "x"
+    t._hypha = Link(first)
+    return t, Link
+
+
+GONE = Exception("KeyError: 'Service not found: a/b@*'")
+
+
+def test_a_runner_that_stays_away_opens_no_connection(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, GONE)
+    clock = [0.0]
+
+    async def sleep(s):
+        clock[0] += s
+
+    async def lost(*a, **k):
+        raise LOST
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    monkeypatch.setattr(core, "segment_frame", lost)
+
+    async def two():
+        a = [t._segment_frame("old", "m", np.ones((4, 4))) for _ in range(2)]
+        return await asyncio.gather(*a, return_exceptions=True)
+
+    assert all("15 minutes" in str(e) for e in run(two()))
+    assert (Link.opened, Link.closed) == (1, 0)
+
+
+def test_a_dead_connection_is_replaced_and_closed(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+    old, t._store = t._hypha, store.JobStore(store.S3Backend("old"), root="r")
+
+    async def s3():
+        return "new"
+
+    monkeypatch.setattr(t, "_s3", s3)
+    assert run(t._svc("a/b")).startswith("a/b by")
+    assert (Link.opened, Link.closed) == (2, 1) and not old.open and t._hypha.open
+    assert t._store.b.s3 == "new"  # the storage does not hold on to the old one
+
+
+def test_calls_that_find_it_dead_together_open_one_connection(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+
+    async def four():
+        return await asyncio.gather(*[t._svc(f"a/{i}") for i in range(4)])
+
+    assert len(run(four())) == 4
+    assert (Link.opened, Link.closed) == (2, 1)
+
+
+def test_a_service_that_hangs_does_not_cost_the_others_their_connection(
+    ct_module, monkeypatch
+):
+    t, Link = _linked(ct_module, monkeypatch, asyncio.TimeoutError())
+    t._hypha.alive = True  # the server answers; only this service does not
+    with pytest.raises(asyncio.TimeoutError):
+        run(t._svc("somebody/runner"))
+    assert (Link.opened, Link.closed) == (1, 0)
+
+
+@pytest.mark.parametrize("again", [(3,), (3, 3), (2, 3)])
+def test_chunks_may_be_sent_again_also_the_last_one(ct_module, again):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    b = _tif(np.full((10, 60, 60), 7, np.uint16), metadata={"axes": "TYX"})
+    k = -(-len(b) // 4)
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        for q in (0, 1, 1, 2, 3) + again:
+            r = await t.add_file_chunk(
+                ds,
+                name="film.tif",
+                index=q,
+                total=4,
+                data=b[q * k : (q + 1) * k],
+                context=c,
+            )
+        return ds, r
+
+    ds, r = run(go())
+    assert r["n_frames"] == 10 and r["received"] == 4
+    t._check_whole(t._datasets[ds])  # start_tracking takes it
+
+
+def test_a_dropped_file_that_is_then_sent_whole_is_not_missing(ct_module):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        img = _tif(np.ones((40, 40), np.uint16))
+        await t.add_file_chunk(
+            ds, name="b.tif", index=0, total=2, data=img[:50], context=c
+        )
+        t._datasets[ds]["parts"]["b.tif"]["at"] -= ct_module.PARTS_IDLE_S + 1
+        t._drop_idle_parts()
+        await t.add_frames(ds, [{"name": "b.tif", "data": img}], context=c)
+        return t._datasets[ds]
+
+    t._check_whole(run(go()))
+
+
+def test_a_second_film_of_the_same_name_says_what_happened(ct_module):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+
+    async def go():
+        for name in ("one", "two"):
+            ds = (await t.create_dataset(name=name, context=c))["dataset_id"]
+            await t.add_file_chunk(
+                ds, name="film.tif", index=0, total=2, data=b"x", context=c
+            )
+        await t.add_file_chunk(
+            list(t._datasets)[0],
+            name="film.tif",
+            index=1,
+            total=2,
+            data=b"x",
+            context=c,
+        )
+
+    with pytest.raises(ValueError, match="newer upload of a file of this name began"):
+        run(go())
+
+
+def test_uploads_that_are_never_started_do_not_fill_the_disk(ct_module, monkeypatch):
+    t = ct_module.CellTracker()
+    img = _tif(np.ones((100, 100), np.uint16))  # 20 kB
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", 50_000)
+
+    async def upload(who):
+        c = _ctx(who)
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        await t.add_frames(ds, [{"name": "a.tif", "data": img}], context=c)
+        return ds
+
+    first, second = run(upload("user-a")), run(upload("user-b"))
+    with pytest.raises(ValueError, match="holding too much data"):
+        run(upload("user-c"))
+    t._datasets[first]["used"] -= ct_module.UPLOAD_IDLE_S + 1
+    run(upload("user-c"))
+    assert first not in t._datasets and second in t._datasets
