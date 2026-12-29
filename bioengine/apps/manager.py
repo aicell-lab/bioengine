@@ -682,6 +682,7 @@ PUBLIC_APP_STATUS_FIELDS = (
     "running_version",
     "version_verified",
     "code_verified",
+    "published_files_changed",
     "pinned_version",
     "recovered_app",
     "status",
@@ -3050,7 +3051,8 @@ class AppsManager:
         Returns ``(running_version, version_verified, code_verified)``: the entry
         deployment's running replica version, whether every live replica booted
         the expected version, and whether every live replica booted the expected
-        source content. Each is ``None`` when it can't be determined, so the
+        source content. Notes in ``published_files_changed`` of the application whether
+        a part runs from its copy, see ``bioengine._app.replica_init``. Each is ``None`` when it can't be determined, so the
         caller never acts on partial data.
 
         ``code_verified`` catches the case a version string cannot: the same
@@ -3066,6 +3068,7 @@ class AppsManager:
         info = self._deployed_applications.get(application_id) or {}
         expected_signature = info.get("source_signature")
         entry_name = info.get("entry_deployment_name")
+        info["published_files_changed"] = None
         try:
             identities = await _read_proxy_actor(
                 self.ray_cluster,
@@ -3096,6 +3099,11 @@ class AppsManager:
                 checked += 1
                 if ident.get("version") != expected_version:
                     verified = False
+                changed = ident.get("published_files_changed")
+                if changed is not None:  # A part of an older worker does not say.
+                    info["published_files_changed"] = (
+                        changed or info["published_files_changed"] or False
+                    )
                 running_hash = ident.get("code_hash")
                 if expected_signature is not None and running_hash is not None:
                     code_verified = (running_hash == expected_signature) and (
@@ -3439,6 +3447,15 @@ class AppsManager:
             ) = await self._verify_running_identities(
                 application_id, application_details, version
             )
+        files_changed = None
+        if status == "RUNNING":
+            files_changed = application_info.get("published_files_changed")
+        if files_changed:
+            message = (f"{message} " if message else "") + (
+                "The published files of this version have changed since the deployment; "
+                "the application runs from its own copy. If the change is wanted, deploy "
+                "it again."
+            )
         if version_kept:
             code_verified = None
             message = (f"{message} " if message else "") + (
@@ -3491,6 +3508,9 @@ class AppsManager:
             "running_version": running_version,
             "version_verified": version_verified,
             "code_verified": code_verified,
+            # True: the published files of this version are not those of the deployment any
+            # more, seen by a part that has started since. None if no part can say it.
+            "published_files_changed": files_changed,
             "pinned_version": pinned_version,
             "recovered_app": application_info["recovered_app"],
             # The version an in-flight deploy is heading for, or None when no deploy for

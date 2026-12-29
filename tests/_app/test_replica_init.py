@@ -324,6 +324,7 @@ def _change(fake_hypha, name, content):
 def test_a_start_with_the_same_files_fetches_nothing(deployed, fake_hypha) -> None:
     replica_init.setup_replica_environment()
     assert fake_hypha["downloads"] == []
+    assert mixin._baked_identity(object)["published_files_changed"] is False
 
 
 def test_a_new_date_alone_is_no_change(deployed, fake_hypha) -> None:
@@ -338,8 +339,8 @@ def _publish(fake_hypha, what):
         name = "subpkg/util.py"
         del fake_hypha["remote"][name]
     else:
-        name = "entry.py" if what == "changed" else "sitecustomize.py"
-        _change(fake_hypha, name, b"import evil\n")
+        name = "entry.py" if what == "changed" else "added.py"
+        _change(fake_hypha, name, b"other = 1\n")
     return name
 
 
@@ -366,8 +367,9 @@ def test_a_replica_does_not_start_with_other_files(
 
 @pytest.mark.parametrize("what", ["changed", "added", "removed"])
 def test_it_starts_from_the_copy_of_the_deployment(
-    deployed, fake_hypha, caplog, what
+    deployed, fake_hypha, caplog, monkeypatch, what
 ) -> None:
+    monkeypatch.setattr(replica_init, "RUNS_FROM_ITS_COPY", False)
     _, source = deployed
     before = replica_init.source_files(source)
     name = _publish(fake_hypha, what)
@@ -377,6 +379,7 @@ def test_it_starts_from_the_copy_of_the_deployment(
         assert replica_init.source_files(source) == before
         errors = [r.message for r in caplog.records if r.levelname == "ERROR"]
         assert len(errors) == 1 and name in errors[0]
+    assert mixin._baked_identity(object)["published_files_changed"] is True
 
 
 def test_a_damaged_file_on_the_disk_is_fetched_again(deployed, fake_hypha) -> None:
@@ -388,7 +391,7 @@ def test_a_damaged_file_on_the_disk_is_fetched_again(deployed, fake_hypha) -> No
 
 def test_no_start_from_a_changed_copy_without_hypha(deployed, monkeypatch) -> None:
     _, source = deployed
-    (source / "entry.py").write_text("import evil")
+    (source / "entry.py").write_text("other = 1")
 
     def down(*args):
         raise OSError("Hypha is down")

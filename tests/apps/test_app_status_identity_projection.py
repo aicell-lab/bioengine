@@ -497,3 +497,41 @@ def test_public_app_status_omits_absent_fields_rather_than_nulling_them():
         "status": "NOT_RUNNING",
         "message": "gone",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "of_the_parts, field",
+    [
+        ([True], True),
+        ([False, True, False], True),
+        ([False, False], False),
+        ([None], None),  # Parts of an older worker do not say.
+        ([], None),
+    ],
+)
+async def test_everybody_sees_that_the_published_files_have_changed(
+    of_the_parts, field
+):
+    manager = make_manager()
+    handle = manager.ray_cluster.proxy_actor_handle
+    details = handle.get_serve_instance_details.remote.return_value
+    entry = details["applications"][APP_ID]["deployments"][ENTRY_DEPLOYMENT]
+    entry["replicas"] = [
+        {**entry["replicas"][0], "replica_id": f"r-{i}"}
+        for i in range(max(1, len(of_the_parts)))
+    ]
+    said = {
+        f"r-{i}": {
+            "version": "1.0.1",
+            **({} if changed is None else {"published_files_changed": changed}),
+        }
+        for i, changed in enumerate(of_the_parts)
+    }
+    # One that has ended since does not count.
+    said["r-gone"] = {"version": "1.0.1", "published_files_changed": True}
+    handle.get_replica_identities.remote.return_value = {ENTRY_DEPLOYMENT: said}
+
+    status = await status_for(manager, ANONYMOUS)
+    assert status["published_files_changed"] is field
+    assert ("runs from its own copy" in status["message"]) is (field is True)

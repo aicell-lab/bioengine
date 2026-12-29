@@ -201,6 +201,10 @@ class SourceChanged(RuntimeError):
 #: to go on after an error, so ``bioengine._app.mixin`` asks here before a part starts.
 REFUSED: Optional[SourceChanged] = None
 
+#: Whether this process runs from the copy on the disk because the published files have
+#: changed since the deployment. The replica reports it, and the status shows it.
+RUNS_FROM_ITS_COPY = False
+
 
 def _sync_source_from_hypha(
     files_url: str,
@@ -818,6 +822,8 @@ def _ensure_source(
             ):
                 raise exc
             if isinstance(exc, SourceChanged):
+                global RUNS_FROM_ITS_COPY
+                RUNS_FROM_ITS_COPY = True
                 logger.error(
                     f"BioEngine: {exc}. It starts from the copy on the disk, which still "
                     "holds the files of the deployment"

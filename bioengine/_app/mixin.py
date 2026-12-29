@@ -82,12 +82,15 @@ def _baked_identity(cls: type) -> Dict[str, Optional[str]]:
     detect and force a real restart. Falls back to the env var only if the build
     didn't bake the identity.
     """
+    from bioengine._app import replica_init
+
     return {
         "artifact_id": getattr(cls, "_bioengine_baked_artifact_id", None)
         or os.environ.get("BIOENGINE_ARTIFACT_ID"),
         "version": getattr(cls, "_bioengine_baked_version", None)
         or os.environ.get("BIOENGINE_ARTIFACT_VERSION"),
         "code_hash": getattr(cls, "_bioengine_baked_code_hash", None),
+        "published_files_changed": replica_init.RUNS_FROM_ITS_COPY,
     }
 
 
