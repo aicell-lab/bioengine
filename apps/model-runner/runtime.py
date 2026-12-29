@@ -3342,6 +3342,44 @@ class RuntimeDeployment:
             shutil.rmtree(given, ignore_errors=True)
             shutil.rmtree(made, ignore_errors=True)
 
+    async def _to_its_end(self, work: Callable[..., None], *args: object) -> None:
+        """``work`` with the program of a model, in a thread. When the call is
+        cancelled in the middle of a load or a run, its program is ended, and the GPU
+        is only given on when the thread is through and the program has gone. The
+        thread would otherwise read the answer to the next call, or start a program
+        that nobody knows of. A program that has answered stays for the next call."""
+        thread = asyncio.ensure_future(asyncio.to_thread(work, *args))
+        try:
+            await asyncio.shield(thread)
+        except asyncio.CancelledError:
+            killed = False
+            while not thread.done():
+                warm = self._warm
+                if warm is not None and not warm["watch"].resting():
+                    killed = True
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(warm["proc"].pid, signal.SIGKILL)
+                await self._whatever_comes(thread, 0.05)
+            if not thread.cancelled() and thread.exception():
+                logger.info("🛑 [predict] The call was cancelled, its program ended")
+            tidy = asyncio.ensure_future(asyncio.to_thread(self._after_cancel, killed))
+            while not tidy.done():
+                await self._whatever_comes(tidy)
+            raise
+
+    @staticmethod
+    async def _whatever_comes(task: asyncio.Future, seconds: float = 1.0) -> None:
+        """Wait for ``task``, also when the call is cancelled once more."""
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({task}, timeout=seconds)
+
+    def _after_cancel(self, killed: bool) -> None:
+        if killed:  # with much memory it takes a while to go
+            self._evict_warm()
+        if self._warm is None:
+            self._gpu_lock.loaded = None
+            self._write_board(None, time.time())
+
     def __del__(self) -> None:
         """Ray Serve calls this when it replaces the replica, after the last call.
         Without it the kernel would end the child together with the replica."""
@@ -3771,8 +3809,8 @@ class RuntimeDeployment:
                         f"🔄 [predict] Evicting warm child ({reason}) before "
                         f"loading {rdf_path}"
                     )
-                await asyncio.to_thread(self._evict_warm)
                 self._gpu_lock.loaded = None
+                await asyncio.to_thread(self._evict_warm)
                 # Before the load, which can take minutes: the environment is in use
                 # from now on, also when the caller cancels.
                 await asyncio.to_thread(
@@ -3785,12 +3823,12 @@ class RuntimeDeployment:
                     "overrides": overrides or {},
                     "app_dir": str(Path(__file__).parent),
                 }
-                await asyncio.to_thread(
+                await self._to_its_end(
                     self._spawn_warm, key, rdf_path, load_params, python_env
                 )
                 self._gpu_lock.loaded = same_model
             try:
-                await asyncio.to_thread(
+                await self._to_its_end(
                     self._send_predict,
                     str(input_dir),
                     str(output_dir),
