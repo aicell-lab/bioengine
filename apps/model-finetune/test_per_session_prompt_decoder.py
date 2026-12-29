@@ -547,11 +547,20 @@ def _residency_instance(monkeypatch, loads):
     inst._segmenter = None
     inst._loaded_model_type = None
 
-    def _get_predictor_and_segmenter(model_type=None, checkpoint=None, **kw):
-        loads.append(checkpoint)
-        payload = Path(checkpoint).read_bytes() if checkpoint else b"BASE"
-        return types.SimpleNamespace(weights=payload), object()
+    def _get_sam_model(checkpoint_path=None, **kw):
+        loads.append(checkpoint_path)
+        payload = Path(checkpoint_path).read_bytes()
+        return types.SimpleNamespace(weights=payload), {"decoder_state": 1}
 
+    def _get_predictor_and_segmenter(model_type=None, predictor=None, **kw):
+        if predictor is None:
+            loads.append(None)
+            predictor = types.SimpleNamespace(weights=b"BASE")
+        return predictor, object()
+
+    util = types.ModuleType("micro_sam.util")
+    util.get_sam_model = _get_sam_model
+    monkeypatch.setitem(sys.modules, "micro_sam.util", util)
     mod = types.ModuleType("micro_sam.automatic_segmentation")
     mod.get_predictor_and_segmenter = _get_predictor_and_segmenter
     pkg = types.ModuleType("micro_sam")
