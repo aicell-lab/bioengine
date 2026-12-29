@@ -180,7 +180,7 @@ request `failed`, `return_download_url=True` is refused, and over plain HTTP no 
 be fetched at all.
 
 A GPU holds one model, and to load another one takes 10 to 30 s and more. Waiting images for
-the loaded model go first, and nobody waits longer than 30 s behind them. So send all images of
+the loaded model go first, and nobody waits longer than 60 s behind them. So send all images of
 one model before the next model. `(await svc.get_status())["gpus"]` names the model that each GPU
 has loaded.
 

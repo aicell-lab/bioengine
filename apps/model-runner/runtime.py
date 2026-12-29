@@ -3522,12 +3522,18 @@ class RuntimeDeployment:
                     self._spawn_warm, key, rdf_path, load_params, python_env
                 )
                 self._gpu_lock.loaded = same_model
-            await asyncio.to_thread(
-                self._send_predict,
-                str(input_dir),
-                str(output_dir),
-                sample_id,
-            )
+            try:
+                await asyncio.to_thread(
+                    self._send_predict,
+                    str(input_dir),
+                    str(output_dir),
+                    sample_id,
+                )
+            except Exception:
+                if self._warm is None:  # the child is gone, and the model with it
+                    self._gpu_lock.loaded = None
+                    await asyncio.to_thread(self._write_board, None, time.time())
+                raise
 
             # Free the input images now the child has consumed them.
             await asyncio.to_thread(shutil.rmtree, str(input_dir), ignore_errors=True)

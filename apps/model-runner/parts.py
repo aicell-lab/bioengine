@@ -23,13 +23,18 @@ from typing import Any, Dict, List, Optional
 
 # No call for another model waits longer than this behind calls for the loaded one.
 # Counted from its arrival at the part.
-LIMIT_S = 30.0
+LIMIT_S = 60.0
 # So long a part waits for the next call for its model before it loads another one. A
 # caller who sends one image after the other needs a moment to fetch his result.
 PAUSE_S = 3.0
 # A call goes to a part without its model when the parts with it have more than this
 # many calls more than that one.
 MORE_CALLS = 4
+# The same when that part's own model is in use: the change is then paid twice, because
+# the other caller needs his model back.
+MORE_CALLS_IN_USE = 15
+# A model counts as in use for so long after its last call.
+IN_USE_S = 10.0
 # A part that has not written for this long is gone. It writes at each health check.
 SILENT_S = 120.0
 # A model that is loaded nowhere goes back to the part that had it last, also when that
@@ -168,15 +173,19 @@ class Board:
 
 
 class Calls:
-    """The entry's own count of the calls that it has given to each part."""
+    """The entry's own count of the calls that it has given to each part.
+
+    ``model`` is ``None`` for the test of a model: it needs an empty GPU, leaves it
+    empty, and may take minutes.
+    """
 
     def __init__(self) -> None:
-        self._open: Dict[str, int] = {}
-        self._last: Dict[str, str] = {}
+        # The models of the open calls of each part, in the order they were given.
+        self._open: Dict[str, List[Optional[str]]] = {}
         self._gone: Dict[str, float] = {}
         self._home: Dict[str, str] = {}
 
-    def choose(self, parts: Dict[str, dict], model: str) -> Optional[str]:
+    def choose(self, parts: Dict[str, dict], model: Optional[str]) -> Optional[str]:
         """The part for a call, or None when no part is known."""
         parts = {
             part: state
@@ -186,49 +195,55 @@ class Calls:
         if not parts:
             return None
 
+        def used(part: str) -> float:
+            return parts[part].get("used") or 0
+
         def order(part: str) -> tuple:
             # The fewest calls, then the one whose model was used longest ago.
-            return self._open.get(part, 0), parts[part].get("used") or 0
+            return self.open(part), used(part)
 
         def has(part: str) -> Optional[str]:
             # With calls under way it is the model of the last one.
-            if self._open.get(part):
-                return self._last[part]
-            return parts[part].get("model_key")
+            calls = self._open.get(part)
+            return calls[-1] if calls else parts[part].get("model_key")
 
         free = min(parts, key=order)
+        if model is None:
+            return free
         with_it = [part for part in parts if has(part) == model]
+        home = self._home.get(model)
         if with_it:
             best, allowed = min(with_it, key=order), MORE_CALLS
-        elif self._home.get(model) in parts:
-            best, allowed = self._home[model], HOME_CALLS
+            in_use = self.open(free) or time.time() - used(free) < IN_USE_S
+            if has(free) and in_use:
+                allowed = MORE_CALLS_IN_USE
+        elif home in parts and None not in self._open.get(home, ()):
+            best, allowed = home, HOME_CALLS
         else:
             return free
-        more = self._open.get(best, 0) - self._open.get(free, 0)
-        return best if more <= allowed else free
+        return best if self.open(best) - self.open(free) <= allowed else free
 
     def open(self, part: str) -> int:
-        return self._open.get(part, 0)
+        return len(self._open.get(part, ()))
 
-    def given(self, part: Optional[str], model: str) -> None:
-        if part:
-            self._open[part] = self._open.get(part, 0) + 1
-            self._last[part] = self._home_of(part, model)
+    def given(self, part: Optional[str], model: Optional[str]) -> None:
+        if not part:
+            return
+        self._open.setdefault(part, []).append(model)
+        if model:
+            self._home.pop(model, None)
+            self._home[model] = part
+            while len(self._home) > 100:
+                del self._home[next(iter(self._home))]
 
-    def _home_of(self, part: str, model: str) -> str:
-        self._home.pop(model, None)
-        self._home[model] = part
-        while len(self._home) > 100:
-            del self._home[next(iter(self._home))]
-        return model
-
-    def moved(self, chosen: Optional[str], part: str, model: str) -> None:
+    def moved(self, chosen: str, part: str, model: Optional[str]) -> None:
         """The call has come to another part than the chosen one."""
-        self.done(chosen)
+        self.done(chosen, model)
         self.given(part, model)
-        if chosen:  # believed again when it has written a new line
-            self._gone[chosen] = time.time()
+        # Believed again when it has written a new line.
+        self._gone[chosen] = time.time()
 
-    def done(self, part: Optional[str]) -> None:
-        if part:
-            self._open[part] = max(0, self._open.get(part, 0) - 1)
+    def done(self, part: str, model: Optional[str]) -> None:
+        self._open[part].remove(model)
+        if not self._open[part]:
+            del self._open[part]

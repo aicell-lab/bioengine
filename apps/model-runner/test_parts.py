@@ -97,6 +97,16 @@ class _Entry:
         return [len(r.loads) for r in self.replicas.values()]
 
 
+def test_two_tests_at_once_use_both_replicas(tmp_path):
+    e = _Entry(tmp_path)
+
+    async def go():
+        await asyncio.gather(*(e._test_on_a_part(rdf_path="/m") for _ in range(2)))
+
+    asyncio.run(go())
+    assert {part for _, part in e.sent} == {"x", "y"}
+
+
 async def _caller(infer, model, n, longest=None):
     for _ in range(n):
         began = time.monotonic()
@@ -312,12 +322,54 @@ def test_an_error_in_a_call_frees_the_gpu():
 # --- the choice of the entry ---------------------------------------------------
 
 
-def _state(x=None, y=None):
+def _state(x=None, y=None, used=(2, 1)):
     now = time.time()
     return {
-        "x": {"seen": now, "model_key": x, "used": 2},
-        "y": {"seen": now, "model_key": y, "used": 1},
+        "x": {"seen": now, "model_key": x, "used": used[0]},
+        "y": {"seen": now, "model_key": y, "used": used[1]},
     }
+
+
+def test_tests_go_to_the_part_with_the_fewest_calls():
+    """A test leaves nothing loaded, so there is no reason to follow another test."""
+    calls, chosen = parts.Calls(), []
+    for _ in range(6):
+        chosen.append(calls.choose(_state(x="a", y="b"), None))
+        calls.given(chosen[-1], None)
+    assert chosen == ["y", "x", "y", "x", "y", "x"]
+
+
+def test_a_model_does_not_go_home_behind_a_test():
+    calls = parts.Calls()
+    calls.given("x", "a")
+    calls.done("x", "a")
+    calls.given("x", None)
+    calls.given("y", "b")
+    calls.done("y", "b")
+    assert calls.choose(_state(x="a", y="b"), "a") == "y"
+    calls.done("x", None)
+    assert calls.choose(_state(y="b"), "a") == "x"
+
+
+@pytest.mark.parametrize(
+    "ago, y_calls, chosen", [(1, 0, "x"), (60, 0, "y"), (60, 1, "x")]
+)
+def test_many_calls_of_one_caller_do_not_push_out_a_model_in_use(ago, y_calls, chosen):
+    calls = parts.Calls()
+    for _ in range(8):
+        calls.given("x", "a")
+    for _ in range(y_calls):
+        calls.given("y", "b")
+    now = time.time()
+    assert calls.choose(_state(x="a", y="b", used=(now, now - ago)), "a") == chosen
+
+
+def test_but_a_very_long_queue_does():
+    calls = parts.Calls()
+    for _ in range(parts.MORE_CALLS_IN_USE + 1):
+        calls.given("x", "a")
+    now = time.time()
+    assert calls.choose(_state(x="a", y="b", used=(now, now)), "a") == "y"
 
 
 def test_a_new_entry_replica_finds_the_loaded_model():
@@ -417,6 +469,22 @@ def test_a_test_leaves_no_model_loaded(replica, tmp_path):
     assert replica.board.read()["x"]["model_key"] is None
 
 
+def test_a_child_that_is_gone_leaves_no_model_loaded(replica):
+    def dies(*_):
+        replica._warm = None
+        raise RuntimeError("the child died")
+
+    async def go():
+        await replica.infer("r1", "a")
+        replica._send_predict = dies
+        with pytest.raises(RuntimeError, match="the child died"):
+            await replica.infer("r2", "a")
+
+    asyncio.run(go())
+    assert replica._gpu_lock.loaded is None
+    assert replica.board.read()["x"]["model_key"] is None
+
+
 def test_the_replica_shows_at_each_health_check_that_it_lives(replica):
     replica._write_board("a", 1.0)
     file = replica.board.folder / "x.json"
@@ -476,6 +544,20 @@ def test_the_status_names_the_loaded_models(tmp_path):
         {"model": "famous-sheep", "calls": 1},
         {"model": None, "calls": 0},
     ]
+
+
+@pytest.mark.parametrize("position", [None, 0, 2])
+def test_a_waiting_request_says_how_long_others_may_go_first(position):
+    e = object.__new__(_ENTRY)
+    e._run_queue_position = lambda job: position
+    e._env_queue_position = lambda job: None
+    job = dict.fromkeys(
+        "model_download_ts env_setup_ts running_ts completed_at run_started_ts "
+        "env_started_ts".split()
+    )
+    run = e._stage_timeline({**job, "state": "running"})["run"]
+    assert run["queue_position"] == position
+    assert run.get("others_first_max_s") == (parts.LIMIT_S if position else None)
 
 
 def test_the_status_does_not_name_a_model_that_is_not_public():
