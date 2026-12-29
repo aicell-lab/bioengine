@@ -33,27 +33,26 @@ SEG_CONCURRENCY = 2  # frames in flight at Model Runner
 MAX_DATASETS_PER_USER = 8  # open (not yet started) uploads per user; memory is
 # bounded by MAX_UPLOAD_BYTES_PER_USER, so this only stops ids piling up
 MAX_ACTIVE_PER_USER = 2  # queued or running jobs per user
-# Memory. Every decoded array the replica holds is counted against ARRAY_BUDGET:
-# open uploads (decoded frames and partial files) plus, for each job held in memory
-# (running, or a finished one cached for viewing), its images and its two uint16
-# label stacks (masks and CTC masks). Each check runs BEFORE the allocation: an
-# upload's decoded size is read from its header, a job reserves its full size when
-# it starts, and a stored job reserves it (_reserved) from the room check until its
-# arrays are in _jobs, so a concurrent upload cannot take the same room. Cached finished
-# jobs are dropped (they are in storage) to make room; otherwise the call is refused.
-# The 4096 MiB replica then holds at most, at the caps:
-#   ARRAY_BUDGET                                  1792 MiB
-#   one file being joined: chunks + joined copy    2 x 256 = 512 MiB
-#   building one results zip (_zip_lock: one)       600 MiB
-#   linking one run (_link_lock: one)             ~110 MiB (measured: 104 MiB
-#                                                  for 92 frames, 26562 cells)
-#   interpreter, numpy, laptrack, hypha-rpc       ~800 MiB
-#   total                                        ~3814 MiB < 4096 MiB
-ARRAY_BUDGET = 1792 * 1024 * 1024
-MAX_JOB_BYTES = 900 * 1024 * 1024  # one job: images + 2 uint16 label stacks
+# Disk. Every decoded frame and every label mask is a file on the computer's own disk
+# (scratch.py), counted against DISK_BUDGET: open uploads, plus, for each job held
+# (running, or a finished one cached for viewing), its images and its two uint16 label
+# stacks (masks and CTC masks). Each check runs BEFORE the allocation: an upload's
+# decoded size is read from its header, a job reserves its full size when it starts,
+# and a stored job reserves it (_reserved) from the room check until its arrays are in
+# _jobs, so a concurrent upload cannot take the same room. Cached finished jobs are
+# dropped (they are in storage) to make room; otherwise the call is refused.
+DISK_BUDGET = 12 * 2**30
+MAX_JOB_BYTES = 3328 * 2**20  # one job: images + 2 uint16 label stacks
 MAX_ACTIVE_TOTAL = 3  # queued or running jobs on this replica
-MAX_UPLOAD_BYTES_PER_USER = 300 * 1024 * 1024  # decoded, one user's open uploads
-MAX_FILE_BYTES = 256 * 1024 * 1024  # one uploaded file (a stack is sent in chunks)
+MAX_UPLOAD_BYTES_PER_USER = 1024 * 2**20  # decoded, one user's open uploads
+# Memory (4096 MiB) holds only what is being worked on:
+#   PARTS_BUDGET, chunks of files still arriving    512 MiB
+#   one file being joined and decoded         256 + 300 MiB
+#   building one results zip (_zip_lock: one), linking one run (_link_lock: one)
+#   interpreter, numpy, laptrack, hypha-rpc        ~800 MiB
+PARTS_BUDGET = 512 * 2**20  # chunks of files still arriving, everybody's
+MAX_FILE_BYTES = 256 * 2**20  # one uploaded file (a stack is sent in chunks)
+MAX_DECODED_BYTES = 300 * 2**20  # one file's frames, decoded in memory at once
 MEM_CACHE_JOBS = 2  # finished jobs cached in memory (least recently used dropped)
 KEEP_JOBS_PER_USER = 20  # finished jobs kept in storage per user
 KEEP_DAYS = 14  # finished jobs older than this are deleted from storage
@@ -68,6 +67,13 @@ def _read_pip(name: str) -> List[str]:
         for l in text.splitlines()
         if l.strip() and not l.lstrip().startswith("#")
     ]
+
+
+def _to_disk(array):
+    """The array in a file without a name on this computer's disk (scratch.py)."""
+    import scratch
+
+    return scratch.put(array)
 
 
 def _log(*a):
@@ -404,6 +410,11 @@ class CellTracker:
             raise ValueError(f"chunk {index} outside 0..{total - 1}")
         old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
         self._check_room(uid, name, len(data) - old)
+        if self._parts_bytes() + len(data) - old > PARTS_BUDGET:
+            raise ValueError(
+                f"{name}: Cell Tracker is receiving too many large files at once. Try "
+                "again in a minute."
+            )
         part = ds["parts"].setdefault(name, {"total": total, "chunks": {}})
         if part["total"] != total:
             raise ValueError(
@@ -441,18 +452,20 @@ class CellTracker:
                 "shorter time-lapses."
             )
         limit = min(
-            MAX_UPLOAD_BYTES_PER_USER - self._held_bytes(uid), self._room_left()
+            MAX_DECODED_BYTES,
+            MAX_UPLOAD_BYTES_PER_USER - self._held_bytes(uid),
+            self._room_left(),
         )
         # refused from the header, before any pixel is decoded; InputError names the file
         arr = core.decode_frames(name, data, max_bytes=limit)
         self._check_room(uid, name, arr.nbytes)
         added = []
         if arr.ndim == 2:
-            ds["frames"][name] = arr
+            ds["frames"][name] = _to_disk(arr)
             added.append(name)
         else:
             for i in range(arr.shape[0]):
-                ds["frames"][f"{name}#{i:05d}"] = arr[i]
+                ds["frames"][f"{name}#{i:05d}"] = _to_disk(arr[i])
                 added.append(f"{name}#{i:05d}")
         return added
 
@@ -758,13 +771,22 @@ class CellTracker:
     def _held_bytes(self, uid: Optional[str]) -> int:
         """Bytes held for open uploads, decoded frames plus partial files: one
         user's, or everyone's when uid is None."""
-        n = 0
+        n = self._parts_bytes(uid)
         for d in self._datasets.values():
             if uid is not None and d["owner"] != uid:
                 continue
             n += sum(v.nbytes for v in d["frames"].values())
-            n += sum(len(c) for p in d["parts"].values() for c in p["chunks"].values())
         return n
+
+    def _parts_bytes(self, uid: Optional[str] = None) -> int:
+        """Bytes of files that are still arriving; these are in memory."""
+        return sum(
+            len(c)
+            for d in self._datasets.values()
+            if uid is None or d["owner"] == uid
+            for p in d["parts"].values()
+            for c in p["chunks"].values()
+        )
 
     def _check_room(self, uid: str, name: str, extra: int) -> None:
         if self._held_bytes(uid) + extra > MAX_UPLOAD_BYTES_PER_USER:
@@ -815,15 +837,15 @@ class CellTracker:
     def _room_left(self) -> int:
         """Bytes that could be made free now, counting droppable cached jobs."""
         free = sum(int(self._jobs[k].get("mem_bytes") or 0) for k in self._droppable())
-        return ARRAY_BUDGET - self._mem_total() + free
+        return DISK_BUDGET - self._mem_total() + free
 
     def _make_room(self, extra: int) -> bool:
-        """Drop cached finished jobs until `extra` more bytes fit in ARRAY_BUDGET."""
+        """Drop cached finished jobs until `extra` more bytes fit in DISK_BUDGET."""
         for k in self._droppable():
-            if self._mem_total() + extra <= ARRAY_BUDGET:
+            if self._mem_total() + extra <= DISK_BUDGET:
                 break
             self._jobs.pop(k, None)
-        return self._mem_total() + extra <= ARRAY_BUDGET
+        return self._mem_total() + extra <= DISK_BUDGET
 
     def _own_dataset(self, dataset_id: str, uid: str) -> Dict[str, Any]:
         """The caller's dataset. Another user's dataset reads exactly like a missing one."""
@@ -888,8 +910,8 @@ class CellTracker:
             self._reserved += need  # same step as the check: nothing else can take it
             try:
                 oh = _ohash(uid)  # the CALLER's folder, never a hash read from storage
-                r = await self._store.get_results(oh, job_id)
-                images = await self._store.get_inputs(oh, job_id)
+                r = await self._store.get_results(oh, job_id, _to_disk)
+                images = await self._store.get_inputs(oh, job_id, _to_disk)
                 t = r["tables"]
                 j.update(
                     _images=images,
@@ -1102,7 +1124,7 @@ class CellTracker:
                 m["heartbeat"] = now  # claim it before the slow input download
                 await self._store.put_meta(oh, m)
                 try:
-                    images = await self._store.get_inputs(oh, job_id)
+                    images = await self._store.get_inputs(oh, job_id, _to_disk)
                 except Exception as e:
                     m.update(
                         state="failed",
@@ -1165,8 +1187,10 @@ class CellTracker:
 
             async def one(i):
                 async with sem:
-                    masks[i] = await self._segment_frame(
-                        mr, j["model_id"], imgs[i], spec, runner
+                    masks[i] = _to_disk(
+                        await self._segment_frame(
+                            mr, j["model_id"], imgs[i], spec, runner
+                        )
                     )
                     j["frames_segmented"] += 1
 
@@ -1290,7 +1314,7 @@ class CellTracker:
             int(s["SEGMENT_ID"]): int(s.get("PARENT_SEGMENT_ID") or 0) for s in segments
         }
         ctc, res_track, ctc_label = core.ctc_export(
-            masks, {k: v[1] for k, v in seg_of.items()}, seg_parent
+            masks, {k: v[1] for k, v in seg_of.items()}, seg_parent, _to_disk
         )
         allseg = []
         for line in res_track.splitlines():

@@ -524,8 +524,8 @@ def test_a_time_lapse_that_is_too_long_is_told_its_size_and_what_to_do(ct_module
         "parts": {},
     }
     with pytest.raises(ValueError) as e:
-        t._check_room("user-a", "film.tif", 230 * 2**20)
-    assert "takes 300 MB" in str(e.value) and "make it 421 MB" in str(e.value)
+        t._check_room("user-a", "film.tif", 900 * 2**20)
+    assert "takes 1024 MB" in str(e.value) and "make it 1091 MB" in str(e.value)
     assert "shorter parts" in str(e.value)
 
 
@@ -614,7 +614,7 @@ def test_inconsistent_chunk_totals_are_a_clear_error(ct_module):
 
 
 def test_uploads_of_all_users_together_are_capped(ct_module, monkeypatch):
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", 10)
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", 10)
     t = ct_module.CellTracker()
     for u in ("user-a", "user-b"):
         d = run(t.create_dataset(name="x", context=_ctx(u)))["dataset_id"]
@@ -804,7 +804,7 @@ def test_a_job_larger_than_one_run_may_use_is_refused(ct_module, monkeypatch):
 
 def test_active_jobs_fill_the_budget_and_the_next_one_waits(ct_module, monkeypatch):
     one = 4 * 64 * 64 * 2 * 3
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", int(one * 1.5))
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", int(one * 1.5))
     t = ct_module.CellTracker()
     _start(t, "user-a", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)
     with pytest.raises(RuntimeError, match="holding too much data"):
@@ -813,7 +813,7 @@ def test_active_jobs_fill_the_budget_and_the_next_one_waits(ct_module, monkeypat
 
 def test_cached_finished_jobs_are_dropped_to_make_room(ct_module, monkeypatch):
     one = 4 * 64 * 64 * 2 * 3
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", int(one * 1.5))
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", int(one * 1.5))
     t = ct_module.CellTracker()
     jid = _start(t, "user-a", [np.zeros((64, 64), np.uint16)] * 4, monkeypatch)[
         "job_id"
@@ -840,7 +840,7 @@ class FakeStore:
             "display": [0, 1],
         }
 
-    async def get_results(self, oh, job_id):
+    async def get_results(self, oh, job_id, keep=None):
         self.calls.append(("get_results", oh, job_id))
         raise LookupError("stop here")
 
@@ -971,11 +971,11 @@ def test_a_stored_run_being_opened_keeps_its_room_from_an_upload(
     t._store = store.JobStore(SlowArrayBackend(), root="r")
     jid = "job-aaaaaaaaaaaa"
     need = _stored_job(t, "user-a", jid, n=4, side=256, state="completed")
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", need + 2**19)  # room for 0.5 MiB
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", need + 2**19)  # room for 0.5 MiB
     err = _upload_during(t, lambda: t._done(jid, "user-a"))
     assert isinstance(err, core.TooLarge)  # the upload saw the reserved room
     assert "_masks" in t._jobs[jid]  # and the run did open
-    assert t._mem_total() <= ct_module.ARRAY_BUDGET
+    assert t._mem_total() <= ct_module.DISK_BUDGET
     assert t._reserved == 0
 
 
@@ -989,11 +989,11 @@ def test_a_run_being_resumed_keeps_its_room_from_an_upload(ct_module, monkeypatc
     monkeypatch.setattr(t, "_run", no_run)
     jid = "job-bbbbbbbbbbbb"
     need = _stored_job(t, "user-a", jid, n=4, side=256, state="running")
-    monkeypatch.setattr(ct_module, "ARRAY_BUDGET", need + 2**19)
+    monkeypatch.setattr(ct_module, "DISK_BUDGET", need + 2**19)
     err = _upload_during(t, t._resume_stale)
     assert isinstance(err, core.TooLarge)
     assert "_images" in t._jobs[jid]
-    assert t._mem_total() <= ct_module.ARRAY_BUDGET
+    assert t._mem_total() <= ct_module.DISK_BUDGET
     assert t._reserved == 0
 
 
@@ -3427,3 +3427,104 @@ def test_a_result_is_fetched_soon_after_it_is_ready(monkeypatch, ready, by, most
     monkeypatch.setattr(time, "time", lambda: clock[0])
     res = run(core._infer_once(Runner(), "m", {"x": np.zeros((2, 2))}))
     assert res == {"y": "u"} and asked[-1] <= by and len(asked) <= most
+
+
+# --------------------------------------------------- frames and masks on the disk
+@pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.int32, np.float32])
+def test_an_array_on_the_disk_is_the_same_array(dtype):
+    import scratch
+
+    a = (np.arange(60).reshape(5, 12) % 251).astype(dtype)
+    for given in (a, a[:, ::2], a.T):  # also one that is not contiguous
+        b = scratch.put(given)
+        assert b.dtype == given.dtype and np.array_equal(b, given)
+        assert np.array_equal(b[1:3], given[1:3]) and int(b.max()) == int(given.max())
+        with pytest.raises(ValueError):
+            b[0, 0] = 1
+
+
+def test_a_file_on_the_disk_has_no_name_and_goes_with_its_last_use(
+    monkeypatch, tmp_path
+):
+    import gc
+    import os
+    import scratch
+
+    monkeypatch.setattr(scratch, "_dir", str(tmp_path))
+
+    def mapped():
+        with open("/proc/self/maps") as fh:
+            return sum(str(tmp_path) in line for line in fh)
+
+    b = scratch.put(np.ones((300, 300)))
+    view = b[10:20]
+    assert os.listdir(tmp_path) == [] and mapped() == 1
+    del b
+    gc.collect()
+    assert mapped() == 1 and view.sum() == 3000  # a part of it is still in use
+    del view
+    gc.collect()
+    assert mapped() == 0
+
+
+def test_a_full_disk_is_said_before_anything_is_written(monkeypatch, tmp_path):
+    import scratch
+
+    monkeypatch.setattr(scratch, "_dir", str(tmp_path))
+    monkeypatch.setattr(scratch, "free_bytes", lambda: scratch.KEEP_FREE_BYTES + 10)
+    with pytest.raises(scratch.ScratchFull, match="no room for this film"):
+        scratch.put(np.ones(100))
+
+
+def test_the_computers_own_disk_comes_before_shared_storage(monkeypatch, tmp_path):
+    import scratch
+
+    monkeypatch.setattr(scratch, "_dir", None)
+    monkeypatch.setattr(scratch, "_is_network", lambda p: p == "/tmp")
+    monkeypatch.delenv("CELL_TRACKER_SCRATCH", raising=False)
+    assert scratch.folder() == "/var/tmp"
+    monkeypatch.setattr(scratch, "_dir", None)
+    monkeypatch.setenv("CELL_TRACKER_SCRATCH", str(tmp_path))
+    assert scratch.folder() == str(tmp_path)
+
+
+def test_uploaded_frames_and_results_are_not_held_in_memory(ct_module):
+    import mmap
+
+    def on_disk(a):
+        while isinstance(a, np.ndarray):
+            a = a.base
+        return isinstance(a, (mmap.mmap, memoryview))
+
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+
+    async def go():
+        ds = (await t.create_dataset(name="film", context=c))["dataset_id"]
+        film = _tif(np.ones((3, 40, 50), np.uint16), metadata={"axes": "TYX"})
+        await t.add_frames(ds, [{"name": "a.tif", "data": film}], context=c)
+        return list(t._datasets[ds]["frames"].values())
+
+    frames = run(go())
+    assert len(frames) == 3 and all(on_disk(a) for a in frames)
+    s, oh = store.JobStore(MemBackend()), store.owner_hash("user-a")
+    run(s.put_inputs(oh, "job-aaaaaaaaaaaa", frames))
+    back = run(s.get_inputs(oh, "job-aaaaaaaaaaaa", ct_module._to_disk))
+    assert all(on_disk(a) and np.array_equal(a, 1 + 0 * a) for a in back)
+
+
+def test_files_that_are_still_arriving_have_a_limit_of_their_own(
+    ct_module, monkeypatch
+):
+    monkeypatch.setattr(ct_module, "PARTS_BUDGET", 1000)
+    t = ct_module.CellTracker()
+
+    async def go():
+        for who, name in (("user-a", "a.tif"), ("user-b", "b.tif")):
+            c = _ctx(who)
+            ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+            await t.add_file_chunk(
+                ds, name=name, index=0, total=2, data=b"x" * 600, context=c
+            )
+
+    with pytest.raises(ValueError, match="b.tif: .*too many large files at once"):
+        run(go())

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import io
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -1619,6 +1619,7 @@ def ctc_export(
     masks: List[np.ndarray],
     seg_of: Dict[Tuple[int, int], int],
     seg_parent: Dict[int, int],
+    keep: Callable = lambda a: a,
 ) -> Tuple[List[np.ndarray], str, Dict[Tuple[int, int], int]]:
     """Cell Tracking Challenge result from per-object segment ids.
 
@@ -1627,7 +1628,8 @@ def ctc_export(
     (gap closing) is split at each gap, the later piece taking the earlier one as
     parent, which is how the CTC format encodes a gap. Objects with no segment
     become single-frame tracks. Returns (relabelled masks, res_track.txt text,
-    {(frame, label): CTC label}).
+    {(frame, label): CTC label}). ``keep`` is applied to each relabelled mask as it is
+    made (e.g. scratch.put).
     """
     frames_of: Dict[int, List[int]] = {}
     nxt = max([s for s in seg_of.values()] + list(seg_parent) + [0]) + 1
@@ -1679,6 +1681,6 @@ def ctc_export(
             L = ctc_id[(seg_of[(t, int(lab))], t)]
             lut[lab] = L
             label_map[(t, int(lab))] = L
-        out.append(lut[m])
+        out.append(keep(lut[m]))
     text = "".join(f"{L} {b} {e} {p or 0}\n" for L, (b, e, p) in sorted(rows.items()))
     return out, text, label_map
