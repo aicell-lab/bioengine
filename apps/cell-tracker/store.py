@@ -36,7 +36,7 @@ def owner_hash(uid: str) -> str:
 JOB_ID_RE = re.compile(r"^job-[0-9a-f]{12}$")
 OWNER_HASH_RE = re.compile(r"^[0-9a-f]{20}$")
 FINISHED = ("completed", "failed", "cancelled")
-KEPT_RECORDS = 1000  # records of finished jobs held in memory, a few kB each
+KEPT_RECORDS = 1000  # records of completed jobs held in memory, a few kB each
 
 
 def check_job_id(job_id: Any) -> str:
@@ -72,7 +72,7 @@ class JobStore:
     def __init__(self, backend, root: str = "apps/cell-tracker") -> None:
         self.b = backend
         self.root = root.rstrip("/")
-        self._finished: Dict[Tuple[str, str], Dict[str, Any]] = {}  # see list_metas
+        self._completed: Dict[Tuple[str, str], Dict[str, Any]] = {}  # see list_metas
 
     # ---------------------------------------------------------------- paths
     def _dir(self, oh: str, job_id: str) -> str:
@@ -85,34 +85,39 @@ class JobStore:
 
     # ---------------------------------------------------------------- meta
     async def put_meta(self, oh: str, meta: Dict[str, Any]) -> None:
-        self._finished.pop((oh, meta["job_id"]), None)
-        await self.b.put(
-            f"{self._dir(oh, meta['job_id'])}/meta.json",
-            json.dumps(meta, default=float).encode(),
-        )
+        try:
+            await self.b.put(
+                f"{self._dir(oh, meta['job_id'])}/meta.json",
+                json.dumps(meta, default=float).encode(),
+            )
+        finally:  # after the write: a list during it may have read the old record
+            self._completed.pop((oh, meta["job_id"]), None)
 
     async def get_meta(self, oh: str, job_id: str) -> Optional[Dict[str, Any]]:
         raw = await self.b.get(f"{self._dir(oh, job_id)}/meta.json")
         return None if raw is None else json.loads(raw)
 
     async def list_metas(self, oh: str) -> List[Dict[str, Any]]:
-        """The records of this user's stored jobs. The record of a finished job does not
+        """The records of this user's stored jobs. The record of a completed job does not
         change, so it is fetched once and then kept; the folder is listed every time,
-        so a job added or removed by another instance is seen."""
+        so a job added or removed by another instance is seen. A cancelled or failed
+        record is never kept: a job cancelled here can still be running in another
+        instance and end as completed, and only completed jobs are asked about before
+        they are removed."""
         out = []
         for name in await self.b.list(f"{self.root}/jobs/{check_owner_hash(oh)}"):
             name = name.rstrip("/")
             if not JOB_ID_RE.match(name):
                 continue
-            m = self._finished.get((oh, name))
+            m = self._completed.get((oh, name))
             if m is None:
                 m = await self.get_meta(oh, name)
                 if m is None or m.get("job_id") != name:
                     continue
-                if m.get("state") in FINISHED:
-                    while len(self._finished) >= KEPT_RECORDS:
-                        self._finished.pop(next(iter(self._finished)))
-                    self._finished[oh, name] = m
+                if m.get("state") == "completed":
+                    while len(self._completed) >= KEPT_RECORDS:
+                        self._completed.pop(next(iter(self._completed)))
+                    self._completed[oh, name] = m
             out.append(dict(m))
         return out
 
@@ -205,7 +210,7 @@ class JobStore:
         return {"masks": masks, "ctc": ctc, "tables": json.loads(gzip.decompress(raw))}
 
     async def delete_job(self, oh: str, job_id: str) -> None:
-        self._finished.pop((oh, job_id), None)
+        self._completed.pop((oh, job_id), None)
         await self.b.remove(self._dir(oh, job_id))
 
     # ---------------------------------------------------------------- retention
