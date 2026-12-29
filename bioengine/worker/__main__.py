@@ -152,6 +152,14 @@ For detailed documentation, visit: https://github.com/aicell-lab/bioengine
         "service that any logged-in caller on the Hypha server can invoke.",
     )
     core_group.add_argument(
+        "--no-location-lookup",
+        action="store_false",
+        dest="location_lookup",
+        help="Do not ask public web services (ipwho.is, then others) for the region of "
+        "this computer. The worker then reports no location. By default it asks once "
+        "at the start, and again until it gets an answer.",
+    )
+    core_group.add_argument(
         "--service-visibility",
         type=str,
         choices=["public", "protected"],

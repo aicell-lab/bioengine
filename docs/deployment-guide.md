@@ -620,6 +620,14 @@ These models then run with all rights of the server. `*` stands for all models: 
 
 **A model cannot download files while it runs.** Name each file in the model's description (`rdf.yaml`) with its https address, and its `sha256` so that a wrong file is noticed. Model Runner then fetches it before the model starts.
 
+## What a worker asks and tells others
+
+- **Location.** At the start the worker asks a public web service (ipwho.is, then others) for the region
+  of its computer, and shows it in its status. `--no-location-lookup` leaves that out.
+- **Reports of Ray.** Ray would send reports about its use to its makers. A worker that starts Ray itself
+  switches that off. Set `RAY_USAGE_STATS_ENABLED=1` to allow it. On an external cluster the setting
+  belongs to the head node of Ray.
+
 ## After deployment
 
 Once the worker is running, it prints its **service ID** (e.g. `ws-user-abc123/bioengine-worker`). Use this to connect from Python:
