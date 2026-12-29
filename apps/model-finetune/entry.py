@@ -26,7 +26,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Literal, Optional, Union
+from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
 
 import bioengine
 import busy
@@ -533,6 +533,44 @@ async def _weights_from(app, url: str) -> bytes:
     if pool_links.way_of(url) == pool_links.SERVER:
         return await _through_the_server(url)
     return await app._get_verified(url, timeout=600.0)
+
+
+async def _pool_and_mailboxes(
+    app, am, pool_artifact_id: str, mailboxes: Optional[List[str]]
+) -> Tuple[Dict[str, Any], List[str]]:
+    """The pool's index with what the mailboxes hold, and the mailboxes without a
+    contribution yet. A pool that only ever got contributions through mailboxes has
+    no index before its first merge; it starts from what the first box says of the
+    model. Reads only: the merge writes the index, with these entries in it."""
+    import pool
+
+    boxes, empty = {}, []
+    for artifact in dict.fromkeys(mailboxes or []):
+        if artifact == pool_artifact_id:
+            raise ValueError("the pool cannot be a mailbox of itself")
+        try:
+            box = await app._read_pool_index(am, artifact)
+        except FileNotFoundError:
+            empty.append(artifact)
+            continue
+        except Exception as e:
+            raise RuntimeError(
+                f"aggregate() refused this merge: the mailbox '{artifact}' could "
+                f"not be read ({type(e).__name__}: {pool_links.redact(e)})"
+            ) from None
+        boxes[artifact] = box
+    try:
+        index = await app._read_pool_index(am, pool_artifact_id)
+    except FileNotFoundError:
+        if not boxes:
+            raise
+        first = next(iter(boxes.values()))
+        index = pool.empty_index(
+            first.get("model_type"),
+            first.get("architecture_signature"),
+            first.get("base_commitment"),
+        )
+    return pool.collect_mailboxes(index, boxes), empty
 
 
 def _trained_from(params: Dict[str, Any]) -> Optional[str]:
@@ -6396,6 +6434,15 @@ class EntryApp:
             "used. Contributions trained from another model are left out and named in "
             "not_this_round.",
         ),
+        mailboxes: Optional[List[str]] = Field(
+            None,
+            description="Artifacts of single contributors, to collect contributions from "
+            "before the merge. Each was filled with `contribute`, with the mailbox as "
+            "its pool_artifact_id. Contributors who write to a mailbox of their own can "
+            "send at the same time, and need no right to write the pool. pool_token must "
+            "be able to read them. One without a contribution yet is no error and is "
+            "named in empty_mailboxes; one that cannot be read refuses the merge.",
+        ),
         context=None,
     ) -> Dict[str, Any]:
         """Coordinator-only greedy merge — grow the community soup by full-weight
@@ -6480,7 +6527,9 @@ class EntryApp:
         await lock.acquire()
         self._merges_in_flight += 1
         try:
-            index = await self._read_pool_index(am, pool_artifact_id)
+            index, empty_mailboxes = await _pool_and_mailboxes(
+                self, am, pool_artifact_id, mailboxes
+            )
             if index.get("model_type") != model_type:
                 raise ValueError(
                     f"aggregate() is cpsam-only; pool model_type is '{index.get('model_type')}'."
@@ -6526,7 +6575,7 @@ class EntryApp:
                 for p in paths:
                     if p not in url_cache:
                         url_cache[p] = await pool_links.get(
-                            am, pool_artifact_id, p, near=runtime
+                            am, *pool.where_is(p, pool_artifact_id), near=runtime
                         )
                     spec = {"key": p, "url": url_cache[p]}
                     recorded = sha_by_path.get(p)
@@ -6863,6 +6912,7 @@ class EntryApp:
                     else None
                 ),
                 "not_this_round": not_this_round,
+                "empty_mailboxes": empty_mailboxes,
             }
             changed = bool(admitted)
             baseline_version = (

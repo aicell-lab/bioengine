@@ -950,6 +950,23 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
   straight from the store that holds them if it answers, else through the server. Only the
   value `server` changes that; a named host is about the pools.
 
+### A mailbox for each contributor (`mailboxes`)
+
+An artifact has one open edit, and every contribution rewrites the index of its pool. Two that
+arrive at the same moment end each other's edit or lose an entry. Hypha has no lock against it.
+So give each contributor an artifact of its own, a mailbox:
+
+1. The contributor calls `contribute` with the mailbox as `pool_artifact_id`. It is a pool of
+   one contributor; nobody else writes it.
+2. The coordinator calls `aggregate` with the shared pool and `mailboxes=[...]`. The merge
+   collects what is new, takes the weights straight from the mailboxes, and writes the pool.
+3. A run starts from the shared pool as before (`init_from_pool`).
+
+All contributors can send at the same time, and none needs the right to write the shared pool
+or the mailbox of another: reading the pool and writing the own mailbox is enough. The
+coordinator's token must be able to read all of them. `aggregate` names the mailboxes without
+a contribution yet in `empty_mailboxes`, and refuses if one cannot be read.
+
 ### Who may publish a community checkpoint (`MODEL_FINETUNE_POOL_COORDINATORS`)
 
 > ⚠ **Set this, or `aggregate` refuses every caller.** Unset means *nobody*, not everybody. A worker upgraded past this change with no value configured keeps accepting deposits and stops publishing merges, with a refusal that names this variable. That is deliberate — see below — but it will surprise an operator who has not read this section.
