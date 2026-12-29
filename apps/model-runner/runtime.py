@@ -1017,10 +1017,9 @@ def end_program_at_rest(process: "subprocess.Popen") -> None:
         process.stdin.close()
     try:
         code = process.wait(_END_S)
-        logger.info(
-            f"👋 The program of a model ended by itself in "
-            f"{time.monotonic() - began:.1f} s, exit code {code}"
-        )
+        took = f"{time.monotonic() - began:.1f} s, exit code {code}"
+        by = "by itself" if code >= 0 else "by force"
+        logger.info(f"👋 The program of a model ended {by} in {took}")
     except Exception:  # subprocess.TimeoutExpired
         logger.warning(f"⚠️ The program of a model did not end in {_END_S:.0f} s")
     end_group(process)  # also what it has started
@@ -3262,6 +3261,7 @@ class RuntimeDeployment:
         self._warm = {
             "proc": proc,
             "key": key,
+            "lock": threading.Lock(),
             "stdin": proc.stdin,
             "resp": resp,
             "reader": reader,
@@ -3351,11 +3351,25 @@ class RuntimeDeployment:
         """End the resident inference child and reap it — reclaiming its VRAM.
         Without work it is asked to end by itself; in the middle of a load or a
         run it is killed. Safe to call when no child is resident.
+
+        Nobody returns from here before the child has gone. When the call that
+        wanted another model is cancelled, its thread goes on, and the next call
+        or ``__del__`` waits for it.
         """
         warm = self._warm
         if warm is None:
             return
-        self._warm = None
+        warm["ending"] = True  # not to be used again, see ``predict_from_disk``
+        with warm["lock"]:
+            if self._warm is not warm:
+                return
+            try:
+                self._end_warm(warm)
+            finally:
+                self._warm = None
+
+    @staticmethod
+    def _end_warm(warm: dict) -> None:
         proc = warm["proc"]
         end = end_program_at_rest if warm["watch"].resting() else end_group
         try:
@@ -3735,6 +3749,7 @@ class RuntimeDeployment:
             warm = self._warm
             reuse = (
                 warm is not None
+                and not warm.get("ending")
                 and warm["proc"].poll() is None
                 and warm["key"] == key
                 and not force_reload
