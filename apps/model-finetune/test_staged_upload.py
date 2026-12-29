@@ -91,7 +91,7 @@ def _patch_urlopen(monkeypatch, outcomes: List[Any]) -> List[bytes]:
     it = iter(outcomes)
 
     def fake_urlopen(req, timeout=None):
-        seen.append(req.data)
+        seen.append(req.data.read())
         out = next(it)
         if isinstance(out, BaseException):
             raise out
@@ -241,3 +241,52 @@ def test_a_failing_discard_does_not_mask_the_original_error():
 
     assert got.value.code == 504
     assert am.calls == ["edit(stage=True)", "discard"]
+
+
+def test_a_SLOW_line_ends_no_upload_and_a_STUCK_one_does(tmp_path, monkeypatch):
+    """The time limit is for a block that does not move, not for the whole file. As one
+    piece of bytes, 1.2 GB had to be through in ten minutes."""
+    import http.server
+    import threading
+    import time
+
+    import runtime_cellpose
+
+    size, got = 24 * 1024 * 1024, []
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def do_PUT(self):
+            left = int(self.headers["Content-Length"])
+            assert "Transfer-Encoding" not in self.headers, "the store refuses it"
+            if self.path == "/stuck":
+                time.sleep(4)
+                return
+            seen = 0
+            while seen < left:
+                seen += len(self.rfile.read(min(262144, left - seen)))
+                time.sleep(0.04)
+            got.append(seen)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    monkeypatch.setattr(runtime_cellpose, "_WEIGHTS_PUT_BACKOFF_S", 0.0)
+    monkeypatch.setattr(runtime_cellpose, "_WEIGHTS_PUT_ATTEMPTS", 1)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    f = tmp_path / "w.pt"
+    f.write_bytes(bytes(size))
+    try:
+        begun = time.monotonic()
+        _upload_weights()(f"{url}/slow", f, timeout=1.5)
+        assert got == [size]
+        assert time.monotonic() - begun > 2.5, "it took much longer than the limit"
+        with pytest.raises(OSError):
+            _upload_weights()(f"{url}/stuck", f, timeout=1.5)
+    finally:
+        server.shutdown()

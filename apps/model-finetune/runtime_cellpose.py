@@ -702,19 +702,21 @@ class CellposeRuntime:
     def _upload_weights(url: str, path: Path, timeout: float = 600.0) -> None:
         """PUT a weights file to a presigned URL, retrying transient failures.
 
-        The body is re-read per attempt so a retry sends a fresh copy. Callers run
-        this in a thread; it blocks.
+        The file is opened per attempt so a retry sends all of it. Callers run this
+        in a thread; it blocks. The FILE is the body, not its bytes: a socket allows
+        *timeout* for all of one `sendall`, so 1.2 GB of bytes had to be through in ten
+        minutes. A file goes in small blocks, and only one that is stuck ends it.
         """
         from urllib.error import HTTPError, URLError
         from urllib.request import Request, urlopen
 
         for attempt in range(_WEIGHTS_PUT_ATTEMPTS):
             try:
-                data = path.read_bytes()
-                with urlopen(
-                    Request(url, data=data, method="PUT"), timeout=timeout
-                ) as r:
-                    r.read()
+                with path.open("rb") as body:
+                    size = {"Content-Length": str(path.stat().st_size)}
+                    ask = Request(url, data=body, headers=size, method="PUT")
+                    with urlopen(ask, timeout=timeout) as r:
+                        r.read()
                 return
             except HTTPError as e:
                 if not (e.code in (408, 429) or e.code >= 500):
