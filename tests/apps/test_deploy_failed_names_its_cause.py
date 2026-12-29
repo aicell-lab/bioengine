@@ -106,7 +106,9 @@ def _manager():
     m.logger = logging.getLogger("test.deploy_failed_cause")
     m.server = MagicMock()
     m.server.config.public_base_url = "https://example.invalid"
-    m.ray_cluster = MagicMock(_last_slurm_jobs=None)
+    m.ray_cluster = MagicMock(
+        _last_slurm_jobs=None, runtime_env_setup_timeout_seconds=3600
+    )
     m._deployed_applications = {
         APP_ID: {
             "display_name": "My finetune",

@@ -76,6 +76,19 @@ SLURM_IS_SILENT = (
 )
 
 
+def sbatch_directive(arg: str) -> str:
+    """One ``#SBATCH`` line that hands ``arg`` to SLURM as a single argument.
+
+    sbatch splits such a line at spaces, starts a comment at ``#`` and drops a
+    backslash even inside single quotes, so ``shlex.quote`` is not enough. An
+    argument without any of these characters is written as it is.
+    """
+    if re.search(r"[\s'\"#\\]", arg):
+        escaped = arg.replace("\\", "\\\\").replace("'", "\\'")
+        arg = f"'{escaped}'"
+    return f"#SBATCH {arg}"
+
+
 def slurm_error_reason(stderr: str) -> Optional[str]:
     """The reason in SLURM's own words, or None if the text is not SLURM's.
 
@@ -873,7 +886,7 @@ class SlurmWorkers:
 
             # Define further SLURM arguments if provided
             further_slurm_args = (
-                "\n".join([f"#SBATCH {arg}" for arg in further_slurm_args if arg])
+                "\n".join(sbatch_directive(arg) for arg in further_slurm_args if arg)
                 if further_slurm_args
                 else ""
             )

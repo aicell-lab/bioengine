@@ -22,7 +22,7 @@ import io
 import json
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -194,16 +194,18 @@ class JobStore:
         await self.b.remove(self._dir(oh, job_id))
 
     # ---------------------------------------------------------------- retention
-    async def prune(
+    async def to_drop(
         self, oh: str, keep: int, max_age_s: float, now: Optional[float] = None
-    ) -> List[str]:
-        """Delete this user's finished jobs beyond the newest ``keep`` and those older
-        than ``max_age_s``, ordered by completion (not submission) time. Unfinished
-        jobs are never pruned here. Returns the deleted job ids."""
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """This user's finished jobs that go: those older than ``max_age_s``, and those
+        beyond the newest ``keep``, ordered by completion (not submission) time.
+        Returns their records as (too old, one too many); unfinished jobs are in neither.
+        """
         now = time.time() if now is None else now
-        metas = await self.list_metas(oh)
         done = [
-            m for m in metas if m.get("state") in ("completed", "failed", "cancelled")
+            m
+            for m in await self.list_metas(oh)
+            if m.get("state") in ("completed", "failed", "cancelled")
         ]
 
         def finished(m):
@@ -213,19 +215,22 @@ class JobStore:
             return float(t) if t is not None else None
 
         done.sort(key=lambda m: finished(m) or 0.0)
-        drop = (
-            {m["job_id"] for m in done[:-keep]}
-            if keep > 0
-            else {m["job_id"] for m in done}
-        )
-        drop |= {
-            m["job_id"]
-            for m in done
-            if finished(m) is not None and now - finished(m) > max_age_s
-        }
-        for job_id in sorted(drop):
+        old = [
+            m for m in done if finished(m) is not None and now - finished(m) > max_age_s
+        ]
+        gone = {m["job_id"] for m in old}
+        many = done[:-keep] if keep > 0 else done
+        return old, [m for m in many if m["job_id"] not in gone]
+
+    async def prune(
+        self, oh: str, keep: int, max_age_s: float, now: Optional[float] = None
+    ) -> List[str]:
+        """Delete what ``to_drop`` names. Returns the deleted job ids."""
+        old, many = await self.to_drop(oh, keep, max_age_s, now)
+        drop = sorted(m["job_id"] for m in old + many)
+        for job_id in drop:
             await self.delete_job(oh, job_id)
-        return sorted(drop)
+        return drop
 
 
 class S3Backend:

@@ -176,7 +176,9 @@ async def test_submit_hands_the_placement_of_the_proxy_to_the_build_task(monkeyp
 
     await AppBuilder.submit(
         SimpleNamespace(
-            _store_replica_secrets=no_secrets, logger=logging.getLogger("test")
+            _store_replica_secrets=no_secrets,
+            logger=logging.getLogger("test"),
+            setup_timeout_seconds=3600,
         ),
         built,
         "app",

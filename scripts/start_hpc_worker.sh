@@ -542,6 +542,9 @@ fi
 # Add environment variables
 add_env "USER" "$USER"
 
+# The worker switches Ray's usage reports off unless this says otherwise
+add_env "RAY_USAGE_STATS_ENABLED" "$RAY_USAGE_STATS_ENABLED"
+
 # Add Hypha token if available
 # Through the environment, not as an option: options show up in the process list.
 if [ -n "$HYPHA_TOKEN" ]; then

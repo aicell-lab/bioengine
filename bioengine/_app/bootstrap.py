@@ -509,6 +509,7 @@ def build_and_run_application(
     proxy_memory_in_gb: float,
     scaling: Optional[Dict[str, Dict[str, Any]]] = None,
     proxy_placement: Optional[Dict[str, Any]] = None,
+    setup_timeout_seconds: int = 3600,
 ) -> Dict[str, Any]:
     """Assemble the Ray Serve bind graph AND call ``serve.run`` in-process.
 
@@ -599,6 +600,11 @@ def build_and_run_application(
             if _rk in (spec_ray_opts or {}):
                 opts[_rk] = spec_ray_opts[_rk]
         runtime_env = dict(opts.get("runtime_env") or {})
+        # How long the installation may take. What the author of the app says counts.
+        runtime_env["config"] = {
+            "setup_timeout_seconds": setup_timeout_seconds,
+            **(runtime_env.get("config") or {}),
+        }
 
         container = runtime_env.get("container")
         if container:
@@ -633,6 +639,7 @@ def build_and_run_application(
                     **replica_env_vars,
                     **(runtime_env.get("env_vars") or {}),
                 },
+                "config": runtime_env["config"],
             }
             return cls.options(ray_actor_options=opts)
         # Ray Serve replicas do NOT inherit job-level py_modules (observed
@@ -789,6 +796,7 @@ def build_and_run_application(
     proxy_actor_options.update(proxy_placement or {})
     proxy_runtime_env = dict(proxy_actor_options.get("runtime_env") or {})
     proxy_runtime_env["pip"] = proxy_pip
+    proxy_runtime_env["config"] = {"setup_timeout_seconds": setup_timeout_seconds}
     # Same as user deployments above: replicas don't inherit job-level
     # py_modules, so include the bioengine gcs URI.
     proxy_py_modules = list(proxy_runtime_env.get("py_modules") or [])

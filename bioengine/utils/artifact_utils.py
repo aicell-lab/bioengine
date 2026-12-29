@@ -1263,7 +1263,11 @@ async def snapshot_version(
     limit = asyncio.Semaphore(_SNAPSHOT_CONCURRENCY)
 
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(60.0), follow_redirects=True
+        timeout=httpx.Timeout(60.0),
+        follow_redirects=True,
+        # httpx offers gzip by itself. The server would then compress each file on its way
+        # out, which costs it more than sending it.
+        headers={"Accept-Encoding": "identity"},
     ) as client:
 
         async def fetch(path: str) -> str:
