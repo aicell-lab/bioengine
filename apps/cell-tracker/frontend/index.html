@@ -164,7 +164,7 @@
     <section class="card">
       <h2>Runs</h2>
       <div id="jobsList" class="empty">No runs yet.</div>
-      <div class="hint" id="keepNote">Your runs are visible only to you and are kept for 14 days.</div>
+      <div class="hint" id="keepNote">Your runs are visible only to you. The 20 newest finished runs are kept, each for 14 days.</div>
     </section>
 
     <section class="card" id="screenCard" hidden>
@@ -181,7 +181,7 @@
       <div class="stats" id="statsTiles"></div>
       <div class="charts">
         <div class="chart"><h3>Cells per frame</h3><div id="cpfChart"></div></div>
-        <div class="chart"><h3>Divisions per frame</h3><div id="divChart"></div><div id="divNote" class="empty" hidden></div></div>
+        <div class="chart"><h3>Divisions per frame <span class="muted unchecked" style="font-weight:400">detected, not checked</span></h3><div id="divChart"></div><div id="divNote" class="empty" hidden></div></div>
         <div class="chart"><h3 style="display:flex;gap:.5rem;align-items:center">Per track <select id="trackMeasureSel" style="width:auto;font-size:.8rem;padding:.15rem .3rem"></select></h3><div id="trackChart"></div><div class="hint" id="trackNote"></div></div>
       </div>
       <div style="margin-top:.8rem;display:flex;gap:.5rem;flex-wrap:wrap">
@@ -230,6 +230,8 @@
       When the run finishes you get dataset statistics, including per-track speed and displacement, and you can click any cell to follow it
       with the time slider — its track is highlighted and the measures you pick (speed, displacement, area, intensity, shape) are plotted over time.
       Give a pixel size and a frame interval to see them in µm and minutes.</p>
+      <p style="max-width:70ch"><b>Divisions are detected, not checked.</b> Compare some of them with the images before you use their number or a family tree: a cell that is
+      outlined badly in one frame can look like a division, and a real one can be missed.</p>
     </div>
   </section>
 </main>
@@ -338,7 +340,7 @@ async function resolveService() {
     return;
   }
   $("retryBtn").hidden = true;
-  try { const p = await svc.ping({ _rkwargs: true }); $("versions").textContent = `page ${PAGE_VERSION}, service ${p && p.version ? p.version : "before 1.3.0"}`; if (p && p.max_file_bytes) MAX_FILE_BYTES = p.max_file_bytes; if (p && p.keep_days) $("keepNote").textContent = `Your runs are visible only to you and are kept for ${p.keep_days} days.`; } catch (_) {}
+  try { const p = await svc.ping({ _rkwargs: true }); $("versions").textContent = `page ${PAGE_VERSION}, service ${p && p.version ? p.version : "before 1.3.0"}`; if (p && p.max_file_bytes) MAX_FILE_BYTES = p.max_file_bytes; if (p && p.keep_days) $("keepNote").textContent = `Your runs are visible only to you. ${p.keep_runs ? `The ${p.keep_runs} newest finished runs are kept, each` : "They are kept"} for ${p.keep_days} days.`; } catch (_) {}
   setStatus("busy", "Loading models…");
   await loadModels();
   await refreshJobs();
@@ -418,6 +420,11 @@ let running = false;
 function refreshRun() { $("runBtn").disabled = running || !svc || !files.length; }
 
 /* ---------------- run ---------------- */
+function askRemoval(names) {
+  if (confirm(`Only your 20 newest finished runs are kept. This run would remove:\n\n${names.join("\n")}\n\nOK removes it and starts this run. Cancel keeps it: open it under Runs, download its zip, then run again.`)) return true;
+  setStatus("", "Not started: no run was removed.");
+  return false;
+}
 $("runBtn").onclick = async () => {
   running = true; refreshRun(); hideRunSettingsNote();
   try {
@@ -425,6 +432,10 @@ $("runBtn").onclick = async () => {
     if (big) throw new Error(`ValueError: ${big.name} is ${(big.size / 2 ** 20).toFixed(0)} MB; the limit is ${(MAX_FILE_BYTES / 2 ** 20).toFixed(0)} MB per file. Split it into shorter time-lapses.`);
     setStatus("busy", "Uploading frames…");
     $("uploadProg").hidden = false; $("uploadLbl").textContent = "Uploading";
+    // storage keeps the 20 newest finished runs; none goes without the user's yes, asked before the upload
+    const goes = (await svc.list_jobs({ _rkwargs: true }).catch(() => [])).filter(j => j.removed_by_next_run);
+    const agreed = goes.length > 0;
+    if (agreed && !askRemoval(goes.map(j => `${j.job_id} (${j.dataset}, ${j.n_frames} frames)`))) return;
     const { dataset_id } = await svc.create_dataset({ name: files[0].name.replace(/\.[^.]+$/, ""), _rkwargs: true });
     const total = files.reduce((s, f) => s + f.size, 0);
     let sent = 0, nFrames = 0;
@@ -475,7 +486,15 @@ $("runBtn").onclick = async () => {
     const cal = calibrationInput();
     if (cal.pixel_size_um) args.pixel_size_um = cal.pixel_size_um;       // each sent only when given
     if (cal.frame_interval_min) args.frame_interval_min = cal.frame_interval_min;
-    const r = await svc.start_tracking(args);
+    if (agreed) args.remove_oldest = true;
+    let r;
+    try { r = await svc.start_tracking(args); }
+    catch (e) {
+      const m = /This run would remove: ([^]*?)\. Download what you need/.exec(String(e));
+      if (!m) throw e; // another run finished during the upload
+      if (!askRemoval(m[1].split("; "))) return;
+      r = await svc.start_tracking({ ...args, remove_oldest: true });
+    }
     await pollJob(r.job_id);
   } catch (e) {
     showError("Run failed", "The run could not be completed.", e);
@@ -503,7 +522,7 @@ async function pollJobInner(jobId) {
     $("linkBar").style.width = (100 * st.frames_linked / n) + "%"; $("linkPct").textContent = `${st.frames_linked} / ${n}`;
     $("jobPhase").textContent = `${st.model_id}, ${st.phase}`;
     setStatus("busy", `Run ${jobId}: ${st.phase}…`);
-    if (st.state === "completed") { setStatus("ok", `Run finished: ${st.summary.n_tracks} tracks, ${st.summary.n_divisions} divisions.`); await openJob(jobId); return; }
+    if (st.state === "completed") { setStatus("ok", `Run finished: ${st.summary.n_tracks} tracks, ${st.summary.n_divisions} divisions detected.`); await openJob(jobId); return; }
     if (st.state === "failed") throw new Error(st.error || "The job failed.");
     if (st.state === "cancelled") { setStatus("", "Run cancelled."); return; }
     if (Date.now() > deadline) throw new Error("Timed out waiting for the run.");
@@ -513,7 +532,15 @@ async function pollJobInner(jobId) {
 
 async function refreshJobs() {
   if (!svc) return;
-  const jobs = await svc.list_jobs({ _rkwargs: true });
+  let jobs;
+  try { jobs = await svc.list_jobs({ _rkwargs: true }); }
+  catch (e) {
+    if (!/Stored runs cannot be read/.test(String(e))) throw e;
+    // the service tries its storage again every minute; an empty list would read as "my runs are gone"
+    $("jobsList").innerHTML = '<div class="empty" id="noStorage">Your stored runs cannot be read at the moment. They are not lost. This list is loaded again in a minute.</div>';
+    setTimeout(() => refreshJobs().catch(() => {}), 60000);
+    return;
+  }
   if (!jobs.length) { $("jobsList").innerHTML = '<div class="empty">No runs yet.</div>'; return; }
   $("jobsList").innerHTML = `<table class="mini">` + jobs.sort((a, b) => b.submitted_at - a.submitted_at).map(j =>
     `<tr><td>${esc(j.dataset)}<br><span class="muted">${esc(j.model_id)}, ${j.n_frames} frames</span></td><td>${esc(j.state)}</td>
@@ -597,7 +624,7 @@ async function openJob(jobId) {
 function median(a) { if (!a.length) return 0; const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2; }
 function renderStats(s) {
   const tiles = [
-    ["Frames", s.n_frames], ["Tracks", s.n_tracks], ["Divisions", s.n_divisions],
+    ["Frames", s.n_frames], ["Tracks", s.n_tracks], ["Divisions (detected, not checked)", s.n_divisions],
     ["Cells (all frames)", s.n_cells_total],
     ["Cells / frame (mean)", (s.cells_per_frame.reduce((a, b) => a + b, 0) / s.n_frames).toFixed(1)],
     // in frames: the number of frames a track spans (as before); with a frame interval: the time

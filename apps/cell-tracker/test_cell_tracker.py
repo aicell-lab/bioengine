@@ -495,6 +495,38 @@ def test_storage_that_was_away_at_the_start_comes_back(ct_module, monkeypatch):
     assert run(kept.get_inputs(oh, job["job_id"]))[0].shape == (8, 8)
 
 
+def test_ping_and_list_models_need_no_login_and_name_no_user(ct_module):
+    t, _ = _with_runs(ct_module, 3)
+    t._jobs["job-aaaaaaaaaaaa"] = {"owner": "user-a", "state": "running"}
+    anonymous = {"user": {"id": "anonymous", "is_anonymous": True}}
+    said = [
+        run(call(context=c))
+        for call in (t.ping, t.list_models)
+        for c in (None, anonymous, _ctx("user-a"))
+    ]
+    for s in said:
+        assert "user-a" not in repr(s) and "job-" not in repr(s)
+    for a, b in ((said[0], said[2]), (said[3], said[5])):  # the same for everybody
+        assert {k: v for k, v in a.items() if k != "uptime"} == {
+            k: v for k, v in b.items() if k != "uptime"
+        }
+    with pytest.raises(PermissionError):
+        run(t.list_jobs(context=anonymous))
+
+
+def test_a_time_lapse_that_is_too_long_is_told_its_size_and_what_to_do(ct_module):
+    t = ct_module.CellTracker()
+    t._datasets["ds-1"] = {
+        "owner": "user-a",
+        "frames": {"a": np.zeros((100, 1000, 1000), np.uint16)},
+        "parts": {},
+    }
+    with pytest.raises(ValueError) as e:
+        t._check_room("user-a", "film.tif", 230 * 2**20)
+    assert "takes 300 MB" in str(e.value) and "make it 421 MB" in str(e.value)
+    assert "shorter parts" in str(e.value)
+
+
 TRAVERSALS = [
     "../{ha}/job-aaaaaaaaaaaa",
     "job-aaaaaaaaaaaa/../../{ha}/job-aaaaaaaaaaaa",

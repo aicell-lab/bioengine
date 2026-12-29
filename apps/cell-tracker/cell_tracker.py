@@ -273,8 +273,8 @@ class CellTracker:
     @bioengine.method(context=True)
     @_user_errors
     async def ping(self, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Service status."""
-        _caller(context)
+        """Service status: version, storage and limits. Needs no login, and says
+        nothing about a user."""
         return {
             "status": "ok",
             "version": getattr(self, "_version", None),
@@ -292,8 +292,8 @@ class CellTracker:
     async def list_models(
         self, context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        """Segmentation models this app can run, the default, and the screening result."""
-        _caller(context)
+        """Segmentation models this app can run, the default, and the screening result.
+        Needs no login."""
         import core
 
         rec = (self._screen or {}).get("winner") or core.DEFAULT_MODEL
@@ -322,7 +322,9 @@ class CellTracker:
         name: str = Field("time-lapse", description="A name for the dataset."),
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Open an empty dataset; then send frames with add_frames."""
+        """Open an empty dataset; then send frames with add_frames. Returns
+        {dataset_id}. Needs a signed-in user, like every method except ping and
+        list_models."""
         uid = _caller(context)
         did = "ds-" + uuid.uuid4().hex[:12]
         # Only this user's own least recently used open uploads make room; nobody
@@ -360,7 +362,10 @@ class CellTracker:
         ),
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Add frames (files are ordered by name when tracking starts)."""
+        """Add frames (files are ordered by name when tracking starts, so number them
+        with leading zeros: t2 comes after t10). Returns {n_frames, added, shapes};
+        all frames must have the same size. Send files above a few MB with
+        add_file_chunk."""
         uid = _caller(context)
         ds = self._own_dataset(dataset_id, uid)
         added = []
@@ -468,7 +473,9 @@ class CellTracker:
         ),
         tracker: str = Field("lap", description="'lap', 'simple_lap' or 'kalman'."),
         max_link_distance: float = Field(
-            25.0, description="Largest frame-to-frame displacement, pixels."
+            25.0,
+            description="Largest frame-to-frame displacement, pixels. Set it from your "
+            "images: too small breaks tracks, too large links different cells.",
         ),
         max_frame_gap: int = Field(
             2, description="TrackMate Max frame gap (2 bridges one missed frame)."
@@ -504,7 +511,11 @@ class CellTracker:
         ),
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Segment every frame and link the cells. Returns a job id; poll get_job."""
+        """Segment every frame and link the cells. Returns {job_id, n_frames} at once;
+        poll get_job until its state is completed, failed or cancelled. The dataset
+        is used up: a second run needs a new create_dataset and add_frames. Divisions
+        are detected, not checked: compare some with the images before you use their
+        number."""
         import core
 
         uid = _caller(context)
@@ -668,7 +679,11 @@ class CellTracker:
         job_id: str = Field(..., description="From start_tracking."),
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """State of a job (queued / running / completed / failed) and its progress."""
+        """State of a job and its progress. ``state`` is queued, running, completed,
+        failed or cancelled; the last three are final. ``error`` gives the reason of
+        a failure, ``phase`` the current step, and ``frames_segmented`` and
+        ``frames_linked`` count towards ``n_frames``. The results are fetched with
+        the get_* methods, only when ``state`` is completed."""
         uid = _caller(context)
         j = await self._own_job(job_id, uid)
         out = _public(j)
@@ -722,9 +737,13 @@ class CellTracker:
 
     def _check_room(self, uid: str, name: str, extra: int) -> None:
         if self._held_bytes(uid) + extra > MAX_UPLOAD_BYTES_PER_USER:
+            held = self._held_bytes(uid)
             raise ValueError(
-                f"{name}: your open uploads would exceed "
-                f"{MAX_UPLOAD_BYTES_PER_USER // 2**20} MB. Start or discard a run first."
+                f"{name}: Cell Tracker takes {MAX_UPLOAD_BYTES_PER_USER // 2**20} MB of "
+                "uncompressed frames from one user at a time. This upload would make it "
+                f"{(held + extra) / 2**20:.0f} MB. Track a long time-lapse in shorter "
+                "parts of consecutive frames (tracks do not continue from one part to the "
+                "next), crop the frames, or start the run of another open upload first."
             )
         if not self._make_room(extra):
             raise ValueError(
@@ -1370,7 +1389,9 @@ class CellTracker:
         job_id: str = Field(..., description="A completed job."),
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, str]:
-        """res_track.txt, tracks.csv and cells.csv as text."""
+        """All four result tables as text in one dict: res_track.txt, tracks.csv,
+        cells.csv and segments.csv, in pixels and frames. get_table returns one of
+        them, also in um and minutes; get_results_zip adds the masks."""
         uid = _caller(context)
         import core
 
@@ -1443,7 +1464,8 @@ class CellTracker:
         job_id: str = Field(..., description="A completed job."),
         context: Optional[Dict[str, Any]] = None,
     ) -> bytes:
-        """Everything in one zip: CTC folder (maskNNN.tif + res_track.txt), tracks.csv, cells.csv."""
+        """Everything in one zip (bytes): CTC folder (maskNNN.tif + res_track.txt),
+        tracks.csv, cells.csv. Use this to save a finished run."""
         uid = _caller(context)
         j = await self._done(job_id, uid)
         loop = asyncio.get_running_loop()
