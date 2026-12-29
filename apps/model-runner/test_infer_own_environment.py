@@ -205,43 +205,65 @@ def test_tests_and_inferences_wait_for_the_same_build():
     assert e._env_queue_position(second) == 2
 
 
-def test_only_one_environment_is_built_for_an_inference(monkeypatch, tmp_path):
-    """The real pre-build, with two weights that each name one."""
+def _builder(monkeypatch, there):
+    """The real pre-build, for a model with two weights that each name one."""
     weights = types.SimpleNamespace(onnx="o", torchscript="t")
     spec = types.ModuleType("bioimageio.spec")
     spec.load_description = lambda path: types.SimpleNamespace(weights=weights)
     monkeypatch.setitem(sys.modules, "bioimageio", types.ModuleType("bioimageio"))
     monkeypatch.setitem(sys.modules, "bioimageio.spec", spec)
-    created = []
+    did = []
 
     class _Builder:
-        _env_build_lock = None
+        _env_build_lock = asyncio.Lock()
         _prebuild_conda_envs = _ENTRY._prebuild_conda_envs
         _compute_conda_env_name = staticmethod(lambda wf, model: ("env-" + wf, b""))
         _python_cap_note = staticmethod(lambda wf: None)
         _mamba_env_vars = staticmethod(dict)
-        _touch_env = staticmethod(lambda name: None)
+        _touch_env = staticmethod(lambda name: did.append("used " + name))
         _env_python_version = staticmethod(lambda name: "3.11")
-        _acquire_inuse_envs = staticmethod(lambda names: None)
+        _acquire_inuse_envs = staticmethod(
+            lambda names: did.append("taken " + " ".join(names))
+        )
 
-        async def _nothing(self, *_):
-            return False
+        async def _sweep_old_envs_if_due(self, env_vars):
+            did.append("sweep")
 
-        _sweep_old_envs_if_due = _nothing
-        _evict_lru_if_over_budget = _nothing
-        _mamba_env_exists = _nothing
+        async def _evict_lru_if_over_budget(self, needed, env_vars):
+            did.append("make room for " + " ".join(sorted(needed)))
+
+        async def _mamba_env_exists(self, name, env_vars):
+            return name in there
 
         async def _mamba_env_create(self, name, *_, wf):
-            created.append((wf, name))
+            did.append("build " + name)
 
-    async def go(**only):
-        b = _Builder()
-        b._env_build_lock = asyncio.Lock()
-        return await b._prebuild_conda_envs(str(tmp_path / "m/rdf.yaml"), "m", **only)
+    return _Builder(), did
 
-    assert asyncio.run(go(only="onnx")) == ["env-o"]
-    assert created == [("onnx", "env-o")]
-    assert sorted(asyncio.run(go())) == ["env-o", "env-t"]
+
+def test_only_one_environment_is_built_for_an_inference(monkeypatch, tmp_path):
+    b, did = _builder(monkeypatch, set())
+    path = str(tmp_path / "m/rdf.yaml")
+    assert asyncio.run(b._prebuild_conda_envs(path, "m", only="onnx")) == ["env-o"]
+    assert [d for d in did if d.startswith("build")] == ["build env-o"]
+    assert sorted(asyncio.run(b._prebuild_conda_envs(path, "m"))) == ["env-o", "env-t"]
+
+
+def test_room_is_made_only_when_something_is_built(monkeypatch, tmp_path):
+    """To measure the folder takes minutes at KTH, and would come before every image."""
+    b, did = _builder(monkeypatch, {"env-t"})
+    path = str(tmp_path / "m/rdf.yaml")
+    assert asyncio.run(b._prebuild_conda_envs(path, "m", only="torchscript"))
+    assert did == ["used env-t", "taken env-t"]
+    did.clear()
+    asyncio.run(b._prebuild_conda_envs(path, "m"))
+    # What is there is marked as used before anything is removed.
+    assert did[:4] == [
+        "used env-t",
+        "sweep",
+        "make room for env-o env-t",
+        "build env-o",
+    ]
 
 
 # --- the runtime ------------------------------------------------------------------

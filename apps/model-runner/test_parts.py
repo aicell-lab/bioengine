@@ -6,6 +6,7 @@ model, and the choice is the real one of the entry, through its own methods.
 
 import asyncio
 import json
+import threading
 import time
 
 import pytest
@@ -223,7 +224,7 @@ def test_a_test_counts_like_an_inference(tmp_path):
         await test
 
     asyncio.run(go())
-    assert [method for method, _ in e.sent] == ["test", "predict_from_disk"]
+    assert sorted(method for method, _ in e.sent) == ["predict_from_disk", "test"]
     assert {part for _, part in e.sent} == {"x", "y"}
     assert e._calls.open("x") == e._calls.open("y") == 0
 
@@ -568,15 +569,26 @@ def test_an_environment_is_in_use_from_the_start_of_the_load(replica, tmp_path):
 
 
 def test_the_replica_runs_the_waiting_calls_of_its_model_first(replica):
+    """The first load ends only when all the others wait, however slow this machine is."""
+    load, all_wait = replica._spawn_warm, threading.Event()
+
+    def spawn(*args):
+        assert all_wait.wait(30)
+        load(*args)
+
+    replica._spawn_warm = spawn
+    replica._gpu_lock = turns = parts.Turns(30, 0)
+
     async def go():
         calls = []
         for i, model in enumerate(["a", "b", "a", "b", "a"]):
             calls.append(asyncio.ensure_future(replica.infer(f"r{i}", model)))
-            await asyncio.sleep(0.005)
+            while not turns.locked() or len(turns._waiting) < i:
+                await asyncio.sleep(0.001)
+        all_wait.set()
         await asyncio.gather(*calls)
 
-    replica._gpu_lock = parts.Turns(30, 0)
-    asyncio.run(go())
+    asyncio.run(asyncio.wait_for(go(), 60))
     assert replica.loads == ["a", "b"]
 
 

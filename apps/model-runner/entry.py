@@ -2581,17 +2581,6 @@ class EntryDeployment:
             if job is not None and job["env_started_ts"] is None:
                 job["env_started_ts"] = time.time()
 
-            # Weekly age-based sweep — remove envs untouched for
-            # more than ``_CONDA_ENV_MAX_AGE_DAYS`` days. Marker
-            # file gates frequency so this is at most a per-week
-            # cost.
-            await self._sweep_old_envs_if_due(env_vars)
-
-            # LRU eviction if we're already over the ceiling. Envs
-            # this test itself needs (``needed_env_names``) are
-            # protected regardless of age.
-            await self._evict_lru_if_over_budget(needed_env_names, env_vars)
-
             logger.info(
                 f"🐍 Prebuild: checking {len(env_specs)} conda env(s) for "
                 f"'{model_id}' ({[wf for wf, _, _ in env_specs]})"
@@ -2610,6 +2599,14 @@ class EntryDeployment:
                 logger.info(f"✅ Reusing cached conda env(s) for {cached}.")
 
             if to_create:
+                # Make room only now: to measure the folder takes minutes on a network
+                # disk, and an environment that is there needs none. Those of this
+                # model are marked as used first, so that neither step removes one.
+                for (_, name, _), exists in zip(env_specs, exists_results):
+                    if exists:
+                        self._touch_env(name)
+                await self._sweep_old_envs_if_due(env_vars)
+                await self._evict_lru_if_over_budget(needed_env_names, env_vars)
                 logger.info(
                     f"🐍 Building {len(to_create)} missing conda env(s) concurrently: "
                     f"{[wf for wf, _, _ in to_create]}"
