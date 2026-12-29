@@ -165,3 +165,10 @@ async def test_six_that_write_at_the_SAME_moment_do_not_meet():
     assert len(one["w/one"]["contributions"]) == 1, "five are lost"
     await asyncio.gather(*(own.add(b, _entry(c)) for b, c in zip(LABS, "abcdef")))
     assert len(pool.collect_mailboxes(_box(), own)["contributions"]) == 6
+
+
+def test_an_entry_without_a_DIGEST_is_known_by_its_number():
+    bare = {k: v for k, v in _entry("a").items() if k != "weights_sha256"}
+    once = pool.collect_mailboxes(_box(), {LABS[0]: _box(bare), LABS[1]: _box(bare)})
+    assert len(once["contributions"]) == 1
+    assert pool.collect_mailboxes(once, {LABS[0]: _box(bare)}) == once
