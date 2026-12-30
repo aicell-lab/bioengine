@@ -200,3 +200,26 @@ def test_work_that_hangs_has_an_end(monkeypatch):
         assert not carry.tasks()
 
     asyncio.run(go())
+
+
+def test_the_modules_can_be_PACKED_as_the_worker_ships_them():
+    """By value, with everything that stands in the module. A context variable in one of
+    them passed every other test, and the app did not start."""
+    import sys
+
+    import availability
+    import busy
+    import entry
+    import pool_links
+    from ray import cloudpickle
+
+    modules = [carry_on, availability, busy, pool_links, sys.modules["entry"]]
+    for m in modules:
+        cloudpickle.register_pickle_by_value(m)
+    try:
+        app = getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
+        for part in (app, carry_on.carry_on, availability.check, entry._pool_lock):
+            assert cloudpickle.dumps(part)
+    finally:
+        for m in modules:
+            cloudpickle.unregister_pickle_by_value(m)

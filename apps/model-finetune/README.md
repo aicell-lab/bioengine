@@ -186,6 +186,18 @@ clusters (deNBI T4, KTH A40-16C slices) `vit_b`/`vit_t`, `cpsam`, `cpdino*` trai
 fine, while **`vit_l`/`vit_h` are inference-only** — full-encoder ViT-L
 fine-tuning needs >16 GB (an A100/A40), though ViT-L *inference* runs on 16 GB.
 
+`cpsam` trains on a card with 12 GB: everything the app holds peaked at 9.4 GB with images of 1024
+pixels a side and at 9.9 GB with 4096. Images of 8192 pixels a side did not fit, because Cellpose
+turns a whole image on the card; cut such images into pieces. A `batch_size` above 1 was not
+measured on so small a card. The gate compares the card's total memory, so other programs on it
+can still take the room.
+
+**Busy is not gone.** Calls that need the GPU wait for it behind trainings and other calls, as long
+as the worker lets a call last (ten minutes). Only the tenth caller at once is not kept while a
+training runs: the worker lets ten callers into an app, and the state of the training must stay within
+reach. It is refused after some seconds with "The GPU is busy, not gone" and the number of trainings
+that run and wait: try again later. "Not available yet" is only said when the GPU part does not run.
+
 `get_training_capabilities()` answers the VRAM question **CPU-side** so it never
 wakes a GPU. On a SLURM-autoscaled worker (where a live probe would trigger a cold
 GPU allocation and time out the call) deploy the entry with a declared VRAM number:
@@ -954,8 +966,10 @@ with `application_env_vars={"*": {"MODEL_FINETUNE_POOL_LINKS": "direct"}}`.
 
 A worker ends every call after ten minutes, and the weights are 1.2 GB. An upload by `contribute`
 and a merge by `aggregate` go on when their call has ended with a timeout. Call again with the same
-arguments: the call waits for the same work and does not start another. Another contribution to the
-same pool waits until this one is through. A redeploy of the app does end the work.
+arguments: the call waits for the same work and does not start another. A contribution also waits
+while another one to the same pool, or a merge of that pool, is at work. Always write the pool in one
+way, `<workspace>/<alias>`: the app takes `<alias>` alone for another pool and lets both write at
+once. A redeploy of the app does end the work.
 
 ### A mailbox for each contributor (`mailboxes`)
 
