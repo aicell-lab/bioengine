@@ -35,6 +35,11 @@ MORE_CALLS = 4
 # back. A part takes so many calls (``max_ongoing_requests``), Ray Serve gives the rest
 # to another one.
 MAX_CALLS = 10
+# After an error of the GPU a part counts as if it had this many calls more, for so
+# long or until a model runs there: every load may fail on it, and a part where nothing
+# is loaded would otherwise be the first to be chosen.
+FAILED_CALLS = 4
+FAILED_S = 300.0
 # A model counts as in use for so long after its last call.
 IN_USE_S = 10.0
 # A part that has not written for this long is gone. It writes at each health check.
@@ -205,10 +210,14 @@ class Calls:
         def used(part: str) -> float:
             return parts[part].get("used") or 0
 
+        def calls_of(part: str) -> int:
+            failed = time.time() - (parts[part].get("failed_at") or 0) < FAILED_S
+            return self.open(part) + (FAILED_CALLS if failed else 0)
+
         def order(part: str) -> tuple:
             # The fewest calls, then an empty one, then the one whose model was used
             # longest ago.
-            return self.open(part), bool(parts[part].get("model_key")), used(part)
+            return calls_of(part), bool(parts[part].get("model_key")), used(part)
 
         def has(part: str) -> Optional[str]:
             # With calls under way it is the model of the last one.
@@ -232,7 +241,7 @@ class Calls:
         else:
             return free
         full = self.open(best) >= MAX_CALLS > self.open(free)
-        more = self.open(best) - self.open(free)
+        more = calls_of(best) - calls_of(free)
         return free if full or more > allowed else best
 
     def open(self, part: str) -> int:

@@ -394,6 +394,7 @@ class _SmokeHarness:
     venv build and the child process are stubbed."""
 
     def __init__(self) -> None:
+        self._gpu_look = lambda: None
         self.built: List[str] = []
         self._run_inference_smoke_test = _method_of(
             _RUNTIME_CLS, "_run_inference_smoke_test", self

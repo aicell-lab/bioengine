@@ -34,7 +34,17 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Literal, Optional, Union
+from typing import (
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Literal,
+    Optional,
+    TypeVar,
+    Union,
+)
 
 import bioengine
 
@@ -493,6 +503,12 @@ for line in sys.stdin:
         _respond({"status": "ok"})
     except Exception as e:
         _respond({"status": "error", "message": repr(e)})
+
+# The input was closed: give the model back and end, see ``end_program_at_rest``.
+try:
+    pipeline.unload()
+except Exception as e:
+    print("The model could not be given back:", repr(e), flush=True)
 """
 
 
@@ -838,18 +854,50 @@ class _Watch:
     hold memory in ways that are not counted as its own, and the kernel might
     end the server instead of the model."""
 
-    def __init__(self, process: "subprocess.Popen", pause_s: float = 0.1):
+    def __init__(
+        self,
+        process: "subprocess.Popen",
+        pause_s: float = 0.1,
+        gpu: Optional[Callable[[], Optional[str]]] = None,
+        gpu_every_s: float = 60.0,
+    ):
         self.process, self.reason, self._pause_s = process, None, pause_s
         self.begin()
         threading.Thread(target=self._look, daemon=True).start()
+        if gpu:
+            look = threading.Thread(
+                target=self._look_at_gpu, args=(gpu, gpu_every_s), daemon=True
+            )
+            look.start()
 
     def begin(self) -> None:
         """A new task starts: count its time from now."""
-        self._until = time.monotonic() + LONGEST_RUN_S
+        self._began = time.monotonic()
+        self._until = self._began + LONGEST_RUN_S
 
     def rest(self) -> None:
         """Nothing to do for now; waiting is not limited."""
         self._until = float("inf")
+
+    def resting(self) -> bool:
+        return self._until == float("inf")
+
+    def _look_at_gpu(self, gpu: Callable[[], Optional[str]], every_s: float) -> None:
+        """A program can wait for ever for a GPU that is broken, without an error."""
+        due = every_s
+        while self.process.poll() is None and not self.reason:
+            began = self._began
+            if self._until == float("inf") or time.monotonic() - began < due:
+                if time.monotonic() - began < every_s:
+                    due = every_s  # another task
+                time.sleep(min(1.0, every_s / 10))
+                continue
+            due = time.monotonic() - began + every_s
+            broken = gpu()
+            # The task may have ended while the GPU was asked.
+            if broken and self._began == began and self._until != float("inf"):
+                # ``_look`` sees it and ends the program.
+                self.reason = f"the GPU of this server does not work: {broken}"
 
     def _look(self) -> None:
         looks = 0
@@ -957,6 +1005,26 @@ def end_group(process: "subprocess.Popen") -> None:
     process.wait()
 
 
+#: How long a program without work may take to end by itself.
+_END_S = 10.0
+
+
+def end_program_at_rest(process: "subprocess.Popen") -> None:
+    """Close the input of a program that waits for its next task, so that it gives
+    the GPU back and ends by itself. One that does not is ended like any other."""
+    began = time.monotonic()
+    with contextlib.suppress(OSError, ValueError):
+        process.stdin.close()
+    try:
+        code = process.wait(_END_S)
+        took = f"{time.monotonic() - began:.1f} s, exit code {code}"
+        by = "by itself" if code >= 0 else "by force"
+        logger.info(f"👋 The program of a model ended {by} in {took}")
+    except Exception:  # subprocess.TimeoutExpired
+        logger.warning(f"⚠️ The program of a model did not end in {_END_S:.0f} s")
+    end_group(process)  # also what it has started
+
+
 #: Put before every script that loads a model. ``bioimageio.spec`` asks GitHub
 #: whether an author's name exists. It accepts that this takes too long, but not
 #: that there is no connection, so say the first.
@@ -1025,7 +1093,10 @@ class _ModelProgram:
     without being led to another file.
     """
 
-    def __init__(self, rdf_path: str):
+    def __init__(
+        self, rdf_path: str, gpu: Optional[Callable[[], Optional[str]]] = None
+    ):
+        self.gpu = gpu
         self.model_folder = Path(rdf_path).resolve().parent
         self.limited = may_run(self.model_folder.name)
         self.root = Path(tempfile.mkdtemp(prefix="mr-model-")).resolve()
@@ -1093,7 +1164,7 @@ class _ModelProgram:
                 stderr=err,
                 start_new_session=True,
             )
-            watch = _Watch(process)
+            watch = _Watch(process, gpu=self.gpu)
             try:
                 process.wait(timeout)
             finally:
@@ -1949,20 +2020,45 @@ try:
     c = ctypes.CDLL("libcuda.so.1")
 except OSError as e:
     print(f"libcuda.so.1 not loadable: {e}"); sys.exit(4)
+dev, ctx = ctypes.c_int(), ctypes.c_void_p()
 def ck(name, rc):
     if rc:
         print(f"{name} failed with CUDA error {rc}"); sys.exit(3)
-dev, ctx, ptr = ctypes.c_int(), ctypes.c_void_p(), ctypes.c_uint64()
 ck("cuInit", c.cuInit(0))
 ck("cuDeviceGet", c.cuDeviceGet(ctypes.byref(dev), 0))
-ck("cuCtxCreate", c.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev))
-ck("cuMemAlloc of 64 MiB", c.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(64 << 20)))
-ck("cuMemsetD8", c.cuMemsetD8_v2(ptr, ctypes.c_ubyte(1), ctypes.c_size_t(64 << 20)))
-ck("cuMemFree", c.cuMemFree_v2(ptr))
+rc = c.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev)
+if rc == 2:  # out of memory: from here nobody can see whether it is full
+    print("cuCtxCreate failed with CUDA error 2"); sys.exit(5)
+ck("cuCtxCreate", rc)
+free, total = ctypes.c_size_t(), ctypes.c_size_t()
+def free_mb():
+    # Not the driver's count (NVML): on a virtual GPU that can be hours old.
+    ck("cuMemGetInfo", c.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total)))
+    return free.value >> 20
+def close():
+    # Give back what was taken before the end, not by the end.
+    ck("cuCtxDestroy", c.cuCtxDestroy_v2(ctx))
+def take(mb):
+    ptr = ctypes.c_uint64()
+    rc = c.cuMemAlloc_v2(ctypes.byref(ptr), ctypes.c_size_t(mb << 20))
+    if rc == 2 and free_mb() < mb + 512:
+        close(); print("the GPU is full"); sys.exit(0)
+    ck(f"cuMemAlloc of {mb} MiB after {taken} MiB, with {free.value >> 20} MiB free,", rc)
+    ck("cuMemsetD8", c.cuMemsetD8_v2(ptr, ctypes.c_ubyte(1), ctypes.c_size_t(mb << 20)))
+most = free_mb() * 3 // 4
+taken = 0
+take(64)
+# Not all of it: another program may take some in the meantime.
+while "much" in sys.argv and taken + 512 <= most:
+    take(512)
+    taken += 512
+ck("cuCtxSynchronize", c.cuCtxSynchronize())
+close()
 """
 
 #: Text in a child's error that makes the GPU itself a suspect.
 _GPU_SUSPECT_MARKERS = (
+    "the gpu of this server does not work",
     "out of memory",
     "cuda error",
     "no cuda-capable device",
@@ -1972,12 +2068,44 @@ _GPU_SUSPECT_MARKERS = (
 )
 
 
-def _probe_gpu(attempts: int = 2, pause_s: float = 3.0) -> Optional[str]:
+#: More than this is enough to open a GPU; it takes 0.3 to 0.5 GB.
+_MB_TO_OPEN_A_GPU = 1536
+#: How long the look at the GPU may take. On a healthy one it is 0.2 s.
+_GPU_PROBE_S = 30.0
+
+
+T = TypeVar("T")
+
+
+def _answer_in_time(ask: Callable[[], T], seconds: float) -> Optional[T]:
+    """``ask()``, or ``None`` when it takes too long. Its thread is then left behind:
+    a call that hangs in the driver of a GPU can not be ended."""
+    answer: List[T] = []
+    thread = threading.Thread(target=lambda: answer.append(ask()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return answer[0] if answer else None
+
+
+def _probe_gpu(
+    attempts: int = 2,
+    pause_s: float = 3.0,
+    much: bool = True,
+    free_mb: Optional[Callable[[], int]] = None,
+) -> Optional[str]:
     """Why a new process cannot use this replica's GPU, or ``None``.
 
-    ``None`` also when the probe cannot tell (no driver, a timeout): a replica is
-    only ever taken out of service on a failure the driver reported, and only
-    when it reported it ``attempts`` times.
+    ``much``: it takes three quarters of the memory that the GPU calls free, because one
+    that is going gave 5 GB and refused the next 0.8 GB with 10 GB free (2026-12-29).
+    Not while a model runs, which may need that memory.
+
+    ``free_mb``: asked when the GPU cannot be opened for want of memory. A full GPU is
+    a healthy one, and only who has it open already can see which it is. Without it,
+    as beside a model that runs, there is no verdict then.
+
+    A replica is only ever taken out of service on a failure the driver reported, or
+    when it gave no answer at all, and only when that was so ``attempts`` times.
+    ``None`` also when the probe cannot tell (no driver).
 
     The process has the rights of a model's program. If a driver needs more than
     that, the replica says so here; the models would only run on the processor.
@@ -1985,7 +2113,7 @@ def _probe_gpu(attempts: int = 2, pause_s: float = 3.0) -> Optional[str]:
     import subprocess
     import sys
 
-    command = [sys.executable, "-c", _GPU_PROBE_SCRIPT]
+    command = [sys.executable, "-c", _GPU_PROBE_SCRIPT, *(["much"] if much else [])]
     if not why_rights_stay():
         wanted = {"read": [sys.prefix, sys.base_prefix], "write": []}
         starter = [sys.executable, "-I", "-S", str(_STARTER), json.dumps(wanted)]
@@ -1995,18 +2123,28 @@ def _probe_gpu(attempts: int = 2, pause_s: float = 3.0) -> Optional[str]:
         if i:
             time.sleep(pause_s)
         try:
-            r = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=10,
+            process = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
             )
-        except (OSError, subprocess.TimeoutExpired) as e:
-            logger.warning(f"⚠️ [gpu] Probe gave no answer: {e}")
+        except OSError as e:
+            logger.warning(f"⚠️ [gpu] Probe could not be started: {e}")
             return None
-        if r.returncode != 3:
+        try:
+            said, _ = process.communicate(timeout=_GPU_PROBE_S)
+        except subprocess.TimeoutExpired:
+            # Not waited for: a process that hangs in the driver may never end.
+            process.kill()
+            reason = f"it gave no answer for {_GPU_PROBE_S:.0f} s"
+            logger.warning(f"⚠️ [gpu] {reason}")
+            continue
+        reason = said.strip()[:200]
+        if process.returncode == 5 and free_mb:
+            free = _answer_in_time(free_mb, _GPU_PROBE_S)
+            if free is not None and free < _MB_TO_OPEN_A_GPU:
+                return None
+            reason += f", although {'?' if free is None else free} MiB are free"
+        elif process.returncode != 3:
             return None
-        reason = r.stdout.strip()[:200]
     return reason
 
 
@@ -2109,6 +2247,10 @@ class RuntimeDeployment:
     _INFERENCE_DIR_NAME = ".model-runner-inference"
     # Which model each replica has loaded; the entry reads it to choose one.
     _PARTS_DIR_NAME = ".model-runner-parts"
+    # The resident child, see ``__init__``.
+    _warm: Optional[dict] = None
+    # When a model last failed here with an error of the GPU; 0 after one that did not.
+    _failed_at: float = 0.0
     # Name of this replica on that board. ``None`` until it is known.
     _part: Optional[str] = None
 
@@ -2207,12 +2349,18 @@ class RuntimeDeployment:
                 # The entry does not remove an environment that is loaded.
                 "python_env": python_env,
             }
+            if model:
+                self._failed_at = 0.0
         try:
             board = Board(Path(os.environ["HOME"]) / self._PARTS_DIR_NAME)
             if self._gpu_unusable:
                 board.remove(self._part)
             else:
-                board.write(self._part, **getattr(self, "_on_board", {}))
+                board.write(
+                    self._part,
+                    **getattr(self, "_on_board", {}),
+                    failed_at=self._failed_at,
+                )
         except OSError as e:
             logger.warning(f"Could not write which model is loaded: {e}")
 
@@ -2242,6 +2390,38 @@ class RuntimeDeployment:
                 "service; please submit the request again."
             )
 
+    def _free_gpu_mb(self) -> Optional[Callable[[], int]]:
+        """The free memory as this replica sees it, which has the GPU open."""
+        sampler = getattr(self, "_bioengine_gpu_sampler", None)
+        if sampler is None:
+            return None
+
+        def ask() -> int:
+            try:
+                used, total = sampler.sample()
+            except RuntimeError as e:
+                logger.warning(f"⚠️ [gpu] It does not say what is free: {e}")
+                return _MB_TO_OPEN_A_GPU  # no reason to call it full
+            return (total - used) >> 20
+
+        return ask
+
+    def _gpu_look(self) -> Optional[Callable[[], Optional[str]]]:
+        """What asks after the GPU while a model's program runs, if there is one."""
+        if not getattr(self, "_bioengine_has_gpu", False):
+            return None
+
+        def look() -> Optional[str]:
+            reason = _probe_gpu(much=False)
+            if reason:
+                # At once, not when the program has ended: one that is stuck in the
+                # driver cannot be ended, and nothing after it would ever run.
+                self._gpu_unusable = reason
+                logger.error(f"❌ [gpu] Taking this replica out of service: {reason}")
+            return reason
+
+        return look
+
     def _raise_if_gpu_unusable(self, error_text: Optional[str] = None) -> None:
         """After a child failed: is it the GPU, and not the model?
 
@@ -2251,20 +2431,19 @@ class RuntimeDeployment:
         Called once the child is gone, so its own memory is free again. A model
         that is really too big leaves a GPU that passes the probe, and the
         caller raises its usual error. Blocking; every caller is in a thread.
-
-        A GPU that another process keeps completely full fails the probe like a
-        broken one. The app books its GPU in Ray as a whole, so that takes a
-        process outside Ray holding it through both attempts. The cost is one
-        replica replacement, and a new model could not have been loaded anyway.
         """
         if not getattr(self, "_bioengine_has_gpu", False):
             return
+        self._raise_if_condemned()  # found while the program ran
         if error_text is not None and not any(
             m in error_text.lower() for m in _GPU_SUSPECT_MARKERS
         ):
             return
-        reason = _probe_gpu()
+        reason = _probe_gpu(free_mb=self._free_gpu_mb())
         if reason is None:
+            if error_text is not None:  # it was an error of the GPU all the same
+                self._failed_at = time.time()
+                self._write_board()
             return
         self._gpu_unusable = reason
         logger.error(f"❌ [gpu] Taking this replica out of service: {reason}")
@@ -2561,7 +2740,7 @@ class RuntimeDeployment:
             mamba_env_vars = self._mamba_env_vars()
 
             solved_env_names = set()
-            program = _ModelProgram(rdf_path)
+            program = _ModelProgram(rdf_path, self._gpu_look())
             summary = program.own / "tests"
             conda_program = Path(shutil.which(conda_bin) or conda_bin)
             may_read = [conda_program.resolve().parent.parent]
@@ -2705,7 +2884,7 @@ class RuntimeDeployment:
             "    json.dump(summary.model_dump(mode='json'), f)\n"
         )
 
-        with _ModelProgram(rdf_path) as program:
+        with _ModelProgram(rdf_path, self._gpu_look()) as program:
             summary_path = str(program.own / "summary.json")
             logger.info(
                 f"🐍 [test] Spawning bioimageio subprocess for CUDA "
@@ -2976,7 +3155,7 @@ class RuntimeDeployment:
         )
         try:
             interpreter = self._interpreter(python_env)
-            with _ModelProgram(rdf_path) as program:
+            with _ModelProgram(rdf_path, self._gpu_look()) as program:
                 result = program.run(
                     [interpreter, "-c", _NO_NETWORK + script, rdf_path],
                     self._inference_child_env(python_env),
@@ -3038,7 +3217,7 @@ class RuntimeDeployment:
 
         interpreter = self._interpreter(python_env)
         env = self._inference_child_env(python_env)
-        program = _ModelProgram(rdf_path)
+        program = _ModelProgram(rdf_path, self._gpu_look())
         env = program.environment(env)
         r_fd, w_fd = os.pipe()
         tail = collections.deque(maxlen=40)
@@ -3082,12 +3261,13 @@ class RuntimeDeployment:
         self._warm = {
             "proc": proc,
             "key": key,
+            "lock": threading.Lock(),
             "stdin": proc.stdin,
             "resp": resp,
             "reader": reader,
             "tail": tail,
             "program": program,
-            "watch": _Watch(proc),
+            "watch": _Watch(proc, gpu=self._gpu_look()),
         }
 
         ready = resp.readline(_MOST_TEXT)
@@ -3162,17 +3342,38 @@ class RuntimeDeployment:
             shutil.rmtree(given, ignore_errors=True)
             shutil.rmtree(made, ignore_errors=True)
 
+    def __del__(self) -> None:
+        """Ray Serve calls this when it replaces the replica, after the last call.
+        Without it the kernel would end the child together with the replica."""
+        self._evict_warm()
+
     def _evict_warm(self) -> None:
-        """Kill the resident inference child and reap it — reclaiming its
-        VRAM. Safe to call when no child is resident.
+        """End the resident inference child and reap it — reclaiming its VRAM.
+        Without work it is asked to end by itself; in the middle of a load or a
+        run it is killed. Safe to call when no child is resident.
+
+        Nobody returns from here before the child has gone. When the call that
+        wanted another model is cancelled, its thread goes on, and the next call
+        or ``__del__`` waits for it.
         """
         warm = self._warm
         if warm is None:
             return
-        self._warm = None
+        warm["ending"] = True  # not to be used again, see ``predict_from_disk``
+        with warm["lock"]:
+            if self._warm is not warm:
+                return
+            try:
+                self._end_warm(warm)
+            finally:
+                self._warm = None
+
+    @staticmethod
+    def _end_warm(warm: dict) -> None:
         proc = warm["proc"]
+        end = end_program_at_rest if warm["watch"].resting() else end_group
         try:
-            end_group(proc)
+            end(proc)
         except Exception:
             pass
         for stream in ("stdin", "resp"):
@@ -3548,6 +3749,7 @@ class RuntimeDeployment:
             warm = self._warm
             reuse = (
                 warm is not None
+                and not warm.get("ending")
                 and warm["proc"].poll() is None
                 and warm["key"] == key
                 and not force_reload
