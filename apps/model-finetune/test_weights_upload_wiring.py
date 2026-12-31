@@ -22,6 +22,14 @@ from typing import Any, Dict, List
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _no_wait_after_the_commit(monkeypatch):
+    import entry
+
+    monkeypatch.setattr(entry, "SETTLE_S", 0.0)
+
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 pytest.importorskip("torch")

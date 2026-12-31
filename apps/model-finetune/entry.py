@@ -584,6 +584,17 @@ def _pool_lock(app, pool_artifact_id: str) -> asyncio.Lock:
     return locks.setdefault(pool_artifact_id, asyncio.Lock())
 
 
+#: Longer than writing the small index of a pool takes.
+SETTLE_S = 4.0
+
+
+async def _index_or_none(app, am, pool_artifact_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        return await app._read_pool_index(am, pool_artifact_id)
+    except FileNotFoundError:
+        return None
+
+
 async def _pool_and_mailboxes(
     app, am, pool_artifact_id: str, mailboxes: Optional[List[str]]
 ) -> Tuple[Dict[str, Any], List[str], List[Dict[str, Any]]]:
@@ -6278,12 +6289,9 @@ class EntryApp:
         async with lock:
             am, client = await self._pool_service(pool_token)
             try:
-                try:
-                    index = await self._read_pool_index(am, pool_artifact_id)
-                except FileNotFoundError:
-                    index = (
-                        None  # uninitialized pool: the first contribution bootstraps it
-                    )
+                # None: uninitialized pool, the first contribution bootstraps it. Asked
+                # before the upload so that a wrong pool or a missing right costs nothing.
+                index = await _index_or_none(self, am, pool_artifact_id)
                 async with self._staged(am, pool_artifact_id):
                     w_url = await _weights_target(
                         am, paths["weights"], artifact_id=pool_artifact_id, near=runtime
@@ -6301,6 +6309,10 @@ class EntryApp:
                         info.get("weights_upload"),
                         artifact_id=pool_artifact_id,
                     )
+                    # Read AGAIN: the upload took minutes, and without mailboxes others
+                    # write this pool too. Written back from before the upload, the index
+                    # would lose whoever arrived meanwhile and was told that all is well.
+                    index = await _index_or_none(self, am, pool_artifact_id)
                     signature = info["architecture_signature"]
                     if index is None:
                         # A fine-tune preserves the parameter layout, so the first
@@ -6399,6 +6411,20 @@ class EntryApp:
                         pool_artifact_id,
                         ours={*paths.values(), pool.POOL_INDEX},
                     )
+                    # The store has no lock for a file. Two that write the index in the
+                    # same second can still take each other's line out. So it is looked at
+                    # again when a write that had begun is over; the one that is not there
+                    # is told, and sends again.
+                    await asyncio.sleep(SETTLE_S)
+                    after = await _index_or_none(self, am, pool_artifact_id) or {}
+                    if not any(
+                        c.get("contribution_id") == cid
+                        for c in after.get("contributions") or []
+                    ):
+                        raise RuntimeError(
+                            f"another contribution to '{pool_artifact_id}' was written at "
+                            "the same moment and this one is not listed. Send it again."
+                        )
             except _RecognisedRedeposit as recognised:
                 # _staged has already discarded the stage on the way out, so the pool
                 # is left exactly as it was found: same members, no open edit, and no
