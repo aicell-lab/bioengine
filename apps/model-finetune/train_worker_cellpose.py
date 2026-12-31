@@ -525,7 +525,7 @@ def main(session_id: str) -> None:
             lora.save_both(
                 net,
                 str(training.checkpoint_path(session_id).with_name(lora.SMALL_FILE)),
-                p.get("init_checkpoint_id") or p.get("model_type", "cpsam"),
+                lora.start_of(p, str(model.pretrained_model)),
             )
             print(
                 f"LoRA: {n_trained} numbers are trained, the rest is kept", flush=True

@@ -672,10 +672,11 @@ def main(session_id: str, export_dir: str) -> None:
     license_files = _license_files(model_type, pkg_dir)
 
     shutil.copy(str(ckpt), pkg_dir / "model_weights.pth")
-    # What a LoRA training learned, 22 MB: enough for somebody who has Cellpose-SAM. The
-    # package works without it.
+    # What a LoRA training learned, 22 MB: enough for somebody who has Cellpose-SAM, if the
+    # training began from it. After another start it would need that one too, so it stays
+    # with the session. The package works without it.
     small = ckpt.with_name(training.LORA_FILE)
-    if small.exists():
+    if small.exists() and not params.get("checkpoint_path"):
         shutil.copy(str(small), pkg_dir / training.LORA_FILE)
         license_files = [*license_files, {"source": training.LORA_FILE}]
     shutil.copy(str(HERE / "cellpose_model.py"), pkg_dir / "model.py")

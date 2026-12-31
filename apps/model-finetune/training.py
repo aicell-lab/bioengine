@@ -3527,6 +3527,7 @@ RUN_CONFIG_FIELDS = (
     "resume_session_id",
     "pool_provenance",
     "seed",
+    "method",
 )
 
 
@@ -3547,6 +3548,8 @@ def config_for_display(params: Any) -> Dict[str, Any]:
         del said["val_fraction"]
     if not said.get("seed", True):
         del said["seed"]
+    if said.get("method") == "full":
+        del said["method"]
     return said
 
 

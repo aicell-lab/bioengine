@@ -109,7 +109,7 @@ def test_BOTH_files_and_the_net_afterwards_give_the_same_result(tmp_path):
     net, plain = _net(), _net()
     names = list(plain.state_dict())
     lora.add_to(net)
-    lora.save_both(net, str(tmp_path / "lora.pt"), "cpsam")
+    lora.save_both(net, str(tmp_path / "lora.pt"), {"name": "it", "sha256": "0"})
     _learn(net)
     want = net(X)
     net.save_model(str(tmp_path / "model"))
@@ -121,7 +121,7 @@ def test_BOTH_files_and_the_net_afterwards_give_the_same_result(tmp_path):
     assert not torch.allclose(_net()(X), want, atol=1e-2), "the test sees a difference"
 
     small = torch.load(tmp_path / "lora.pt", weights_only=True)
-    assert small["trained_from"] == "cpsam" and small["rank"] == 32
+    assert small["trained_from"]["name"] == "it" and small["rank"] == 32
     again = _net()
     lora.add_to(again)
     done = again.load_state_dict(small["weights"], strict=False)
@@ -131,6 +131,106 @@ def test_BOTH_files_and_the_net_afterwards_give_the_same_result(tmp_path):
     assert list(net.state_dict()) == names and torch.allclose(net(X), want, atol=1e-5)
     net.save_model(str(tmp_path / "later"))
     assert list(torch.load(tmp_path / "later", weights_only=True)) == names
+
+
+def _train(monkeypatch, tmp_path, **params):
+    """The training program itself; of Cellpose only the training step is replaced."""
+    from pathlib import Path
+
+    import train_worker_cellpose as worker
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    stock = tmp_path / "cpsam_v2"
+    stock.write_bytes(b"the stock model")
+    net = _net()
+    net.dtype = torch.float32
+    models = types.ModuleType("cellpose.models")
+    models.CellposeModel = lambda pretrained_model, **k: types.SimpleNamespace(
+        net=net,
+        pretrained_model=(
+            str(stock) if pretrained_model == "cpsam_v2" else pretrained_model
+        ),
+    )
+    train = types.ModuleType("cellpose.train")
+
+    def train_seg(net, **k):
+        _learn(net)
+        out = Path(k["save_path"]) / "models" / "model"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        net.save_model(str(out))
+        return str(out), np.ones(k["n_epochs"]), np.ones(k["n_epochs"])
+
+    train.train_seg = train_seg
+    cellpose = types.ModuleType("cellpose")
+    cellpose.models, cellpose.train = models, train
+    monkeypatch.setitem(sys.modules, "cellpose", cellpose)
+    monkeypatch.setitem(sys.modules, "cellpose.models", models)
+    monkeypatch.setitem(sys.modules, "cellpose.train", train)
+    monkeypatch.setattr("cellpose_weights.ensure", lambda name: None)
+    session = training.new_session_id()
+    training.write_status(session, status="PREPARING", backend="cellpose")
+    training.write_training_params(
+        session,
+        {
+            "model_type": "cpsam",
+            "n_epochs": 5,
+            "learning_rate": 3e-4,
+            "train_images": ["a"],
+            "train_labels": ["a"],
+            "val_images": [],
+            "val_labels": [],
+            "method": "lora",
+            **params,
+        },
+    )
+    worker.main(session)
+    assert training.read_status(session)["status"] == "COMPLETED"
+    return training.checkpoint_path(session)
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_the_small_file_names_what_it_BELONGS_to(monkeypatch, tmp_path, earlier):
+    """After another start than Cellpose-SAM it once said "cpsam" all the same. Added to
+    that, it gives another model, and nothing says so."""
+    import hashlib
+
+    given, more = b"the stock model", {}
+    if earlier:
+        given = b"an earlier training"
+        (tmp_path / "earlier.pt").write_bytes(given)
+        more = dict(
+            checkpoint_path=str(tmp_path / "earlier.pt"), resume_session_id="run-a"
+        )
+    made = _train(monkeypatch, tmp_path, **more)
+    small = torch.load(made.with_name("lora.pt"), weights_only=True)
+    assert small["trained_from"]["sha256"] == hashlib.sha256(given).hexdigest()
+    want = "the training run-a" if earlier else "Cellpose-SAM (cpsam_v2)"
+    assert small["trained_from"]["name"] == want
+    assert list(torch.load(made, weights_only=True)) == list(_net().state_dict())
+
+
+@pytest.mark.parametrize(
+    "params, name",
+    [
+        ({"checkpoint_path": "x", "init_checkpoint": "https://a/b?key"}, "was given"),
+        (
+            {
+                "checkpoint_path": "x",
+                "pool_provenance": {
+                    "pool_artifact_id": "w/p",
+                    "community_version": "v2",
+                },
+            },
+            "w/p v2",
+        ),
+    ],
+)
+def test_other_starts_have_a_name_too(tmp_path, params, name):
+    import lora
+
+    (tmp_path / "f").write_bytes(b"x")
+    start = lora.start_of(params, str(tmp_path / "f"))["name"]
+    assert name in start and "key" not in start
 
 
 # ── what may be asked for ───────────────────────────────────────────────────────────
@@ -231,15 +331,53 @@ def test_images_without_objects_say_nothing_about_the_model(images):
 # ── communities ─────────────────────────────────────────────────────────────────────
 
 
-def test_a_lora_run_is_not_taken_into_a_community_yet(monkeypatch):
+@pytest.mark.parametrize("params", [{"method": "lora"}, {"after_lora": True}])
+def test_a_lora_run_is_not_taken_into_a_community_yet(monkeypatch, params):
     import asyncio
 
     import entry
 
     cls = getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
-    params = {"model_type": "cpsam", "method": "lora"}
+    params = {"model_type": "cpsam", "method": "full", **params}
     monkeypatch.setattr(training, "read_training_params", lambda session_id: params)
     with pytest.raises(ValueError, match="has not been tested"):
         asyncio.run(
             cls._contribute(object.__new__(cls), "s", "w/p", "t", None, None, {})
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "earlier, after",
+    [({"method": "lora"}, True), ({"after_lora": True}, True), ({}, False)],
+)
+async def test_a_run_that_GOES_ON_from_a_lora_run_carries_that_with_it(
+    monkeypatch, earlier, after
+):
+    """Its own method is "full", and so it once came into a community."""
+    from test_training_length import _start
+
+    monkeypatch.setattr(training, "read_training_params", lambda session_id: earlier)
+    monkeypatch.setattr(training, "require_caller_may_resume_run", lambda *a, **k: None)
+    monkeypatch.setattr(training, "read_status", lambda session_id: {})
+    _, params = await _start(monkeypatch, model_type="cpsam", resume_session_id="run-a")
+    assert params["method"] == "full" and params["after_lora"] is after
+
+
+def test_the_chain_of_runs_is_followed_as_well(monkeypatch):
+    import entry
+
+    runs = {
+        "a": {"method": "lora"},
+        "b": {"method": "full", "resume_session_id": "a"},
+        "c": {"method": "full", "resume_session_id": "b"},
+        "x": {"method": "full", "resume_session_id": "gone"},
+        "y": {"method": "full", "resume_session_id": "y"},
+    }
+    monkeypatch.setattr(training, "read_training_params", lambda i: runs[i])
+    assert [entry._used_lora(runs[i]) for i in "abcxy"] == [True] * 3 + [False] * 2
+
+
+def test_the_run_configuration_names_the_method_where_it_is_not_the_usual_one():
+    assert training.config_for_display({"method": "lora"}) == {"method": "lora"}
+    assert training.config_for_display({"method": "full"}) == {}

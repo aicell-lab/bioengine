@@ -20,7 +20,7 @@ CONTENT = {2: "6a4a550d756284ae"}
 
 #: Fields that came later and that no run of an older app has, so no shared record is
 #: wrong without them and the version stays.
-ONLY_ON_NEW_RUNS = {"seed"}
+ONLY_ON_NEW_RUNS = {"seed", "method"}
 
 
 def test_a_changed_record_comes_with_a_new_version(tmp_path, monkeypatch):

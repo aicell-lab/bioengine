@@ -1,8 +1,9 @@
 """LoRA for Cellpose-SAM: small added weights are trained instead of all weights.
 
 The setting is ONE and it is fixed. It was compared with training all weights on 14 image
-sets with 1, 3 and 10 annotated images, about 500 steps each: the same accuracy on
-average, half the GPU memory, and 22 MB instead of 1.2 GB for what was learned. At three
+sets with 3 annotated images and on 11 with 1 and with 10, about 500 steps each: the same
+accuracy on average, less certain with 10 images; half the GPU memory in the training
+itself; and 22 MB instead of 1.2 GB for what was learned. At three
 times this learning rate two of three trainings on one set ended with a model that finds
 nothing, so no other rate can be asked for.
 
@@ -13,6 +14,7 @@ B at zero, so the training begins with the untouched model. The output layers
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import Any, Dict
 
@@ -26,6 +28,26 @@ RANK = LORA_RANK
 SMALL_FILE = LORA_FILE
 #: Written into it, so that a reader knows what to add it to.
 FORMAT = "cellpose-sam-lora-1"
+
+
+def start_of(params: Dict[str, Any], path: str) -> Dict[str, Any]:
+    """What the small weights have to be added to: the checksum of the file the run began
+    from, and a name for it. Added to any other weights they give another model, and no
+    error says so."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for part in iter(lambda: f.read(1 << 24), b""):
+            digest.update(part)
+    if params.get("resume_session_id"):
+        name = f"the training {params['resume_session_id']}"
+    elif params.get("pool_provenance"):
+        came = params["pool_provenance"]
+        name = f"{came.get('pool_artifact_id')} {came.get('community_version')}"
+    elif params.get("checkpoint_path"):
+        name = "a checkpoint that was given to the training"
+    else:
+        name = "Cellpose-SAM (cpsam_v2)"
+    return {"name": name, "sha256": digest.hexdigest()}
 
 
 class Added(nn.Module):
@@ -100,14 +122,16 @@ def small_state(net: Any) -> Dict[str, torch.Tensor]:
     return state
 
 
-def save_both(net: Any, small_path: str, base: str) -> None:
+def save_both(net: Any, small_path: str, start: Dict[str, Any]) -> None:
     """Makes ``net.save_model(path)``, which Cellpose's training calls at its end, write an
     ordinary Cellpose file there and the small one to *small_path*."""
 
     def save_model(path: str) -> None:
         torch.save(ordinary_state(net), path)
         torch.save(
-            dict(format=FORMAT, rank=RANK, trained_from=base, weights=small_state(net)),
+            dict(
+                format=FORMAT, rank=RANK, trained_from=start, weights=small_state(net)
+            ),
             small_path,
         )
 

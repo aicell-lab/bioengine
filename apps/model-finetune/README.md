@@ -272,14 +272,19 @@ launch instead of OOMing mid-train.
   model on images that were not trained on.
   **Small added weights (`method="lora"`).** For Cellpose-SAM only, and never the default. All
   weights stay as they are; small ones beside the attention of every block are trained, and
-  the output layers. In our tests on 14 image sets with 1, 3 and 10 annotated images it was as
-  accurate on average as training all weights, not better. A single training can differ in
-  either direction, and with 10 images the tie was less certain. What it saves is GPU memory,
-  about half in the training itself, and size: the session keeps an ordinary Cellpose
-  checkpoint, so everything else works as usual, and beside it `lora.pt`, about 22 MB with only
-  what was learned. An exported package holds that file too. It sets its own learning rate, and
-  another one is refused: three times higher, some trainings ended with a model that finds
-  nothing. Such a run cannot be contributed to a community yet; that has not been tested.
+  the output layers. In our tests it was as accurate on average as training all weights, not
+  better: on 14 image sets with 3 annotated images, also through this app (84 trainings), and on
+  11 sets with 1 and with 10 images, where the tie with 10 was less certain. A single training
+  can differ in either direction. What it saves is GPU memory, about half in the training
+  itself (the whole app peaked at 5.6 instead of 9.4 GB), and size: the session keeps an ordinary
+  Cellpose checkpoint, so everything else works as usual, and beside it `lora.pt`, about 22 MB
+  with only what was learned. That file names what it belongs to (`trained_from`, with the
+  checksum of the weights the run began from); added to other weights it gives another model. An
+  exported package holds it too, if the run began from Cellpose-SAM itself. The method sets its
+  own learning rate, and another one is refused: three times higher, some trainings ended with a
+  model that finds nothing. Such a run, and one that goes on from it, cannot be contributed to a
+  community yet; that has not been tested. An exported model that comes back as
+  `init_checkpoint` cannot be recognised: please do not contribute what was trained from one.
   **A model that finds nothing.** After every Cellpose training the app looks at up to three of the
   training images. If the model finds no object in any of them although their masks hold some,
   the status says so in `result_warning`. The loss curve does not show this.
