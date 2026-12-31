@@ -120,6 +120,11 @@ class _Hypha:
         self.rows, self.old = None, {}
         self.files = {pool.POOL_INDEX: json.dumps(index).encode()}
 
+    async def read(self, artifact_id, stage=False, silent=False):
+        rows = self.rows if stage else None
+        intent = {"_intent": "edit_version"}
+        return {"staging": rows and [*({"path": p} for p in rows), intent]}
+
     async def edit(self, artifact_id, stage=True):
         self.rows = [] if self.rows is None else self.rows
 
@@ -151,7 +156,21 @@ class _Hypha:
         self.rows, self.old = None, {}
 
 
-def _send_all(monkeypatch, plan):
+def _cut_off(store, stand_in, when, digest):
+    """The edit that a call leaves open which was stopped before its commit: its index is
+    written, and with it the line of a contribution that was never committed."""
+    index = json.loads(store.files[pool.POOL_INDEX])
+    line = stand_in._member("dead", digest)
+    pool.append_contribution(index, line)
+    store.old = {pool.POOL_INDEX: store.files[pool.POOL_INDEX]}
+    store.files[pool.POOL_INDEX] = json.dumps(index).encode()
+    store.rows = [line["weights_path"], line["metadata_path"], pool.POOL_INDEX]
+    store.files.update({path: b"x" for path in store.rows[:2]})
+    if when == "twice":  # and before that, another one in the middle of its upload
+        store.rows.insert(0, LOST)
+
+
+def _send_all(monkeypatch, plan, cut_off=None, reads=None):
     """``{name: (starts at, sends for)}`` in seconds, each 5 ms here, through the real
     ``contribute``. Returns the names that were told OK, and those the index holds."""
     import types
@@ -163,6 +182,8 @@ def _send_all(monkeypatch, plan):
     second, real_sleep = 0.005, asyncio.sleep
     monkeypatch.setattr(asyncio, "sleep", lambda s, *a: real_sleep(s * second))
     store = _Hypha(pool.empty_index("cpsam", stand_in._SIG, None))
+    if cut_off:
+        _cut_off(store, stand_in, cut_off, next(iter(plan))[0] * 64)
 
     class Laboratory(stand_in._Stub):
         _commit_with_retry, _staged = cls._commit_with_retry, cls._staged
@@ -178,6 +199,9 @@ def _send_all(monkeypatch, plan):
             return store, types.SimpleNamespace(disconnect=disconnect)
 
         async def _read_pool_index(self, am, artifact_id):
+            self.reads = getattr(self, "reads", 0) + 1
+            if reads:
+                reads(self.reads)
             return json.loads(store.files[pool.POOL_INDEX])
 
         def _runtime_for(self, model_type):
@@ -204,15 +228,15 @@ def _send_all(monkeypatch, plan):
     monkeypatch.setattr(entry, "_weights_target", target)
     monkeypatch.setattr(entry, "_complete_weights", nothing)
     monkeypatch.setattr(entry, "_at_the_door", nothing)
-    told = {}
+    told, _send_all.answers = {}, []
 
     async def one(name, start, seconds):
         await asyncio.sleep(start)
         lab = Laboratory(name[0] * 64, seconds)  # a1 and a2: the same weights
         try:
-            told[(await stand_in._deposit(lab, session_id=name))["contribution_id"]] = (
-                name
-            )
+            answer = await stand_in._deposit(lab, session_id=name)
+            _send_all.answers.append(answer)
+            told[answer["contribution_id"]] = name
         except RuntimeError:
             pass
 
@@ -255,3 +279,55 @@ def test_the_same_weights_that_arrived_DURING_the_upload_are_recognised(
     count twice in the average."""
     told, listed = _send_all(monkeypatch, {"a1": (0, 200), "a2": (5, 20)})
     assert len(told) == len(listed) == 1
+
+
+@pytest.mark.parametrize("cut_off", ["before the commit", "twice"])
+def test_a_line_that_was_only_STAGED_is_committed_and_not_thrown_away(
+    monkeypatch, fake_training, cut_off  # noqa: F811
+):
+    """The app was stopped after the index was written and before the commit. The next
+    call found its own weights in that line, said OK, and threw the edit away."""
+    told, listed = _send_all(monkeypatch, {"a": (0, 20)}, cut_off)
+    assert told == listed == {"a"}
+    assert _send_all.answers[0]["deduplicated"] is True
+
+
+def test_the_same_weights_from_TWO_WORKERS_at_once_stay(
+    monkeypatch, fake_training  # noqa: F811
+):
+    """The second one arrives while the first asks again and again for its commit."""
+    told, listed = _send_all(monkeypatch, {"a1": (0, 60), "a2": (5, 20)})
+    assert len(listed) == 1 and _send_all.answers
+    assert {a["contribution_id"] for a in _send_all.answers} and None not in listed
+
+
+def test_a_look_that_cannot_be_taken_is_no_failed_upload(
+    monkeypatch, fake_training  # noqa: F811
+):
+    """Else 1.2 GB would go once more for a contribution that has arrived."""
+
+    def after_the_commit(n):
+        if n > 2:
+            raise RuntimeError("the store does not show the index at the moment")
+
+    told, listed = _send_all(monkeypatch, {"a": (0, 5)}, reads=after_the_commit)
+    assert told == listed == {"a"}
+    assert "could not be read" in _send_all.answers[0]["warning"]
+
+    def once(n):
+        if n == 3:
+            raise RuntimeError("the store does not show the index at the moment")
+
+    _send_all(monkeypatch, {"a": (0, 5)}, reads=once)
+    assert "warning" not in _send_all.answers[0], "it is asked again"
+
+
+def test_an_index_that_VANISHES_during_the_upload_is_not_begun_anew(
+    monkeypatch, fake_training  # noqa: F811
+):
+    def gone(n):
+        if n == 2:
+            raise FileNotFoundError("no index")
+
+    told, listed = _send_all(monkeypatch, {"a": (0, 5)}, reads=gone)
+    assert told == listed == set()
