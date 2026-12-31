@@ -26,7 +26,19 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import bioengine
 import availability
@@ -537,20 +549,33 @@ async def _weights_from(app, url: str) -> bytes:
     return await app._get_verified(url, timeout=600.0)
 
 
-async def _at_the_door(app) -> None:
+def _my_place(app) -> Callable[[], int]:
     """Counts this caller among those that are here for the GPU until its call ends, and
-    says "busy" to one too many. Each call is a task of its own. Work that goes on after
-    its call takes no place at the worker's door; its caller was asked before."""
+    returns what tells its place by order of arrival. Each call is a task of its own. Work
+    that goes on after its call takes no place at the worker's door and is always first;
+    its caller was asked before."""
     if carry_on.is_carried():
-        return
+        return lambda: 1
     callers = vars(app).setdefault("_gpu_callers", {})  # by order of arrival
     me = asyncio.current_task()
     if me not in callers:
         callers[me] = True
         me.add_done_callback(lambda task: callers.pop(task, None))
-    await availability.door(
-        lambda: list(callers).index(me) + 1, lambda: app._trainings_now()
-    )
+    return lambda: list(callers).index(me) + 1
+
+
+async def _at_the_door(app) -> None:
+    """Says "busy" to one caller too many."""
+    await availability.door(_my_place(app), lambda: app._trainings_now())
+
+
+async def _average(app, work: Callable[[], Awaitable[Any]]) -> Any:
+    """*work* is an averaging. While it goes on it holds the card, like a training."""
+    app._averages = getattr(app, "_averages", 0) + 1
+    try:
+        return await work()
+    finally:
+        app._averages -= 1
 
 
 def _pool_lock(app, pool_artifact_id: str) -> asyncio.Lock:
@@ -1655,8 +1680,11 @@ class EntryApp:
             )
 
     async def _check_runtime_available(self, model_type: Optional[str] = None) -> None:
-        await availability.check(self._runtime_for(model_type), self._trainings_now)
-        await _at_the_door(self)
+        place = _my_place(self)
+        await availability.check(
+            self._runtime_for(model_type), self._trainings_now, place
+        )
+        await availability.door(place, self._trainings_now)
 
     def _trainings_now(self) -> Dict[str, int]:
         """The trainings of this instance that hold the card and that wait for it. One
@@ -1664,6 +1692,8 @@ class EntryApp:
         import training
 
         count = {"running": 0, "waiting": 0}
+        if getattr(self, "_averages", 0):
+            count["averaging"] = self._averages
         for session_id, task in list(self._training_tasks.items()):
             spec = trainers.builtin_spec(training.session_backend(session_id))
             if not task.done() and spec is not None and spec.local_gpu:
@@ -5902,14 +5932,42 @@ class EntryApp:
             raise
 
     async def _commit_with_retry(
-        self, am, artifact_id: str, tries: int = 6, base: float = 2.0
+        self,
+        am,
+        artifact_id: str,
+        tries: int = 6,
+        base: float = 2.0,
+        ours: Optional[Set[str]] = None,
     ) -> None:
         """Commit a staged artifact, retrying the transient read-after-write 404 the
         deNBI/isilon S3 raises when a just-PUT object is not yet visible to commit's
         HeadObject check. The uploads themselves already succeeded (their PUT raises
         on failure), so a bounded backoff clears the visibility lag; anything else,
-        or exhausting the retries, re-raises."""
-        for i in range(tries):
+        or exhausting the retries, re-raises.
+
+        *ours* names the files of this edit. An upload that was cut off (the app was
+        stopped in the middle) leaves the edit open with a row for a file that never
+        came, and the next upload shares that edit. When the retries are over, such a
+        row of somebody else's contribution is taken out and the commit asked again:
+        the own upload is complete, and sending 1.2 GB once more would not help it."""
+
+        async def without_the_lost(e: Exception) -> bool:
+            lost = re.search(r"File '([^']+)' does not exist in the artifact", str(e))
+            path = lost.group(1) if lost else ""
+            if ours is None or path in ours:
+                return False
+            if not path.startswith("contributions/"):
+                return False
+            logger.warning(
+                f"An upload to '{artifact_id}' was cut off before; its row for '{path}' "
+                f"is taken out of the open edit."
+            )
+            await am.remove_file(artifact_id, file_path=path)
+            return True
+
+        left = 20  # rows of others that one commit may take out
+        i = 0
+        while True:
             try:
                 await am.commit(artifact_id)
                 return
@@ -5919,9 +5977,15 @@ class EntryApp:
                     s in msg
                     for s in ("HeadObject", "does not exist", "Not Found", "404")
                 )
-                if not transient or i == tries - 1:
+                if not transient:
                     raise
+                if i >= tries - 1:
+                    left -= 1
+                    if left < 0 or not await without_the_lost(e):
+                        raise
+                    continue
                 await asyncio.sleep(base * (2**i))
+                i += 1
 
     async def _read_community_manifest(
         self, am, pool_artifact_id: str, community_version: str
@@ -6330,7 +6394,11 @@ class EntryApp:
                             timeout=120.0,
                         )
                     ).raise_for_status()
-                    await self._commit_with_retry(am, pool_artifact_id)
+                    await self._commit_with_retry(
+                        am,
+                        pool_artifact_id,
+                        ours={*paths.values(), pool.POOL_INDEX},
+                    )
             except _RecognisedRedeposit as recognised:
                 # _staged has already discarded the stage on the way out, so the pool
                 # is left exactly as it was found: same members, no open edit, and no
@@ -6698,7 +6766,7 @@ class EntryApp:
         return await carry_on.carry_on(
             self,
             await asyncio.to_thread(carry_on.key_of, "aggregate", asked),
-            lambda: __class__._aggregate(self, **asked),
+            lambda: _average(self, lambda: __class__._aggregate(self, **asked)),
         )
 
     async def _aggregate(

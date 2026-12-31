@@ -150,7 +150,9 @@ class _Stub:
 
         return _Resp()
 
-    async def _commit_with_retry(self, am: Any, pool_artifact_id: str) -> None:
+    async def _commit_with_retry(
+        self, am: Any, pool_artifact_id: str, ours: Any = None
+    ) -> None:
         return None
 
     def _staged(self, am: Any, artifact_id: str):

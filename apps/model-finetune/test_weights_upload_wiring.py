@@ -95,9 +95,11 @@ class _ContribStub(e2e._Stub):
         am, client = await super()._pool_service(pool_token)
         return _MultipartAm(self.events, am), client
 
-    async def _commit_with_retry(self, am: Any, pool_artifact_id: str) -> None:
+    async def _commit_with_retry(
+        self, am: Any, pool_artifact_id: str, ours: Any = None
+    ) -> None:
         self.events.append(("commit", pool_artifact_id))
-        await super()._commit_with_retry(am, pool_artifact_id)
+        await super()._commit_with_retry(am, pool_artifact_id, ours=ours)
 
 
 @pytest.mark.asyncio

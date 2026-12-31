@@ -70,13 +70,20 @@ async def _is_running(
         return None
 
 
+def _holds_the_card(trainings: Dict[str, int]) -> bool:
+    return bool(trainings.get("running") or trainings.get("averaging"))
+
+
 def busy_text(trainings: Dict[str, int]) -> str:
     running, waiting = trainings.get("running", 0), trainings.get("waiting", 0)
+    averaging = trainings.get("averaging", 0)
     what = (
         f"{running} training{'' if running == 1 else 's'} running and {waiting} waiting"
         if running or waiting
-        else "other calls are at work"
+        else "" if averaging else "other calls are at work"
     )
+    if averaging:
+        what += " and " * bool(what) + "models are being averaged"
     return (
         f"The GPU is busy, not gone: {what}, and there is no place for this call now. "
         "Nothing has failed. Try again in a few minutes; list_training_sessions shows "
@@ -97,9 +104,11 @@ _told: Dict[str, float] = {}
 async def check(
     runtime: Any,
     trainings: Callable[[], Dict[str, int]],
+    place: Callable[[], int] = lambda: 1,
     states: Callable[[Any], Dict[str, int]] = replica_states,
 ) -> None:
-    """Returns when *runtime* answers; else TrainerUnavailable says busy or not there."""
+    """Returns when *runtime* answers; else TrainerUnavailable says busy or not there. A
+    caller in the worker's last *place* waits only shortly for a part that is slow."""
 
     async def ask() -> Any:
         return await runtime.ping()
@@ -108,7 +117,8 @@ async def check(
     try:
         done, _ = await asyncio.wait({question}, timeout=QUICK_S)
         if not done and await _is_running(runtime, states):
-            done, _ = await asyncio.wait({question}, timeout=PATIENCE_S)
+            patience = PATIENCE_S if place() <= CROWD else SHORT_S
+            done, _ = await asyncio.wait({question}, timeout=patience)
             if not done:
                 raise trainers.TrainerUnavailable(busy_text(trainings()))
         if not done or question.exception() is not None:
@@ -127,7 +137,7 @@ async def door(
     refused."""
     now = time.monotonic()
     until = now + (0 if now - _told.get("at", -AGAIN_S) < AGAIN_S else SHORT_S)
-    while place() > CROWD and trainings().get("running"):
+    while place() > CROWD and _holds_the_card(trainings()):
         if time.monotonic() >= until:
             _told["at"] = time.monotonic()
             raise trainers.TrainerUnavailable(busy_text(trainings()))
