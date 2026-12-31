@@ -476,6 +476,17 @@ def _license_files(model_type: str, pkg_dir: Path) -> List[Dict[str, str]]:
     return [{"source": "LICENSE.txt"}]
 
 
+def _small_file(ckpt: Path, params: dict, pkg_dir: Path) -> List[Dict[str, str]]:
+    """What a LoRA training learned, 22 MB, as an attachment: enough for somebody who has
+    Cellpose-SAM, if the training began from it. After another start it would need that one
+    too, so it stays with the session. The package works without it."""
+    small = ckpt.with_name(training.LORA_FILE)
+    if not small.exists() or params.get("checkpoint_path"):
+        return []
+    shutil.copy(str(small), pkg_dir / training.LORA_FILE)
+    return [{"source": training.LORA_FILE}]
+
+
 def _build_rdf(
     name,
     description,
@@ -672,6 +683,7 @@ def main(session_id: str, export_dir: str) -> None:
     license_files = _license_files(model_type, pkg_dir)
 
     shutil.copy(str(ckpt), pkg_dir / "model_weights.pth")
+    license_files = [*license_files, *_small_file(ckpt, params, pkg_dir)]
     shutil.copy(str(HERE / "cellpose_model.py"), pkg_dir / "model.py")
 
     sys.path.insert(0, str(HERE))

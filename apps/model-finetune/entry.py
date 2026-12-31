@@ -725,6 +725,27 @@ def _trained_from(params: Dict[str, Any]) -> Optional[str]:
     return pool.model_name(None, None)
 
 
+def _used_lora(params: Dict[str, Any]) -> bool:
+    """Whether this run, or one that it goes on from, trained small added weights. It is
+    written down when a run starts (``after_lora``), because an earlier run can be gone
+    later, and looked up as well. A model that was exported and given back as
+    ``init_checkpoint`` cannot be recognised."""
+    import training
+
+    seen = set()
+    while True:
+        if params.get("method") == "lora" or params.get("after_lora"):
+            return True
+        earlier = params.get("resume_session_id")
+        if not earlier or earlier in seen:
+            return False
+        seen.add(earlier)
+        try:
+            params = training.read_training_params(earlier)
+        except Exception:
+            return False
+
+
 def _require_feature(spec, feature: str, what: str, model_type) -> None:
     """Refuse *what* unless *spec*'s trainer offers *feature*. The refusal
     names the feature as well as the trainer."""
@@ -4155,6 +4176,16 @@ class EntryApp:
         ),
         batch_size: int = Field(1, ge=1, description="Training batch size."),
         learning_rate: float = Field(1e-5, gt=0, description="AdamW learning rate."),
+        method: Literal["full", "lora"] = Field(
+            "full",
+            description="cpsam only. 'full', the default, trains all weights. 'lora' "
+            "trains small added weights and the output layers. In our tests with 3 "
+            "annotated images it was as accurate on average, not better; the whole app "
+            "needed about 6 instead of 9 GB of the GPU; and beside the ordinary "
+            "checkpoint it leaves a file of about 22 MB with what was learned. It sets its "
+            "own learning rate. Its runs, and runs that go on from them, cannot be "
+            "contributed to a community yet.",
+        ),
         val_fraction: Optional[float] = Field(
             None,
             ge=0.0,
@@ -4340,6 +4371,16 @@ class EntryApp:
         # rather than leaving a PREPARING session behind.
         selected_metrics = training.validate_metrics(metrics)
 
+        learning_rate = training.method_and_rate(method, learning_rate, model_type)
+        after_lora = False
+        if resume_session_id:
+            try:
+                after_lora = _used_lora(
+                    training.read_training_params(resume_session_id)
+                )
+            except (OSError, ValueError):
+                pass  # read again when the run is prepared, which says what is wrong
+
         # Refused rather than ignored: a seed that changes nothing would make
         # three "replicates" one run three times, with nothing to say so.
         if seed:
@@ -4457,6 +4498,8 @@ class EntryApp:
             ),
             model_type=model_type,
             backend=backend,
+            # Said where it is not the usual way.
+            **({"method": method} if method != "full" else {}),
             label=label,
             n_train_inputs=len(train_images),
             resume_session_id=resume_session_id,
@@ -4489,6 +4532,8 @@ class EntryApp:
             n_objects_per_batch=n_objects_per_batch,
             batch_size=batch_size,
             learning_rate=learning_rate,
+            method=method,
+            after_lora=after_lora,
             diam_mean=diam_mean,
             # An external trainer always got a number here.
             val_fraction=(
@@ -6306,6 +6351,12 @@ class EntryApp:
         model_type = params.get("model_type") or st.get("model_type")
         if model_type != "cpsam":
             raise ValueError(f"contribute is cpsam-only for now, not '{model_type}'.")
+        if _used_lora(params):
+            raise ValueError(
+                "a run with method='lora', or one that goes on from it, cannot be "
+                "contributed yet: how such models behave in an average has not been "
+                "tested. Train with method='full' from the start for a community."
+            )
 
         base_checkpoint_id = _trained_from(params)
 
