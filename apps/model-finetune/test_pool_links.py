@@ -9,6 +9,7 @@ through its server. What is tested here:
 The links carry a marker, and the real code paths are driven with them.
 """
 
+import json
 import ast
 import logging
 import urllib.error
@@ -25,6 +26,14 @@ from test_run_owner_recorded import _capture_preparing_write, _Stop
 from test_run_record_redaction import NAMES
 from test_stock_base_state_dict import _runtime as _contributing
 from test_stock_base_state_dict import runtime_cls  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_after_the_commit(monkeypatch):
+    import entry
+
+    monkeypatch.setattr(entry, "SETTLE_S", 0.0)
+
 
 MARKER = "SIGNATURE-MARKER-7f3a"
 #: What a link through the server for a download is asked with.
@@ -201,7 +210,13 @@ async def test_CONTRIBUTE_sends_the_weights_the_chosen_way(
         am.put_file, am.get_file = store.put_file, store.get_file
         return am, client
 
-    stub._pool_service = service
+    async def index(am, artifact_id):
+        written = [c for _, c in stub.puts if b'"contributions"' in c]
+        if not written:
+            raise FileNotFoundError("fresh pool")
+        return json.loads(written[-1])
+
+    stub._pool_service, stub._read_pool_index = service, index
     await entry.EntryApp.func_or_class.contribute.__get__(stub)(
         session_id=_SESSION, pool_artifact_id="ws/pool", pool_token="t"
     )

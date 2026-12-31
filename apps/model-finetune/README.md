@@ -194,7 +194,7 @@ can still take the room.
 
 **Busy is not gone.** Calls that need the GPU wait for it behind trainings and other calls, as long
 as the worker lets a call last (ten minutes). Only the tenth caller at once is not kept while a
-training runs: the worker lets ten callers into an app, and the state of the training must stay within
+training or an averaging of a community holds the card: the worker lets ten callers into an app, and the state of the training must stay within
 reach. It is refused after some seconds with "The GPU is busy, not gone" and the number of trainings
 that run and wait: try again later. "Not available yet" is only said when the GPU part does not run.
 

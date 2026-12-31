@@ -50,7 +50,7 @@ async def _ask(part, states=None, trainings=None, place=1):
     now = trainings if callable(trainings) else lambda: trainings or {}
     mine = place if callable(place) else lambda: place
     says = states if callable(states) else lambda r: states
-    await availability.check(part, now, states=says)
+    await availability.check(part, now, mine, states=says)
     await availability.door(mine, now)
 
 
@@ -174,6 +174,30 @@ def test_a_SHORT_delay_refuses_nobody(what):
         )
     )
     assert over()
+
+
+def test_an_AVERAGING_holds_the_card_like_a_training():
+    """Ten callers behind the averaging of a community all stayed, and nobody could ask
+    for the state of a run."""
+    averaging = {"running": 0, "waiting": 0, "averaging": 1}
+    asyncio.run(_ask(_Part(), trainings=averaging, place=9))
+    said = str(_said(_Part(), trainings=averaging, place=10))
+    assert "busy, not gone: models are being averaged, and there" in said
+    said = availability.busy_text({"running": 1, "waiting": 0, "averaging": 1})
+    assert "1 training running and 0 waiting and models are being averaged" in said
+
+
+def test_the_last_caller_does_not_wait_LONG_for_a_part_that_is_silent(monkeypatch):
+    """Ten of them held the door for a minute."""
+    monkeypatch.setattr(availability, "PATIENCE_S", 2.0)
+
+    def took(place):
+        began = time.monotonic()
+        said = str(_said(_Part(slow=9), {"RUNNING": 1}, place=place))
+        assert "busy, not gone" in said
+        return time.monotonic() - began
+
+    assert took(10) < 1 and took(9) >= 2
 
 
 def test_the_words_for_several_and_for_none():
@@ -315,6 +339,42 @@ def test_a_caller_of_contribute_and_aggregate_is_counted():
     for name in ("contribute", "aggregate"):
         source = inspect.getsource(getattr(cls, name))
         assert source.index("_at_the_door(self)") < source.index("carry_on(")
+
+
+def test_an_averaging_is_counted_while_it_goes_on(monkeypatch):
+    import entry
+
+    cls, app = _entry()
+    seen = []
+
+    async def aggregate(self, **asked):
+        seen.append(self._trainings_now().get("averaging"))
+        raise OSError("it failed")
+
+    monkeypatch.setattr(cls, "_aggregate", aggregate)
+    source = __import__("inspect").getsource(cls.aggregate)
+    assert "_average(self, lambda: __class__._aggregate(self, **asked))" in source
+    with pytest.raises(OSError):
+        asyncio.run(entry._average(app, lambda: cls._aggregate(app)))
+    assert (
+        seen == [1] and "averaging" not in app._trainings_now()
+    ), "also after a failure"
+
+
+def test_a_caller_has_its_place_BEFORE_the_part_has_answered(monkeypatch):
+    cls, app = _entry()
+    monkeypatch.setattr(cls, "_runtime_for", lambda self, m: _Part(slow=9))
+    monkeypatch.setattr(availability, "replica_states", lambda runtime: {"RUNNING": 1})
+    monkeypatch.setattr(availability, "PATIENCE_S", 0.4)
+
+    async def go():
+        call = asyncio.create_task(app._check_runtime_available("cpsam"))
+        await asyncio.sleep(0.02)
+        count = len(app._gpu_callers)
+        call.cancel()
+        return count
+
+    assert asyncio.run(go()) == 1
 
 
 def test_only_trainings_that_use_THIS_card_are_named(monkeypatch):

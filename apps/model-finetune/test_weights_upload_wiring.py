@@ -22,6 +22,14 @@ from typing import Any, Dict, List
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _no_wait_after_the_commit(monkeypatch):
+    import entry
+
+    monkeypatch.setattr(entry, "SETTLE_S", 0.0)
+
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 pytest.importorskip("torch")
@@ -95,9 +103,11 @@ class _ContribStub(e2e._Stub):
         am, client = await super()._pool_service(pool_token)
         return _MultipartAm(self.events, am), client
 
-    async def _commit_with_retry(self, am: Any, pool_artifact_id: str) -> None:
+    async def _commit_with_retry(
+        self, am: Any, pool_artifact_id: str, ours: Any = None
+    ) -> None:
         self.events.append(("commit", pool_artifact_id))
-        await super()._commit_with_retry(am, pool_artifact_id)
+        await super()._commit_with_retry(am, pool_artifact_id, ours=ours)
 
 
 @pytest.mark.asyncio

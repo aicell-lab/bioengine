@@ -26,7 +26,19 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple, Union
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import bioengine
 import availability
@@ -537,26 +549,101 @@ async def _weights_from(app, url: str) -> bytes:
     return await app._get_verified(url, timeout=600.0)
 
 
-async def _at_the_door(app) -> None:
+def _my_place(app) -> Callable[[], int]:
     """Counts this caller among those that are here for the GPU until its call ends, and
-    says "busy" to one too many. Each call is a task of its own. Work that goes on after
-    its call takes no place at the worker's door; its caller was asked before."""
+    returns what tells its place by order of arrival. Each call is a task of its own. Work
+    that goes on after its call takes no place at the worker's door and is always first;
+    its caller was asked before."""
     if carry_on.is_carried():
-        return
+        return lambda: 1
     callers = vars(app).setdefault("_gpu_callers", {})  # by order of arrival
     me = asyncio.current_task()
     if me not in callers:
         callers[me] = True
         me.add_done_callback(lambda task: callers.pop(task, None))
-    await availability.door(
-        lambda: list(callers).index(me) + 1, lambda: app._trainings_now()
-    )
+    return lambda: list(callers).index(me) + 1
+
+
+async def _at_the_door(app) -> None:
+    """Says "busy" to one caller too many."""
+    await availability.door(_my_place(app), lambda: app._trainings_now())
+
+
+async def _average(app, work: Callable[[], Awaitable[Any]]) -> Any:
+    """*work* is an averaging. While it goes on it holds the card, like a training."""
+    app._averages = getattr(app, "_averages", 0) + 1
+    try:
+        return await work()
+    finally:
+        app._averages -= 1
 
 
 def _pool_lock(app, pool_artifact_id: str) -> asyncio.Lock:
     """Held by whoever writes the index of this pool, from reading it to the commit."""
     locks = vars(app).setdefault("_pool_locks", {})
     return locks.setdefault(pool_artifact_id, asyncio.Lock())
+
+
+#: Longer than writing the small index of a pool usually takes. A write that takes longer
+#: can still take a line out after the look at it; mailboxes have only one writer.
+SETTLE_S = 4.0
+
+
+async def _staged_files(am, artifact_id: str) -> Set[str]:
+    """The files of the artifact's open edit, which all writers share. Empty if there is
+    none, and if it cannot be read."""
+    try:
+        staging = dict(await am.read(artifact_id, stage=True, silent=True))["staging"]
+        rows = staging.get("files") if isinstance(staging, dict) else staging
+        return {row["path"] for row in rows or [] if row.get("path")}
+    except Exception as e:
+        logger.info(f"The open edit of '{artifact_id}' is not known ({type(e)}).")
+        return set()
+
+
+async def _is_listed(app, am, pool_artifact_id: str, cid: str) -> Optional[bool]:
+    """Whether the pool's index holds the contribution *cid*. None: it cannot be read,
+    which is not the same as missing."""
+    for wait in (0.5, 1.0, None):
+        try:
+            index = await app._read_pool_index(am, pool_artifact_id)
+            return cid in {c.get("contribution_id") for c in index["contributions"]}
+        except FileNotFoundError:
+            return False
+        except Exception as e:
+            logger.warning(f"The index of '{pool_artifact_id}' was not read: {type(e)}")
+            if wait is not None:
+                await asyncio.sleep(wait)
+    return None
+
+
+async def _confirm(app, am, pool_artifact_id: str, cid: str) -> Optional[str]:
+    """Raises if the contribution *cid* is not in the pool's index a moment after its
+    commit; returns a warning if that could not be seen.
+
+    The store has no lock for a file. Two that write the index in the same second can take
+    each other's line out, and an edit that somebody else throws away takes along what is
+    staged in it. Whoever is not there is told, and sends again."""
+    await asyncio.sleep(SETTLE_S)
+    listed = await _is_listed(app, am, pool_artifact_id, cid)
+    if listed is False:
+        raise RuntimeError(
+            f"another contribution to '{pool_artifact_id}' was written at the same "
+            "moment and this one is not listed. Send it again."
+        )
+    if listed is None:
+        return (
+            "The contribution was committed, but the pool's index could not be read "
+            "afterwards. Look with get_pool_state whether it is listed."
+        )
+    return None
+
+
+async def _index_or_none(app, am, pool_artifact_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        return await app._read_pool_index(am, pool_artifact_id)
+    except FileNotFoundError:
+        return None
 
 
 async def _pool_and_mailboxes(
@@ -916,13 +1003,17 @@ class _RecognisedRedeposit(Exception):
     the whole pool down rather than just its own merge — strictly worse than
     the double-weighting this is fixing. Never crosses the RPC boundary: the
     caller sees a normal return with ``deduplicated: true``.
+
+    ``committed``: the edit held the line that was recognised and has been committed, so
+    there is nothing to discard.
     """
 
-    def __init__(self, existing: Dict[str, Any]) -> None:
+    def __init__(self, existing: Dict[str, Any], committed: bool = False) -> None:
         super().__init__(
             f"weights already deposited as '{existing.get('contribution_id')}'"
         )
         self.existing = existing
+        self.committed = committed
 
 
 # Exactly what `get_upload_url` and `_put_temp_embedding` write: a `temp/`
@@ -1655,8 +1746,11 @@ class EntryApp:
             )
 
     async def _check_runtime_available(self, model_type: Optional[str] = None) -> None:
-        await availability.check(self._runtime_for(model_type), self._trainings_now)
-        await _at_the_door(self)
+        place = _my_place(self)
+        await availability.check(
+            self._runtime_for(model_type), self._trainings_now, place
+        )
+        await availability.door(place, self._trainings_now)
 
     def _trainings_now(self) -> Dict[str, int]:
         """The trainings of this instance that hold the card and that wait for it. One
@@ -1664,6 +1758,8 @@ class EntryApp:
         import training
 
         count = {"running": 0, "waiting": 0}
+        if getattr(self, "_averages", 0):
+            count["averaging"] = self._averages
         for session_id, task in list(self._training_tasks.items()):
             spec = trainers.builtin_spec(training.session_backend(session_id))
             if not task.done() and spec is not None and spec.local_gpu:
@@ -5890,7 +5986,9 @@ class EntryApp:
         await am.edit(artifact_id, stage=True)
         try:
             yield
-        except BaseException:
+        except BaseException as raised:
+            if getattr(raised, "committed", False):
+                raise
             try:
                 await am.discard(artifact_id)
             except Exception as e:
@@ -5902,14 +6000,42 @@ class EntryApp:
             raise
 
     async def _commit_with_retry(
-        self, am, artifact_id: str, tries: int = 6, base: float = 2.0
+        self,
+        am,
+        artifact_id: str,
+        tries: int = 6,
+        base: float = 2.0,
+        ours: Optional[Set[str]] = None,
     ) -> None:
         """Commit a staged artifact, retrying the transient read-after-write 404 the
         deNBI/isilon S3 raises when a just-PUT object is not yet visible to commit's
         HeadObject check. The uploads themselves already succeeded (their PUT raises
         on failure), so a bounded backoff clears the visibility lag; anything else,
-        or exhausting the retries, re-raises."""
-        for i in range(tries):
+        or exhausting the retries, re-raises.
+
+        *ours* names the files of this edit. An upload that was cut off (the app was
+        stopped in the middle) leaves the edit open with a row for a file that never
+        came, and the next upload shares that edit. When the retries are over, such a
+        row of somebody else's contribution is taken out and the commit asked again:
+        the own upload is complete, and sending 1.2 GB once more would not help it."""
+
+        async def without_the_lost(e: Exception) -> bool:
+            lost = re.search(r"File '([^']+)' does not exist in the artifact", str(e))
+            path = lost.group(1) if lost else ""
+            if ours is None or path in ours:
+                return False
+            if not path.startswith("contributions/"):
+                return False
+            logger.warning(
+                f"An upload to '{artifact_id}' was cut off before; its row for '{path}' "
+                f"is taken out of the open edit."
+            )
+            await am.remove_file(artifact_id, file_path=path)
+            return True
+
+        left = 20  # rows of others that one commit may take out
+        i = 0
+        while True:
             try:
                 await am.commit(artifact_id)
                 return
@@ -5919,9 +6045,15 @@ class EntryApp:
                     s in msg
                     for s in ("HeadObject", "does not exist", "Not Found", "404")
                 )
-                if not transient or i == tries - 1:
+                if not transient:
                     raise
+                if i >= tries - 1:
+                    left -= 1
+                    if left < 0 or not await without_the_lost(e):
+                        raise
+                    continue
                 await asyncio.sleep(base * (2**i))
+                i += 1
 
     async def _read_community_manifest(
         self, am, pool_artifact_id: str, community_version: str
@@ -6201,6 +6333,7 @@ class EntryApp:
         # Set by the except clause below, and the only thing that distinguishes
         # the two return paths.
         redeposited: Optional[Dict[str, Any]] = None
+        warning: Optional[str] = None
 
         # An upload goes on when its call has ended, so a second contribution to the same
         # pool can come while the first is still on its way. Both would read the index
@@ -6214,12 +6347,9 @@ class EntryApp:
         async with lock:
             am, client = await self._pool_service(pool_token)
             try:
-                try:
-                    index = await self._read_pool_index(am, pool_artifact_id)
-                except FileNotFoundError:
-                    index = (
-                        None  # uninitialized pool: the first contribution bootstraps it
-                    )
+                # None: uninitialized pool, the first contribution bootstraps it. Asked
+                # before the upload so that a wrong pool or a missing right costs nothing.
+                index = await _index_or_none(self, am, pool_artifact_id)
                 async with self._staged(am, pool_artifact_id):
                     w_url = await _weights_target(
                         am, paths["weights"], artifact_id=pool_artifact_id, near=runtime
@@ -6237,6 +6367,18 @@ class EntryApp:
                         info.get("weights_upload"),
                         artifact_id=pool_artifact_id,
                     )
+                    # Read AGAIN: the upload took minutes, and without mailboxes others
+                    # write this pool too. Written back from before the upload, the index
+                    # would lose whoever arrived meanwhile and was told that all is well.
+                    had_one = index is not None
+                    index = await _index_or_none(self, am, pool_artifact_id)
+                    if had_one and index is None:
+                        # A new one would take the place of the pool's whole history.
+                        raise RuntimeError(
+                            f"the store does not show the index of '{pool_artifact_id}' "
+                            "at the moment, though the pool has one. Nothing was "
+                            "changed; try again."
+                        )
                     signature = info["architecture_signature"]
                     if index is None:
                         # A fine-tune preserves the parameter layout, so the first
@@ -6269,7 +6411,24 @@ class EntryApp:
                         index, info["weights_sha256"]
                     )
                     if existing is not None:
-                        raise _RecognisedRedeposit(existing)
+                        # The index is written in place, so this line may be only staged:
+                        # by a call that was cut off before its commit, or by another one
+                        # that is about to commit. Thrown away, the caller would hear OK
+                        # for something that is gone. So it is committed.
+                        theirs = {
+                            existing.get("weights_path"),
+                            existing.get("metadata_path"),
+                            pool.POOL_INDEX,
+                        }
+                        staged = theirs & await _staged_files(am, pool_artifact_id)
+                        if staged:
+                            await am.remove_file(
+                                pool_artifact_id, file_path=paths["weights"]
+                            )
+                            await self._commit_with_retry(
+                                am, pool_artifact_id, ours=theirs
+                            )
+                        raise _RecognisedRedeposit(existing, committed=bool(staged))
 
                     metadata = pool.build_contribution_metadata(
                         contribution_id=cid,
@@ -6330,12 +6489,28 @@ class EntryApp:
                             timeout=120.0,
                         )
                     ).raise_for_status()
-                    await self._commit_with_retry(am, pool_artifact_id)
+                    try:
+                        await self._commit_with_retry(
+                            am,
+                            pool_artifact_id,
+                            ours={*paths.values(), pool.POOL_INDEX},
+                        )
+                    except Exception as e:
+                        # All writers share the edit. If somebody's commit took these
+                        # files along, there is nothing left to commit here.
+                        if "staging mode" not in str(e) or not await _is_listed(
+                            self, am, pool_artifact_id, cid
+                        ):
+                            raise
+                warning = await _confirm(self, am, pool_artifact_id, cid)
             except _RecognisedRedeposit as recognised:
                 # _staged has already discarded the stage on the way out, so the pool
                 # is left exactly as it was found: same members, no open edit, and no
                 # index PUT ever issued.
                 redeposited = recognised.existing
+                warning = await _confirm(
+                    self, am, pool_artifact_id, redeposited["contribution_id"]
+                )
             finally:
                 try:
                     await asyncio.wait_for(client.disconnect(), timeout=2.0)
@@ -6374,6 +6549,7 @@ class EntryApp:
                 # not named is not comparable with anyone else's.
                 "l2_from_base_basis": info.get("l2_from_base_basis"),
                 "deduplicated": True,
+                **({"warning": warning} if warning else {}),
             }
 
         self._bump_transport(bytes_up=int(info["n_bytes"]), contributions=1)
@@ -6396,6 +6572,7 @@ class EntryApp:
             # "fresh deposit" from "a release that predates de-duplication" —
             # the defect app_version exists to avoid.
             "deduplicated": False,
+            **({"warning": warning} if warning else {}),
         }
 
     @bioengine.method
@@ -6698,7 +6875,7 @@ class EntryApp:
         return await carry_on.carry_on(
             self,
             await asyncio.to_thread(carry_on.key_of, "aggregate", asked),
-            lambda: __class__._aggregate(self, **asked),
+            lambda: _average(self, lambda: __class__._aggregate(self, **asked)),
         )
 
     async def _aggregate(

@@ -15,6 +15,14 @@ import test_pool_bootstrap_merge_e2e as e2e
 from test_merge_quarantine import _a_coordinator_is_configured  # noqa: F401
 from test_pool_bootstrap_merge_e2e import fake_training  # noqa: F401
 
+
+@pytest.fixture(autouse=True)
+def _no_wait_after_the_commit(monkeypatch):
+    import entry
+
+    monkeypatch.setattr(entry, "SETTLE_S", 0.0)
+
+
 STOCK, V1 = "stock-cpsam", f"{q.POOL_ID}@v1"
 
 

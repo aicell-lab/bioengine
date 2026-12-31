@@ -45,6 +45,14 @@ import pytest
 
 import pool
 
+
+@pytest.fixture(autouse=True)
+def _no_wait_after_the_commit(monkeypatch):
+    import entry
+
+    monkeypatch.setattr(entry, "SETTLE_S", 0.0)
+
+
 _METADATA_URL = "https://example.invalid/put/metadata"
 _INDEX_URL = "https://example.invalid/put/index"
 _WEIGHTS_URL = "https://example.invalid/put/weights"
@@ -313,9 +321,12 @@ class _Stub:
         return _Am(), _Client()
 
     async def _read_pool_index(self, am: Any, pool_artifact_id: str) -> Dict[str, Any]:
-        if self.index is None:
-            raise FileNotFoundError("fresh pool")
-        return self.index
+        if self.index is not None:
+            return self.index
+        written = [c for url, c in self.puts if url == _INDEX_URL]
+        if written:  # a fresh pool has an index once it was written
+            return json.loads(written[-1])
+        raise FileNotFoundError("fresh pool")
 
     async def _http_retry(self, method: str, url: str, content: bytes = b"", **kw: Any):
         self.puts.append((url, content))
@@ -326,7 +337,9 @@ class _Stub:
 
         return _Resp()
 
-    async def _commit_with_retry(self, am: Any, pool_artifact_id: str) -> None:
+    async def _commit_with_retry(
+        self, am: Any, pool_artifact_id: str, ours: Any = None
+    ) -> None:
         self.commits.append(pool_artifact_id)
 
     def _staged(self, am: Any, artifact_id: str):
