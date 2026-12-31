@@ -244,6 +244,7 @@ def _send_all(monkeypatch, plan, cut_off=None, reads=None):
         await asyncio.gather(*(one(n, *p) for n, p in plan.items()))
 
     asyncio.run(everybody())
+    _send_all.files = store.files
     listed = json.loads(store.files[pool.POOL_INDEX])["contributions"]
     for entry_ in listed:
         assert entry_["weights_path"] in store.files, "a line without its weights"
@@ -290,6 +291,8 @@ def test_a_line_that_was_only_STAGED_is_committed_and_not_thrown_away(
     told, listed = _send_all(monkeypatch, {"a": (0, 20)}, cut_off)
     assert told == listed == {"a"}
     assert _send_all.answers[0]["deduplicated"] is True
+    weights = [path for path in _send_all.files if path.endswith("weights.pt")]
+    assert len(weights) == 1, "the copy that was not needed is not left behind"
 
 
 def test_the_same_weights_from_TWO_WORKERS_at_once_stay(
@@ -297,8 +300,10 @@ def test_the_same_weights_from_TWO_WORKERS_at_once_stay(
 ):
     """The second one arrives while the first asks again and again for its commit."""
     told, listed = _send_all(monkeypatch, {"a1": (0, 60), "a2": (5, 20)})
-    assert len(listed) == 1 and _send_all.answers
-    assert {a["contribution_id"] for a in _send_all.answers} and None not in listed
+    assert len(listed) == 1 and None not in listed
+    assert (
+        len(_send_all.answers) == 2
+    ), "the commit of the one took the files of the other along: both have arrived"
 
 
 def test_a_look_that_cannot_be_taken_is_no_failed_upload(
@@ -331,3 +336,21 @@ def test_an_index_that_VANISHES_during_the_upload_is_not_begun_anew(
 
     told, listed = _send_all(monkeypatch, {"a": (0, 5)}, reads=gone)
     assert told == listed == set()
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_after_the_commit_nothing_is_DISCARDED(committed):
+    """Somebody else may have opened a new edit since; before it, the own row must go."""
+    import entry
+
+    cls = getattr(entry.EntryApp, "func_or_class", entry.EntryApp)
+    store = _Hypha({"contributions": []})
+
+    async def go():
+        async with cls._staged(object.__new__(cls), store, "ws/pool"):
+            await store.put_file("ws/pool", "contributions/other/weights.pt")
+            raise entry._RecognisedRedeposit({"contribution_id": "c"}, committed)
+
+    with pytest.raises(entry._RecognisedRedeposit):
+        asyncio.run(go())
+    assert (store.rows is not None) is committed
