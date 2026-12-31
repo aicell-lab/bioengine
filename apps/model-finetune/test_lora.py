@@ -233,6 +233,22 @@ def test_other_starts_have_a_name_too(tmp_path, params, name):
     assert name in start and "key" not in start
 
 
+def test_an_export_holds_the_small_file_only_if_CELLPOSE_SAM_is_enough_for_it(tmp_path):
+    from export_worker_cellpose import _small_file
+
+    session, package = tmp_path / "models", tmp_path / "package"
+    session.mkdir()
+    package.mkdir()
+    checkpoint = session / "model"
+    assert _small_file(checkpoint, {}, package) == [], "a training of all weights"
+    (session / "lora.pt").write_bytes(b"small")
+    resumed = {"checkpoint_path": "x", "resume_session_id": "run-a"}
+    assert _small_file(checkpoint, resumed, package) == []
+    assert not list(package.iterdir())
+    assert _small_file(checkpoint, {}, package) == [{"source": "lora.pt"}]
+    assert (package / "lora.pt").read_bytes() == b"small"
+
+
 # ── what may be asked for ───────────────────────────────────────────────────────────
 
 
