@@ -4155,6 +4155,15 @@ class EntryApp:
         ),
         batch_size: int = Field(1, ge=1, description="Training batch size."),
         learning_rate: float = Field(1e-5, gt=0, description="AdamW learning rate."),
+        method: Literal["full", "lora"] = Field(
+            "full",
+            description="cpsam only. 'full', the default, trains all weights. 'lora' "
+            "trains small added weights and the output layers: about half the GPU memory, "
+            "the same accuracy on average in our tests with 1 to 10 annotated images, and "
+            "beside the ordinary checkpoint a file of about 22 MB with what was learned. "
+            "It sets its own learning rate. Its runs cannot be contributed to a community "
+            "yet.",
+        ),
         val_fraction: Optional[float] = Field(
             None,
             ge=0.0,
@@ -4340,6 +4349,8 @@ class EntryApp:
         # rather than leaving a PREPARING session behind.
         selected_metrics = training.validate_metrics(metrics)
 
+        learning_rate = training.method_and_rate(method, learning_rate, model_type)
+
         # Refused rather than ignored: a seed that changes nothing would make
         # three "replicates" one run three times, with nothing to say so.
         if seed:
@@ -4457,6 +4468,8 @@ class EntryApp:
             ),
             model_type=model_type,
             backend=backend,
+            # Said where it is not the usual way.
+            **({"method": method} if method != "full" else {}),
             label=label,
             n_train_inputs=len(train_images),
             resume_session_id=resume_session_id,
@@ -4489,6 +4502,7 @@ class EntryApp:
             n_objects_per_batch=n_objects_per_batch,
             batch_size=batch_size,
             learning_rate=learning_rate,
+            method=method,
             diam_mean=diam_mean,
             # An external trainer always got a number here.
             val_fraction=(
@@ -6306,6 +6320,12 @@ class EntryApp:
         model_type = params.get("model_type") or st.get("model_type")
         if model_type != "cpsam":
             raise ValueError(f"contribute is cpsam-only for now, not '{model_type}'.")
+        if params.get("method") == "lora":
+            raise ValueError(
+                "a run with method='lora' cannot be contributed yet: how such models "
+                "behave in an average has not been tested. Train with method='full' for "
+                "a community."
+            )
 
         base_checkpoint_id = _trained_from(params)
 

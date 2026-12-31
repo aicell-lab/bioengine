@@ -180,6 +180,30 @@ def _evaluate_validation(
     return pixel, instance
 
 
+def finds_nothing(model, image_files, label_files, most=3):
+    """A sentence if the finished model finds no object at all in training images whose
+    masks hold some, else None. The loss does not show such a collapse. The images with
+    the most objects are looked at, *most* of them."""
+    import numpy as np
+    from cellpose import io as cpio
+
+    n = [int(len(np.unique(np.asarray(cpio.imread(f)))) - 1) for f in label_files[:200]]
+    order = sorted(range(len(n)), key=lambda i: -n[i])[:most]
+    if not order or not n[order[0]]:
+        return None
+    images = [np.asarray(cpio.imread(image_files[i])) for i in order]
+    # One tile at a time: a look at the model must not need more of the card than its
+    # training did, or a card that can train would fail here.
+    found = model.eval(images, normalize=True, rescale=False, batch_size=1)[0]
+    if any(np.asarray(m).max() > 0 for m in found):
+        return None
+    return (
+        f"The trained model finds nothing in {len(order)} of its own training images, "
+        f"whose masks hold {sum(n[i] for i in order)} objects. Do not use it. Look at the "
+        "images and masks, and train again."
+    )
+
+
 def fold_epochs(losses, k, how):
     """Fold a per-cellpose-epoch curve into one value per requested epoch.
 
@@ -493,6 +517,19 @@ def main(session_id: str) -> None:
         if net.dtype == torch.bfloat16:
             net.dtype = torch.float32
             net.to(torch.float32)
+        small = p.get("method") == "lora"
+        if small:
+            import lora
+
+            n_trained = lora.add_to(net, p.get("seed"))
+            lora.save_both(
+                net,
+                str(training.checkpoint_path(session_id).with_name(lora.SMALL_FILE)),
+                p.get("init_checkpoint_id") or p.get("model_type", "cpsam"),
+            )
+            print(
+                f"LoRA: {n_trained} numbers are trained, the rest is kept", flush=True
+            )
 
         with seeded_training(p.get("seed")):
             result = train_seg(
@@ -516,6 +553,9 @@ def main(session_id: str) -> None:
                 rescale=False,
             )
         stop.set()
+        if small:
+            # An ordinary net again, with the results of the file that was saved.
+            lora.take_in(net)
         # Flush the batch still pending: a batch is only complete once the NEXT seg
         # call arrives, so without this the final epoch never closes and the live
         # curve comes up one epoch short of train_seg's. Only on the success path —
@@ -550,7 +590,19 @@ def main(session_id: str) -> None:
         ok = training.checkpoint_path(session_id).exists()
         cell_diameters = None
         pixel_metrics = instance_metrics = None
+        result_warning = None
         if ok:
+            try:
+                # The gradients and what the training kept of the card are not needed
+                # any more.
+                net.zero_grad(set_to_none=True)
+                if gpu:
+                    torch.cuda.empty_cache()
+                result_warning = finds_nothing(
+                    model, p.get("train_images") or [], p.get("train_labels") or []
+                )
+            except Exception as e:
+                print(f"the finished model was not looked at: {e!r}", flush=True)
             try:
                 cell_diameters = _measure_diameters(p.get("train_labels") or [])
             except Exception:
@@ -602,6 +654,7 @@ def main(session_id: str) -> None:
             end_time=time.time(),
             terminated_by="child",
             epoch_loss_basis=loss_basis,
+            **({"result_warning": result_warning} if result_warning else {}),
             # Only when there IS a final curve: write_status merges, so an empty list
             # here would erase the live one a reader may already have seen.
             **({"epochs": final_epochs} if final_epochs else {}),

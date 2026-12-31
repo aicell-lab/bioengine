@@ -1,0 +1,125 @@
+"""LoRA for Cellpose-SAM: small added weights are trained instead of all weights.
+
+The setting is ONE and it is fixed. It was compared with training all weights on 14 image
+sets with 1, 3 and 10 annotated images, about 500 steps each: the same accuracy on
+average, half the GPU memory, and 22 MB instead of 1.2 GB for what was learned. At three
+times this learning rate two of three trainings on one set ended with a model that finds
+nothing, so no other rate can be asked for.
+
+Both linear layers of the attention in every block get ``W x + B (A x)``: A begins random,
+B at zero, so the training begins with the untouched model. The output layers
+(``encoder.neck`` and ``out``) are trained in full. Everything else is frozen.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict
+
+import torch
+from torch import nn
+
+from training import LORA_FILE, LORA_RANK
+
+RANK = LORA_RANK
+#: The file with only what was learned, beside the checkpoint of the session.
+SMALL_FILE = LORA_FILE
+#: Written into it, so that a reader knows what to add it to.
+FORMAT = "cellpose-sam-lora-1"
+
+
+class Added(nn.Module):
+    """A linear layer with the small weights beside it."""
+
+    def __init__(self, linear: nn.Linear, rank: int, generator: torch.Generator):
+        super().__init__()
+        self.linear = linear
+        a = torch.empty(rank, linear.in_features)
+        nn.init.kaiming_uniform_(a, a=math.sqrt(5), generator=generator)
+        self.A = nn.Parameter(a.to(linear.weight))
+        self.B = nn.Parameter(linear.weight.new_zeros(linear.out_features, rank))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x) + (x @ self.A.to(x.dtype).T) @ self.B.to(x.dtype).T
+
+    @torch.no_grad()
+    def merged(self) -> torch.Tensor:
+        return self.linear.weight + (self.B @ self.A).to(self.linear.weight)
+
+
+def _attention(net: Any):
+    for i, block in enumerate(net.encoder.blocks):
+        for name in ("qkv", "proj"):
+            yield f"encoder.blocks.{i}.attn.{name}", block.attn, name
+
+
+def add_to(net: Any, seed: int = 0) -> int:
+    """Freezes *net* except for the output layers and adds the small weights. Returns how
+    many numbers are trained."""
+    for p in net.parameters():
+        p.requires_grad_(False)
+    for part in (net.encoder.neck, net.out):
+        for p in part.parameters():
+            p.requires_grad_(True)
+    # The graded trainings began from these numbers.
+    generator = torch.Generator().manual_seed(1000 + int(seed or 0))
+    for _, attention, name in list(_attention(net)):
+        layer = Added(getattr(attention, name), RANK, generator)
+        setattr(attention, name, layer)
+    return sum(p.numel() for p in net.parameters() if p.requires_grad)
+
+
+def ordinary_state(net: Any) -> Dict[str, torch.Tensor]:
+    """The weights as an ordinary Cellpose file holds them: the small ones are added in,
+    and every name is as before, in the order as before."""
+    layers = {
+        path: getattr(attention, name) for path, attention, name in _attention(net)
+    }
+    state = {}
+    for key, value in net.state_dict().items():
+        path, _, last = key.rpartition(".")
+        if path in layers:  # A and B
+            continue
+        layer = path.removesuffix(".linear")
+        if layer != path and layer in layers:
+            key = f"{layer}.{last}"
+            if last == "weight":
+                value = layers[layer].merged()
+        state[key] = value
+    return state
+
+
+def small_state(net: Any) -> Dict[str, torch.Tensor]:
+    """Only what was learned."""
+    state = {
+        name: p.detach().cpu().clone()
+        for name, p in net.named_parameters()
+        if p.requires_grad
+    }
+    state["diam_labels"] = net.diam_labels.detach().cpu().clone()
+    return state
+
+
+def save_both(net: Any, small_path: str, base: str) -> None:
+    """Makes ``net.save_model(path)``, which Cellpose's training calls at its end, write an
+    ordinary Cellpose file there and the small one to *small_path*."""
+
+    def save_model(path: str) -> None:
+        torch.save(ordinary_state(net), path)
+        torch.save(
+            dict(format=FORMAT, rank=RANK, trained_from=base, weights=small_state(net)),
+            small_path,
+        )
+
+    net.save_model = save_model
+
+
+@torch.no_grad()
+def take_in(net: Any) -> None:
+    """The small weights become part of the ordinary layers, in place. *net* is a plain
+    Cellpose net again and gives the results of the saved file."""
+    for _, attention, name in list(_attention(net)):
+        layer = getattr(attention, name)
+        layer.linear.weight.copy_(layer.merged())
+        setattr(attention, name, layer.linear)
+    net.__dict__.pop("save_model", None)

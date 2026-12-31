@@ -431,6 +431,35 @@ def detect_gpu_memory() -> Dict[str, Any]:
     }
 
 
+#: How a run trains the weights: all of them, or small added ones (see lora.py, which
+#: needs torch; the entry does not have it, so what both need stands here).
+METHODS = ("full", "lora")
+LORA_RANK = 32
+LORA_LEARNING_RATE = 3e-4
+LORA_FILE = "lora.pt"
+#: Default of start_training for all weights.
+LEARNING_RATE = 1e-5
+
+
+def method_and_rate(method: str, learning_rate: float, model_type: str) -> float:
+    """The learning rate a run uses. ValueError says why a request cannot be taken."""
+    if method not in METHODS:
+        raise ValueError(f"method must be one of {', '.join(METHODS)}, not {method!r}.")
+    if method == "full":
+        return learning_rate
+    if model_type != "cpsam":
+        raise ValueError(
+            f"method='lora' is only there for Cellpose-SAM ('cpsam'), not {model_type!r}."
+        )
+    if learning_rate not in (LEARNING_RATE, LORA_LEARNING_RATE):
+        raise ValueError(
+            f"method='lora' has one tested learning rate, {LORA_LEARNING_RATE}, and sets "
+            "it itself: at a rate three times higher some trainings ended with a model "
+            "that finds nothing. Leave learning_rate out."
+        )
+    return LORA_LEARNING_RATE
+
+
 def checkpoint_path(
     session_id: str, *, status: Optional[Dict[str, Any]] = None
 ) -> Path:
