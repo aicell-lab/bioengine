@@ -2984,6 +2984,118 @@ def test_a_failed_run_stops_calling_the_model_runner(ct_module, monkeypatch):
     assert stopped_at_end == at_end - 1 > 0
 
 
+def _steps(*names, **clip):
+    return {
+        "inputs": [
+            {
+                "preprocessing": [
+                    {"id": n, "kwargs": clip if n == "clip" else {}} for n in names
+                ]
+            }
+        ]
+    }
+
+
+REPAIRED = _steps("ensure_dtype", "scale_range", "clip", "ensure_dtype", min=-1.0)
+UNREPAIRED = _steps("ensure_dtype", "scale_range", "ensure_dtype")
+
+
+def test_the_repair_of_a_package_is_read_from_its_steps():
+    assert core.clips_after_scaling(REPAIRED)
+    old = {"inputs": [{"preprocessing": [{"name": "scale_range"}]}]}
+    assert not core.clips_after_scaling(old)
+    old["inputs"][0]["preprocessing"].append({"name": "clip", "kwargs": {"min": -1}})
+    assert core.clips_after_scaling(old)  # format 0.4
+    for rdf in (
+        UNREPAIRED,
+        _steps("clip", "scale_range", min=0.0),  # before the scaling: no repair
+        _steps("scale_range", "clip", max=1.0),  # only from above: no repair
+        {"inputs": []},
+        {},
+        None,
+        "x",
+    ):
+        assert not core.clips_after_scaling(rdf), rdf
+
+
+@pytest.mark.parametrize(
+    "model, rdf, way",
+    [
+        ("passionate-bug", REPAIRED, "first"),
+        ("famous-sheep", REPAIRED, "first"),
+        ("passionate-bug", UNREPAIRED, "copies"),
+        ("passionate-bug", None, "copies"),  # the description cannot be read
+        ("idealistic-eagle", REPAIRED, None),  # Cellpose-SAM: always copies
+        ("micro-sam-like", REPAIRED, None),  # any other model with three channels too
+    ],
+)
+def test_one_filled_channel_only_for_a_repaired_package(
+    ct_module, monkeypatch, model, rdf, way
+):
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    sent, asked = [], []
+
+    class MR:
+        async def infer(self, model_id, inputs, return_download_url):
+            sent.append(next(iter(inputs.values())))
+            return "r1"
+
+        async def get_infer_status(self, **k):
+            out = sent[-1][:, :1].astype(np.float32)
+            return {"state": "completed", "completed_at": 1, "result": {"labels": out}}
+
+        async def get_model_rdf(self, model_id):
+            asked.append(model_id)
+            if rdf is None:
+                raise ConnectionError("away")
+            return rdf
+
+    async def svc(_):
+        return MR()
+
+    monkeypatch.setattr(ct_module, "SEG_CONCURRENCY", 1)
+    t = ct_module.CellTracker()
+    monkeypatch.setattr(t, "_svc", svc)
+    t._store = store.JobStore(SlowArrayBackend(), root="r")
+    jid = "job-dddddddddddd"
+    _stored_job(t, "user-a", jid, n=3, side=16, state="running")
+    ha = store.owner_hash("user-a")
+    frame = np.zeros((256, 256), np.uint16)
+    frame[20:40, 30:60] = 1
+    meta = run(t._store.get_meta(ha, jid))
+    meta.update(
+        model_id=model,
+        model_runner=ct_module.MODEL_RUNNER_ID,
+        model_spec=dict(
+            core.MODEL_SPECS.get(model) or core.MODEL_SPECS["passionate-bug"],
+            name=model,
+        ),
+        params={
+            "tracker": "lap",
+            "max_link_distance": 12.0,
+            "max_frame_gap": 2,
+            "allow_splitting": True,
+        },
+    )
+    run(t._store.put_meta(ha, meta))
+    run(t._store.put_inputs(ha, jid, [frame] * 3))
+
+    async def go():
+        await t._resume_stale()
+        await t._job_tasks[jid]
+
+    run(go())
+    j = t._jobs[jid]
+    assert j["state"] == "completed", j.get("error")
+    assert len(sent) == 3 and all(x.shape == (1, 3, 256, 256) for x in sent)
+    for x in sent:
+        assert np.array_equal(x[0, 0], frame)
+        for c in (1, 2):
+            assert np.array_equal(x[0, c], frame * (way != "first"))
+    assert j["model_spec"].get("gray") == way  # kept in the record of the run
+    assert asked == ([model] if way else [])  # asked once a run, not once a frame
+
+
 def test_a_run_stored_by_1_5_0_resumes_with_the_models_output_axes(
     ct_module, monkeypatch
 ):
@@ -4028,3 +4140,125 @@ def test_uploads_that_are_never_started_do_not_fill_the_disk(ct_module, monkeypa
     t._datasets[first]["used"] -= ct_module.UPLOAD_IDLE_S + 1
     run(upload("user-c"))
     assert first not in t._datasets and second in t._datasets
+
+
+def test_a_storage_that_is_not_back_yet_is_moved_later(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+    old, t._store = t._hypha, store.JobStore(store.S3Backend("old"), root="r")
+    answers = [ConnectionError("no storage"), "new"]
+
+    async def s3():
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    monkeypatch.setattr(t, "_s3", s3)
+    assert run(t._svc("a/b")).startswith("a/b by")  # the call itself goes through
+    assert t._store.b.s3 == "old" and old.open
+    run(t._retire())  # the next scan
+    assert t._store.b.s3 == "new" and not old.open and not t._retired
+    assert (Link.opened, Link.closed) == (2, 1)
+
+
+def _handles(t, monkeypatch):
+    """The storage handle of the connection that is in use when it is asked for."""
+    gates = {}
+
+    async def s3():
+        now = t._hypha
+        if now in gates:
+            await gates[now].wait()
+        return now
+
+    monkeypatch.setattr(t, "_s3", s3)
+    t._store = store.JobStore(store.S3Backend(t._hypha), root="r")
+    return gates
+
+
+def test_a_second_loss_while_the_first_connection_closes(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+    _handles(t, monkeypatch)
+    one, two, three = t._hypha, Link(), Link()
+
+    async def go():
+        closing, go_on = asyncio.Event(), asyncio.Event()
+
+        async def slow():
+            closing.set()
+            await go_on.wait()
+            one.open = False
+
+        one.disconnect = slow
+        t._retired.append(one)
+        t._hypha = two  # connection 1 was lost while the storage was away
+        scan = asyncio.create_task(t._retire())
+        await closing.wait()
+        t._retired.append(two)
+        t._hypha = three  # and now connection 2, with the storage away again
+        go_on.set()
+        await scan
+        # connection 2 still carries the storage: it must not have been closed
+        assert t._store.b.s3 is two and two.open and t._retired == [two]
+        await t._retire()  # the next scan
+
+    run(go())
+    assert t._store.b.s3 is three and three.open and not two.open and not one.open
+    assert not t._retired
+
+
+def test_a_late_answer_does_not_move_the_storage_back(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, ConnectionError("closed"))
+    gates = _handles(t, monkeypatch)
+    one, two, three = t._hypha, Link(), Link()
+
+    async def go():
+        gates[two] = asyncio.Event()
+        t._retired.append(one)
+        t._hypha = two
+        late = asyncio.create_task(t._retire())
+        await asyncio.sleep(0)
+        t._retired.append(two)
+        t._hypha = three
+        await t._retire()
+        assert t._store.b.s3 is three
+        gates[two].set()  # the storage answers for connection 2 only now
+        await late
+
+    run(go())
+    assert t._store.b.s3 is three and three.open and not t._retired
+    assert not one.open and not two.open
+
+
+def test_a_storage_opened_on_a_lost_connection_is_not_used(ct_module, monkeypatch):
+    t, Link = _linked(ct_module, monkeypatch, None)
+    _handles(t, monkeypatch)
+    t._store = None
+    new, lose = Link(), [True]
+
+    async def list_pending(self):
+        if lose.pop() if lose else False:
+            t._hypha = new  # lost and replaced while the storage is being opened
+        return []
+
+    monkeypatch.setattr(store.JobStore, "list_pending", list_pending)
+    assert run(t._open_store()) is False and t._store is None
+    assert run(t._open_store()) is True and t._store.b.s3 is new
+
+
+def test_the_last_chunk_may_be_sent_again_at_the_limit_too(ct_module, monkeypatch):
+    t, c = ct_module.CellTracker(), _ctx("user-a")
+    b = _tif(np.full((10, 60, 60), 7, np.uint16), metadata={"axes": "TYX"})
+    monkeypatch.setattr(ct_module, "MAX_UPLOAD_BYTES_PER_USER", len(b) + 2000)
+    k = -(-len(b) // 4)
+
+    async def go():
+        ds = (await t.create_dataset(name="f", context=c))["dataset_id"]
+        for q in (0, 1, 2, 3, 3):
+            d = b[q * k : (q + 1) * k]
+            r = await t.add_file_chunk(
+                ds, name="f.tif", index=q, total=4, data=d, context=c
+            )
+        return r
+
+    assert run(go())["n_frames"] == 10

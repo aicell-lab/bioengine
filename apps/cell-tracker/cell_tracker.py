@@ -167,6 +167,7 @@ class CellTracker:
         self._zip_lock = asyncio.Lock()  # one results zip is built at a time
         self._svc_lock = asyncio.Lock()  # one frame asks for a new Model Runner handle
         self._link_up = asyncio.Lock()  # one call replaces a dead connection
+        self._retired: List[Any] = []  # replaced, but the storage may still use them
         self._runners: Dict[str, Any] = {}  # Model Runner id -> the newest handle
         self._link_lock = asyncio.Lock()  # one run links at a time (memory budget)
         here = Path(__file__).parent
@@ -206,6 +207,7 @@ class CellTracker:
         not hide the stored runs until the next restart."""
         import store
 
+        used = self._hypha
         try:
             s3 = await self._s3()
             # A test deployment sets CELL_TRACKER_STORE to its own prefix, so it never
@@ -216,6 +218,8 @@ class CellTracker:
         except Exception as e:
             _log(f"job storage UNAVAILABLE, results are held in memory only: {e}")
             return False
+        if self._hypha is not used:
+            return False  # replaced meanwhile, and closed: the next scan opens it
         self._store = st
         _log(f"job storage: public/s3-storage, prefix {root}")
         return True
@@ -297,13 +301,33 @@ class CellTracker:
 
         _log("reconnecting to Hypha")
         new = await connect_to_server({"server_url": SERVER_URL, "token": self._token})
-        old, self._hypha = self._hypha, new
-        if self._store is not None:
-            self._store.b.s3 = await self._s3()
+        self._retired.append(self._hypha)
+        self._hypha = new
         try:
-            await old.disconnect()
-        except Exception as e:
-            _log(f"the old connection did not close: {type(e).__name__}")
+            await self._retire()
+        except Exception as e:  # the resume loop tries it again
+            _log(f"the job storage is not back yet: {type(e).__name__}")
+
+    async def _retire(self) -> None:
+        """Move the job storage off the connections that were replaced; close them.
+        A further connection may be lost while this waits. It is then left to the next
+        call: what is closed here was replaced before the storage was moved."""
+        replaced, now = list(self._retired), self._hypha
+        if not replaced:
+            return
+        if self._store is not None:
+            s3 = await self._s3()
+            if self._hypha is not now:
+                return  # this handle belongs to a connection that is gone as well
+            self._store.b.s3 = s3
+        for old in replaced:
+            if old not in self._retired:
+                continue  # another call closes it
+            self._retired.remove(old)
+            try:
+                await asyncio.wait_for(old.disconnect(), 30)
+            except Exception as e:
+                _log(f"an old connection did not close: {type(e).__name__}")
 
     async def _s3(self):
         return await bioengine.reconnecting_service(
@@ -447,9 +471,6 @@ class CellTracker:
         name, index, total = str(name), int(index), int(total)
         if not 0 <= index < total:
             raise ValueError(f"chunk {index} outside 0..{total - 1}")
-        old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
-        self._check_room(uid, name, len(data) - old)
-        self._drop_idle_parts()
         if index > 0 and ds["whole"].get(name) == total:
             # its answer was lost and the chunk is sent again; the file is in place
             return {
@@ -457,6 +478,9 @@ class CellTracker:
                 "total": total,
                 **self._dataset_summary(ds, 0),
             }
+        old = len(ds["parts"].get(name, {}).get("chunks", {}).get(index, b""))
+        self._check_room(uid, name, len(data) - old)
+        self._drop_idle_parts()
         if index == 0:  # the file is sent (again) from its start
             ds["dropped"].pop(name, None)
             ds["whole"].pop(name, None)
@@ -1169,6 +1193,25 @@ class CellTracker:
             raise ValueError(f"Model {model_id!r}: {model_runner!r} returned no RDF.")
         return dict(core.spec_from_rdf(model_id, rdf), name=model_id)
 
+    async def _gray_way(self, mr, model_id: str, spec) -> Any:
+        """The spec with "gray": how the frames of this run are put into the channels.
+        Decided before the first frame and kept in the run's record. A run resumed after
+        a restart decides again and segments every frame anew, so a film is never fed
+        in two ways. "copies" when the description cannot be read:
+        that works with every version of the package."""
+        import core
+
+        if model_id not in core.ONE_CHANNEL_IF_REPAIRED:
+            return spec
+        way = "copies"
+        try:
+            rdf = await asyncio.wait_for(mr.get_model_rdf(model_id=model_id), 60)
+            if core.clips_after_scaling(rdf):
+                way = "first"
+        except Exception as e:
+            _log(f"{model_id}: description not read ({type(e).__name__}); copies")
+        return dict(spec or core.MODEL_SPECS[model_id], name=model_id, gray=way)
+
     async def _segment_frame(
         self, mr, model_id: str, image, spec=None, runner: Optional[str] = None
     ) -> Any:
@@ -1235,6 +1278,7 @@ class CellTracker:
         await asyncio.sleep(10)
         while True:
             try:
+                await self._retire()
                 if self._store is not None or await self._open_store():
                     await self._store_held_jobs()
                     await self._resume_stale()
@@ -1334,6 +1378,7 @@ class CellTracker:
                 # stored by a version before 1.5.1, resumed by this one
                 spec = await self._resolve_model(runner, j["model_id"])
                 j["model_spec"] = spec
+            spec = j["model_spec"] = await self._gray_way(mr, j["model_id"], spec)
             masks: List[Optional[Any]] = [None] * n
             sem = asyncio.Semaphore(SEG_CONCURRENCY)
 
